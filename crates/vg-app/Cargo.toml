@@ -9,10 +9,24 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Enables the non-demo document path through vg_doc::Document (its bodies are todo!() until
+# WP5 merges, so it is off by default and `--demo` is the default data source).
+doc = []
+
 [dependencies]
 vg-core.workspace = true
 vg-doc.workspace = true
 vg-grid.workspace = true
+# accesskit: required for feature unification with egui_kittest (and gives screen-reader support).
+eframe = { workspace = true, features = ["accesskit"] }
+egui.workspace = true
+rfd.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true
 
 [[bin]]
 name = "vastgrid"
