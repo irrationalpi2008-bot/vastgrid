@@ -58,6 +58,26 @@ def typed(kind, text):
     return text  # text and error literals
 
 
+# Functions newer than Excel 2007 are stored in xlsx with an `_xlfn.` prefix; readers
+# (LibreOffice included) report #NAME? for them without it.
+XLFN = {
+    "AGGREGATE", "CEILING.MATH", "CONCAT", "DAYS", "FLOOR.MATH", "IFNA", "IFS", "ISOWEEKNUM",
+    "MAXIFS", "MINIFS", "MODE.SNGL", "NETWORKDAYS.INTL", "NUMBERVALUE", "PERCENTILE.EXC",
+    "PERCENTILE.INC", "QUARTILE.EXC", "QUARTILE.INC", "RANK.AVG", "RANK.EQ", "STDEV.P",
+    "STDEV.S", "SWITCH", "TEXTAFTER", "TEXTBEFORE", "TEXTJOIN", "UNICHAR", "UNICODE", "VAR.P",
+    "VAR.S", "WORKDAY.INTL", "XLOOKUP", "XMATCH", "XOR",
+}
+XLFN_RE = re.compile(
+    r'("(?:[^"]|"")*")|(?<![\w.])(' + "|".join(re.escape(n) for n in sorted(XLFN, key=len, reverse=True)) + r")\(",
+    re.IGNORECASE,
+)
+
+
+def to_xlsx_formula(formula):
+    """Adds the `_xlfn.` storage prefix to post-2007 function names outside string literals."""
+    return XLFN_RE.sub(lambda m: m.group(1) or "_xlfn." + m.group(2).upper() + "(", formula)
+
+
 def write_case(path, case):
     wb = openpyxl.Workbook()
     wb.active.title = SHEETS[0]
@@ -78,7 +98,7 @@ def write_case(path, case):
     sheet = SHEETS[0]
     if "!" in target:
         sheet, target = target.rsplit("!", 1)
-    wb[sheet][target] = "=" + case["formula"]
+    wb[sheet][target] = "=" + to_xlsx_formula(case["formula"])
     wb.save(path)
 
 
