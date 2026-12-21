@@ -1,0 +1,24 @@
+[package]
+name = "vg-xlsx-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vg-core = { path = "../../vg-core" }
+vg-xlsx = { path = ".." }
+
+# Standalone workspace: cargo-fuzz builds this crate on nightly, outside the main workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "open_workbook"
+path = "fuzz_targets/open_workbook.rs"
+test = false
+doc = false
+bench = false

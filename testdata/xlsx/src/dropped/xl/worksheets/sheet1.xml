@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<cols><col min="2" max="2" width="0" hidden="1" customWidth="1"/></cols>
+<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row></sheetData>
+<sheetProtection sheet="1"/>
+<autoFilter ref="A1:B1"/>
+<mergeCells count="1"><mergeCell ref="A3:B3"/></mergeCells>
+<conditionalFormatting sqref="A1:A10"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule></conditionalFormatting>
+<dataValidations count="1"><dataValidation type="whole" sqref="B1"><formula1>0</formula1><formula2>9</formula2></dataValidation></dataValidations>
+<hyperlinks><hyperlink ref="A1" location="Report!B1"/></hyperlinks>
+<drawing r:id="rId1"/>
+<legacyDrawing r:id="rId2"/>
+</worksheet>
