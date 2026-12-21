@@ -51,7 +51,7 @@ struct Block {
     deps_known: bool,
     /// Bounded cache of evaluated cells (cleared on invalidation).
     cache: RefCell<FxHashMap<CellRef, Value>>,
-    stale: bool,
+    stale: Cell<bool>,
 }
 
 /// Cap on cached values per block (keeps blocks O(1)-ish in memory).
@@ -216,6 +216,7 @@ impl EHost<'_> {
         if c.len() < BLOCK_CACHE_CAP {
             c.insert(at, v.clone());
         }
+        b.stale.set(false);
         v
     }
 }
@@ -396,7 +397,27 @@ fn parse_at(src: &str, s: SheetId) -> Result<Expr, ParseError> {
 
 fn static_cells(e: &Expr) -> SmallVec<[CellRef; 2]> {
     let mut out = SmallVec::new();
-    for r in crate::shift::precedents(e) {
+    // Only references that are always evaluated: skip the lazy arguments of special forms.
+    let mut eager = Vec::new();
+    let mut st = vec![e];
+    while let Some(e) = st.pop() {
+        match e {
+            Expr::Ref(r) => eager.push(r.clone()),
+            Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
+            Expr::Binary(_, a, b) => {
+                st.push(a);
+                st.push(b);
+            }
+            Expr::Call { name, args } => match name.as_str() {
+                "IF" | "IFS" | "CHOOSE" | "SWITCH" | "IFERROR" | "IFNA" => {
+                    st.extend(args.first());
+                }
+                _ => st.extend(args.iter()),
+            },
+            _ => {}
+        }
+    }
+    for r in eager {
         if r.sheet.is_none() {
             if let crate::RefKind::Cell { row, col } = r.kind {
                 out.push(CellRef {
@@ -534,7 +555,7 @@ impl EngineImpl {
             volatile,
             deps_known: false,
             cache: RefCell::new(FxHashMap::default()),
-            stale: true,
+            stale: Cell::new(true),
         }));
         grow(&mut self.extent, s, range);
         self.changed.push((s, range));
@@ -626,7 +647,7 @@ impl EngineImpl {
                 volatile,
                 deps_known: false,
                 cache: RefCell::new(FxHashMap::default()),
-                stale: true,
+                stale: Cell::new(true),
             }));
         }
     }
@@ -721,8 +742,8 @@ impl EngineImpl {
                     }
                     Node::Block(i) => {
                         if let Some(Some(b)) = self.blocks.get_mut(i as usize) {
-                            if !b.stale {
-                                b.stale = true;
+                            if !b.stale.get() {
+                                b.stale.set(true);
                                 b.cache.borrow_mut().clear();
                                 self.changed.push((b.sheet, b.range));
                                 work.push((b.sheet, b.range));
@@ -864,6 +885,7 @@ impl EngineImpl {
             if c.len() < BLOCK_CACHE_CAP {
                 c.insert(k.1, v.clone());
             }
+            b.stale.set(false);
         }
         v
     }
@@ -1072,6 +1094,17 @@ impl EngineImpl {
                     }
                     if self.opts.iterate {
                         iter_set.extend(members.iter().copied());
+                    } else {
+                        // Record each member's dependencies so a later edit that breaks the
+                        // cycle dirties it again.
+                        let none = FxHashSet::default();
+                        for m in &members {
+                            if *m == k || !self.cells.contains_key(m) {
+                                continue;
+                            }
+                            let (_, deps, _) = self.step(p, *m, &none, cancel);
+                            self.register_deps(Node::Cell(*m), &deps);
+                        }
                     }
                     stack.truncate(start);
                     if stack.is_empty() && !members.contains(&root) {
@@ -1168,7 +1201,7 @@ impl EngineImpl {
         for b in self.blocks.iter_mut().flatten() {
             if b.volatile {
                 b.cache.borrow_mut().clear();
-                b.stale = true;
+                b.stale.set(true);
                 vb.push((b.sheet, b.range));
             }
         }

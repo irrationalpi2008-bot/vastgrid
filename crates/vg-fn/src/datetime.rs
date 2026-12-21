@@ -371,7 +371,9 @@ fn f_datevalue(c: &CallCtx<'_>, args: &[Arg]) -> Value {
 fn f_timevalue(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     lift(c, args, 1, &|v| {
         let s = try_v!(parse_text_arg(c, &v[0]));
-        crate::util::num(s - s.floor())
+        // Re-derive the fraction from whole milliseconds so the date part adds no rounding noise.
+        let ms = ((s - s.floor()) * 86_400_000.0).round();
+        crate::util::num((ms / 86_400_000.0).fract())
     })
 }
 

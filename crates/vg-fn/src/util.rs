@@ -506,8 +506,18 @@ pub fn lift(c: &CallCtx<'_>, args: &[Arg], lift_mask: u64, f: &dyn Fn(&[Value]) 
                 Arg::Ref(sr) => {
                     // Materialise the full logical shape, capped to the used range.
                     let ar = Area::of(c, a);
-                    let r = ar.rows().min(ar.eff_rows().max(1));
-                    let cl = ar.cols().min(ar.eff_cols().max(1));
+                    // Keep the reference's real shape unless it is huge (whole columns/rows),
+                    // in which case only the part that can hold data is materialised.
+                    let r = if ar.rows() <= 65_536 {
+                        ar.rows()
+                    } else {
+                        ar.rows().min(ar.eff_rows().max(1))
+                    };
+                    let cl = if ar.cols() <= 1024 {
+                        ar.cols()
+                    } else {
+                        ar.cols().min(ar.eff_cols().max(1))
+                    };
                     let mut data = Vec::with_capacity((r * cl) as usize);
                     for rr in 0..r {
                         for cc in 0..cl {
