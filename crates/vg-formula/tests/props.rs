@@ -183,12 +183,22 @@ fn env() -> EvalEnv {
 /// from the deeply combined recursive `expr()` strategy needs more than the 2 MiB default
 /// test-thread stack in debug builds (the overflow is in proptest's generation, not in eval).
 fn run_expr_prop(f: fn(Expr) -> Result<(), TestCaseError>) {
+    run_big_stack(expr, f);
+}
+
+/// [`run_expr_prop`] for any strategy built by `strat`.
+fn run_big_stack<S: Strategy + 'static>(
+    strat: fn() -> S,
+    f: fn(S::Value) -> Result<(), TestCaseError>,
+) where
+    S::Value: Send,
+{
     let h = std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
             let mut runner =
                 proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(512));
-            runner.run(&expr(), f)
+            runner.run(&strat(), f)
         })
         .expect("spawn test thread");
     match h.join() {
@@ -226,6 +236,24 @@ fn eval_never_panics_or_leaks_nan() {
     });
 }
 
+#[test]
+fn shift_inverse() {
+    fn strat() -> impl Strategy<Value = (Expr, i64, i64)> {
+        (expr(), -5i64..=5, -5i64..=5)
+    }
+    run_big_stack(strat, |(e, dr, dc)| {
+        // Shift only formulas whose relative refs stay on the grid both ways.
+        let s = print(&e);
+        let fwd = shift_formula(&s, dr, dc).unwrap();
+        prop_assume!(!fwd.contains("#REF!") || s.contains("#REF!"));
+        let back = shift_formula(&fwd, -dr, -dc).unwrap();
+        prop_assert_eq!(back, s);
+        // Text and AST shifting agree.
+        prop_assert_eq!(parse(&fwd, &ctx()).unwrap(), shift_expr(&e, dr, dc));
+        Ok(())
+    });
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -240,18 +268,6 @@ proptest! {
         let _ = parse(&s, &ctx());
         let reg = vg_fn::default_registry();
         let _ = eval_with(&s, &book(), &reg, &env());
-    }
-
-    #[test]
-    fn shift_inverse(e in expr(), dr in -5i64..=5, dc in -5i64..=5) {
-        // Shift only formulas whose relative refs stay on the grid both ways.
-        let s = print(&e);
-        let fwd = shift_formula(&s, dr, dc).unwrap();
-        prop_assume!(!fwd.contains("#REF!") || s.contains("#REF!"));
-        let back = shift_formula(&fwd, -dr, -dc).unwrap();
-        prop_assert_eq!(back, s);
-        // Text and AST shifting agree.
-        prop_assert_eq!(parse(&fwd, &ctx()).unwrap(), shift_expr(&e, dr, dc));
     }
 
     #[test]
