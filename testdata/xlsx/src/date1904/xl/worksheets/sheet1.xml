@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1" s="1"><v>0</v></c><c r="B1" t="d"><v>1904-01-01</v></c></row>
+<row r="2"><c r="A2" s="1"><v>43843</v></c><c r="B2" t="d"><v>2024-01-15</v></c></row>
+</sheetData></worksheet>
