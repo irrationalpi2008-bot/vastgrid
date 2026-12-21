@@ -231,18 +231,31 @@ impl Moments {
 }
 
 /// Misra-Gries heavy hitters with `TOP_K` counters (exact while distinct <= TOP_K).
-#[derive(Clone, Default)]
-pub struct TopK {
-    map: FxHashMap<Box<str>, u64>,
+#[derive(Clone)]
+pub struct TopK<K: std::hash::Hash + Eq + Clone = Box<str>> {
+    map: FxHashMap<K, u64>,
 }
 
-impl TopK {
-    pub fn add(&mut self, key: &str, c: u64) {
+impl<K: std::hash::Hash + Eq + Clone> Default for TopK<K> {
+    fn default() -> Self {
+        TopK {
+            map: FxHashMap::default(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone> TopK<K> {
+    /// Counts `key` (`make` builds the owned key only when it is new).
+    pub fn add_with<Q>(&mut self, key: &Q, c: u64, make: impl FnOnce(&Q) -> K)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         if let Some(v) = self.map.get_mut(key) {
             *v += c;
             return;
         }
-        self.map.insert(key.into(), c);
+        self.map.insert(make(key), c);
         if self.map.len() > TOP_K {
             self.shrink();
         }
@@ -257,13 +270,25 @@ impl TopK {
             *v > 0
         });
     }
-    pub fn merge(&mut self, o: &TopK) {
+    pub fn merge(&mut self, o: &TopK<K>) {
         for (k, &c) in &o.map {
             *self.map.entry(k.clone()).or_insert(0) += c;
         }
         if self.map.len() > TOP_K {
             self.shrink();
         }
+    }
+    /// Counters, highest first.
+    pub fn entries(&self) -> Vec<(K, u64)> {
+        let mut v: Vec<(K, u64)> = self.map.iter().map(|(k, &c)| (k.clone(), c)).collect();
+        v.sort_by_key(|b| std::cmp::Reverse(b.1));
+        v
+    }
+}
+
+impl TopK<Box<str>> {
+    pub fn add(&mut self, key: &str, c: u64) {
+        self.add_with(key, c, |k: &str| k.into());
     }
     pub fn top(&self, n: usize) -> Vec<(String, u64)> {
         let mut v: Vec<(String, u64)> = self.map.iter().map(|(k, &c)| (k.to_string(), c)).collect();
@@ -300,9 +325,9 @@ pub struct StatsAcc {
     hll: Hll,
     quant: Quant,
     top: TopK,
+    ntop: TopK<u64>,
     min_len: u32,
     max_len: u32,
-    buf: String,
     lbuf: String,
 }
 
@@ -333,9 +358,9 @@ impl StatsAcc {
             hll: Hll::default(),
             quant: Quant::Exact(Vec::new()),
             top: TopK::default(),
+            ntop: TopK::default(),
             min_len: u32::MAX,
             max_len: 0,
-            buf: String::new(),
             lbuf: String::new(),
         }
     }
@@ -379,11 +404,8 @@ impl StatsAcc {
             h.write_u8(0);
             h.write_u64(if x == 0.0 { 0 } else { x.to_bits() });
             self.distinct(h.finish());
-            self.buf.clear();
-            cell::write_num(&mut self.buf, x);
-            let key = std::mem::take(&mut self.buf);
-            self.top.add(&key, 1);
-            self.buf = key;
+            self.ntop
+                .add_with(&if x == 0.0 { 0 } else { x.to_bits() }, 1, |b| *b);
             return;
         }
         match raw {
@@ -515,6 +537,7 @@ impl StatsAcc {
             }
         };
         self.top.merge(&o.top);
+        self.ntop.merge(&o.ntop);
         self.min_len = self.min_len.min(o.min_len);
         self.max_len = self.max_len.max(o.max_len);
         self
@@ -629,6 +652,14 @@ impl StatsAcc {
                 }
             }
         }
+        let mut top = self.top.top(10);
+        for (bits, c) in self.ntop.entries().into_iter().take(10) {
+            let mut s = String::new();
+            cell::write_num(&mut s, f64::from_bits(bits));
+            top.push((s, c));
+        }
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top.truncate(10);
         ColumnStats {
             inferred,
             count,
@@ -645,7 +676,7 @@ impl StatsAcc {
             distinct,
             distinct_exact,
             quantiles,
-            top: self.top.top(10),
+            top,
             hist,
             min_len: if self.min_len == u32::MAX {
                 0
