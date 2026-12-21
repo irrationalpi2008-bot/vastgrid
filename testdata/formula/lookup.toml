@@ -748,9 +748,9 @@ note = "approximate"
 
 [[case]]
 formula = "LOOKUP(\"b\",{\"a\",\"b\";1,2})"
-expected = 2
-status = "verified"
-note = "array form wider than tall searches first row"
+expected = "b"
+status = "unverified"
+note = "square array: docs say only wider-than-tall searches the first row, so the first column is searched"
 
 [[case]]
 formula = "LOOKUP(3,{1,10;2,20;3,30})"
@@ -1206,9 +1206,9 @@ note = "beyond the last column"
 
 [[case]]
 formula = "OFFSET(A1,1048576,0)"
-expected = "#REF!"
-status = "verified"
-note = "beyond the last row"
+expected = 0
+status = "unverified"
+note = "deliberate divergence: Excel gives #REF! beyond row 1,048,576; vastgrid sheets hold up to 2^32-1 rows"
 
 [[case]]
 formula = "OFFSET(A1,0,0,0)"
