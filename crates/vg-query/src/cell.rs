@@ -97,6 +97,212 @@ pub fn eq_ci(a: &str, b: &str) -> bool {
     cmp_ci(a, b) == Ordering::Equal
 }
 
+/// Excel's ascending order of ASCII punctuation (digits first, then these, then letters);
+/// mirrors `vg_core::coerce::cmp_values`.
+const PUNCT: &[u8] = b" !\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
+
+/// Collation weight of each ASCII byte (already lower-cased): 0 = ignored (`'` and `-`),
+/// 1..=33 controls, 34..=43 digits, 44.. punctuation, then letters. Non-ASCII characters
+/// encode as `0xF0` followed by their code point in three bytes, so byte order of the weight
+/// string equals Excel's character order and the encoding is prefix-free.
+const ASCII_W: [u8; 128] = {
+    let mut w = [0u8; 128];
+    let mut c = 0usize;
+    while c < 128 {
+        let lc = if c >= b'A' as usize && c <= b'Z' as usize {
+            c + 32
+        } else {
+            c
+        };
+        w[c] = if lc == b'\'' as usize || lc == b'-' as usize {
+            0
+        } else if lc < 32 {
+            1 + lc as u8
+        } else if lc == 127 {
+            33
+        } else if lc >= b'0' as usize && lc <= b'9' as usize {
+            34 + (lc - b'0' as usize) as u8
+        } else if lc >= b'a' as usize && lc <= b'z' as usize {
+            44 + PUNCT.len() as u8 + (lc - b'a' as usize) as u8
+        } else {
+            let mut p = 0;
+            while p < PUNCT.len() && PUNCT[p] as usize != lc {
+                p += 1;
+            }
+            44 + p as u8
+        };
+        c += 1;
+    }
+    w
+};
+
+/// Lead byte of a non-ASCII character's weight.
+const WIDE: u8 = 0xF0;
+
+/// Streams the collation weight bytes of a string (see [`ASCII_W`]), counting the ignored
+/// apostrophes and hyphens it skips.
+pub(crate) struct Weights<'a> {
+    chars: std::str::Chars<'a>,
+    lower: Option<std::char::ToLowercase>,
+    pend: [u8; 3],
+    pn: usize,
+    pub(crate) ignored: u32,
+}
+
+impl<'a> Weights<'a> {
+    pub(crate) fn new(s: &'a str) -> Self {
+        Weights {
+            chars: s.chars(),
+            lower: None,
+            pend: [0; 3],
+            pn: 0,
+            ignored: 0,
+        }
+    }
+    fn emit(&mut self, c: char) -> u8 {
+        if c.is_ascii() {
+            return ASCII_W[c as usize];
+        }
+        let cp = c as u32;
+        self.pend = [(cp >> 16) as u8, (cp >> 8) as u8, cp as u8];
+        self.pn = 3;
+        WIDE
+    }
+}
+
+impl Iterator for Weights<'_> {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        if self.pn > 0 {
+            self.pn -= 1;
+            return Some(self.pend[2 - self.pn]);
+        }
+        loop {
+            if let Some(l) = &mut self.lower {
+                if let Some(c) = l.next() {
+                    return Some(self.emit(c));
+                }
+                self.lower = None;
+            }
+            let c = self.chars.next()?;
+            if c == '\'' || c == '-' {
+                self.ignored += 1;
+                continue;
+            }
+            if c.is_ascii() {
+                return Some(ASCII_W[c as usize]);
+            }
+            self.lower = Some(c.to_lowercase());
+        }
+    }
+}
+
+/// Excel text order (same as `coerce::cmp_values` on two texts): case-insensitive, digits
+/// before punctuation before letters, `'` and `-` ignored except as a final tie-break (fewer
+/// first). Allocation-free.
+pub fn cmp_text(a: &str, b: &str) -> Ordering {
+    let (mut x, mut y) = (Weights::new(a), Weights::new(b));
+    loop {
+        match (x.next(), y.next()) {
+            (None, None) => break,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(p), Some(q)) if p != q => return p.cmp(&q),
+            _ => {}
+        }
+    }
+    x.ignored.cmp(&y.ignored)
+}
+
+/// Writes weight bytes `off..off + out.len()` of `s`'s collation string into `out` (zero
+/// padded). Returns whether the weight string continues past the window and, when it does
+/// not, how many characters were ignored (`'`/`-`, the final tie-break).
+pub fn collate_window(s: &str, off: usize, out: &mut [u8]) -> (bool, u32) {
+    out.fill(0);
+    let end = off + out.len();
+    let mut pos = 0usize;
+    if s.is_ascii() {
+        let mut ignored = 0u32;
+        for &b in s.as_bytes() {
+            let w = ASCII_W[b as usize];
+            if w == 0 {
+                ignored += 1;
+                continue;
+            }
+            if pos >= end {
+                return (true, ignored);
+            }
+            if pos >= off {
+                out[pos - off] = w;
+            }
+            pos += 1;
+        }
+        return (false, ignored);
+    }
+    let mut it = Weights::new(s);
+    while let Some(w) = it.next() {
+        if pos >= end {
+            return (true, it.ignored);
+        }
+        if pos >= off {
+            out[pos - off] = w;
+        }
+        pos += 1;
+    }
+    (false, it.ignored)
+}
+
+/// `|x|` rounded to 15 significant digits as (decimal exponent, mantissa in [1e14, 1e15)).
+/// Same arithmetic as `coerce::num_eq15`, so equal keys mean "equal at 15 digits".
+fn sig15(a: f64) -> (i32, u64) {
+    fn scale(a: f64, p: i32) -> f64 {
+        if p >= 0 {
+            if p > 300 {
+                a * 1e300 * 10f64.powi(p - 300)
+            } else {
+                a * 10f64.powi(p)
+            }
+        } else if p < -300 {
+            a / 1e300 / 10f64.powi(-p - 300)
+        } else {
+            a / 10f64.powi(-p)
+        }
+    }
+    let mut e = a.log10().floor() as i32;
+    let mut m = scale(a, 14 - e).round();
+    if m >= 1e15 {
+        e += 1;
+        m = scale(a, 14 - e).round();
+    } else if m < 1e14 {
+        e -= 1;
+        m = scale(a, 14 - e).round();
+    }
+    (e, m as u64)
+}
+
+/// Order-preserving key of a number at Excel's 15-digit precision: two numbers get the same
+/// key exactly when `coerce::cmp_values` calls them equal.
+pub fn num15_key(x: f64) -> u64 {
+    const TOP: u64 = 1 << 63;
+    if x.is_nan() || x == f64::INFINITY {
+        return u64::MAX;
+    }
+    if x == f64::NEG_INFINITY {
+        return 0;
+    }
+    if x == 0.0 {
+        return TOP;
+    }
+    let (e, m) = sig15(x.abs());
+    // e is within -330..=310, m < 2^50.
+    let mag = (((e + 400) as u64) << 50) | m;
+    if x > 0.0 {
+        TOP | mag
+    } else {
+        (TOP - 1) - mag
+    }
+}
+
 /// Lower-cases into `buf` (ASCII fast path) and returns it.
 pub fn lower_into<'a>(s: &str, buf: &'a mut String) -> &'a str {
     buf.clear();
@@ -218,6 +424,103 @@ mod tests {
         assert_eq!(parse_num("1.2.3"), None);
         assert_eq!(parse_num(""), None);
         assert_eq!(parse_num("12abc"), None);
+    }
+
+    #[test]
+    fn text_order_matches_coerce() {
+        use vg_core::Value;
+        let xs = [
+            "",
+            "a",
+            "A",
+            "ab",
+            "a-b",
+            "a'b",
+            "ab-",
+            "b",
+            "1",
+            "10",
+            "9",
+            " ",
+            "!",
+            "~",
+            "z",
+            "é",
+            "É",
+            "ß",
+            "z\u{1}",
+            "\u{1}",
+            "a b",
+            "ab c",
+            "abc",
+            "Straße",
+            "strasse",
+            "x-",
+            "-x",
+            "-",
+            "'",
+            "日本",
+            "aaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaa-a",
+            "_",
+            "{",
+            "[",
+        ];
+        for a in xs {
+            for b in xs {
+                let want = coerce::cmp_values(&Value::Text(a.into()), &Value::Text(b.into()));
+                assert_eq!(cmp_text(a, b), want, "{a:?} vs {b:?}");
+                // Windowed keys agree with the order wherever they differ.
+                let (mut ka, mut kb) = ([0u8; 6], [0u8; 6]);
+                let mut off = 0;
+                let key = loop {
+                    let (ma, ia) = collate_window(a, off, &mut ka);
+                    let (mb, ib) = collate_window(b, off, &mut kb);
+                    let ta = if ma { 255 } else { ia.min(254) as u8 };
+                    let tb = if mb { 255 } else { ib.min(254) as u8 };
+                    let o = ka.cmp(&kb).then(ta.cmp(&tb));
+                    if o != Ordering::Equal || !(ma && mb) {
+                        break o;
+                    }
+                    off += ka.len();
+                };
+                assert_eq!(key, want, "key {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn num15_keys_match_coerce() {
+        use vg_core::Value;
+        let xs = [
+            -1e300,
+            -5.0,
+            -0.5,
+            -1e-20,
+            0.0,
+            -0.0,
+            1e-20,
+            2e-20,
+            0.1 + 0.2,
+            0.3,
+            0.5,
+            3.0,
+            1e15,
+            1e15 + 1.0,
+            123456789012345.6,
+            123456789012345.4,
+            1e23 * (1.0 - f64::EPSILON),
+            1e23,
+            1e300,
+            f64::MIN_POSITIVE,
+            5e-324,
+        ];
+        for a in xs {
+            for b in xs {
+                let want = coerce::cmp_values(&Value::Number(a), &Value::Number(b));
+                assert_eq!(num15_key(a).cmp(&num15_key(b)), want, "{a} vs {b}");
+            }
+        }
     }
 
     #[test]

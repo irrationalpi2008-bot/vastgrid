@@ -135,6 +135,14 @@ proptest! {
     }
 
     #[test]
+    fn sort_on_many_keys_matches_oracle(rows in table_strategy(3), keys in prop::collection::vec(key_strategy(3), 9..12), tiny in any::<bool>()) {
+        let t = table(rows.clone());
+        let budget = if tiny { tiny_budget() } else { SortBudget::default() };
+        let got = vg_query::sort_with_budget(t.clone(), RowMap::Identity(rows.len() as u64), keys.clone(), noop(), budget).wait().unwrap();
+        prop_assert_eq!(rows_of(&got), naive_sort(&*t, (0..rows.len() as u64).collect(), &keys));
+    }
+
+    #[test]
     fn filter_then_sort_matches_oracle(rows in table_strategy(2), key in key_strategy(2), lim in -5i32..5) {
         let t = table(rows.clone());
         let pred = Pred::Cmp(0, CmpOp::Ge, Value::Number(lim as f64));
@@ -695,4 +703,203 @@ fn golden_sort_order() {
         let got: Vec<Value> = rows_of(&m).into_iter().map(|r| cell(&*t, r, 0)).collect();
         assert_eq!(got, want, "descending={descending}");
     }
+}
+
+/// Regression: numeric text keyed as a number under a filter, and distinct errors that
+/// Excel treats as equal (stable order).
+#[test]
+fn regression_numeric_text_and_equal_errors() {
+    let rows = vec![
+        vec![Value::Text("3".into()), Value::Number(0.0)],
+        vec![Value::Text("3".into()), Value::Number(-0.5)],
+    ];
+    let t = table(rows.clone());
+    let key = SortKey {
+        col: 0,
+        descending: false,
+        kind: SortKind::Number,
+    };
+    let pred = Pred::Cmp(0, CmpOp::Ge, Value::Number(0.0));
+    let f = vg_query::filter(t.clone(), RowMap::Identity(2), pred.clone(), noop())
+        .wait()
+        .unwrap();
+    let base: Vec<Row> = (0..2)
+        .filter(|&r| naive_pred(&pred, &|c| cell(&*t, r, c)))
+        .collect();
+    assert_eq!(rows_of(&f), base);
+    let s = vg_query::sort_with_budget(t.clone(), f.clone(), vec![key], noop(), tiny_budget())
+        .wait()
+        .unwrap();
+    assert_eq!(rows_of(&s), naive_sort(&*t, base, &[key]));
+
+    let rows = vec![
+        vec![Value::Error(ErrorKind::NA), Value::Number(0.0)],
+        vec![Value::Error(ErrorKind::Div0), Value::Number(0.0)],
+    ];
+    let t = table(rows);
+    let got = vg_query::sort(t.clone(), RowMap::Identity(2), vec![key], noop())
+        .wait()
+        .unwrap();
+    assert_eq!(rows_of(&got), naive_sort(&*t, vec![0, 1], &[key]));
+}
+
+/// Counts point reads so tests can check that large tie groups are not resolved row by row.
+struct CountReads(MemTable, std::sync::atomic::AtomicU64);
+
+impl TableSource for CountReads {
+    fn info(&self) -> TableInfo {
+        self.0.info()
+    }
+    fn header(&self, col: Col) -> Cow<'_, str> {
+        self.0.header(col)
+    }
+    fn read(
+        &self,
+        rows: Range<Row>,
+        cols: Range<Col>,
+        f: &mut dyn FnMut(Row, &[Raw<'_>]),
+    ) -> Result<()> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.read(rows, cols, f)
+    }
+    fn scan_col(
+        &self,
+        col: Col,
+        rows: Range<Row>,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(Row, &Raw<'_>),
+    ) -> Result<()> {
+        self.0.scan_col(col, rows, cancel, f)
+    }
+}
+
+/// Regression (review #5): values sharing a prefix longer than the encoded key used to form
+/// one in-memory tie group the size of the column, read row by row.
+#[test]
+fn long_shared_prefixes_sort_in_bounded_groups() {
+    let n = 100_000u64;
+    let rows: Vec<Vec<Value>> = (0..n)
+        .map(|i| {
+            let k = (i * 7919) % n;
+            let s = if i % 3 == 0 {
+                format!("https://example.com/item/{k}")
+            } else {
+                format!("HTTPS://EXAMPLE.COM/item-{k}")
+            };
+            vec![Value::Text(s.into()), Value::Number(i as f64)]
+        })
+        .collect();
+    let src = Arc::new(CountReads(
+        MemTable::from_rows(None, rows),
+        std::sync::atomic::AtomicU64::new(0),
+    ));
+    let t: Arc<dyn TableSource> = src.clone();
+    for descending in [false, true] {
+        src.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        let keys = vec![SortKey {
+            col: 0,
+            descending,
+            kind: SortKind::Text,
+        }];
+        let got = vg_query::sort(t.clone(), RowMap::Identity(n), keys.clone(), noop())
+            .wait()
+            .unwrap();
+        let reads = src.1.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(reads < n / 10, "{reads} point reads");
+        assert_eq!(rows_of(&got), naive_sort(&*t, (0..n).collect(), &keys));
+    }
+}
+
+/// `rows` numbers cycling through `distinct` values, generated on the fly.
+struct Cycle {
+    rows: u64,
+    distinct: u64,
+}
+
+impl TableSource for Cycle {
+    fn info(&self) -> TableInfo {
+        let mut i = MemTable::from_rows(None, vec![]).info();
+        i.rows = self.rows;
+        i.cols = 1;
+        i
+    }
+    fn header(&self, _col: Col) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+    fn read(
+        &self,
+        rows: Range<Row>,
+        _cols: Range<Col>,
+        f: &mut dyn FnMut(Row, &[Raw<'_>]),
+    ) -> Result<()> {
+        for r in rows.start..rows.end.min(self.rows) {
+            f(r, &[Raw::Number((r % self.distinct) as f64)]);
+        }
+        Ok(())
+    }
+    fn scan_col(
+        &self,
+        _col: Col,
+        rows: Range<Row>,
+        _cancel: &Cancel,
+        f: &mut dyn FnMut(Row, &Raw<'_>),
+    ) -> Result<()> {
+        for r in rows.start..rows.end.min(self.rows) {
+            f(r, &Raw::Number((r % self.distinct) as f64));
+        }
+        Ok(())
+    }
+}
+
+/// Regression (review #8): the exact distinct limit applies to the whole column. Every
+/// thread's share of these rows holds all 2^20 values, which used to overflow the per-thread
+/// cap and fall back to an estimate.
+#[test]
+fn distinct_is_exact_up_to_the_global_limit() {
+    let d = vg_query::DISTINCT_EXACT_MAX as u64;
+    let n = 4 * d;
+    let t: Arc<dyn TableSource> = Arc::new(Cycle {
+        rows: n,
+        distinct: d,
+    });
+    let s = vg_query::column_stats(t, RowMap::Identity(n), 0, noop())
+        .wait()
+        .unwrap();
+    assert!(s.distinct_exact);
+    assert_eq!(s.distinct, d);
+    let t: Arc<dyn TableSource> = Arc::new(Cycle {
+        rows: n,
+        distinct: d + 1,
+    });
+    let s = vg_query::column_stats(t, RowMap::Identity(n), 0, noop())
+        .wait()
+        .unwrap();
+    assert!(!s.distinct_exact);
+}
+
+/// Regression: a cut-off text key must decide the order before any later key does.
+#[test]
+fn regression_cut_off_text_before_later_keys() {
+    let rows = vec![
+        vec![Value::Number(0.0), Value::Text("baabbbaabaaaaaaa".into())],
+        vec![Value::Empty, Value::Text("baabbbaabaaaaab".into())],
+    ];
+    let t = table(rows);
+    let keys = vec![
+        SortKey {
+            col: 1,
+            descending: true,
+            kind: SortKind::Number,
+        },
+        SortKey {
+            col: 0,
+            descending: false,
+            kind: SortKind::Number,
+        },
+    ];
+    let got = vg_query::sort(t.clone(), RowMap::Identity(2), keys.clone(), noop())
+        .wait()
+        .unwrap();
+    assert_eq!(rows_of(&got), vec![1, 0]);
+    assert_eq!(rows_of(&got), naive_sort(&*t, vec![0, 1], &keys));
 }

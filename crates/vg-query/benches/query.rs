@@ -11,7 +11,8 @@ use vg_core::{
 
 const ROWS: u64 = 10_000_000;
 
-/// Column 0: pseudo-random numbers; column 1: pseudo-random short text.
+/// Column 0: pseudo-random numbers; column 1: pseudo-random short text; column 2: URLs that
+/// share a 25-byte prefix (worst case for prefix-encoded text keys).
 struct Gen;
 
 fn num(r: Row) -> f64 {
@@ -28,7 +29,7 @@ impl TableSource for Gen {
             name: "gen".into(),
             rows: ROWS,
             rows_exact: true,
-            cols: 2,
+            cols: 3,
             has_header: false,
             date_system: DateSystem::Y1900,
             progress: Progress { done: 1, total: 1 },
@@ -73,6 +74,10 @@ impl TableSource for Gen {
 fn cell(r: Row, c: Col) -> Raw<'static> {
     match c {
         0 => Raw::Number(num(r)),
+        2 => Raw::Text(Cow::Owned(format!(
+            "https://example.com/item/{}",
+            r.wrapping_mul(0x9E37_79B9_7F4A_7C15) % ROWS
+        ))),
         _ => Raw::Text(Cow::Borrowed(WORDS[(num(r) as usize) % WORDS.len()])),
     }
 }
@@ -82,7 +87,11 @@ fn benches(c: &mut Criterion) {
     let notify: Arc<dyn Notifier> = Arc::new(NoopNotifier);
     let mut g = c.benchmark_group("query_10m");
     g.sample_size(10);
-    for (name, col) in [("sort_numeric", 0), ("sort_text", 1)] {
+    for (name, col) in [
+        ("sort_numeric", 0),
+        ("sort_text", 1),
+        ("sort_text_long_prefix", 2),
+    ] {
         g.bench_function(name, |b| {
             b.iter(|| {
                 let keys = vec![SortKey {

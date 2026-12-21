@@ -6,7 +6,8 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::cmp::Ordering;
 use std::hash::Hasher;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtOrd};
+use std::sync::{Arc, Mutex};
 use vg_core::{
     CellRange, Col, ColType, ColumnStats, ErrorKind, HistBin, JobCtl, RangeSummary, Raw, Result,
     Row, RowMap, TableSource, Value,
@@ -22,6 +23,76 @@ const HLL_P: u32 = 14;
 const HIST_BINS: usize = 20;
 /// Range summaries scan at most this many cells exactly; beyond that rows are sampled.
 pub const SUMMARY_CELL_CAP: u64 = 50_000_000;
+
+/// Exact distinct-value set shared by all accumulators of one stats job: hash-sharded, so the
+/// exact limit applies to the whole column (not per thread) and memory stays at one set of at
+/// most `DISTINCT_EXACT_MAX` hashes, however many threads run.
+pub struct ExactDistinct {
+    shards: Vec<Mutex<FxHashSet<u64>>>,
+    total: AtomicUsize,
+    over: AtomicBool,
+    cap: usize,
+}
+
+const SHARD_BITS: u32 = 6;
+const DISTINCT_BATCH: usize = 4096;
+
+impl ExactDistinct {
+    /// A set that gives up (and frees itself) once more than `cap` distinct hashes arrive.
+    pub fn new(cap: usize) -> Arc<Self> {
+        Arc::new(ExactDistinct {
+            shards: (0..1 << SHARD_BITS)
+                .map(|_| Mutex::new(FxHashSet::default()))
+                .collect(),
+            total: AtomicUsize::new(0),
+            over: AtomicBool::new(false),
+            cap,
+        })
+    }
+
+    fn insert_batch(&self, batch: &mut Vec<u64>) {
+        if self.over.load(AtOrd::Relaxed) {
+            batch.clear();
+            return;
+        }
+        batch.sort_unstable_by_key(|h| h >> (64 - SHARD_BITS));
+        let mut i = 0;
+        while i < batch.len() {
+            let shard = (batch[i] >> (64 - SHARD_BITS)) as usize;
+            let mut j = i;
+            while j < batch.len() && (batch[j] >> (64 - SHARD_BITS)) as usize == shard {
+                j += 1;
+            }
+            let added = match self.shards[shard].lock() {
+                Ok(mut set) => batch[i..j].iter().filter(|&&h| set.insert(h)).count(),
+                Err(_) => {
+                    self.over.store(true, AtOrd::Relaxed);
+                    0
+                }
+            };
+            if self.total.fetch_add(added, AtOrd::Relaxed) + added > self.cap {
+                self.give_up();
+                break;
+            }
+            i = j;
+        }
+        batch.clear();
+    }
+
+    fn give_up(&self) {
+        self.over.store(true, AtOrd::Relaxed);
+        for s in &self.shards {
+            if let Ok(mut set) = s.lock() {
+                *set = FxHashSet::default();
+            }
+        }
+    }
+
+    /// The exact count, or `None` once the limit was exceeded.
+    pub fn count(&self) -> Option<u64> {
+        (!self.over.load(AtOrd::Relaxed)).then(|| self.total.load(AtOrd::Relaxed) as u64)
+    }
+}
 
 fn mix(mut h: u64) -> u64 {
     // splitmix64 finaliser: FxHash has weak low bits, HyperLogLog needs uniform ones.
@@ -320,8 +391,8 @@ pub struct StatsAcc {
     bmax: Option<bool>,
     emin: Option<ErrorKind>,
     emax: Option<ErrorKind>,
-    exact: Option<FxHashSet<u64>>,
-    exact_cap: usize,
+    exact: Arc<ExactDistinct>,
+    pending: Vec<u64>,
     hll: Hll,
     quant: Quant,
     top: TopK,
@@ -331,12 +402,8 @@ pub struct StatsAcc {
     lbuf: String,
 }
 
-fn err_key(e: &ErrorKind) -> u16 {
-    e.error_type_code().map_or(0, |c| c as u16 + 1)
-}
-
 impl StatsAcc {
-    pub fn new(exact_cap: usize) -> Self {
+    pub fn new(exact: Arc<ExactDistinct>) -> Self {
         StatsAcc {
             blanks: 0,
             numeric: 0,
@@ -353,8 +420,8 @@ impl StatsAcc {
             bmax: None,
             emin: None,
             emax: None,
-            exact: Some(FxHashSet::default()),
-            exact_cap,
+            exact,
+            pending: Vec::new(),
             hll: Hll::default(),
             quant: Quant::Exact(Vec::new()),
             top: TopK::default(),
@@ -368,11 +435,16 @@ impl StatsAcc {
     fn distinct(&mut self, h: u64) {
         let h = mix(h);
         self.hll.add(h);
-        if let Some(s) = &mut self.exact {
-            s.insert(h);
-            if s.len() > self.exact_cap {
-                self.exact = None;
-            }
+        self.pending.push(h);
+        if self.pending.len() >= DISTINCT_BATCH {
+            self.flush_distinct();
+        }
+    }
+
+    /// Hands buffered hashes to the shared exact set.
+    pub fn flush_distinct(&mut self) {
+        if !self.pending.is_empty() {
+            self.exact.insert_batch(&mut self.pending);
         }
     }
 
@@ -417,14 +489,14 @@ impl StatsAcc {
                 if self
                     .tmin
                     .as_deref()
-                    .is_none_or(|m| cell::cmp_ci(s, m) == Ordering::Less)
+                    .is_none_or(|m| cell::cmp_text(s, m) == Ordering::Less)
                 {
                     self.tmin = Some(s.to_string());
                 }
                 if self
                     .tmax
                     .as_deref()
-                    .is_none_or(|m| cell::cmp_ci(s, m) == Ordering::Greater)
+                    .is_none_or(|m| cell::cmp_text(s, m) != Ordering::Less)
                 {
                     self.tmax = Some(s.to_string());
                 }
@@ -444,12 +516,9 @@ impl StatsAcc {
             }
             Raw::Error(e) => {
                 self.errors += 1;
-                if self.emin.is_none_or(|m| err_key(e) < err_key(&m)) {
-                    self.emin = Some(*e);
-                }
-                if self.emax.is_none_or(|m| err_key(e) > err_key(&m)) {
-                    self.emax = Some(*e);
-                }
+                // All errors rank equal (Excel): min is the first one seen, max the last.
+                self.emin.get_or_insert(*e);
+                self.emax = Some(*e);
                 h.write_u8(3);
                 h.write(e.as_str().as_bytes());
                 self.distinct(h.finish());
@@ -469,18 +538,21 @@ impl StatsAcc {
         self.moments.merge(&o.moments);
         self.nmin = self.nmin.min(o.nmin);
         self.nmax = self.nmax.max(o.nmax);
-        for t in [o.tmin.clone(), o.tmax.clone()].into_iter().flatten() {
+        // `o` covers rows after `self`: ties keep the earlier min and the later max.
+        if let Some(t) = o.tmin {
             if self
                 .tmin
                 .as_deref()
-                .is_none_or(|m| cell::cmp_ci(&t, m) == Ordering::Less)
+                .is_none_or(|m| cell::cmp_text(&t, m) == Ordering::Less)
             {
-                self.tmin = Some(t.clone());
+                self.tmin = Some(t);
             }
+        }
+        if let Some(t) = o.tmax {
             if self
                 .tmax
                 .as_deref()
-                .is_none_or(|m| cell::cmp_ci(&t, m) == Ordering::Greater)
+                .is_none_or(|m| cell::cmp_text(&t, m) != Ordering::Less)
             {
                 self.tmax = Some(t);
             }
@@ -489,28 +561,10 @@ impl StatsAcc {
             self.bmin = Some(self.bmin.map_or(b, |m| m & b));
             self.bmax = Some(self.bmax.map_or(b, |m| m | b));
         }
-        for e in [o.emin, o.emax].into_iter().flatten() {
-            if self.emin.is_none_or(|m| err_key(&e) < err_key(&m)) {
-                self.emin = Some(e);
-            }
-            if self.emax.is_none_or(|m| err_key(&e) > err_key(&m)) {
-                self.emax = Some(e);
-            }
-        }
-        self.exact_cap = self.exact_cap.max(o.exact_cap).max(DISTINCT_EXACT_MAX);
-        self.exact = match (self.exact.take(), o.exact) {
-            (Some(mut a), Some(b)) => {
-                if a.len() < b.len() {
-                    let mut b = b;
-                    b.extend(a);
-                    a = b;
-                } else {
-                    a.extend(b);
-                }
-                (a.len() <= DISTINCT_EXACT_MAX).then_some(a)
-            }
-            _ => None,
-        };
+        self.emin = self.emin.or(o.emin);
+        self.emax = o.emax.or(self.emax);
+        self.pending.extend(o.pending);
+        self.flush_distinct();
         self.hll.merge(&o.hll);
         self.quant = match (
             std::mem::replace(&mut self.quant, Quant::Exact(vec![])),
@@ -543,7 +597,8 @@ impl StatsAcc {
         self
     }
 
-    pub fn finish(self) -> ColumnStats {
+    pub fn finish(mut self) -> ColumnStats {
+        self.flush_distinct();
         let count = self.numeric + self.text + self.bools + self.errors;
         let kinds = [self.numeric, self.text, self.bools]
             .iter()
@@ -580,8 +635,8 @@ impl StatsAcc {
         } else {
             (self.numeric > 0).then_some(Value::Number(self.nmax))
         };
-        let (distinct, distinct_exact) = match &self.exact {
-            Some(s) => (s.len() as u64, true),
+        let (distinct, distinct_exact) = match self.exact.count() {
+            Some(n) => (n, true),
             None => (self.hll.estimate().min(count), false),
         };
         let (lo, hi) = (self.nmin, self.nmax);
@@ -746,12 +801,11 @@ pub(crate) fn column_stats_blocking(
     let vr = ViewRows::new(&view, src.info().rows, ctl)?;
     let chunks = vr.chunks();
     ctl.set_total(chunks.iter().map(|r| r.end - r.start).sum());
-    let threads = rayon::current_num_threads().max(1);
-    let local_cap = ((DISTINCT_EXACT_MAX * 2) / threads).max(1 << 17);
+    let exact = ExactDistinct::new(DISTINCT_EXACT_MAX);
     let acc = chunks
         .par_iter()
         .try_fold(
-            || StatsAcc::new(local_cap),
+            || StatsAcc::new(exact.clone()),
             |mut acc, range| -> Result<StatsAcc> {
                 ctl.check()?;
                 let set = vr.set();
@@ -760,12 +814,12 @@ pub(crate) fn column_stats_blocking(
                         acc.add(raw);
                     }
                 })?;
-                // Rows the scan did not visit (beyond the source) are blanks.
+                acc.flush_distinct();
                 ctl.add(range.end - range.start);
                 Ok(acc)
             },
         )
-        .try_reduce(|| StatsAcc::new(local_cap), |a, b| Ok(a.merge(b)))?;
+        .try_reduce(|| StatsAcc::new(exact.clone()), |a, b| Ok(a.merge(b)))?;
     let mut stats = acc.finish();
     // Rows of the view the source does not have (e.g. still loading) count as blanks.
     let seen = stats.count + stats.blanks;

@@ -11,18 +11,16 @@
 //! 4. Groups whose encoded keys tie but whose text was truncated are re-read through
 //!    `TableSource::read` and ordered by the full `coerce::cmp_values` comparison.
 //! 5. The ordered source rows stream into a `Perm` (RAM when small, memmapped temp file else).
-use crate::cell::{self, f64_key};
+use crate::cell;
 use crate::index::{self, Base, Perm, PermWriter, QIndex, RowSet};
 use rayon::prelude::*;
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::sync::Arc;
-use vg_core::{
-    coerce, CoreError, JobCtl, Raw, Result, Row, RowMap, SortKey, SortKind, TableSource, Value,
-};
+use vg_core::{CoreError, JobCtl, Raw, Result, Row, RowMap, SortKey, SortKind, TableSource};
 
 /// Memory knobs of the sort (tests shrink them to force the spill + merge path).
 #[doc(hidden)]
@@ -74,7 +72,13 @@ struct Key {
     col: vg_core::Col,
     desc: bool,
     mode: Mode,
+    /// Byte offset into the text collation string that this pass encodes.
+    off: usize,
 }
+
+/// Low byte of a text key's second word: `MORE` when the collation string goes on past the
+/// encoded window, else the ignored-character count (Excel's last tie-break), capped below it.
+const MORE: u64 = 0xFF;
 
 fn class_of_raw(raw: &Raw<'_>, mode: Mode) -> Option<(u64, Option<f64>)> {
     if cell::is_blank(raw) {
@@ -93,13 +97,15 @@ fn class_of_raw(raw: &Raw<'_>, mode: Mode) -> Option<(u64, Option<f64>)> {
     })
 }
 
-/// Order-preserving two-word encoding of one key cell.
-fn encode(raw: &Raw<'_>, key: &Key, buf: &mut String, nbuf: &mut String) -> [u64; 2] {
+/// Order-preserving two-word encoding of one key cell: class byte, then for text 14 bytes of
+/// the Excel collation string (from `key.off`) and a trailer byte; for numbers their 15-digit
+/// key. All errors encode equal (Excel keeps their original order).
+fn encode(raw: &Raw<'_>, key: &Key, nbuf: &mut String) -> [u64; 2] {
     let Some((class, num)) = class_of_raw(raw, key.mode) else {
         return BLANK;
     };
     let mut w = match class {
-        CLASS_NUM => [CLASS_NUM << 56, f64_key(num.unwrap_or(0.0))],
+        CLASS_NUM => [CLASS_NUM << 56, cell::num15_key(num.unwrap_or(0.0))],
         CLASS_TEXT => {
             let text: &str = match (raw, num) {
                 (_, Some(n)) => {
@@ -110,29 +116,25 @@ fn encode(raw: &Raw<'_>, key: &Key, buf: &mut String, nbuf: &mut String) -> [u64
                 (Raw::Text(s), None) => s,
                 _ => "",
             };
-            let low = cell::lower_into(text, buf).as_bytes();
             let mut b = [0u8; TEXT_PREFIX];
-            let n = low.len().min(TEXT_PREFIX);
-            b[..n].copy_from_slice(&low[..n]);
-            let truncated = low.len() > TEXT_PREFIX || b[..n].contains(&0);
+            let (more, ignored) = cell::collate_window(text, key.off, &mut b);
+            let trailer = if more {
+                MORE
+            } else {
+                (ignored as u64).min(MORE - 1)
+            };
             let mut w0 = CLASS_TEXT << 56;
             for (i, &x) in b[..7].iter().enumerate() {
                 w0 |= (x as u64) << (48 - 8 * i);
             }
-            let mut w1 = truncated as u64;
+            let mut w1 = trailer;
             for (i, &x) in b[7..].iter().enumerate() {
                 w1 |= (x as u64) << (56 - 8 * i);
             }
             [w0, w1]
         }
         CLASS_BOOL => [CLASS_BOOL << 56, matches!(raw, Raw::Bool(true)) as u64],
-        _ => {
-            let code = match raw {
-                Raw::Error(e) => e.error_type_code().map_or(0, |c| c as u64 + 1),
-                _ => 0,
-            };
-            [CLASS_ERR << 56, code]
-        }
+        _ => [CLASS_ERR << 56, 0],
     };
     if key.desc {
         w = [((0xFE - class) << 56) | (!w[0] & LOW56), !w[1]];
@@ -140,53 +142,13 @@ fn encode(raw: &Raw<'_>, key: &Key, buf: &mut String, nbuf: &mut String) -> [u64
     w
 }
 
+/// Whether an encoded text key is cut off (equal keys may still differ further on).
 fn needs_full(w: [u64; 2], desc: bool) -> bool {
     if desc {
-        w[0] >> 56 == 0xFE - CLASS_TEXT && w[1] & 1 == 0
+        w[0] >> 56 == 0xFE - CLASS_TEXT && w[1] & 0xFF == 0
     } else {
-        w[0] >> 56 == CLASS_TEXT && w[1] & 1 == 1
+        w[0] >> 56 == CLASS_TEXT && w[1] & 0xFF == MORE
     }
-}
-
-/// Full value of a key cell after applying its mode (used for tie resolution).
-fn full_value(raw: &Raw<'_>, mode: Mode) -> Value {
-    if cell::is_blank(raw) {
-        return Value::Empty;
-    }
-    match (raw, mode) {
-        (Raw::Number(n), Mode::Text) => {
-            let mut s = String::new();
-            cell::write_num(&mut s, *n);
-            Value::Text(s.into())
-        }
-        (Raw::Text(s), Mode::Numeric) => match cell::parse_num(s) {
-            Some(n) => Value::Number(n),
-            None => raw.to_value(),
-        },
-        _ => raw.to_value(),
-    }
-}
-
-fn cmp_full(a: &[Value], b: &[Value], keys: &[Key]) -> Ordering {
-    for ((x, y), k) in a.iter().zip(b).zip(keys) {
-        let o = match (x, y) {
-            (Value::Empty, Value::Empty) => Ordering::Equal,
-            (Value::Empty, _) => Ordering::Greater,
-            (_, Value::Empty) => Ordering::Less,
-            _ => {
-                let o = coerce::cmp_values(x, y);
-                if k.desc {
-                    o.reverse()
-                } else {
-                    o
-                }
-            }
-        };
-        if o != Ordering::Equal {
-            return o;
-        }
-    }
-    Ordering::Equal
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -235,9 +197,42 @@ struct Plan {
     members: Option<RowSet>,
     universe: u64,
     budget: SortBudget,
+    /// Rows in the output.
+    out_len: u64,
+    /// A tie-group re-sort inside another sort (reports no progress of its own).
+    nested: bool,
+    /// Set for refinement passes: rows still tied after the previous pass, keyed by their
+    /// group and the next window of their key stream.
+    refine: Option<Refine>,
+}
+
+/// One refinement pass over rows whose encoded keys tied while a text key was cut off (or
+/// while keys beyond `MAX_ENCODED_KEYS` were not encoded). Each row's *key stream* holds the
+/// rest of the first cut-off key (collation bytes after `TEXT_PREFIX`, a 0 terminator and the
+/// 4-byte ignored-character count) followed by every later key in a full, prefix-free,
+/// order-preserving encoding; descending keys are bit-inverted. Earlier keys were complete
+/// and are equal within a group. Each pass sorts on (group, next window of the stream), so a
+/// long shared prefix costs one more sequential pass per window (23 bytes, then 119), never
+/// per-row reads or a group held in memory.
+struct Refine {
+    /// Stream offset of this pass's window.
+    start: u64,
+    /// Group start positions in the pass's `order`.
+    starts: RowSet,
+}
+
+/// Stream bytes a refinement entry of `w` words holds (one word is the group, one byte the
+/// trailer).
+const fn refine_bytes(w: usize) -> usize {
+    (w - 1) * 8 - 1
 }
 
 impl Plan {
+    fn progress(&self, ctl: &JobCtl, n: u64) {
+        if !self.nested {
+            ctl.add(n);
+        }
+    }
     fn out_row(&self, t: u64) -> Row {
         match &self.order {
             Some(p) => p.get(t),
@@ -245,6 +240,9 @@ impl Plan {
         }
     }
     fn encoded_keys(&self) -> usize {
+        if self.refine.is_some() {
+            return MAX_ENCODED_KEYS;
+        }
         self.keys.len().min(MAX_ENCODED_KEYS)
     }
     fn chunks(&self) -> Vec<Range<Row>> {
@@ -272,8 +270,8 @@ impl Plan {
     fn member_rows(&self, range: Range<Row>) -> Vec<Row> {
         let mut rows = Vec::new();
         match (&self.base, &self.members) {
-            (Base::All(_), _) => rows.extend(range),
             (_, Some(m)) => m.for_each_in(range, &mut |r| rows.push(r)),
+            (Base::All(_), _) => rows.extend(range),
             _ => {
                 if let Some(s) = self.base.set() {
                     s.for_each_in(range, &mut |r| rows.push(r));
@@ -308,9 +306,11 @@ fn chunk_entries<const W: usize>(
             t: plan.tiebreak(r),
         })
         .collect();
-    if !rows.is_empty() {
+    if let Some(rf) = &plan.refine {
+        refine_entries(plan, rf, &rows, &mut entries, ctl)?;
+    } else if !rows.is_empty() {
         let scan = rows[0]..rows[rows.len() - 1] + 1;
-        let (mut buf, mut nbuf) = (String::new(), String::new());
+        let mut nbuf = String::new();
         for (j, key) in plan.keys.iter().take(plan.encoded_keys()).enumerate() {
             let mut cur = 0usize;
             plan.src
@@ -319,101 +319,363 @@ fn chunk_entries<const W: usize>(
                         cur += 1;
                     }
                     if cur < rows.len() && rows[cur] == r {
-                        let w = encode(raw, key, &mut buf, &mut nbuf);
+                        let w = encode(raw, key, &mut nbuf);
                         entries[cur].k[2 * j] = w[0];
                         entries[cur].k[2 * j + 1] = w[1];
                     }
                 })?;
         }
+        // Keys after a cut-off text key must not order rows that may still differ on it:
+        // blank them out; the refinement stream carries them instead.
+        let enc = plan.encoded_keys();
+        for e in entries.iter_mut() {
+            if let Some(j) =
+                (0..enc).find(|&j| needs_full([e.k[2 * j], e.k[2 * j + 1]], plan.keys[j].desc))
+            {
+                for x in &mut e.k[2 * j + 2..2 * enc] {
+                    *x = 0;
+                }
+            }
+        }
     }
-    ctl.add(range.end - range.start);
+    plan.progress(ctl, range.end - range.start);
     Ok(entries)
 }
 
-/// Turns the ordered entry stream into output rows, fully re-comparing truncated-text ties.
+/// The text a key cell sorts by, when it sorts as text.
+fn key_text<'s>(raw: &'s Raw<'_>, mode: Mode, nbuf: &'s mut String) -> Option<&'s str> {
+    let (class, num) = class_of_raw(raw, mode)?;
+    if class != CLASS_TEXT {
+        return None;
+    }
+    match (raw, num) {
+        (_, Some(n)) => {
+            nbuf.clear();
+            cell::write_num(nbuf, n);
+            Some(nbuf)
+        }
+        (Raw::Text(s), None) => Some(s),
+        _ => None,
+    }
+}
+
+/// Writes the window of a row's key stream (see [`Refine`]) as it is fed byte by byte.
+struct StreamWindow<'b> {
+    buf: &'b mut [u8],
+    start: u64,
+    pos: u64,
+    more: bool,
+}
+
+impl StreamWindow<'_> {
+    #[inline]
+    fn put(&mut self, b: u8) -> bool {
+        let end = self.start + self.buf.len() as u64;
+        if self.pos >= end {
+            self.more = true;
+            return false;
+        }
+        if self.pos >= self.start {
+            self.buf[(self.pos - self.start) as usize] = b;
+        }
+        self.pos += 1;
+        true
+    }
+
+    /// Feeds a text's collation bytes from `skip` on, its terminator and ignored count.
+    /// Returns `None` when the text has no more than `skip` bytes (nothing is fed then
+    /// unless `skip` is 0), else whether the window still has room.
+    fn feed_text(&mut self, text: &str, skip: usize, inv: u8) -> Option<bool> {
+        let mut w = cell::Weights::new(text);
+        let mut n = 0usize;
+        for b in w.by_ref() {
+            if n >= skip && !self.put(b ^ inv) {
+                return Some(false);
+            }
+            n += 1;
+        }
+        if skip > 0 && n <= skip {
+            return None;
+        }
+        if !self.put(inv) {
+            return Some(false);
+        }
+        Some(w.ignored.to_be_bytes().iter().all(|&b| self.put(b ^ inv)))
+    }
+
+    /// Feeds a whole key cell: class tag (blanks always last), then its value.
+    fn feed_full(&mut self, raw: &Raw<'_>, key: &Key, nbuf: &mut String) -> bool {
+        let inv = if key.desc { 0xFF } else { 0 };
+        let Some((class, num)) = class_of_raw(raw, key.mode) else {
+            return self.put(0xFF);
+        };
+        let tag = if key.desc { 0xFE - class } else { class } as u8;
+        if !self.put(tag) {
+            return false;
+        }
+        match class {
+            CLASS_NUM => cell::num15_key(num.unwrap_or(0.0))
+                .to_be_bytes()
+                .iter()
+                .all(|&b| self.put(b ^ inv)),
+            CLASS_TEXT => match key_text(raw, key.mode, nbuf) {
+                Some(t) => self.feed_text(t, 0, inv).unwrap_or(true),
+                None => true,
+            },
+            CLASS_BOOL => self.put(matches!(raw, Raw::Bool(true)) as u8 ^ inv),
+            _ => true,
+        }
+    }
+}
+
+/// Fills refinement-pass entries: word 0 is the row's group, then the stream window.
+fn refine_entries<const W: usize>(
+    plan: &Plan,
+    rf: &Refine,
+    rows: &[Row],
+    entries: &mut [Entry<W>],
+    ctl: &JobCtl,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let cap = refine_bytes(W);
+    let mut bytes = vec![0u8; rows.len() * cap];
+    let mut pos = vec![0u64; rows.len()];
+    let mut more = vec![false; rows.len()];
+    // Whether the row's first cut-off key has been seen (later keys then go in full).
+    let mut after = vec![false; rows.len()];
+    let start = rf.start;
+    let scan = rows[0]..rows[rows.len() - 1] + 1;
+    let mut nbuf = String::new();
+    for (j, key) in plan.keys.iter().enumerate() {
+        if j == MAX_ENCODED_KEYS {
+            after.fill(true);
+        }
+        let mut cur = 0usize;
+        let mut seen = vec![false; rows.len()];
+        let mut feed = |cur: usize, raw: &Raw<'_>, nbuf: &mut String| {
+            if more[cur] {
+                return;
+            }
+            let mut sw = StreamWindow {
+                buf: &mut bytes[cur * cap..(cur + 1) * cap],
+                start,
+                pos: pos[cur],
+                more: false,
+            };
+            if after[cur] {
+                sw.feed_full(raw, key, nbuf);
+            } else if let Some(text) = key_text(raw, key.mode, nbuf) {
+                let inv = if key.desc { 0xFF } else { 0 };
+                if sw.feed_text(text, TEXT_PREFIX, inv).is_some() {
+                    after[cur] = true;
+                }
+            }
+            pos[cur] = sw.pos;
+            more[cur] = sw.more;
+        };
+        plan.src
+            .scan_col(key.col, scan.clone(), ctl.cancel_token(), &mut |r, raw| {
+                while cur < rows.len() && rows[cur] < r {
+                    cur += 1;
+                }
+                if cur < rows.len() && rows[cur] == r {
+                    seen[cur] = true;
+                    feed(cur, raw, &mut nbuf);
+                }
+            })?;
+        // Rows the scan did not report (beyond the source) are blank.
+        for (i, s) in seen.iter().enumerate() {
+            if !s {
+                feed(i, &Raw::Empty, &mut nbuf);
+            }
+        }
+    }
+    for (i, e) in entries.iter_mut().enumerate() {
+        // Group = start position of the last group starting at or before this row's slot.
+        let k = rf.starts.rank(e.t + 1);
+        e.k[0] = k
+            .checked_sub(1)
+            .and_then(|k| rf.starts.select(k))
+            .unwrap_or(0);
+        let b = &bytes[i * cap..(i + 1) * cap];
+        for w in 1..W {
+            let mut word = [0u8; 8];
+            let lo = (w - 1) * 8;
+            let n = (cap - lo).min(8);
+            word[..n].copy_from_slice(&b[lo..lo + n]);
+            if w == W - 1 {
+                word[7] = if more[i] { MORE as u8 } else { 0 };
+            }
+            e.k[w] = u64::from_be_bytes(word);
+        }
+    }
+    Ok(())
+}
+
+/// Turns the ordered entry stream into output rows. Rows whose encoded keys tie while a
+/// text key was cut off are written as placeholders and collected (in output order, with
+/// their group boundaries) for a refinement pass, whose result fills the placeholders in one
+/// sequential merge.
 struct Resolver<'a, const W: usize> {
     plan: &'a Plan,
-    group: Vec<Entry<W>>,
-    out: PermWriter,
+    head: Option<[u64; W]>,
+    /// First member of a possible tie group (emitted alone if no second member follows).
+    first: Option<u64>,
+    items: PermWriter,
+    marker: u64,
+    pending: PermWriter,
+    pending_len: u64,
+    /// Bitset over pending slots marking where each group starts.
+    starts: Vec<u64>,
     ctl: &'a JobCtl,
     emitted: u64,
 }
 
 impl<'a, const W: usize> Resolver<'a, W> {
-    fn group_needs_full(&self, k: &[u64; W]) -> bool {
-        if self.plan.keys.len() > MAX_ENCODED_KEYS {
-            return true;
+    fn new(plan: &'a Plan, ctl: &'a JobCtl) -> Self {
+        let wide = plan.universe >= u32::MAX as u64 - 1;
+        let (marker, max_row) = if wide {
+            (u64::MAX, u64::MAX)
+        } else {
+            (u32::MAX as u64, plan.universe)
+        };
+        let lim = plan.budget.perm_mem_entries;
+        Resolver {
+            plan,
+            head: None,
+            first: None,
+            items: PermWriter::new(plan.out_len, max_row, lim),
+            marker,
+            pending: PermWriter::new(0, plan.universe, lim),
+            pending_len: 0,
+            starts: Vec::new(),
+            ctl,
+            emitted: 0,
         }
-        self.plan
-            .keys
-            .iter()
-            .enumerate()
-            .any(|(j, key)| needs_full([k[2 * j], k[2 * j + 1]], key.desc))
+    }
+
+    /// Whether rows with this encoded key may still differ.
+    fn unresolved(&self, k: &[u64; W]) -> bool {
+        if self.plan.refine.is_some() {
+            return k[W - 1] & 0xFF == MORE;
+        }
+        self.plan.keys.len() > MAX_ENCODED_KEYS
+            || self
+                .plan
+                .keys
+                .iter()
+                .take(MAX_ENCODED_KEYS)
+                .enumerate()
+                .any(|(j, key)| needs_full([k[2 * j], k[2 * j + 1]], key.desc))
     }
 
     fn push(&mut self, e: Entry<W>) -> Result<()> {
-        if let Some(first) = self.group.first() {
-            if first.k == e.k {
-                self.group.push(e);
-                return Ok(());
+        if self.head == Some(e.k) {
+            if let Some(f) = self.first.take() {
+                let (w, b) = ((self.pending_len / 64) as usize, self.pending_len % 64);
+                if w >= self.starts.len() {
+                    self.starts.resize(w + 1, 0);
+                }
+                self.starts[w] |= 1 << b;
+                self.defer(f)?;
             }
-            self.flush()?;
+            return self.defer(e.t);
         }
-        if self.group_needs_full(&e.k) {
-            self.group.push(e);
+        self.flush()?;
+        if self.unresolved(&e.k) {
+            self.head = Some(e.k);
+            self.first = Some(e.t);
             Ok(())
         } else {
             self.emit(e.t)
         }
     }
 
-    fn emit(&mut self, t: u64) -> Result<()> {
+    fn defer(&mut self, t: u64) -> Result<()> {
+        self.pending.push(self.plan.out_row(t))?;
+        self.pending_len += 1;
+        self.tick()?;
+        self.items.push(self.marker)
+    }
+
+    fn tick(&mut self) -> Result<()> {
         self.emitted += 1;
         if self.emitted % (1 << 16) == 0 {
             self.ctl.check()?;
-            self.ctl.add(1 << 16);
+            self.plan.progress(self.ctl, 1 << 16);
         }
+        Ok(())
+    }
+
+    fn emit(&mut self, t: u64) -> Result<()> {
+        self.tick()?;
         let r = self.plan.out_row(t);
-        self.out.push(r)
+        self.items.push(r)
     }
 
     fn flush(&mut self) -> Result<()> {
-        let mut group = std::mem::take(&mut self.group);
-        if group.len() > 1 {
-            let keys = &self.plan.keys;
-            let (cmin, cmax) = keys
-                .iter()
-                .fold((u32::MAX, 0), |(a, b), k| (a.min(k.col), b.max(k.col)));
-            let mut full: Vec<(Vec<Value>, u64)> = Vec::with_capacity(group.len());
-            for e in &group {
-                let r = self.plan.out_row(e.t);
-                let mut vals = vec![Value::Empty; keys.len()];
-                self.plan
-                    .src
-                    .read(r..r + 1, cmin..cmax + 1, &mut |_, cells| {
-                        for (v, k) in vals.iter_mut().zip(keys) {
-                            if let Some(c) = cells.get((k.col - cmin) as usize) {
-                                *v = full_value(c, k.mode);
-                            }
-                        }
-                    })?;
-                full.push((vals, e.t));
-            }
-            full.sort_by(|a, b| cmp_full(&a.0, &b.0, keys).then(a.1.cmp(&b.1)));
-            for (_, t) in full {
-                self.emit(t)?;
-            }
-        } else {
-            for e in group.drain(..) {
-                self.emit(e.t)?;
-            }
+        self.head = None;
+        if let Some(t) = self.first.take() {
+            return self.emit(t);
         }
         Ok(())
     }
 
     fn finish(mut self) -> Result<Perm> {
         self.flush()?;
-        self.out.finish()
+        let items = self.items.finish()?;
+        if self.pending_len == 0 {
+            return Ok(items);
+        }
+        let plan = self.plan;
+        let order = self.pending.finish()?;
+        let n = order.len();
+        let ix = QIndex::Perm(order);
+        let members = index::membership(&ix, plan.universe);
+        let QIndex::Perm(order) = ix else {
+            unreachable!("constructed as a permutation above")
+        };
+        let starts = RowSet::dense(std::mem::take(&mut self.starts));
+        // The first pass covers typical shared prefixes (23 more bytes) with narrow entries;
+        // longer ones continue in wide windows.
+        let (start, narrow) = match &plan.refine {
+            None => (0, true),
+            Some(r) => (r.start + refine_bytes(W) as u64, false),
+        };
+        let next = Plan {
+            src: plan.src.clone(),
+            keys: plan.keys.clone(),
+            base: Base::All(plan.universe),
+            order: Some(order),
+            members: Some(members),
+            universe: plan.universe,
+            budget: plan.budget,
+            out_len: n,
+            nested: true,
+            refine: Some(Refine { start, starts }),
+        };
+        let resolved = if narrow {
+            run_sort::<4>(next, self.ctl)?
+        } else {
+            run_sort::<16>(next, self.ctl)?
+        };
+        let mut out = PermWriter::new(items.len(), plan.universe, plan.budget.perm_mem_entries);
+        let mut j = 0;
+        for i in 0..items.len() {
+            if i % (1 << 16) == 0 {
+                self.ctl.check()?;
+            }
+            let v = items.get(i);
+            if v == self.marker {
+                out.push(resolved.get(j))?;
+                j += 1;
+            } else {
+                out.push(v)?;
+            }
+        }
+        out.finish()
     }
 }
 
@@ -436,8 +698,10 @@ fn run_sort<const W: usize>(plan: Plan, ctl: &JobCtl) -> Result<Perm> {
         .max(1);
     let chunks = plan.chunks();
     let scan_rows: u64 = chunks.iter().map(|r| r.end - r.start).sum();
-    let total_out = plan.base.len();
-    ctl.set_total(scan_rows + total_out);
+    let total_out = plan.out_len;
+    if !plan.nested {
+        ctl.set_total(scan_rows + total_out);
+    }
 
     let threads = rayon::current_num_threads().max(1);
     let wave_chunks =
@@ -464,14 +728,7 @@ fn run_sort<const W: usize>(plan: Plan, ctl: &JobCtl) -> Result<Perm> {
     ctl.check()?;
     buf.par_sort_unstable();
 
-    let out = PermWriter::new(total_out, plan.universe, plan.budget.perm_mem_entries);
-    let mut res = Resolver::<W> {
-        plan: &plan,
-        group: Vec::new(),
-        out,
-        ctl,
-        emitted: 0,
-    };
+    let mut res = Resolver::<W>::new(&plan, ctl);
     if runs.is_empty() {
         for e in buf.drain(..) {
             res.push(e)?;
@@ -574,8 +831,10 @@ pub(crate) fn sort_blocking(
             col: k.col,
             desc: k.descending,
             mode: resolve_mode(&*src, k, universe, ctl),
+            off: 0,
         })
         .collect();
+    let out_len = cls.len();
     let plan = Plan {
         src,
         keys,
@@ -584,14 +843,28 @@ pub(crate) fn sort_blocking(
         members,
         universe,
         budget,
+        out_len,
+        nested: false,
+        refine: None,
     };
-    let perm = match plan.encoded_keys() {
-        1 => run_sort::<2>(plan, ctl)?,
-        2 => run_sort::<4>(plan, ctl)?,
-        3 | 4 => run_sort::<8>(plan, ctl)?,
-        _ => run_sort::<16>(plan, ctl)?,
-    };
+    let perm = sort_plan(plan, ctl)?;
     Ok(index::into_rowmap(QIndex::Perm(perm)))
+}
+
+fn sort_plan(plan: Plan, ctl: &JobCtl) -> Result<Perm> {
+    match plan.encoded_keys() {
+        0 => {
+            let mut w = PermWriter::new(plan.out_len, plan.universe, plan.budget.perm_mem_entries);
+            for t in 0..plan.out_len {
+                w.push(plan.out_row(t))?;
+            }
+            w.finish()
+        }
+        1 => run_sort::<2>(plan, ctl),
+        2 => run_sort::<4>(plan, ctl),
+        3 | 4 => run_sort::<8>(plan, ctl),
+        _ => run_sort::<16>(plan, ctl),
+    }
 }
 
 #[cfg(test)]
@@ -599,11 +872,16 @@ mod tests {
     use super::*;
 
     fn key(desc: bool, mode: Mode) -> Key {
-        Key { col: 0, desc, mode }
+        Key {
+            col: 0,
+            desc,
+            mode,
+            off: 0,
+        }
     }
 
     fn enc(r: Raw<'_>, k: &Key) -> [u64; 2] {
-        encode(&r, k, &mut String::new(), &mut String::new())
+        encode(&r, k, &mut String::new())
     }
 
     #[test]
