@@ -1,0 +1,787 @@
+//! Document-layer tests over the mock backend and MemTable sources.
+use super::*;
+use crate::testkit::{mock_document, mock_from_table, mock_open};
+use proptest::prelude::*;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::time::Instant;
+use vg_core::{Cancel, CellFlags, CellWindow, CmpOp, NoopNotifier, Raw, SortKind, TableInfo};
+
+fn noop() -> Arc<dyn Notifier> {
+    Arc::new(NoopNotifier)
+}
+
+const S0: SheetId = SheetId(0);
+
+fn table(rows: Vec<Vec<Value>>) -> Arc<dyn TableSource> {
+    Arc::new(MemTable::from_rows(
+        Some(
+            (0..rows.first().map_or(0, Vec::len))
+                .map(|c| format!("H{c}"))
+                .collect(),
+        ),
+        rows,
+    ))
+}
+
+fn nums(col: &[f64]) -> Arc<dyn TableSource> {
+    table(col.iter().map(|&x| vec![Value::Number(x)]).collect())
+}
+
+fn text_at(doc: &Document, row: u64, col: Col) -> (String, CellFlags) {
+    let g = doc.grid(S0);
+    let mut w = CellWindow::new(row..row + 1, col..col + 1);
+    g.fetch(row..row + 1, col..col + 1, &mut w);
+    let (t, c) = w.get(row, col).expect("cell fetched");
+    (t.to_string(), c.flags)
+}
+
+fn column(doc: &Document, col: Col) -> Vec<String> {
+    let g = doc.grid(S0);
+    let rows = g.shape().rows;
+    let mut w = CellWindow::new(0..rows, col..col + 1);
+    g.fetch(0..rows, col..col + 1, &mut w);
+    (0..rows)
+        .map(|r| w.get(r, col).unwrap().0.to_string())
+        .collect()
+}
+
+/// Polls until `done` sees an event it accepts; returns every event seen.
+fn pump(doc: &mut Document, mut done: impl FnMut(&DocEvent) -> bool) -> Vec<DocEvent> {
+    let start = Instant::now();
+    let mut all = Vec::new();
+    loop {
+        let evs = doc.poll();
+        let hit = evs.iter().any(&mut done);
+        all.extend(evs);
+        if hit {
+            return all;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out; events: {all:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn wait_job(doc: &mut Document, id: JobId) -> JobResult {
+    let evs = pump(
+        doc,
+        |e| matches!(e, DocEvent::JobDone { id: i, .. } if *i == id),
+    );
+    evs.into_iter()
+        .find_map(|e| match e {
+            DocEvent::JobDone { id: i, result } if i == id => Some(result),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn wait_text(doc: &Document, row: u64, col: Col, want: &str) {
+    let start = Instant::now();
+    loop {
+        let (t, f) = text_at(doc, row, col);
+        if t == want && !f.contains(CellFlags::PENDING) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "cell ({row},{col}) = {t:?}, want {want:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn set_cell_undo_redo_and_dirty() {
+    let mut doc = mock_from_table(nums(&[1.0, 2.0, 3.0]), noop());
+    assert!(!doc.is_dirty());
+    let e0 = doc.grid(S0).epoch();
+    doc.set_cell(S0, 1, 0, "hello").unwrap();
+    assert!(doc.grid(S0).epoch() > e0);
+    let (t, f) = text_at(&doc, 1, 0);
+    assert_eq!(t, "hello");
+    assert!(f.contains(CellFlags::EDITED));
+    assert!(doc.is_dirty());
+    assert_eq!(doc.grid(S0).edit_text(1, 0), "hello");
+    assert_eq!(doc.grid(S0).edit_text(2, 0), "3");
+    assert!(doc.undo());
+    assert_eq!(text_at(&doc, 1, 0).0, "2");
+    assert!(!text_at(&doc, 1, 0).1.contains(CellFlags::EDITED));
+    assert!(!doc.is_dirty());
+    assert!(!doc.undo());
+    assert!(doc.redo());
+    assert_eq!(text_at(&doc, 1, 0).0, "hello");
+    assert!(!doc.redo());
+    // A new edit after undo drops the redo history.
+    doc.undo();
+    doc.set_cell(S0, 0, 0, "x").unwrap();
+    assert!(!doc.redo());
+    // Clearing a source cell hides it; clearing an empty cell is a no-op edit.
+    doc.set_cell(S0, 2, 0, "").unwrap();
+    assert_eq!(text_at(&doc, 2, 0).0, "");
+    doc.undo();
+    assert_eq!(text_at(&doc, 2, 0).0, "3");
+}
+
+#[test]
+fn typed_entries_and_number_formats() {
+    let mut doc = mock_document(noop());
+    assert_eq!(doc.grid(S0).shape().cols, 26);
+    doc.set_cell(S0, 0, 0, "50%").unwrap();
+    let (t, f) = text_at(&doc, 0, 0);
+    assert_eq!(t, "50%");
+    assert!(f.contains(CellFlags::NUMBER));
+    doc.set_cell(S0, 1, 0, "2.5").unwrap();
+    doc.set_cell(S0, 2, 0, "TRUE").unwrap();
+    doc.set_cell(S0, 3, 0, "#N/A").unwrap();
+    assert_eq!(text_at(&doc, 2, 0).0, "TRUE");
+    assert!(text_at(&doc, 3, 0).1.contains(CellFlags::ERROR));
+    let r = CellRange {
+        r0: 1,
+        c0: 0,
+        r1: 1,
+        c1: 0,
+    };
+    doc.set_numfmt(S0, r, "0.00").unwrap();
+    assert_eq!(text_at(&doc, 1, 0).0, "2.50");
+    assert!(matches!(
+        doc.set_numfmt(S0, r, "[Red"),
+        Err(DocError::Parse(_))
+    ));
+    doc.undo();
+    assert_eq!(text_at(&doc, 1, 0).0, "2.5");
+    // Appended rows exist after typing below the data.
+    assert_eq!(doc.grid(S0).shape().rows, 100);
+    doc.set_cell(S0, 150, 2, "far").unwrap();
+    assert_eq!(doc.grid(S0).shape().rows, 151);
+    doc.undo();
+    assert_eq!(doc.grid(S0).shape().rows, 100);
+}
+
+#[test]
+fn whole_column_format_and_undo() {
+    let mut doc = mock_from_table(nums(&[1.0, 2.0]), noop());
+    doc.set_numfmt(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 1,
+            c1: 0,
+        },
+        "0.00",
+    )
+    .unwrap();
+    assert_eq!(column(&doc, 0), vec!["1.00", "2.00"]);
+    doc.undo();
+    assert_eq!(column(&doc, 0), vec!["1", "2"]);
+}
+
+#[test]
+fn formulas_recalculate_after_edits() {
+    let mut doc = mock_document(noop());
+    doc.set_cell(S0, 0, 0, "2").unwrap();
+    doc.set_cell(S0, 0, 1, "=A1*3").unwrap();
+    wait_text(&doc, 0, 1, "6");
+    assert!(text_at(&doc, 0, 1).1.contains(CellFlags::FORMULA));
+    assert_eq!(doc.grid(S0).edit_text(0, 1), "=A1*3");
+    doc.set_cell(S0, 0, 0, "5").unwrap();
+    wait_text(&doc, 0, 1, "15");
+    doc.set_cell(S0, 0, 2, "=SUM(A1:B1)+1").unwrap();
+    wait_text(&doc, 0, 2, "21");
+    assert!(matches!(
+        doc.set_cell(S0, 0, 3, "=A1+("),
+        Err(DocError::Parse(_))
+    ));
+    doc.undo();
+    wait_text(&doc, 0, 2, "");
+    doc.undo();
+    wait_text(&doc, 0, 1, "6");
+}
+
+#[test]
+fn fill_down_small_materialises_shifted_formulas() {
+    let mut doc = mock_from_table(nums(&[1.0, 2.0, 3.0, 4.0]), noop());
+    doc.set_cell(S0, 0, 1, "=A1*2").unwrap();
+    doc.fill_down(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 1,
+            r1: 3,
+            c1: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(doc.grid(S0).edit_text(3, 1), "=A4*2");
+    wait_text(&doc, 3, 1, "8");
+    doc.undo();
+    assert_eq!(text_at(&doc, 3, 1).0, "");
+    // Constant fill.
+    doc.fill_down(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 2,
+            c1: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(column(&doc, 0), vec!["1", "1", "1", "4"]);
+}
+
+#[test]
+fn fill_down_large_uses_formula_block() {
+    let n = 30_000u64;
+    let src: Arc<dyn TableSource> = Arc::new(MemTable::synthetic(n, 2));
+    let mut doc = mock_from_table(src.clone(), noop());
+    doc.set_cell(S0, 0, 2, "=A1+1").unwrap();
+    doc.fill_down(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 2,
+            r1: n - 1,
+            c1: 2,
+        },
+    )
+    .unwrap();
+    // Not materialised: one formula edit plus one block.
+    {
+        let sh = doc.shared.sheet(S0).unwrap();
+        let st = sh.state.read().unwrap();
+        assert_eq!(st.data.overlay.cells.len(), 1);
+        assert_eq!(st.blocks.len(), 1);
+    }
+    let a = MemTable::synthetic(n, 2);
+    let mut v = Value::Empty;
+    a.read(20_000..20_001, 0..1, &mut |_, c| v = c[0].to_value())
+        .unwrap();
+    let want = match v {
+        Value::Number(x) => grid::plain_text(&Value::Number(x + 1.0)),
+        _ => "1".into(),
+    };
+    wait_text(&doc, 20_000, 2, &want);
+    assert_eq!(doc.grid(S0).edit_text(20_000, 2), "=A20001+1");
+    // Clearing part of the block is refused; clearing all of it works and undoes.
+    assert!(doc
+        .clear_range(
+            S0,
+            CellRange {
+                r0: 5,
+                c0: 2,
+                r1: 6,
+                c1: 2
+            }
+        )
+        .is_err());
+    doc.clear_range(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 2,
+            r1: n - 1,
+            c1: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(text_at(&doc, 20_000, 2).0, "");
+    doc.undo();
+    wait_text(&doc, 20_000, 2, &want);
+    doc.undo();
+    assert_eq!(text_at(&doc, 20_000, 2).0, "");
+}
+
+#[test]
+fn paste_tsv_with_quotes_appends_rows() {
+    let mut doc = mock_from_table(nums(&[1.0]), noop());
+    doc.paste_tsv(S0, (0, 0), "a\tb\r\n\"multi\nline\"\t\"q\"\"x\"\n3\t\n")
+        .unwrap();
+    assert_eq!(doc.grid(S0).shape().rows, 3);
+    assert_eq!(text_at(&doc, 1, 0).0, "multi\nline");
+    assert_eq!(text_at(&doc, 1, 1).0, "q\"x");
+    assert_eq!(text_at(&doc, 2, 0).0, "3");
+    assert!(text_at(&doc, 2, 0).1.contains(CellFlags::NUMBER));
+    doc.undo();
+    assert_eq!(doc.grid(S0).shape().rows, 1);
+    assert_eq!(text_at(&doc, 0, 0).0, "1");
+}
+
+#[test]
+fn parse_tsv_shapes() {
+    assert_eq!(parse_tsv("a\tb"), vec![vec!["a", "b"]]);
+    assert_eq!(parse_tsv("a\n\nb\n"), vec![vec!["a"], vec![""], vec!["b"]]);
+    assert_eq!(parse_tsv("\"x\ty\"\tz"), vec![vec!["x\ty", "z"]]);
+    assert!(parse_tsv("").is_empty());
+}
+
+#[test]
+fn clear_range_and_undo() {
+    let mut doc = mock_from_table(nums(&[1.0, 2.0, 3.0]), noop());
+    doc.set_cell(S0, 0, 1, "x").unwrap();
+    doc.clear_range(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 1,
+            c1: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(column(&doc, 0), vec!["", "", "3"]);
+    assert_eq!(text_at(&doc, 0, 1).0, "");
+    doc.undo();
+    assert_eq!(column(&doc, 0), vec!["1", "2", "3"]);
+    assert_eq!(text_at(&doc, 0, 1).0, "x");
+}
+
+#[test]
+fn edits_survive_sort_and_filter() {
+    let mut doc = mock_from_table(nums(&[5.0, 1.0, 4.0, 2.0, 3.0]), noop());
+    doc.set_cell(S0, 1, 0, "10").unwrap(); // source row 1: 1 -> 10
+    let e0 = doc.grid(S0).epoch();
+    let id = doc.sort(
+        S0,
+        vec![SortKey {
+            col: 0,
+            descending: true,
+            kind: SortKind::Auto,
+        }],
+    );
+    let evs = pump(&mut doc, |e| matches!(e, DocEvent::JobDone { .. }));
+    assert!(evs.iter().any(
+        |e| matches!(e, DocEvent::JobDone { id: i, result: JobResult::ViewChanged } if *i == id)
+    ));
+    assert!(evs.iter().any(|e| matches!(e, DocEvent::Invalidated(S0))));
+    assert!(doc.grid(S0).epoch() > e0);
+    assert_eq!(column(&doc, 0), vec!["10", "5", "4", "3", "2"]);
+    // Editing in the sorted view writes to the right source row and does not re-sort.
+    doc.set_cell(S0, 4, 0, "0").unwrap(); // view row 4 = source row 3 (value 2)
+    assert_eq!(column(&doc, 0), vec!["10", "5", "4", "3", "0"]);
+    // Filter then sort chain.
+    let id = doc.filter(S0, Pred::Cmp(0, CmpOp::Ge, Value::Number(4.0)));
+    assert!(matches!(wait_job(&mut doc, id), JobResult::ViewChanged));
+    assert_eq!(column(&doc, 0), vec!["10", "5", "4"]);
+    let id = doc.sort(
+        S0,
+        vec![SortKey {
+            col: 0,
+            descending: false,
+            kind: SortKind::Auto,
+        }],
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::ViewChanged));
+    assert_eq!(column(&doc, 0), vec!["4", "5", "10"]);
+    // Stats and selection summary follow the view.
+    let id = doc.column_stats(S0, 0);
+    match wait_job(&mut doc, id) {
+        JobResult::Stats(s) => {
+            assert_eq!(s.count, 3);
+            assert_eq!(s.sum, 19.0);
+        }
+        r => panic!("{r:?}"),
+    }
+    let id = doc.selection_summary(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 1,
+            c1: 0,
+        },
+    );
+    match wait_job(&mut doc, id) {
+        JobResult::Summary(s) => assert_eq!(s.sum, 9.0),
+        r => panic!("{r:?}"),
+    }
+    // Search hits arrive in view coordinates.
+    let id = doc.search(
+        S0,
+        SearchQuery {
+            needle: "10".into(),
+            case_sensitive: false,
+            whole_cell: true,
+            col: None,
+        },
+    );
+    let evs = pump(
+        &mut doc,
+        |e| matches!(e, DocEvent::JobDone { id: i, .. } if *i == id),
+    );
+    let hits: Vec<CellRef> = evs
+        .iter()
+        .flat_map(|e| match e {
+            DocEvent::SearchHits { id: i, hits } if *i == id => hits.clone(),
+            _ => vec![],
+        })
+        .collect();
+    assert_eq!(hits, vec![CellRef { row: 2, col: 0 }]);
+    doc.clear_view(S0);
+    assert_eq!(column(&doc, 0), vec!["5", "10", "4", "0", "3"]);
+}
+
+/// Source whose scans are slow, so jobs are still running when superseded.
+struct Slow(MemTable);
+impl TableSource for Slow {
+    fn info(&self) -> TableInfo {
+        self.0.info()
+    }
+    fn header(&self, col: Col) -> Cow<'_, str> {
+        self.0.header(col)
+    }
+    fn read(
+        &self,
+        rows: Range<Row>,
+        cols: Range<Col>,
+        f: &mut dyn FnMut(Row, &[Raw<'_>]),
+    ) -> vg_core::Result<()> {
+        self.0.read(rows, cols, f)
+    }
+    fn scan_col(
+        &self,
+        col: Col,
+        rows: Range<Row>,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(Row, &Raw<'_>),
+    ) -> vg_core::Result<()> {
+        std::thread::sleep(Duration::from_millis(20));
+        self.0.scan_col(col, rows, cancel, f)
+    }
+}
+
+#[test]
+fn newer_jobs_supersede_older_ones() {
+    let src: Arc<dyn TableSource> = Arc::new(Slow(MemTable::synthetic(600_000, 2)));
+    let mut doc = mock_from_table(src, noop());
+    let key = |d| {
+        vec![SortKey {
+            col: 0,
+            descending: d,
+            kind: SortKind::Number,
+        }]
+    };
+    let a = doc.sort(S0, key(false));
+    let b = doc.sort(S0, key(true));
+    let s1 = doc.column_stats(S0, 0);
+    let s2 = doc.column_stats(S0, 1);
+    doc.cancel(s2);
+    let mut results: HashMap<JobId, JobResult> = HashMap::new();
+    let mut progress = false;
+    pump(&mut doc, |e| {
+        match e {
+            DocEvent::JobDone { id, result } => {
+                results.insert(*id, result.clone());
+            }
+            DocEvent::JobProgress { .. } => progress = true,
+            _ => {}
+        }
+        results.len() == 4
+    });
+    assert!(matches!(results[&a], JobResult::Cancelled));
+    assert!(matches!(results[&b], JobResult::ViewChanged));
+    assert!(matches!(results[&s1], JobResult::Cancelled));
+    assert!(matches!(results[&s2], JobResult::Cancelled));
+    assert!(progress, "expected progress events from the long sort");
+    let g = doc.grid(S0);
+    let mut w = CellWindow::new(0..2, 0..1);
+    g.fetch(0..2, 0..1, &mut w);
+    let first: f64 = w.get(0, 0).unwrap().0.parse().unwrap();
+    let second: f64 = w.get(1, 0).unwrap().0.parse().unwrap();
+    assert!(first >= second);
+}
+
+#[test]
+fn save_csv_streams_edits_formulas_and_view_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in.csv");
+    std::fs::write(&src, "a,b\n3,x\n1,y\n2,z\n").unwrap();
+    let mut doc = mock_open(&src, noop()).unwrap();
+    assert_eq!(doc.path(), Some(src.as_path()));
+    assert_eq!(doc.sheets()[0].name, "in");
+    doc.set_cell(S0, 1, 1, "edited").unwrap();
+    doc.set_cell(S0, 0, 2, "=A1*10").unwrap();
+    // Whole sheet, source order, computed formula values.
+    let out = dir.path().join("whole.csv");
+    let id = doc.save(
+        &out,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(p) if p == out));
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "a,b,C\n3,x,30\n1,edited,\n2,z,\n"
+    );
+    // The document now points at the saved file and is clean.
+    assert!(!doc.is_dirty());
+    assert_eq!(doc.path(), Some(out.as_path()));
+    assert_eq!(text_at(&doc, 0, 2).0, "30");
+    assert!(!text_at(&doc, 0, 2).1.contains(CellFlags::EDITED));
+    // Current view: filtered + sorted order only.
+    let id = doc.filter(S0, Pred::Cmp(0, CmpOp::Le, Value::Number(2.0)));
+    wait_job(&mut doc, id);
+    let id = doc.sort(
+        S0,
+        vec![SortKey {
+            col: 0,
+            descending: true,
+            kind: SortKind::Auto,
+        }],
+    );
+    wait_job(&mut doc, id);
+    let view = dir.path().join("view.tsv");
+    let id = doc.save(
+        &view,
+        SaveFormat::Csv {
+            delimiter: b'\t',
+            bom: true,
+        },
+        SaveScope::CurrentView,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert_eq!(
+        std::fs::read_to_string(&view).unwrap(),
+        "\u{feff}a\tb\tC\n2\tz\t\n1\tedited\t\n"
+    );
+}
+
+#[test]
+fn save_over_open_file_and_fast_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("data.csv");
+    std::fs::write(&src, "h\n1\n2\n").unwrap();
+    let mut doc = mock_open(&src, noop()).unwrap();
+    // Unchanged + same format: copy fast path, then no-op save to the same path.
+    let copy = dir.path().join("copy.csv");
+    let id = doc.save(
+        &copy,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&src).unwrap());
+    let id = doc.save(
+        &copy,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    // Edit and overwrite the open file (staged, source dropped, renamed, re-opened).
+    doc.set_cell(S0, 0, 0, "9").unwrap();
+    let id = doc.save(
+        &copy,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "h\n9\n2\n");
+    assert!(!copy.with_extension("csv.vgsave").exists());
+    assert_eq!(column(&doc, 0), vec!["9", "2"]);
+    assert!(!doc.is_dirty());
+    assert!(!doc.undo());
+}
+
+#[test]
+fn save_xlsx_roundtrip_and_row_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = mock_document(noop());
+    doc.set_cell(S0, 0, 0, "4").unwrap();
+    doc.set_cell(S0, 0, 1, "=A1*2").unwrap();
+    doc.set_cell(S0, 1, 0, "25%").unwrap();
+    let out = dir.path().join("book.xlsx");
+    let id = doc.save(&out, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.contains("f:A1*2|n:8"), "{text}");
+    assert_eq!(doc.dropped_on_save(), vec!["charts".to_string()]);
+    assert_eq!(text_at(&doc, 0, 1).0, "8");
+
+    struct Huge;
+    impl TableSource for Huge {
+        fn info(&self) -> TableInfo {
+            let mut i = MemTable::from_rows(None, vec![]).info();
+            i.rows = vg_core::MAX_ROWS_XLSX + 1;
+            i.cols = 1;
+            i
+        }
+        fn header(&self, _: Col) -> Cow<'_, str> {
+            "h".into()
+        }
+        fn read(
+            &self,
+            _: Range<Row>,
+            _: Range<Col>,
+            _: &mut dyn FnMut(Row, &[Raw<'_>]),
+        ) -> vg_core::Result<()> {
+            Ok(())
+        }
+        fn scan_col(
+            &self,
+            _: Col,
+            _: Range<Row>,
+            _: &Cancel,
+            _: &mut dyn FnMut(Row, &Raw<'_>),
+        ) -> vg_core::Result<()> {
+            Ok(())
+        }
+    }
+    let mut big = mock_from_table(Arc::new(Huge), noop());
+    big.set_cell(S0, 0, 0, "x").unwrap();
+    let id = big.save(
+        &dir.path().join("big.xlsx"),
+        SaveFormat::Xlsx,
+        SaveScope::WholeSheet,
+    );
+    match wait_job(&mut big, id) {
+        JobResult::Failed(msg) => assert!(msg.contains("1048576"), "{msg}"),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[test]
+fn open_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("x.pdf");
+    std::fs::write(&p, "nope").unwrap();
+    assert!(matches!(
+        mock_open(&p, noop()),
+        Err(DocError::Unsupported(_))
+    ));
+    assert!(mock_open(&dir.path().join("missing.csv"), noop()).is_err());
+}
+
+#[test]
+fn undo_stress_5000_edits() {
+    let mut doc = mock_from_table(Arc::new(MemTable::synthetic(100, 10)), noop());
+    let before = column(&doc, 3);
+    for i in 0..5000u64 {
+        doc.set_cell(S0, i % 100, (i % 10) as Col, &format!("v{i}"))
+            .unwrap();
+    }
+    assert_eq!(text_at(&doc, 99, 9).0, "v4999");
+    let mut n = 0;
+    while doc.undo() {
+        n += 1;
+    }
+    assert_eq!(n, 5000);
+    assert!(!doc.is_dirty());
+    assert_eq!(column(&doc, 3), before);
+    for _ in 0..5000 {
+        assert!(doc.redo());
+    }
+    assert_eq!(text_at(&doc, 99, 9).0, "v4999");
+}
+
+#[test]
+fn grid_model_shape_headers_and_widths() {
+    let doc = mock_from_table(
+        table(vec![vec![
+            Value::Text("a fairly long value".into()),
+            Value::Bool(true),
+        ]]),
+        noop(),
+    );
+    let g = doc.grid(S0);
+    assert_eq!(g.shape().rows, 1);
+    assert_eq!(g.shape().cols, 2);
+    assert!(g.shape().rows_exact);
+    assert_eq!(g.col_header(0), "H0");
+    assert_eq!(g.col_header(5), "F");
+    assert!(g.col_width_chars(0) >= 19.0);
+    assert_eq!(g.row_at_fraction(0.99), 0);
+    assert!(text_at(&doc, 0, 1).1.contains(CellFlags::CENTER));
+    // Rows past the data render blank.
+    let mut w = CellWindow::new(0..3, 0..2);
+    g.fetch(0..3, 0..2, &mut w);
+    assert_eq!(w.cells.len(), 6);
+    assert_eq!(w.get(2, 1).unwrap().0, "");
+    // Unknown sheets give an empty grid.
+    assert_eq!(doc.grid(SheetId(7)).shape().rows, 0);
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Set(u64, Col, String),
+    Clear(u64, Col),
+    Undo,
+    Redo,
+}
+
+fn op_strategy() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        4 => (0u64..6, 0u32..3, "[a-c1-3]{1,2}").prop_map(|(r, c, s)| Op::Set(r, c, s)),
+        1 => (0u64..6, 0u32..3).prop_map(|(r, c)| Op::Clear(r, c)),
+        2 => Just(Op::Undo),
+        1 => Just(Op::Redo),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Overlay + undo/redo against a model that snapshots the whole grid per step.
+    #[test]
+    fn undo_redo_matches_model(ops in prop::collection::vec(op_strategy(), 1..40)) {
+        let base: Vec<Vec<Value>> = (0..4).map(|r| (0..3).map(|c| Value::Text(format!("s{r}{c}").into())).collect()).collect();
+        let mut doc = mock_from_table(table(base.clone()), noop());
+        let snapshot = |doc: &Document| -> Vec<String> {
+            let g = doc.grid(S0);
+            let mut w = CellWindow::new(0..6, 0..3);
+            g.fetch(0..6, 0..3, &mut w);
+            (0..6).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| w.get(r, c).unwrap().0.to_string()).collect()
+        };
+        let mut history = vec![snapshot(&doc)];
+        let mut pos = 0usize;
+        for op in ops {
+            match op {
+                Op::Set(r, c, s) => {
+                    doc.set_cell(S0, r, c, &s).unwrap();
+                    history.truncate(pos + 1);
+                    history.push(snapshot(&doc));
+                    pos += 1;
+                }
+                Op::Clear(r, c) => {
+                    let before = snapshot(&doc);
+                    let undo_len = doc.undo.len();
+                    doc.clear_range(S0, CellRange { r0: r, c0: c, r1: r, c1: c }).unwrap();
+                    if doc.undo.len() > undo_len {
+                        history.truncate(pos + 1);
+                        history.push(snapshot(&doc));
+                        pos += 1;
+                    } else {
+                        prop_assert_eq!(snapshot(&doc), before);
+                    }
+                }
+                Op::Undo => {
+                    let did = doc.undo();
+                    prop_assert_eq!(did, pos > 0);
+                    if did { pos -= 1; }
+                }
+                Op::Redo => {
+                    let did = doc.redo();
+                    prop_assert_eq!(did, pos + 1 < history.len());
+                    if did { pos += 1; }
+                }
+            }
+            prop_assert_eq!(snapshot(&doc), history[pos].clone());
+            prop_assert_eq!(doc.is_dirty(), pos != 0);
+        }
+    }
+}

@@ -1,16 +1,45 @@
-//! Integration layer (owned by WP5, second half: start with overlay/undo/feed, finish after wave 1 merges): the only crate vg-app talks to.
+//! Integration layer (owned by WP5): the only crate vg-app talks to.
 //! Owns the source, the sparse edit overlay (edits survive sort/filter because they are keyed by
 //! SOURCE row), the view stack (RowMap), the formula Engine + CellProvider adapter, undo/redo as a
 //! command log, background jobs, open dispatch and the save pipeline (SheetFeed over
 //! source+overlay+view, temp file + atomic rename; on Windows drop the mmap before replacing).
-#![allow(unused_variables)]
+//!
+//! v1 limitations (documented): no row/column insert/delete in the middle; edits to a sort-key
+//! column do not re-sort; sort/filter see typed edits and computed values of formula cells but
+//! not the virtual cells of a filled formula column; formulas stored in an XLSX source display
+//! their cached values and are not re-registered with the engine.
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
 use vg_core::{
-    CellRange, CellRef, Col, ColumnStats, GridModel, Notifier, Pred, RangeSummary, SearchQuery,
-    SheetId, SheetMeta, SortKey,
+    CellRange, CellRef, Col, ColumnStats, CoreError, DefinedName, GridModel, JobHandle, MemTable,
+    Notifier, Pred, RangeSummary, Row, RowMap, SearchQuery, SheetId, SheetMeta, SortKey,
+    TableSource, Value, WorkbookProps, WorkbookSource,
 };
+use vg_numfmt::Entry;
+
+mod backend;
+mod calc;
+mod feed;
+mod grid;
+mod overlay;
+mod shared;
+#[doc(hidden)]
+pub mod testkit;
+mod undo;
+
+use backend::{Backend, Opened, RealBackend, SourceKind};
+use calc::{Calc, RecalcWorker};
+use overlay::{CellEdit, Key};
+use shared::{Block, DocShared, Sheet};
+use undo::{Change, Command};
+
+/// Largest number of cells one paste/clear/fill/format operation may touch cell by cell.
+pub const MAX_CELL_OP: u64 = 4_000_000;
+/// Fill-down of a formula over more rows than this becomes a virtual calculated column.
+pub const BLOCK_MIN_ROWS: u64 = 10_000;
 
 #[derive(Debug)]
 pub enum DocError {
@@ -53,6 +82,7 @@ pub enum SaveScope {
 
 #[derive(Debug, Clone)]
 pub enum JobResult {
+    /// A sort/filter finished and the view changed, or a search delivered all its hits.
     ViewChanged,
     Stats(Box<ColumnStats>),
     Summary(RangeSummary),
@@ -84,31 +114,345 @@ pub enum DocEvent {
     Invalidated(SheetId),
 }
 
+/// Desired view of a sheet: filter first, then sort over the filter result.
+#[derive(Default, Clone)]
+struct ViewSpec {
+    filter: Option<Pred>,
+    sort: Vec<SortKey>,
+    /// Result of `filter` (over the identity view) once computed.
+    filter_map: Option<RowMap>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    View(SheetId),
+    Search,
+    Stats,
+    Summary,
+    Save,
+}
+
+struct SaveDone {
+    /// Final destination.
+    target: PathBuf,
+    /// Where the bytes were written when the destination is the open source (renamed in poll).
+    staged: Option<PathBuf>,
+    reopen: bool,
+}
+
+enum Work {
+    Filter {
+        sheet: SheetId,
+        handle: JobHandle<RowMap>,
+    },
+    Sort {
+        sheet: SheetId,
+        handle: JobHandle<RowMap>,
+    },
+    Search {
+        sheet: SheetId,
+        job: vg_query::SearchJob,
+        sent: usize,
+    },
+    Stats(JobHandle<ColumnStats>),
+    Summary(JobHandle<RangeSummary>),
+    Save(JobHandle<SaveDone>),
+    /// Already finished (result delivered at the next poll).
+    Ready(JobResult),
+}
+
+struct Job {
+    id: JobId,
+    kind: Kind,
+    work: Work,
+    last_frac: f32,
+}
+
+impl Job {
+    fn cancel(&self) {
+        match &self.work {
+            Work::Filter { handle, .. } | Work::Sort { handle, .. } => handle.cancel(),
+            Work::Search { job, .. } => job.job.cancel(),
+            Work::Stats(h) => h.cancel(),
+            Work::Summary(h) => h.cancel(),
+            Work::Save(h) => h.cancel(),
+            Work::Ready(_) => {}
+        }
+    }
+    fn fraction(&self) -> Option<f32> {
+        let p = match &self.work {
+            Work::Filter { handle, .. } | Work::Sort { handle, .. } => handle.ctl().progress(),
+            Work::Search { job, .. } => job.job.ctl().progress(),
+            Work::Stats(h) => h.ctl().progress(),
+            Work::Summary(h) => h.ctl().progress(),
+            Work::Save(h) => h.ctl().progress(),
+            Work::Ready(_) => return None,
+        };
+        Some(p.fraction())
+    }
+}
+
+fn job_result<T>(r: vg_core::Result<T>, ok: impl FnOnce(T) -> JobResult) -> JobResult {
+    match r {
+        Ok(v) => ok(v),
+        Err(CoreError::Cancelled) => JobResult::Cancelled,
+        Err(e) => JobResult::Failed(e.to_string()),
+    }
+}
+
+/// Wakes the UI ~10x per second while jobs run so progress events get polled.
+struct Ticker {
+    active: Arc<AtomicUsize>,
+}
+
+impl Ticker {
+    fn start(notify: Weak<DocShared>) -> Ticker {
+        let active = Arc::new(AtomicUsize::new(0));
+        let a = active.clone();
+        let _ = std::thread::Builder::new()
+            .name("vg-doc-ticker".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let Some(doc) = notify.upgrade() else { return };
+                if a.load(Ordering::Relaxed) > 0 {
+                    doc.notify.wake();
+                }
+            });
+        Ticker { active }
+    }
+}
+
 pub struct Document {
-    _private: (),
+    shared: Arc<DocShared>,
+    recalc: RecalcWorker,
+    ticker: Ticker,
+    path: Option<PathBuf>,
+    kind: SourceKind,
+    meta: Vec<SheetMeta>,
+    props: WorkbookProps,
+    names: Vec<DefinedName>,
+    dropped: Vec<String>,
+    keep: Option<Arc<dyn WorkbookSource>>,
+    undo: Vec<Command>,
+    redo: Vec<Command>,
+    /// Undo depth at the last save/open; None = the clean state is unreachable.
+    clean: Option<usize>,
+    views: Vec<ViewSpec>,
+    jobs: Vec<Job>,
+    next_job: u64,
+    /// Per sheet: (rows, rows_exact, last reported index fraction).
+    seen_rows: Vec<(u64, bool, f32)>,
+    xlsx_split: bool,
+    active: SheetId,
+}
+
+fn empty_source() -> Arc<dyn TableSource> {
+    Arc::new(MemTable::from_rows(None, Vec::new()))
 }
 
 impl Document {
     /// By extension + magic. CSV/TSV return immediately (index continues in background).
     pub fn open(path: &Path, notify: Arc<dyn Notifier>) -> Result<Document, DocError> {
-        todo!()
+        Self::open_with(Arc::new(RealBackend::default()), path, notify)
     }
+
     pub fn new_empty(notify: Arc<dyn Notifier>) -> Document {
-        todo!()
+        Self::new_empty_with(Arc::new(RealBackend::default()), notify)
     }
+
+    pub(crate) fn open_with(
+        backend: Arc<dyn Backend>,
+        path: &Path,
+        notify: Arc<dyn Notifier>,
+    ) -> Result<Document, DocError> {
+        let opened = backend.open(path, notify.clone())?;
+        let mut d = Self::build(backend, notify, opened, (0, 0));
+        d.path = Some(path.to_path_buf());
+        Ok(d)
+    }
+
+    pub(crate) fn new_empty_with(backend: Arc<dyn Backend>, notify: Arc<dyn Notifier>) -> Document {
+        let opened = Opened {
+            sheets: vec![(
+                SheetMeta {
+                    name: "Sheet1".into(),
+                    hidden: false,
+                },
+                empty_source(),
+            )],
+            styles: Arc::default(),
+            props: WorkbookProps::default(),
+            names: Vec::new(),
+            dropped: Vec::new(),
+            kind: SourceKind::New,
+            keep: None,
+        };
+        Self::build(backend, notify, opened, (100, 26))
+    }
+
+    fn build(
+        backend: Arc<dyn Backend>,
+        notify: Arc<dyn Notifier>,
+        opened: Opened,
+        pad: (u64, Col),
+    ) -> Document {
+        let calc = Calc {
+            f: backend.new_formulas(&opened.props),
+            any: false,
+        };
+        let shared = Arc::new_cyclic(|weak: &Weak<DocShared>| {
+            let sheets = opened
+                .sheets
+                .iter()
+                .enumerate()
+                .map(|(i, (_, src))| {
+                    Arc::new(Sheet::new(
+                        SheetId(i as u32),
+                        src.clone(),
+                        weak.clone(),
+                        pad,
+                    ))
+                })
+                .collect();
+            DocShared {
+                sheets: RwLock::new(sheets),
+                names: RwLock::new(opened.sheets.iter().map(|(m, _)| m.name.clone()).collect()),
+                calc: Mutex::new(calc),
+                backend,
+                styles: RwLock::new(opened.styles.clone()),
+                sys: RwLock::new(opened.props.date_system),
+                events: Mutex::new(Vec::new()),
+                notify,
+            }
+        });
+        let n = opened.sheets.len();
+        Document {
+            recalc: RecalcWorker::start(Arc::downgrade(&shared)),
+            ticker: Ticker::start(Arc::downgrade(&shared)),
+            shared,
+            path: None,
+            kind: opened.kind,
+            meta: opened.sheets.into_iter().map(|(m, _)| m).collect(),
+            props: opened.props,
+            names: opened.names,
+            dropped: opened.dropped,
+            keep: opened.keep,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            clean: Some(0),
+            views: vec![ViewSpec::default(); n],
+            jobs: Vec::new(),
+            next_job: 1,
+            seen_rows: vec![(u64::MAX, false, -1.0); n],
+            xlsx_split: false,
+            active: SheetId(0),
+        }
+    }
+
     pub fn path(&self) -> Option<&Path> {
-        todo!()
+        self.path.as_deref()
     }
+
     pub fn sheets(&self) -> Vec<SheetMeta> {
-        todo!()
+        self.meta.clone()
     }
+
     pub fn grid(&self, sheet: SheetId) -> Arc<dyn GridModel> {
-        todo!()
+        match self.shared.sheet(sheet) {
+            Some(s) => s,
+            None => Arc::new(Sheet::new(sheet, empty_source(), Weak::new(), (0, 0))),
+        }
     }
+
     /// Features the file has that this version will drop when saving as XLSX (show before save).
     pub fn dropped_on_save(&self) -> Vec<String> {
-        todo!()
+        self.dropped.clone()
     }
+
+    /// XLSX saves above 1,048,576 rows: true = continue in extra sheets, false = fail the save.
+    pub fn set_xlsx_split(&mut self, split: bool) {
+        self.xlsx_split = split;
+    }
+
+    /// Sheet written by CSV saves (defaults to the last sheet that was edited, sorted or filtered).
+    pub fn set_active_sheet(&mut self, sheet: SheetId) {
+        if (sheet.0 as usize) < self.meta.len() {
+            self.active = sheet;
+        }
+    }
+
+    fn sheet(&mut self, id: SheetId) -> Result<Arc<Sheet>, DocError> {
+        let s = self
+            .shared
+            .sheet(id)
+            .ok_or_else(|| DocError::Unsupported(format!("no sheet {}", id.0)))?;
+        self.active = id;
+        Ok(s)
+    }
+
+    // ---------------------------------------------------------------- edits
+
+    /// Builds the edit for typed `input` at logical cell `key` (no side effects).
+    /// A cleared cell keeps an explicit empty edit when something underneath would show through
+    /// (a non-empty source cell, or a filled formula column).
+    fn make_edit(
+        &self,
+        data: &overlay::LogicalTable,
+        key: Key,
+        input: &str,
+        in_block: bool,
+    ) -> (Option<CellEdit>, Option<Arc<str>>) {
+        let old_fmt = data.overlay.fmt.get(&key).cloned();
+        if input.is_empty() {
+            let src_empty =
+                key.0 >= data.src_rows() || data.src_value(key.0, key.1) == Value::Empty;
+            return ((!src_empty || in_block).then(CellEdit::cleared), old_fmt);
+        }
+        let (value, formula, fmt) = match self
+            .shared
+            .backend
+            .parse_entry(input, self.shared.date_system())
+        {
+            Entry::Formula(f) => {
+                return (
+                    Some(CellEdit {
+                        input: format!("={f}").into(),
+                        value: Value::Empty,
+                        formula: true,
+                    }),
+                    old_fmt,
+                )
+            }
+            Entry::Number(n, auto) => (Value::Number(n), false, auto),
+            Entry::Bool(b) => (Value::Bool(b), false, None),
+            Entry::Error(e) => (Value::Error(e), false, None),
+            Entry::Text(s) => (Value::Text(s.into()), false, None),
+        };
+        let fmt = match (old_fmt, fmt) {
+            (Some(o), _) => Some(o),
+            (None, Some(auto)) if !data.overlay.col_fmt.contains_key(&key.1) => Some(auto.into()),
+            (None, _) => None,
+        };
+        (
+            Some(CellEdit {
+                input: input.into(),
+                value,
+                formula,
+            }),
+            fmt,
+        )
+    }
+
+    fn record(&mut self, cmd: Command) {
+        if let Some(c) = self.clean {
+            if c > self.undo.len() {
+                self.clean = None;
+            }
+        }
+        self.undo.push(cmd);
+        self.redo.clear();
+    }
+
     /// `input` follows Excel entry rules (vg_numfmt::parse_entry): '=' starts a formula.
     pub fn set_cell(
         &mut self,
@@ -117,60 +461,1217 @@ impl Document {
         col: Col,
         input: &str,
     ) -> Result<(), DocError> {
-        todo!()
+        let sh = self.sheet(sheet)?;
+        let (data, r, in_block) = {
+            let st = sh.state.read().map_err(|_| poisoned())?;
+            let r = st.logical_row(view_row);
+            (st.data.clone(), r, st.block_at(r, col).is_some())
+        };
+        let appended = self.appended_for(&data, r)?;
+        let (new, new_fmt) = self.make_edit(&data, (r, col), input, in_block);
+        if let Some(e) = new.as_ref().filter(|e| e.formula) {
+            let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
+            calc.f
+                .set_formula(sheet, CellRef { row: r, col }, &e.input[1..])
+                .map_err(DocError::Parse)?;
+        }
+        let change = Change {
+            key: (r, col),
+            old: data.edit(r, col).cloned(),
+            new,
+            old_fmt: data.overlay.fmt.get(&(r, col)).cloned(),
+            new_fmt,
+        };
+        let cmd = Command::Cells {
+            sheet,
+            changes: vec![change],
+            appended: (data.overlay.appended, appended),
+        };
+        self.apply(&cmd, true);
+        self.record(cmd);
+        Ok(())
     }
+
+    /// Appended-row count needed to address logical row `r`.
+    fn appended_for(&self, data: &overlay::LogicalTable, r: Row) -> Result<u64, DocError> {
+        let rows = data.rows();
+        if r < rows {
+            return Ok(data.overlay.appended);
+        }
+        if !data.src.info().rows_exact {
+            return Err(DocError::Unsupported(
+                "rows can be added below the data once the file has finished loading".into(),
+            ));
+        }
+        Ok(r + 1 - data.src_rows())
+    }
+
     pub fn paste_tsv(&mut self, sheet: SheetId, at: (u64, Col), tsv: &str) -> Result<(), DocError> {
-        todo!()
+        let sh = self.sheet(sheet)?;
+        let grid = parse_tsv(tsv);
+        let cells: u64 = grid.iter().map(|r| r.len() as u64).sum();
+        if cells > MAX_CELL_OP {
+            return Err(DocError::Unsupported(format!(
+                "pasting {cells} cells (limit {MAX_CELL_OP})"
+            )));
+        }
+        let (data, rows, blocks): (_, Vec<Row>, _) = {
+            let st = sh.state.read().map_err(|_| poisoned())?;
+            let rows = (0..grid.len() as u64)
+                .map(|i| st.logical_row(at.0 + i))
+                .collect();
+            (st.data.clone(), rows, st.blocks.clone())
+        };
+        let mut appended = data.overlay.appended;
+        for &r in &rows {
+            appended = appended.max(self.appended_for(&data, r)?);
+        }
+        let mut changes = Vec::new();
+        {
+            let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
+            for (line, &r) in grid.iter().zip(&rows) {
+                for (j, text) in line.iter().enumerate() {
+                    let c = at.1 + j as Col;
+                    let in_block = blocks
+                        .iter()
+                        .any(|b| b.range.contains(CellRef { row: r, col: c }));
+                    let (mut new, new_fmt) = self.make_edit(&data, (r, c), text, in_block);
+                    if let Some(e) = new.as_mut().filter(|e| e.formula) {
+                        if calc
+                            .f
+                            .set_formula(sheet, CellRef { row: r, col: c }, &e.input[1..])
+                            .is_err()
+                        {
+                            // Unparseable formula text is kept as text, like a typed '-prefix.
+                            e.formula = false;
+                            e.value = Value::Text(e.input.clone());
+                        }
+                    }
+                    changes.push(Change {
+                        key: (r, c),
+                        old: data.edit(r, c).cloned(),
+                        new,
+                        old_fmt: data.overlay.fmt.get(&(r, c)).cloned(),
+                        new_fmt,
+                    });
+                }
+            }
+        }
+        let cmd = Command::Cells {
+            sheet,
+            changes,
+            appended: (data.overlay.appended, appended),
+        };
+        self.apply(&cmd, true);
+        self.record(cmd);
+        Ok(())
     }
+
     pub fn clear_range(&mut self, sheet: SheetId, range: CellRange) -> Result<(), DocError> {
-        todo!()
+        let sh = self.sheet(sheet)?;
+        let (data, rows, blocks) = {
+            let st = sh.state.read().map_err(|_| poisoned())?;
+            let last = st.view_len().saturating_sub(1);
+            if range.r0 > last || st.view_len() == 0 {
+                return Ok(());
+            }
+            let r1 = range.r1.min(last);
+            if (r1 - range.r0 + 1).saturating_mul(range.cols() as u64) > MAX_CELL_OP {
+                return Err(DocError::Unsupported(format!(
+                    "clearing more than {MAX_CELL_OP} cells at once"
+                )));
+            }
+            let rows: Vec<Row> = (range.r0..=r1).map(|r| st.logical_row(r)).collect();
+            (st.data.clone(), rows, st.blocks.clone())
+        };
+        let mut cmds = Vec::new();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // Formula blocks inside the cleared area are removed as a whole.
+        let contiguous = rows.windows(2).all(|w| w[1] == w[0] + 1);
+        let (rmin, rmax) = (rows[0], rows[rows.len() - 1]);
+        for b in &blocks {
+            let cols_overlap = b.range.c0 <= range.c1 && range.c0 <= b.range.c1;
+            let touches =
+                cols_overlap && rows.iter().any(|&r| (b.range.r0..=b.range.r1).contains(&r));
+            if !touches {
+                continue;
+            }
+            let covered = contiguous
+                && range.c0 <= b.range.c0
+                && b.range.c1 <= range.c1
+                && rmin <= b.range.r0
+                && b.range.r1 <= rmax;
+            if !covered {
+                return Err(DocError::Unsupported(
+                    "clearing part of a filled formula column (undo the fill or clear all of it)"
+                        .into(),
+                ));
+            }
+            cmds.push(Command::Block {
+                sheet,
+                block: b.clone(),
+                removed: Vec::new(),
+                add: false,
+            });
+        }
+        let mut changes = Vec::new();
+        let cols = range.c0..range.c1 + 1;
+        for &r in &rows {
+            for c in cols.clone() {
+                let old = data.edit(r, c).cloned();
+                let src_nonempty = r < data.src_rows() && data.src_value(r, c) != Value::Empty;
+                let new = src_nonempty.then(CellEdit::cleared);
+                if old.is_none() && !src_nonempty {
+                    continue;
+                }
+                if old == new {
+                    continue;
+                }
+                changes.push(Change {
+                    key: (r, c),
+                    old,
+                    new,
+                    old_fmt: data.overlay.fmt.get(&(r, c)).cloned(),
+                    new_fmt: data.overlay.fmt.get(&(r, c)).cloned(),
+                });
+            }
+        }
+        if !changes.is_empty() {
+            cmds.push(Command::Cells {
+                sheet,
+                changes,
+                appended: (data.overlay.appended, data.overlay.appended),
+            });
+        }
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        let cmd = Command::Group(cmds);
+        self.apply(&cmd, true);
+        self.record(cmd);
+        Ok(())
     }
+
     pub fn fill_down(&mut self, sheet: SheetId, range: CellRange) -> Result<(), DocError> {
-        todo!()
+        let sh = self.sheet(sheet)?;
+        if range.r1 <= range.r0 {
+            return Ok(());
+        }
+        let n = range.r1 - range.r0;
+        let (data, identity, top, rows) = {
+            let st = sh.state.read().map_err(|_| poisoned())?;
+            let identity = st.view.is_none();
+            let top = st.logical_row(range.r0);
+            let rows: Vec<Row> = if identity && n > BLOCK_MIN_ROWS {
+                Vec::new()
+            } else {
+                if n.saturating_mul(range.cols() as u64) > MAX_CELL_OP {
+                    return Err(DocError::Unsupported(format!(
+                        "filling more than {MAX_CELL_OP} cells of a filtered or sorted view"
+                    )));
+                }
+                (range.r0 + 1..=range.r1)
+                    .map(|r| st.logical_row(r))
+                    .collect()
+            };
+            (st.data.clone(), identity, top, rows)
+        };
+        let last_needed = if rows.is_empty() {
+            top + n
+        } else {
+            rows.iter().copied().max().unwrap_or(top)
+        };
+        let appended = self.appended_for(&data, last_needed)?;
+        let backend = self.shared.backend.clone();
+        let mut cmds = Vec::new();
+        let mut changes = Vec::new();
+        for c in range.c0..=range.c1 {
+            let formula = match data.edit(top, c) {
+                Some(e) if e.formula => Some(e.input[1..].to_string()),
+                Some(_) => None,
+                None => data.formula(top, c).map(|f| f.into_owned()),
+            };
+            let input = match data.edit(top, c) {
+                Some(e) => e.input.to_string(),
+                None => grid::plain_text(&data.value(top, c)),
+            };
+            if let (Some(f), true, true) = (&formula, identity, rows.is_empty()) {
+                let anchor = backend.shift_formula(f, 1, 0).map_err(DocError::Parse)?;
+                let br = CellRange {
+                    r0: top + 1,
+                    c0: c,
+                    r1: top + n,
+                    c1: c,
+                };
+                let removed: Vec<Change> = data
+                    .overlay
+                    .cells
+                    .iter()
+                    .filter(|(k, _)| br.contains(CellRef { row: k.0, col: k.1 }))
+                    .map(|(k, e)| Change {
+                        key: *k,
+                        old: Some(e.clone()),
+                        new: None,
+                        old_fmt: None,
+                        new_fmt: None,
+                    })
+                    .collect();
+                cmds.push(Command::Block {
+                    sheet,
+                    block: Block { range: br, anchor },
+                    removed,
+                    add: true,
+                });
+                continue;
+            }
+            let rows_here: Vec<Row> = if rows.is_empty() {
+                (top + 1..=top + n).collect()
+            } else {
+                rows.clone()
+            };
+            for &r in &rows_here {
+                let text = match &formula {
+                    Some(f) => format!(
+                        "={}",
+                        backend
+                            .shift_formula(f, r as i64 - top as i64, 0)
+                            .map_err(DocError::Parse)?
+                    ),
+                    None => input.clone(),
+                };
+                let (new, new_fmt) = self.make_edit(&data, (r, c), &text, false);
+                changes.push(Change {
+                    key: (r, c),
+                    old: data.edit(r, c).cloned(),
+                    new,
+                    old_fmt: data.overlay.fmt.get(&(r, c)).cloned(),
+                    new_fmt: new_fmt.or_else(|| data.overlay.fmt.get(&(top, c)).cloned()),
+                });
+            }
+        }
+        {
+            let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
+            for ch in &changes {
+                if let Some(e) = ch.new.as_ref().filter(|e| e.formula) {
+                    calc.f
+                        .set_formula(
+                            sheet,
+                            CellRef {
+                                row: ch.key.0,
+                                col: ch.key.1,
+                            },
+                            &e.input[1..],
+                        )
+                        .map_err(DocError::Parse)?;
+                }
+            }
+        }
+        if !changes.is_empty() || appended != data.overlay.appended {
+            cmds.insert(
+                0,
+                Command::Cells {
+                    sheet,
+                    changes,
+                    appended: (data.overlay.appended, appended),
+                },
+            );
+        }
+        let cmd = Command::Group(cmds);
+        self.apply(&cmd, true);
+        self.record(cmd);
+        Ok(())
     }
+
     pub fn set_numfmt(
         &mut self,
         sheet: SheetId,
         range: CellRange,
         code: &str,
     ) -> Result<(), DocError> {
-        todo!()
+        let sh = self.sheet(sheet)?;
+        self.shared
+            .backend
+            .check_format(code)
+            .map_err(DocError::Parse)?;
+        let code: Arc<str> = code.into();
+        let (data, whole, rows) = {
+            let st = sh.state.read().map_err(|_| poisoned())?;
+            let len = st.view_len();
+            let whole = range.r0 == 0 && range.r1.saturating_add(1) >= len && st.view.is_none();
+            let rows: Vec<Row> = if whole {
+                Vec::new()
+            } else {
+                let r1 = range.r1.min(len.saturating_sub(1).max(range.r0));
+                if (r1 - range.r0 + 1).saturating_mul(range.cols() as u64) > MAX_CELL_OP {
+                    return Err(DocError::Unsupported(format!(
+                        "formatting more than {MAX_CELL_OP} cells of a partial range"
+                    )));
+                }
+                (range.r0..=r1).map(|r| st.logical_row(r)).collect()
+            };
+            (st.data.clone(), whole, rows)
+        };
+        let cmd = if whole {
+            let cols = (range.c0..=range.c1)
+                .map(|c| (c, data.overlay.col_fmt.get(&c).cloned(), Some(code.clone())))
+                .collect();
+            Command::ColFmt { sheet, cols }
+        } else {
+            let mut changes = Vec::new();
+            for &r in &rows {
+                for c in range.c0..=range.c1 {
+                    let e = data.edit(r, c).cloned();
+                    changes.push(Change {
+                        key: (r, c),
+                        old: e.clone(),
+                        new: e,
+                        old_fmt: data.overlay.fmt.get(&(r, c)).cloned(),
+                        new_fmt: Some(code.clone()),
+                    });
+                }
+            }
+            Command::Cells {
+                sheet,
+                changes,
+                appended: (data.overlay.appended, data.overlay.appended),
+            }
+        };
+        self.apply(&cmd, true);
+        self.record(cmd);
+        Ok(())
     }
+
     pub fn undo(&mut self) -> bool {
-        todo!()
+        match self.undo.pop() {
+            Some(cmd) => {
+                self.apply(&cmd, false);
+                self.redo.push(cmd);
+                true
+            }
+            None => false,
+        }
     }
+
     pub fn redo(&mut self) -> bool {
-        todo!()
+        match self.redo.pop() {
+            Some(cmd) => {
+                self.apply(&cmd, true);
+                self.undo.push(cmd);
+                true
+            }
+            None => false,
+        }
     }
+
     pub fn is_dirty(&self) -> bool {
-        todo!()
+        self.clean != Some(self.undo.len())
     }
+
+    fn apply(&self, cmd: &Command, forward: bool) {
+        undo::apply(&self.shared, cmd, forward);
+        self.recalc.kick();
+    }
+
+    // ---------------------------------------------------------------- jobs
+
+    fn new_id(&mut self) -> JobId {
+        let id = JobId(self.next_job);
+        self.next_job += 1;
+        id
+    }
+
+    /// Cancels the active job of `kind` (it reports JobDone Cancelled).
+    fn supersede(&mut self, kind: Kind) -> Option<JobId> {
+        let mut old = None;
+        for j in self.jobs.iter_mut().filter(|j| j.kind == kind) {
+            j.cancel();
+            old = Some(j.id);
+            if !matches!(j.work, Work::Ready(_)) {
+                j.work = Work::Ready(JobResult::Cancelled);
+            }
+        }
+        old
+    }
+
+    fn push_job(&mut self, id: JobId, kind: Kind, work: Work) -> JobId {
+        self.jobs.push(Job {
+            id,
+            kind,
+            work,
+            last_frac: -1.0,
+        });
+        self.ticker.active.store(self.jobs.len(), Ordering::Relaxed);
+        self.shared.notify.wake();
+        id
+    }
+
+    fn view_of(&self, sh: &Sheet) -> (Arc<overlay::LogicalTable>, RowMap) {
+        let st = sh.state.read().unwrap_or_else(|e| e.into_inner());
+        let view = st.view.clone().unwrap_or(RowMap::Identity(st.data.rows()));
+        (st.data.clone(), view)
+    }
+
+    /// Starts (or restarts) the filter -> sort pipeline of a sheet.
+    fn start_view_job(&mut self, sheet: SheetId) -> JobId {
+        self.supersede(Kind::View(sheet));
+        let id = self.new_id();
+        let Some(sh) = self.shared.sheet(sheet) else {
+            return self.push_job(
+                id,
+                Kind::View(sheet),
+                Work::Ready(JobResult::Failed("no such sheet".into())),
+            );
+        };
+        let data = sh.data();
+        let src: Arc<dyn TableSource> = data.clone();
+        let spec = self.views[sheet.0 as usize].clone();
+        let notify = self.shared.notify.clone();
+        let identity = RowMap::Identity(data.rows());
+        let work = match (&spec.filter, &spec.filter_map) {
+            (Some(p), None) => Work::Filter {
+                sheet,
+                handle: vg_query::filter(src, identity, p.clone(), notify),
+            },
+            _ if !spec.sort.is_empty() => Work::Sort {
+                sheet,
+                handle: vg_query::sort(
+                    src,
+                    spec.filter_map.clone().unwrap_or(identity),
+                    spec.sort.clone(),
+                    notify,
+                ),
+            },
+            _ => {
+                self.publish_view(sheet, spec.filter_map.clone());
+                Work::Ready(JobResult::ViewChanged)
+            }
+        };
+        self.push_job(id, Kind::View(sheet), work)
+    }
+
+    fn publish_view(&self, sheet: SheetId, view: Option<RowMap>) {
+        if let Some(sh) = self.shared.sheet(sheet) {
+            if let Ok(mut st) = sh.state.write() {
+                st.view = view;
+            }
+            sh.bump();
+            if let Ok(mut q) = self.shared.events.lock() {
+                q.push(DocEvent::Invalidated(sheet));
+            }
+        }
+    }
+
     pub fn sort(&mut self, sheet: SheetId, keys: Vec<SortKey>) -> JobId {
-        todo!()
+        if self.sheet(sheet).is_err() {
+            let id = self.new_id();
+            return self.push_job(
+                id,
+                Kind::View(sheet),
+                Work::Ready(JobResult::Failed("no such sheet".into())),
+            );
+        }
+        self.views[sheet.0 as usize].sort = keys;
+        self.start_view_job(sheet)
     }
+
     pub fn filter(&mut self, sheet: SheetId, pred: Pred) -> JobId {
-        todo!()
+        if self.sheet(sheet).is_err() {
+            let id = self.new_id();
+            return self.push_job(
+                id,
+                Kind::View(sheet),
+                Work::Ready(JobResult::Failed("no such sheet".into())),
+            );
+        }
+        let v = &mut self.views[sheet.0 as usize];
+        v.filter = Some(pred);
+        v.filter_map = None;
+        self.start_view_job(sheet)
     }
+
     pub fn clear_view(&mut self, sheet: SheetId) {
-        todo!()
+        if (sheet.0 as usize) >= self.views.len() {
+            return;
+        }
+        self.supersede(Kind::View(sheet));
+        self.views[sheet.0 as usize] = ViewSpec::default();
+        self.publish_view(sheet, None);
+        self.shared.notify.wake();
     }
+
     pub fn search(&mut self, sheet: SheetId, q: SearchQuery) -> JobId {
-        todo!()
+        self.supersede(Kind::Search);
+        let id = self.new_id();
+        let Ok(sh) = self.sheet(sheet) else {
+            return self.push_job(
+                id,
+                Kind::Search,
+                Work::Ready(JobResult::Failed("no such sheet".into())),
+            );
+        };
+        let src: Arc<dyn TableSource> = sh.data();
+        let job = vg_query::search(src, q, self.shared.notify.clone());
+        self.push_job(
+            id,
+            Kind::Search,
+            Work::Search {
+                sheet,
+                job,
+                sent: 0,
+            },
+        )
     }
+
     pub fn column_stats(&mut self, sheet: SheetId, col: Col) -> JobId {
-        todo!()
+        self.supersede(Kind::Stats);
+        let id = self.new_id();
+        let Ok(sh) = self.sheet(sheet) else {
+            return self.push_job(
+                id,
+                Kind::Stats,
+                Work::Ready(JobResult::Failed("no such sheet".into())),
+            );
+        };
+        let (data, view) = self.view_of(&sh);
+        let h = vg_query::column_stats(data, view, col, self.shared.notify.clone());
+        self.push_job(id, Kind::Stats, Work::Stats(h))
     }
+
     pub fn selection_summary(&mut self, sheet: SheetId, range: CellRange) -> JobId {
-        todo!()
+        self.supersede(Kind::Summary);
+        let id = self.new_id();
+        let Ok(sh) = self.sheet(sheet) else {
+            return self.push_job(
+                id,
+                Kind::Summary,
+                Work::Ready(JobResult::Failed("no such sheet".into())),
+            );
+        };
+        let (data, view) = self.view_of(&sh);
+        let h = vg_query::range_summary(data, view, range, self.shared.notify.clone());
+        self.push_job(id, Kind::Summary, Work::Summary(h))
     }
+
     pub fn save(&mut self, path: &Path, format: SaveFormat, scope: SaveScope) -> JobId {
-        todo!()
+        self.supersede(Kind::Save);
+        let id = self.new_id();
+        match self.prepare_save(path, format, scope) {
+            Ok(work) => self.push_job(id, Kind::Save, work),
+            Err(msg) => self.push_job(id, Kind::Save, Work::Ready(JobResult::Failed(msg))),
+        }
     }
+
+    fn prepare_save(
+        &mut self,
+        path: &Path,
+        format: SaveFormat,
+        scope: SaveScope,
+    ) -> Result<Work, String> {
+        let sheets = self.shared.sheet_list();
+        let same_path = self.path.as_deref().is_some_and(|p| same_file(p, path));
+        let views_identity = sheets
+            .iter()
+            .all(|s| s.state.read().map(|st| st.view.is_none()).unwrap_or(true));
+        let unchanged = !self.is_dirty()
+            && !self.any_formulas()
+            && (scope == SaveScope::WholeSheet || views_identity);
+        let format_matches = match (&format, &self.kind) {
+            (
+                SaveFormat::Csv { delimiter, bom },
+                SourceKind::Csv {
+                    delimiter: d,
+                    bom: b,
+                    ..
+                },
+            ) => delimiter == d && bom == b,
+            (SaveFormat::Xlsx, SourceKind::Xlsx) => true,
+            _ => false,
+        };
+        if unchanged && format_matches {
+            if let Some(src_path) = self.path.clone() {
+                let target = path.to_path_buf();
+                if same_path {
+                    return Ok(Work::Ready(JobResult::Saved(target)));
+                }
+                // Whole-file copy fast path.
+                let h = JobHandle::spawn("vg-save-copy", self.shared.notify.clone(), move |ctl| {
+                    ctl.set_total(1);
+                    let tmp = tmp_path(&target);
+                    std::fs::copy(&src_path, &tmp)?;
+                    std::fs::rename(&tmp, &target)?;
+                    ctl.add(1);
+                    Ok(SaveDone {
+                        target,
+                        staged: None,
+                        reopen: true,
+                    })
+                });
+                return Ok(Work::Save(h));
+            }
+        }
+        let csv_sheet = match &format {
+            SaveFormat::Csv { .. } => Some(self.active),
+            SaveFormat::Xlsx => None,
+        };
+        if matches!(format, SaveFormat::Xlsx) && !self.xlsx_split {
+            for s in &sheets {
+                let st = s.state.read().map_err(|_| "poisoned".to_string())?;
+                let rows = match scope {
+                    SaveScope::WholeSheet => st.data.rows(),
+                    SaveScope::CurrentView => st.view_len(),
+                };
+                if rows > vg_core::MAX_ROWS_XLSX {
+                    return Err(format!(
+                        "{} has {rows} rows; XLSX holds at most {} rows per sheet. Save as CSV, \
+                         or enable splitting into several sheets.",
+                        self.meta[s.id.0 as usize].name,
+                        vg_core::MAX_ROWS_XLSX
+                    ));
+                }
+            }
+        }
+        // Writing over the open file: stage next to it, swap in poll() after the source is dropped.
+        let staged = same_path.then(|| tmp_path(path));
+        let reopen = same_path || csv_sheet.is_none() || sheets.len() == 1;
+        // Other jobs read the source we may replace.
+        for j in &self.jobs {
+            if j.kind != Kind::Save {
+                j.cancel();
+            }
+        }
+        let shared = self.shared.clone();
+        let target = path.to_path_buf();
+        let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
+        let defined = self.names.clone();
+        let split = self.xlsx_split;
+        let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
+            let out = staged.clone().unwrap_or_else(|| target.clone());
+            save_job(
+                &shared, ctl, &out, &format, scope, csv_sheet, &names, &defined, split,
+            )?;
+            Ok(SaveDone {
+                target,
+                staged,
+                reopen,
+            })
+        });
+        Ok(Work::Save(h))
+    }
+
+    fn any_formulas(&self) -> bool {
+        self.shared.calc.lock().map(|c| c.any).unwrap_or(true)
+    }
+
+    /// Completes a save on the UI thread: swap the staged file in and re-open it.
+    fn finish_save(&mut self, done: SaveDone) -> JobResult {
+        if let Some(staged) = &done.staged {
+            // Drop every reference to the old source (Windows cannot replace a mapped file).
+            for j in &self.jobs {
+                j.cancel();
+            }
+            self.jobs.retain(|j| j.kind == Kind::Save);
+            for s in self.shared.sheet_list() {
+                if let Ok(mut st) = s.state.write() {
+                    st.data = Arc::new(overlay::LogicalTable::new(
+                        empty_source(),
+                        Arc::default(),
+                        None,
+                    ));
+                    st.view = None;
+                    st.blocks.clear();
+                }
+                s.bump();
+            }
+            self.keep = None;
+            let mut last = None;
+            for _ in 0..40 {
+                match std::fs::rename(staged, &done.target) {
+                    Ok(()) => {
+                        last = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last = Some(e);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            if let Some(e) = last {
+                return JobResult::Failed(format!(
+                    "saved to {} but could not replace {}: {e}",
+                    staged.display(),
+                    done.target.display()
+                ));
+            }
+        }
+        if done.reopen {
+            match self
+                .shared
+                .backend
+                .open(&done.target, self.shared.notify.clone())
+            {
+                Ok(opened) => self.replace_source(opened),
+                Err(e) => return JobResult::Failed(format!("saved, but re-opening failed: {e}")),
+            }
+            self.path = Some(done.target.clone());
+        }
+        JobResult::Saved(done.target)
+    }
+
+    /// Re-targets the document at a freshly opened file (after save): clean, no overlay.
+    fn replace_source(&mut self, opened: Opened) {
+        for j in &self.jobs {
+            if j.kind != Kind::Save {
+                j.cancel();
+            }
+        }
+        self.jobs.retain(|j| j.kind == Kind::Save);
+        if let Ok(mut calc) = self.shared.calc.lock() {
+            *calc = Calc {
+                f: self.shared.backend.new_formulas(&opened.props),
+                any: false,
+            };
+        }
+        let weak = Arc::downgrade(&self.shared);
+        let old = self.shared.sheet_list();
+        let mut sheets = Vec::new();
+        for (i, (_, src)) in opened.sheets.iter().enumerate() {
+            match old.get(i) {
+                Some(s) => {
+                    if let Ok(mut st) = s.state.write() {
+                        st.data = Arc::new(overlay::LogicalTable::new(
+                            src.clone(),
+                            Arc::default(),
+                            None,
+                        ));
+                        st.view = None;
+                        st.blocks.clear();
+                    }
+                    s.bump();
+                    sheets.push(s.clone());
+                }
+                None => sheets.push(Arc::new(Sheet::new(
+                    SheetId(i as u32),
+                    src.clone(),
+                    weak.clone(),
+                    (0, 0),
+                ))),
+            }
+        }
+        if let Ok(mut s) = self.shared.sheets.write() {
+            *s = sheets;
+        }
+        if let Ok(mut n) = self.shared.names.write() {
+            *n = opened.sheets.iter().map(|(m, _)| m.name.clone()).collect();
+        }
+        if let Ok(mut s) = self.shared.styles.write() {
+            *s = opened.styles.clone();
+        }
+        if let Ok(mut s) = self.shared.sys.write() {
+            *s = opened.props.date_system;
+        }
+        let n = opened.sheets.len();
+        self.meta = opened.sheets.into_iter().map(|(m, _)| m).collect();
+        self.kind = opened.kind;
+        self.props = opened.props;
+        self.names = opened.names;
+        self.dropped = opened.dropped;
+        self.keep = opened.keep;
+        self.undo.clear();
+        self.redo.clear();
+        self.clean = Some(0);
+        self.views = vec![ViewSpec::default(); n];
+        self.seen_rows = vec![(u64::MAX, false, -1.0); n];
+        if (self.active.0 as usize) >= n {
+            self.active = SheetId(0);
+        }
+        for i in 0..n {
+            self.shared.invalidate(SheetId(i as u32));
+        }
+    }
+
     pub fn cancel(&self, job: JobId) {
-        todo!()
+        if let Some(j) = self.jobs.iter().find(|j| j.id == job) {
+            j.cancel();
+        }
     }
+
     /// Drained by the UI every frame in which it was woken.
     pub fn poll(&mut self) -> Vec<DocEvent> {
-        todo!()
+        let mut out: Vec<DocEvent> = self
+            .shared
+            .events
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        // Index progress / row growth.
+        for (i, sh) in self.shared.sheet_list().iter().enumerate() {
+            let info = sh.data().src.info();
+            let Some(seen) = self.seen_rows.get_mut(i) else {
+                continue;
+            };
+            let id = SheetId(i as u32);
+            if seen.0 != u64::MAX && (info.rows != seen.0 || info.rows_exact != seen.1) {
+                sh.bump();
+                out.push(DocEvent::RowsGrown(id));
+            }
+            if !info.rows_exact || !seen.1 {
+                let f = if info.rows_exact {
+                    1.0
+                } else {
+                    info.progress.fraction()
+                };
+                if (f - seen.2).abs() > f32::EPSILON {
+                    out.push(DocEvent::IndexProgress {
+                        sheet: id,
+                        fraction: f,
+                    });
+                    seen.2 = f;
+                }
+            }
+            seen.0 = info.rows;
+            seen.1 = info.rows_exact;
+        }
+        // Jobs.
+        let mut jobs = std::mem::take(&mut self.jobs);
+        let mut keep = Vec::new();
+        let mut restart: Vec<(JobId, SheetId, RowMap)> = Vec::new();
+        let mut saves = Vec::new();
+        for mut j in jobs.drain(..) {
+            let mut done: Option<JobResult> = None;
+            match &mut j.work {
+                Work::Ready(r) => done = Some(r.clone()),
+                Work::Filter { sheet, handle } => {
+                    if let Some(r) = handle.try_take() {
+                        match r {
+                            Ok(map) => restart.push((j.id, *sheet, map)),
+                            Err(e) => {
+                                done = Some(job_result::<()>(Err(e), |_| JobResult::ViewChanged))
+                            }
+                        }
+                    }
+                }
+                Work::Sort { sheet, handle } => {
+                    if let Some(r) = handle.try_take() {
+                        let sheet = *sheet;
+                        done = Some(job_result(r, |map| {
+                            self.publish_view(sheet, Some(map));
+                            JobResult::ViewChanged
+                        }));
+                    }
+                }
+                Work::Search { sheet, job, sent } => {
+                    let fresh = job.hits.snapshot(*sent);
+                    *sent += fresh.len();
+                    if !fresh.is_empty() {
+                        if let Some(sh) = self.shared.sheet(*sheet) {
+                            let st = sh.state.read().unwrap_or_else(|e| e.into_inner());
+                            let hits: Vec<CellRef> = fresh
+                                .iter()
+                                .filter_map(|h| {
+                                    st.view_row(h.row).map(|row| CellRef { row, col: h.col })
+                                })
+                                .collect();
+                            if !hits.is_empty() {
+                                out.push(DocEvent::SearchHits { id: j.id, hits });
+                            }
+                        }
+                    }
+                    if let Some(r) = job.job.try_take() {
+                        // Hits found between the snapshot above and completion.
+                        let rest = job.hits.snapshot(*sent);
+                        *sent += rest.len();
+                        if let Some(sh) = self.shared.sheet(*sheet) {
+                            let st = sh.state.read().unwrap_or_else(|e| e.into_inner());
+                            let hits: Vec<CellRef> = rest
+                                .iter()
+                                .filter_map(|h| {
+                                    st.view_row(h.row).map(|row| CellRef { row, col: h.col })
+                                })
+                                .collect();
+                            if !hits.is_empty() {
+                                out.push(DocEvent::SearchHits { id: j.id, hits });
+                            }
+                        }
+                        done = Some(job_result(r, |_| JobResult::ViewChanged));
+                    }
+                }
+                Work::Stats(h) => {
+                    if let Some(r) = h.try_take() {
+                        done = Some(job_result(r, |s| JobResult::Stats(Box::new(s))));
+                    }
+                }
+                Work::Summary(h) => {
+                    if let Some(r) = h.try_take() {
+                        done = Some(job_result(r, JobResult::Summary));
+                    }
+                }
+                Work::Save(h) => {
+                    if let Some(r) = h.try_take() {
+                        match r {
+                            Ok(d) => saves.push((j.id, d)),
+                            Err(e) => {
+                                done = Some(job_result::<()>(Err(e), |_| JobResult::ViewChanged))
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(result) = done {
+                out.push(DocEvent::JobDone { id: j.id, result });
+                continue;
+            }
+            if restart.last().is_some_and(|r| r.0 == j.id)
+                || saves.last().is_some_and(|s| s.0 == j.id)
+            {
+                continue;
+            }
+            if let Some(f) = j.fraction() {
+                if (f - j.last_frac).abs() >= 0.01 {
+                    j.last_frac = f;
+                    out.push(DocEvent::JobProgress {
+                        id: j.id,
+                        fraction: f,
+                    });
+                }
+            }
+            keep.push(j);
+        }
+        self.jobs = keep;
+        for (id, sheet, map) in restart {
+            let spec = &mut self.views[sheet.0 as usize];
+            spec.filter_map = Some(map.clone());
+            if spec.sort.is_empty() {
+                self.publish_view(sheet, Some(map));
+                out.push(DocEvent::JobDone {
+                    id,
+                    result: JobResult::ViewChanged,
+                });
+            } else if let Some(sh) = self.shared.sheet(sheet) {
+                // Filter done: sort the filtered rows under the same job id.
+                let src: Arc<dyn TableSource> = sh.data();
+                let handle =
+                    vg_query::sort(src, map, spec.sort.clone(), self.shared.notify.clone());
+                self.jobs.push(Job {
+                    id,
+                    kind: Kind::View(sheet),
+                    work: Work::Sort { sheet, handle },
+                    last_frac: -1.0,
+                });
+            }
+        }
+        for (id, d) in saves {
+            let result = self.finish_save(d);
+            out.push(DocEvent::JobDone { id, result });
+        }
+        // Events published while handling jobs (view changes, save re-open).
+        if let Ok(mut q) = self.shared.events.lock() {
+            out.append(&mut q);
+        }
+        self.ticker.active.store(self.jobs.len(), Ordering::Relaxed);
+        out
     }
 }
+
+fn poisoned() -> DocError {
+    DocError::Unsupported("internal lock poisoned".into())
+}
+
+fn tmp_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".vgsave");
+    PathBuf::from(s)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Clipboard TSV (Excel style: fields may be quoted with "" escapes and embedded newlines).
+pub(crate) fn parse_tsv(s: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut chars = s.chars().peekable();
+    let mut at_start = true;
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' if at_start => {
+                quoted = true;
+                at_start = false;
+            }
+            '\t' => {
+                row.push(std::mem::take(&mut field));
+                at_start = true;
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+                at_start = true;
+            }
+            c => {
+                field.push(c);
+                at_start = false;
+            }
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_job(
+    shared: &DocShared,
+    ctl: &vg_core::JobCtl,
+    out: &Path,
+    format: &SaveFormat,
+    scope: SaveScope,
+    csv_sheet: Option<SheetId>,
+    names: &[String],
+    defined: &[DefinedName],
+    split: bool,
+) -> vg_core::Result<()> {
+    // Bring every formula value up to date first (slices, so the UI keeps the engine).
+    loop {
+        ctl.check()?;
+        let Ok(mut calc) = shared.calc.lock() else {
+            break;
+        };
+        if !calc.any {
+            break;
+        }
+        let p = shared.provider();
+        let done = calc
+            .f
+            .recalc(&p, Duration::from_millis(50), ctl.cancel_token());
+        if done {
+            shared.write_back(&mut *calc.f);
+            break;
+        }
+    }
+    let backend = &*shared.backend;
+    let styles = shared.style_sheet();
+    let mut out_styles = feed::OutStyles::new(&styles);
+    let sheets = shared.sheet_list();
+    let mut parts = Vec::new();
+    for s in &sheets {
+        if csv_sheet.is_some_and(|c| c != s.id) {
+            continue;
+        }
+        let st = s
+            .state
+            .read()
+            .map_err(|_| CoreError::Unsupported("poisoned".into()))?;
+        let order = match (scope, &st.view) {
+            (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
+            _ => feed::Order::All,
+        };
+        for code in st
+            .data
+            .overlay
+            .fmt
+            .values()
+            .chain(st.data.overlay.col_fmt.values())
+        {
+            out_styles.add(code, backend);
+        }
+        parts.push((s.id, st.data.clone(), order, st.blocks.clone()));
+    }
+    let any_blocks = parts.iter().any(|p| !p.3.is_empty());
+    let provider = any_blocks.then(|| shared.provider());
+    let total: u64 = parts
+        .iter()
+        .map(|(_, d, o, _)| match o {
+            feed::Order::All => d.rows(),
+            feed::Order::View(m) => m.len(),
+        })
+        .sum::<u64>()
+        .max(1);
+    ctl.set_total(total);
+    let feeds: Vec<feed::SaveFeed<'_>> = parts
+        .into_iter()
+        .map(|(id, data, order, blocks)| {
+            let with_header = data.src.info().has_header;
+            feed::SaveFeed {
+                name: names
+                    .get(id.0 as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Sheet{}", id.0 + 1)),
+                sheet: id,
+                data,
+                order,
+                calc: (!blocks.is_empty()).then_some(&shared.calc),
+                blocks,
+                provider: provider.as_ref().map(|p| calc::Provider {
+                    sheets: p.sheets.clone(),
+                    names: p.names.clone(),
+                    sys: p.sys,
+                }),
+                styles: Some(&out_styles),
+                backend,
+                with_header,
+            }
+        })
+        .collect();
+    let progress = |f: f32| {
+        let p = ctl.progress();
+        let target = (f.clamp(0.0, 1.0) as f64 * p.total as f64) as u64;
+        if target > p.done {
+            ctl.add(target - p.done);
+        }
+    };
+    match format {
+        SaveFormat::Csv { delimiter, bom } => {
+            let Some(feed) = feeds.first() else {
+                return Err(CoreError::Unsupported("nothing to save".into()));
+            };
+            backend.write_csv(
+                feed,
+                out,
+                *delimiter,
+                *bom,
+                vg_core::Eol::CrLf,
+                ctl.cancel_token(),
+                &progress,
+            )
+        }
+        SaveFormat::Xlsx => {
+            let refs: Vec<&dyn vg_core::SheetFeed> =
+                feeds.iter().map(|f| f as &dyn vg_core::SheetFeed).collect();
+            let book = backend::XlsxWrite {
+                sheets: &refs,
+                styles: &out_styles.styles,
+                names: defined,
+                date_system: shared.date_system(),
+                split,
+            };
+            backend.write_xlsx(out, &book, ctl.cancel_token(), &progress)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
