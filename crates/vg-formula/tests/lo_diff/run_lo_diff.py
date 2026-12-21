@@ -16,6 +16,7 @@ Excel there) are reported but do not fail the run. Exit status 1 = unexpected di
 Needs: soffice on PATH, the `uno` module (python3-uno) and openpyxl.
 """
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -44,7 +45,7 @@ def parse_known(path):
             continue
         m = re.match(r'^(\w+)\s*=\s*"((?:[^"\\]|\\.)*)"', line)
         if m:
-            cur[m.group(1)] = m.group(2).encode().decode("unicode_escape")
+            cur[m.group(1)] = json.loads('"' + m.group(2) + '"')
     if "formula" in cur:
         known.add((cur.get("file", ""), cur["formula"]))
     return known
