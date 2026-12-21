@@ -1,0 +1,513 @@
+[[case]]
+formula = "ISBLANK(A2)"
+inputs = { A2 = "Gold" }
+expected = false
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISBLANK(A1)"
+expected = true
+status = "verified"
+note = "truly empty cell"
+
+[[case]]
+formula = "ISBLANK(A1)"
+inputs = { A1 = "" }
+expected = false
+status = "verified"
+note = "\"\" is not blank"
+
+[[case]]
+formula = "ISBLANK(\"\")"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISBLANK(0)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISBLANK(#N/A)"
+expected = false
+status = "verified"
+note = "IS functions do not propagate errors"
+
+[[case]]
+formula = "ISBLANK(A1:A3)"
+inputs = { A1 = 1 }
+expected = false
+status = "verified"
+note = "broadcast; top-left"
+
+[[case]]
+formula = "ISERROR(A4)"
+inputs = { A4 = "#REF!" }
+expected = true
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISERROR(#N/A)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "ISERROR(1)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISERROR(\"#N/A\")"
+expected = false
+status = "verified"
+note = "text, not an error"
+
+[[case]]
+formula = "ISNA(A4)"
+inputs = { A4 = "#REF!" }
+expected = false
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISNA(A6)"
+inputs = { A6 = "#N/A" }
+expected = true
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISNA(NA())"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "ISNA(1)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISERR(A6)"
+inputs = { A6 = "#N/A" }
+expected = false
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISERR(#DIV/0!)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "ISERR(#VALUE!)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "ISERR(\"x\")"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISNUMBER(A5)"
+inputs = { A5 = 330.92 }
+expected = true
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISNUMBER(4)"
+expected = true
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISNUMBER(\"4\")"
+expected = false
+status = "verified"
+note = "numeric text is text"
+
+[[case]]
+formula = "ISNUMBER(A1)"
+expected = false
+status = "verified"
+note = "empty cell"
+
+[[case]]
+formula = "ISNUMBER(TRUE)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISNUMBER(#N/A)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISTEXT(A3)"
+inputs = { A3 = "Region1" }
+expected = true
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISTEXT(\"\")"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "ISTEXT(1)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISTEXT(A1)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISNONTEXT(A1)"
+expected = true
+status = "verified"
+note = "empty cell is non-text"
+
+[[case]]
+formula = "ISNONTEXT(\"a\")"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISNONTEXT(#N/A)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "ISNONTEXT(1)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "ISLOGICAL(TRUE)"
+expected = true
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISLOGICAL(\"TRUE\")"
+expected = false
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISLOGICAL(1)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISLOGICAL(A1)"
+inputs = { A1 = false }
+expected = true
+status = "verified"
+
+[[case]]
+formula = "ISREF(G8)"
+expected = true
+status = "verified"
+note = "IS doc example"
+
+[[case]]
+formula = "ISREF(A1:B2)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "ISREF(1)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISREF(\"A1\")"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "ISEVEN(-1)"
+expected = false
+status = "verified"
+note = "ISEVEN doc example"
+
+[[case]]
+formula = "ISEVEN(2.5)"
+expected = true
+status = "verified"
+note = "ISEVEN doc example"
+
+[[case]]
+formula = "ISEVEN(5)"
+expected = false
+status = "verified"
+note = "ISEVEN doc example"
+
+[[case]]
+formula = "ISEVEN(0)"
+expected = true
+status = "verified"
+note = "ISEVEN doc example"
+
+[[case]]
+formula = "ISEVEN(A1)"
+expected = true
+status = "unverified"
+note = "empty cell is 0"
+
+[[case]]
+formula = "ISEVEN(\"4\")"
+expected = true
+status = "unverified"
+note = "numeric text coerced"
+
+[[case]]
+formula = "ISEVEN(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "ISEVEN doc: non-numeric => #VALUE!"
+
+[[case]]
+formula = "ISEVEN(TRUE)"
+expected = "#VALUE!"
+status = "unverified"
+note = "logical => #VALUE!"
+
+[[case]]
+formula = "ISEVEN(#N/A)"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "ISODD(-1)"
+expected = true
+status = "verified"
+note = "ISODD doc example"
+
+[[case]]
+formula = "ISODD(2.5)"
+expected = false
+status = "verified"
+note = "ISODD doc example"
+
+[[case]]
+formula = "ISODD(5)"
+expected = true
+status = "verified"
+note = "ISODD doc example"
+
+[[case]]
+formula = "ISODD(-2.9)"
+expected = false
+status = "verified"
+note = "truncates"
+
+[[case]]
+formula = "ISODD(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "TYPE(A2)"
+inputs = { A2 = "Smith" }
+expected = 2
+status = "verified"
+note = "TYPE doc example"
+
+[[case]]
+formula = "TYPE({1,2;3,4})"
+expected = 64
+status = "verified"
+note = "TYPE doc example"
+
+[[case]]
+formula = "TYPE(1)"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "TYPE(TRUE)"
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "TYPE(#N/A)"
+expected = 16
+status = "verified"
+
+[[case]]
+formula = "TYPE(A1)"
+expected = 1
+status = "verified"
+note = "empty cell => 1"
+
+[[case]]
+formula = "TYPE(A1:A2)"
+expected = 64
+status = "unverified"
+note = "multi-cell reference"
+
+[[case]]
+formula = "TYPE(\"\")"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "ERROR.TYPE(#NULL!)"
+expected = 1
+status = "verified"
+note = "ERROR.TYPE doc table"
+
+[[case]]
+formula = "ERROR.TYPE(#DIV/0!)"
+expected = 2
+status = "verified"
+note = "ERROR.TYPE doc table"
+
+[[case]]
+formula = "ERROR.TYPE(#VALUE!)"
+expected = 3
+status = "verified"
+note = "ERROR.TYPE doc table"
+
+[[case]]
+formula = "ERROR.TYPE(#REF!)"
+expected = 4
+status = "verified"
+note = "ERROR.TYPE doc table"
+
+[[case]]
+formula = "ERROR.TYPE(#NAME?)"
+expected = 5
+status = "verified"
+note = "ERROR.TYPE doc table"
+
+[[case]]
+formula = "ERROR.TYPE(#NUM!)"
+expected = 6
+status = "verified"
+note = "ERROR.TYPE doc table"
+
+[[case]]
+formula = "ERROR.TYPE(#N/A)"
+expected = 7
+status = "verified"
+note = "ERROR.TYPE doc table"
+
+[[case]]
+formula = "ERROR.TYPE(#GETTING_DATA)"
+expected = 8
+status = "verified"
+note = "ERROR.TYPE doc table"
+
+[[case]]
+formula = "ERROR.TYPE(A1)"
+inputs = { A1 = "#DIV/0!" }
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "ERROR.TYPE(1)"
+expected = "#N/A"
+status = "verified"
+note = "ERROR.TYPE doc: anything else => #N/A"
+
+[[case]]
+formula = "ERROR.TYPE(\"x\")"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "NA()"
+expected = "#N/A"
+status = "verified"
+note = "NA doc"
+
+[[case]]
+formula = "N(A2)"
+inputs = { A2 = 7 }
+expected = 7
+status = "verified"
+note = "N doc example"
+
+[[case]]
+formula = "N(A3)"
+inputs = { A3 = "Even" }
+expected = 0
+status = "verified"
+note = "N doc example"
+
+[[case]]
+formula = "N(A4)"
+inputs = { A4 = true }
+expected = 1
+status = "verified"
+note = "N doc example"
+
+[[case]]
+formula = "N(A5)"
+inputs = { A5 = 40650 }
+expected = 40650
+status = "verified"
+note = "N doc example (date serial 4/17/2011)"
+
+[[case]]
+formula = "N(\"7\")"
+expected = 0
+status = "verified"
+note = "N doc example"
+
+[[case]]
+formula = "N(FALSE)"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "N(#N/A)"
+expected = "#N/A"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "N(A1)"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "T(A2)"
+inputs = { A2 = "Rainfall" }
+expected = "Rainfall"
+status = "verified"
+note = "T doc example"
+
+[[case]]
+formula = "T(A3)"
+inputs = { A3 = 19 }
+expected = ""
+status = "verified"
+note = "T doc example"
+
+[[case]]
+formula = "T(A4)"
+inputs = { A4 = true }
+expected = ""
+status = "verified"
+note = "T doc example"
+
+[[case]]
+formula = "T(#REF!)"
+expected = "#REF!"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "T(\"\")"
+expected = ""
+status = "verified"

@@ -1,0 +1,301 @@
+[[case]]
+formula = "AND(TRUE,TRUE)"
+expected = true
+status = "verified"
+note = "AND doc"
+
+[[case]]
+formula = "AND(TRUE,FALSE)"
+expected = false
+status = "verified"
+note = "AND doc"
+
+[[case]]
+formula = "AND(FALSE,FALSE)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "AND(TRUE)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "AND(1,2)"
+expected = true
+status = "verified"
+note = "numbers: non-zero is TRUE"
+
+[[case]]
+formula = "AND(1,0)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "AND(\"TRUE\",TRUE)"
+expected = true
+status = "verified"
+note = "direct text TRUE coerces"
+
+[[case]]
+formula = "AND(\"false\")"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "AND(\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+note = "other direct text => #VALUE!"
+
+[[case]]
+formula = "AND(A1:A3)"
+inputs = { A1 = true, A2 = "x", A3 = 1 }
+expected = true
+status = "verified"
+note = "AND doc: text in a range is ignored"
+
+[[case]]
+formula = "AND(A1:A3)"
+inputs = { A1 = true, A3 = 0 }
+expected = false
+status = "verified"
+note = "empty cells ignored"
+
+[[case]]
+formula = "AND(A1:A2)"
+inputs = { A1 = "x" }
+expected = "#VALUE!"
+status = "verified"
+note = "AND doc: no logical values => #VALUE!"
+
+[[case]]
+formula = "AND(A1)"
+inputs = { A1 = "TRUE" }
+expected = "#VALUE!"
+status = "verified"
+note = "text in a reference is ignored, so nothing left"
+
+[[case]]
+formula = "AND(TRUE,#N/A)"
+expected = "#N/A"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "AND(FALSE,#DIV/0!)"
+expected = "#DIV/0!"
+status = "verified"
+note = "no short-circuit"
+
+[[case]]
+formula = "AND(A1:A2)"
+inputs = { A1 = true, A2 = "#REF!" }
+expected = "#REF!"
+status = "verified"
+note = "error in range propagates"
+
+[[case]]
+formula = "AND({TRUE,TRUE;TRUE,FALSE})"
+expected = false
+status = "verified"
+note = "arrays"
+
+[[case]]
+formula = "AND({TRUE,\"x\"})"
+expected = true
+status = "verified"
+note = "text in arrays ignored"
+
+[[case]]
+formula = "AND(TRUE,)"
+expected = false
+status = "unverified"
+note = "omitted argument counts as FALSE"
+
+[[case]]
+formula = "OR(TRUE)"
+expected = true
+status = "verified"
+note = "OR doc"
+
+[[case]]
+formula = "OR(FALSE,FALSE)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "OR(FALSE,TRUE)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "OR(0,0.0001)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "OR(\"true\")"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "OR(\"yes\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "OR(A1:A3)"
+inputs = { A1 = "x", A2 = 0, A3 = false }
+expected = false
+status = "verified"
+
+[[case]]
+formula = "OR(A1:A3)"
+inputs = { A1 = "x", A3 = true }
+expected = true
+status = "verified"
+
+[[case]]
+formula = "OR(A1:A3)"
+expected = "#VALUE!"
+status = "verified"
+note = "no logical values"
+
+[[case]]
+formula = "OR(TRUE,#N/A)"
+expected = "#N/A"
+status = "verified"
+note = "no short-circuit; errors propagate"
+
+[[case]]
+formula = "OR({0,0,1})"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "XOR(TRUE,FALSE)"
+expected = true
+status = "verified"
+note = "XOR doc"
+
+[[case]]
+formula = "XOR(TRUE,TRUE)"
+expected = false
+status = "verified"
+note = "XOR doc: two TRUE => FALSE"
+
+[[case]]
+formula = "XOR(FALSE,FALSE)"
+expected = false
+status = "verified"
+note = "XOR doc example: XOR(3>12,4>6)"
+
+[[case]]
+formula = "XOR(TRUE,TRUE,TRUE)"
+expected = true
+status = "verified"
+note = "odd number of TRUE"
+
+[[case]]
+formula = "XOR(1,0,1,1)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "XOR({TRUE,TRUE},TRUE)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "XOR(A1:A2)"
+inputs = { A1 = "a" }
+expected = "#VALUE!"
+status = "verified"
+note = "no logical values"
+
+[[case]]
+formula = "XOR(TRUE,#VALUE!)"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "XOR(\"TRUE\",\"FALSE\")"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "NOT(FALSE)"
+expected = true
+status = "verified"
+note = "NOT doc"
+
+[[case]]
+formula = "NOT(TRUE)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "NOT(0)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "NOT(5)"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "NOT(A1)"
+expected = true
+status = "verified"
+note = "empty cell is FALSE"
+
+[[case]]
+formula = "NOT(\"false\")"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "NOT(\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "NOT(#N/A)"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "NOT({0,1})"
+expected = true
+status = "verified"
+note = "broadcast; top-left"
+
+[[case]]
+formula = "TRUE()"
+expected = true
+status = "verified"
+note = "TRUE doc"
+
+[[case]]
+formula = "FALSE()"
+expected = false
+status = "verified"
+note = "FALSE doc"
+
+[[case]]
+formula = "AND(TRUE(),NOT(FALSE()))"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "OR(ISBLANK(A1),FALSE)"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "AND(ISNUMBER(A1),ISTEXT(A2))"
+inputs = { A1 = 1, A2 = "x" }
+expected = true
+status = "verified"
