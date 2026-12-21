@@ -1,0 +1,46 @@
+# Excel single-column sort order (SortKind::Auto over typed cells).
+# Source: Excel documentation "Sort data in a range or table": ascending order is
+# numbers, text (case-insensitive), logical values (FALSE before TRUE), errors, blanks;
+# descending reverses everything except blanks, which always sort last.
+# Equal keys keep their input order (stable): "apple" precedes "Apple" in both directions.
+# status: documented behaviour, unverified against an Excel-authored file.
+# cell syntax: n:<number>  t:<text>  b:TRUE|FALSE  e:<error>  blank
+[input]
+t:banana
+n:10
+blank
+b:TRUE
+t:apple
+e:#N/A
+n:-2.5
+t:Apple
+b:FALSE
+n:3
+t:Cherry
+blank
+[ascending]
+n:-2.5
+n:3
+n:10
+t:apple
+t:Apple
+t:banana
+t:Cherry
+b:FALSE
+b:TRUE
+e:#N/A
+blank
+blank
+[descending]
+e:#N/A
+b:TRUE
+b:FALSE
+t:Cherry
+t:banana
+t:apple
+t:Apple
+n:10
+n:3
+n:-2.5
+blank
+blank
