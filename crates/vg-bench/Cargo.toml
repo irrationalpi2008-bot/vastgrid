@@ -12,6 +12,10 @@ workspace = true
 [dependencies]
 vg-core.workspace = true
 vg-csv.workspace = true
+itoa.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [[bin]]
 name = "vg-bench"
