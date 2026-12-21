@@ -11,3 +11,20 @@ workspace = true
 
 [dependencies]
 vg-core.workspace = true
+memmap2.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
+simdutf8.workspace = true
+encoding_rs.workspace = true
+ryu.workspace = true
+itoa.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "csv"
+harness = false
