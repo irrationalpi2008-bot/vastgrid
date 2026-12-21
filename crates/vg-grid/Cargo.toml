@@ -11,3 +11,13 @@ workspace = true
 
 [dependencies]
 vg-core.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "frame_budget"
+harness = false

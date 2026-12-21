@@ -9,10 +9,29 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["doc"]
+# Opens CSV/TSV/XLSX files through vg_doc::Document. On by default; building with
+# `--no-default-features` leaves only the procedural `--demo` table.
+doc = []
+
 [dependencies]
 vg-core.workspace = true
 vg-doc.workspace = true
 vg-grid.workspace = true
+# accesskit: required for feature unification with egui_kittest (and gives screen-reader support).
+eframe = { workspace = true, features = ["accesskit"] }
+egui.workspace = true
+rfd.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true
+tempfile.workspace = true
+
+[lib]
+name = "vg_app"
+path = "src/lib.rs"
 
 [[bin]]
 name = "vastgrid"
