@@ -1118,3 +1118,58 @@ fn search_hits_on_a_sorted_view() {
         assert_eq!(text_at(&doc, h.row, 0).0, "v999");
     }
 }
+
+/// Where the source must be released before its file is replaced (Windows), a save over the
+/// open file keeps the sorted view and reports JobDone for a view job it interrupted.
+#[test]
+fn released_save_keeps_views_and_reports_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("data.csv");
+    let mut text = String::from("h\n");
+    for i in 0..100_000 {
+        text.push_str(&format!("{}\n", (i * 7919) % 100_000));
+    }
+    std::fs::write(&src, text).unwrap();
+    let backend = Arc::new(crate::testkit::MockBackend::default());
+    backend
+        .release_first
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut doc = crate::testkit::mock_open_with(backend, &src, noop()).unwrap();
+    let desc = vec![SortKey {
+        col: 0,
+        descending: true,
+        kind: SortKind::Number,
+    }];
+    let id = doc.sort(S0, desc.clone());
+    wait_job(&mut doc, id);
+    doc.set_cell(S0, 0, 0, "1000000").unwrap();
+    let save = doc.save(&src, csv(), SaveScope::WholeSheet);
+    let view = doc.sort(S0, desc);
+    let mut results: HashMap<JobId, JobResult> = HashMap::new();
+    pump(&mut doc, |e| {
+        if let DocEvent::JobDone { id, result } = e {
+            results.insert(*id, result.clone());
+        }
+        results.contains_key(&save) && results.contains_key(&view)
+    });
+    assert!(matches!(results[&save], JobResult::Saved(_)));
+    assert!(matches!(results[&view], JobResult::ViewChanged));
+    assert!(!doc.is_dirty());
+    assert_eq!(text_at(&doc, 0, 0).0, "1000000");
+    // The edit replaced the former top value 99999.
+    assert_eq!(text_at(&doc, 1, 0).0, "99998");
+}
+
+/// The whole-file copy fast path of a view export does not re-target the document either.
+#[test]
+fn view_export_fast_path_keeps_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in.csv");
+    std::fs::write(&src, "a\n1\n2\n").unwrap();
+    let mut doc = mock_open(&src, noop()).unwrap();
+    let out = dir.path().join("copy.csv");
+    let id = doc.save(&out, csv(), SaveScope::CurrentView);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&src).unwrap());
+    assert_eq!(doc.path(), Some(src.as_path()));
+}

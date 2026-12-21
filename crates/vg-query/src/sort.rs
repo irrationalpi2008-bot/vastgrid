@@ -500,7 +500,7 @@ fn refine_entries<const W: usize>(
             .and_then(|k| rf.starts.select(k))
             .unwrap_or(0);
         let b = &bytes[i * cap..(i + 1) * cap];
-        for w in 1..W {
+        for (w, slot) in e.k.iter_mut().enumerate().skip(1) {
             let mut word = [0u8; 8];
             let lo = (w - 1) * 8;
             let n = (cap - lo).min(8);
@@ -508,7 +508,7 @@ fn refine_entries<const W: usize>(
             if w == W - 1 {
                 word[7] = if more[i] { MORE as u8 } else { 0 };
             }
-            e.k[w] = u64::from_be_bytes(word);
+            *slot = u64::from_be_bytes(word);
         }
     }
     Ok(())

@@ -1205,7 +1205,7 @@ impl Document {
                     Ok(SaveDone {
                         target,
                         staged: None,
-                        reopen: true,
+                        reopen: scope == SaveScope::WholeSheet,
                         gen,
                     })
                 });
@@ -1291,12 +1291,22 @@ impl Document {
                 }
             }
             if let Some(e) = last {
-                let _ = std::fs::remove_file(staged);
                 if let Some(p) = parked {
-                    if let Err(msg) = self.unpark(p, &done.target) {
-                        return JobResult::Failed(msg);
+                    // Put the edits back on the original file; failing that, on the staged
+                    // copy (it holds the same content), which is then kept.
+                    if let Err((_, p)) = self.unpark(p, &done.target) {
+                        if let Err((msg, _)) = self.unpark(*p, staged) {
+                            return JobResult::Failed(msg);
+                        }
+                        return JobResult::Failed(format!(
+                            "could not replace or re-open {}: {e}. Your data is kept, backed \
+                             by {}",
+                            done.target.display(),
+                            staged.display()
+                        ));
                     }
                 }
+                let _ = std::fs::remove_file(staged);
                 return JobResult::Failed(format!(
                     "could not replace {}: {e}. Your edits are kept; save again or choose \
                      another name",
@@ -1304,7 +1314,7 @@ impl Document {
                 ));
             }
             if let Some(p) = parked {
-                return self.reopen_after_save(&done.target, Some(p.views));
+                return self.reopen_after_save(&done.target, Some(p));
             }
         }
         if changed {
@@ -1322,18 +1332,21 @@ impl Document {
         JobResult::Saved(done.target)
     }
 
-    fn reopen_after_save(
-        &mut self,
-        target: &Path,
-        views: Option<Vec<Option<RowMap>>>,
-    ) -> JobResult {
+    fn reopen_after_save(&mut self, target: &Path, parked: Option<Parked>) -> JobResult {
         match self.shared.backend.open(target, self.shared.notify.clone()) {
             Ok(opened) => {
-                self.replace_source(opened, views);
+                self.replace_source(opened, parked);
                 self.path = Some(target.to_path_buf());
                 JobResult::Saved(target.to_path_buf())
             }
-            Err(e) => JobResult::Failed(format!("saved, but re-opening failed: {e}")),
+            Err(e) => {
+                // The sources were released: put the parked edits back (the saved file holds
+                // the same content, so re-applying them over it changes nothing).
+                if let Some(p) = parked {
+                    let _ = self.unpark(p, target);
+                }
+                JobResult::Failed(format!("saved, but re-opening failed: {e}"))
+            }
         }
     }
 
@@ -1363,8 +1376,10 @@ impl Document {
         let jobs = self.interrupt_jobs();
         let mut sheets = Vec::new();
         let mut views = Vec::new();
+        let mut rows = Vec::new();
         for s in self.shared.sheet_list() {
             if let Ok(mut st) = s.state.write() {
+                rows.push(st.data.rows());
                 let old = std::mem::replace(
                     &mut st.data,
                     Arc::new(overlay::LogicalTable::new(
@@ -1385,18 +1400,21 @@ impl Document {
         Parked {
             sheets,
             views,
+            rows,
             jobs,
             keep: self.keep.take(),
         }
     }
 
     /// Puts parked state back on the original file after a failed replace.
-    fn unpark(&mut self, p: Parked, path: &Path) -> Result<(), String> {
-        let opened = self
-            .shared
-            .backend
-            .open(path, self.shared.notify.clone())
-            .map_err(|e| format!("could not replace or re-open {}: {e}", path.display()))?;
+    fn unpark(&mut self, p: Parked, path: &Path) -> Result<(), (String, Box<Parked>)> {
+        let opened = match self.shared.backend.open(path, self.shared.notify.clone()) {
+            Ok(o) => o,
+            Err(e) => {
+                let msg = format!("could not replace or re-open {}: {e}", path.display());
+                return Err((msg, Box::new(p)));
+            }
+        };
         for (i, (s, (overlay, base, blocks))) in
             self.shared.sheet_list().iter().zip(p.sheets).enumerate()
         {
@@ -1423,8 +1441,15 @@ impl Document {
     /// Re-targets the document at a freshly opened file (after save): clean, no overlay.
     /// Views carry over when the new source has exactly the rows the document had (a
     /// whole-document save keeps every row in place); otherwise they are recomputed.
-    fn replace_source(&mut self, opened: Opened, parked_views: Option<Vec<Option<RowMap>>>) {
-        let interrupted = self.interrupt_jobs();
+    fn replace_source(&mut self, opened: Opened, parked: Option<Parked>) {
+        let mut interrupted = self.interrupt_jobs();
+        let (parked_views, parked_rows) = match parked {
+            Some(p) => {
+                interrupted.extend(p.jobs);
+                (Some(p.views), Some(p.rows))
+            }
+            None => (None, None),
+        };
         if let Ok(mut calc) = self.shared.calc.lock() {
             *calc = Calc {
                 f: self.shared.backend.new_formulas(&opened.props),
@@ -1441,7 +1466,10 @@ impl Document {
             match old.get(i) {
                 Some(s) => {
                     if let Ok(mut st) = s.state.write() {
-                        let rows = st.data.rows();
+                        let rows = match &parked_rows {
+                            Some(r) => r.get(i).copied().unwrap_or(0),
+                            None => st.data.rows(),
+                        };
                         let view = match &parked_views {
                             Some(v) => v.get(i).cloned().flatten(),
                             None => st.view.take(),
@@ -1501,6 +1529,8 @@ impl Document {
                     v.filter_map = None;
                 }
                 self.launch_view(sheet, id);
+            } else {
+                self.push_job(id, Kind::View(sheet), Work::Ready(JobResult::Cancelled));
             }
         }
         for sheet in rerun {
@@ -1712,6 +1742,8 @@ impl Document {
 struct Parked {
     sheets: Vec<(Arc<overlay::Overlay>, Option<Row>, Vec<Block>)>,
     views: Vec<Option<RowMap>>,
+    /// Logical rows of each sheet before it was released.
+    rows: Vec<u64>,
     jobs: Vec<(JobId, SheetId)>,
     keep: Option<Arc<dyn WorkbookSource>>,
 }
