@@ -16,6 +16,7 @@ vg-numfmt.workspace = true
 libm.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 vg-fn.workspace = true

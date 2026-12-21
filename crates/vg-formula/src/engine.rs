@@ -8,10 +8,12 @@
 //! IF branches, OFFSET and INDIRECT are tracked exactly (dynamic dependency discovery).
 use crate::eval::{now_serial_utc, seed, Ev, Host, Rand};
 use crate::{CalcOptions, Expr, ParseCtx, ParseError, RecalcStatus};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{
@@ -34,7 +36,8 @@ struct FCell {
     dirty: bool,
     volatile: bool,
     gen: u32,
-    /// Same-sheet single-cell precedents known statically (prefetched before evaluation).
+    /// Same-sheet single-cell precedents whose VALUE is always read (prefetched before
+    /// evaluation; references only inspected for their address are left out).
     statics: SmallVec<[CellRef; 2]>,
 }
 
@@ -54,50 +57,133 @@ struct Block {
     stale: Cell<bool>,
 }
 
-/// Cap on cached values per block (keeps blocks O(1)-ish in memory).
+/// Cap on cached values per block (keeps blocks O(1)-ish in memory). Values computed beyond the
+/// cap during one `compute` live in the engine's per-compute scratch map so progress never
+/// depends on the cache.
 const BLOCK_CACHE_CAP: usize = 1 << 20;
 
+/// Minimum block-region size (cells) a scan evaluates in parallel chunks.
+const PAR_MIN_CELLS: u64 = 1 << 16;
+/// Cells per parallel chunk buffer (bounded memory while scanning huge blocks).
+const PAR_CHUNK_CELLS: u64 = 1 << 18;
+/// Cells per rayon task inside a chunk.
+const PAR_TASK_CELLS: u64 = 1 << 13;
+
+/// Ranges with at least this many columns are indexed by row interval only.
+const WIDE_COLS: u32 = 16;
+/// Column key under which wide ranges (and whole rows) are bucketed.
+const WIDE_KEY: u32 = u32::MAX;
+const LEVELS: usize = 64;
+
+/// Row-interval buckets of one column: level `l` splits rows into bands of `2^l` rows; a range
+/// lives at the smallest level where it touches at most two bands (and is stored in both).
+/// A point query looks up one band per non-empty level, so it touches O(levels + k) entries.
+struct Levels {
+    mask: u64,
+    maps: Vec<BTreeMap<u64, Vec<u32>>>,
+}
+
+impl Levels {
+    fn new() -> Self {
+        Levels {
+            mask: 0,
+            maps: (0..LEVELS).map(|_| BTreeMap::new()).collect(),
+        }
+    }
+}
+
+fn level_of(r0: u64, r1: u64) -> usize {
+    (0..LEVELS - 1)
+        .find(|&l| (r1 >> l) - (r0 >> l) <= 1)
+        .unwrap_or(LEVELS - 1)
+}
+
+/// Range-precedent index of one sheet: rectangles bucketed by column (narrow ranges) or in a
+/// shared row-interval structure (wide ranges, whole rows), each by row band.
 #[derive(Default)]
 struct RangeIndex {
-    items: Vec<(CellRange, Node, u32)>,
-    by_col: FxHashMap<Col, Vec<u32>>,
-    wide: Vec<u32>,
+    /// (range, dependent, registration epoch). Entries whose epoch is no longer the node's
+    /// current one are tombstones, dropped by compaction.
+    items: Vec<(CellRange, Node, u64)>,
+    cols: BTreeMap<u32, Levels>,
     stale: usize,
 }
 
-const WIDE_COLS: u32 = 16;
-
 impl RangeIndex {
-    fn insert(&mut self, r: CellRange, n: Node, gen: u32) {
+    fn insert(&mut self, r: CellRange, n: Node, epoch: u64) {
         let id = self.items.len() as u32;
-        self.items.push((r, n, gen));
-        if r.c1 - r.c0 < WIDE_COLS {
-            for c in r.c0..=r.c1 {
-                self.by_col.entry(c).or_default().push(id);
-            }
-        } else {
-            self.wide.push(id);
-        }
-    }
-    fn query_point(&self, at: CellRef, out: &mut Vec<(Node, u32)>) {
-        let mut visit = |id: &u32| {
-            let (r, n, g) = self.items[*id as usize];
-            if r.contains(at) {
-                out.push((n, g));
+        self.items.push((r, n, epoch));
+        let l = level_of(r.r0, r.r1);
+        let (b0, b1) = (r.r0 >> l, r.r1 >> l);
+        let mut put = |key: u32| {
+            let lv = self.cols.entry(key).or_insert_with(Levels::new);
+            lv.mask |= 1 << l;
+            lv.maps[l].entry(b0).or_default().push(id);
+            if b1 != b0 {
+                lv.maps[l].entry(b1).or_default().push(id);
             }
         };
-        if let Some(v) = self.by_col.get(&at.col) {
-            v.iter().for_each(&mut visit);
+        if r.c1 - r.c0 < WIDE_COLS {
+            for c in r.c0..=r.c1 {
+                put(c);
+            }
+        } else {
+            put(WIDE_KEY);
         }
-        self.wide.iter().for_each(visit);
     }
-    fn query_rect(&self, q: CellRange, out: &mut Vec<(Node, u32)>) {
-        for (r, n, g) in &self.items {
-            if r.r0 <= q.r1 && q.r0 <= r.r1 && r.c0 <= q.c1 && q.c0 <= r.c1 {
-                out.push((*n, *g));
+
+    fn query_point(&self, at: CellRef, out: &mut Vec<(Node, u64)>) {
+        for key in [at.col, WIDE_KEY] {
+            let Some(lv) = self.cols.get(&key) else {
+                continue;
+            };
+            let mut m = lv.mask;
+            while m != 0 {
+                let l = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if let Some(ids) = lv.maps[l].get(&(at.row >> l)) {
+                    for &id in ids {
+                        let (r, n, e) = self.items[id as usize];
+                        if r.contains(at) {
+                            out.push((n, e));
+                        }
+                    }
+                }
             }
         }
     }
+
+    fn query_rect(&self, q: CellRange, out: &mut Vec<(Node, u64)>) {
+        if q.r0 > q.r1 || q.c0 > q.c1 {
+            return;
+        }
+        let mut ids: Vec<u32> = Vec::new();
+        let narrow = self.cols.range(q.c0..=q.c1.min(WIDE_KEY - 1));
+        for (_, lv) in narrow.chain(self.cols.get_key_value(&WIDE_KEY)) {
+            let mut m = lv.mask;
+            while m != 0 {
+                let l = m.trailing_zeros() as usize;
+                m &= m - 1;
+                for (_, v) in lv.maps[l].range((q.r0 >> l)..=(q.r1 >> l)) {
+                    ids.extend_from_slice(v);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            let (r, n, e) = self.items[id as usize];
+            if r.r0 <= q.r1 && q.r0 <= r.r1 && r.c0 <= q.c1 && q.c0 <= r.c1 {
+                out.push((n, e));
+            }
+        }
+    }
+}
+
+/// Range dependencies currently registered for a node.
+struct NodeDeps {
+    epoch: u64,
+    ranges: Vec<SheetRange>,
 }
 
 /// Sparse formula store + dependency graph + incremental evaluator.
@@ -110,8 +196,9 @@ pub struct EngineImpl {
     blocks: Vec<Option<Block>>,
     point_deps: FxHashMap<Key, SmallVec<[(Node, u32); 2]>>,
     range_deps: FxHashMap<SheetId, RangeIndex>,
-    /// Previously registered dependencies per node (for stale accounting).
-    dep_count: FxHashMap<Node, u32>,
+    /// Range dependencies currently registered per node (epoch-tagged in `range_deps`).
+    node_deps: FxHashMap<Node, NodeDeps>,
+    epoch: u64,
     volatile: FxHashSet<Key>,
     dirty: FxHashSet<Key>,
     circular: FxHashSet<Key>,
@@ -125,6 +212,10 @@ pub struct EngineImpl {
     version: u64,
     memo: RefCell<FxHashMap<String, Value>>,
     memo_version: Cell<u64>,
+    /// Block cells computed during the current `compute` (guarantees progress past the block
+    /// cache cap); empty outside `compute`.
+    scratch: RefCell<FxHashMap<Key, Value>>,
+    block_cache_cap: usize,
     /// Fixed clock / random value (tests and golden runs).
     pub(crate) fixed_now: Option<f64>,
     pub(crate) fixed_rand: Option<f64>,
@@ -169,9 +260,111 @@ struct EHost<'e> {
     depth: Cell<u32>,
 }
 
+/// A block region met by a scan; `block` is set while it may be evaluated in parallel chunks.
+struct ParRegion {
+    range: CellRange,
+    block: Option<u32>,
+}
+
+/// Values of one parallel-evaluated chunk of a block region (row-major).
+struct ParBuf {
+    r0: u64,
+    r1: u64,
+    c0: Col,
+    cols: u64,
+    vals: Vec<Value>,
+}
+
+/// Bounding box of provider data and formula cells.
+fn merged_used(
+    p: &dyn CellProvider,
+    extent: &FxHashMap<SheetId, CellRange>,
+    s: SheetId,
+) -> CellRange {
+    let u = p.used_range(s);
+    match extent.get(&s) {
+        Some(x) => CellRange {
+            r0: u.r0.min(x.r0),
+            c0: u.c0.min(x.c0),
+            r1: u.r1.max(x.r1),
+            c1: u.c1.max(x.c1),
+        },
+        None => u,
+    }
+}
+
+/// True when `e` is a call to SUBTOTAL or AGGREGATE at top level.
+fn is_subtotal_expr(e: &Expr) -> bool {
+    matches!(e, Expr::Call { name, .. } if name == "SUBTOTAL" || name == "AGGREGATE")
+}
+
+/// Thread-safe read-only host for evaluating block cells in parallel. It serves provider cells
+/// and computed (clean) stored formula cells; anything else (block cells, dirty formulas,
+/// scans over formula cells) aborts the whole parallel chunk so the caller falls back to the
+/// sequential path, which handles dependencies and cycles.
+struct ParHost<'e> {
+    cells: &'e FxHashMap<Key, FCell>,
+    idx: &'e FxHashMap<SheetId, BTreeSet<(Row, Col)>>,
+    blocks: &'e [(SheetId, CellRange)],
+    extent: &'e FxHashMap<SheetId, CellRange>,
+    p: &'e dyn CellProvider,
+    abort: AtomicBool,
+}
+
+impl ParHost<'_> {
+    fn fail(&self, ev: &Ev<'_>) -> Value {
+        ev.aborted.set(true);
+        self.abort.store(true, Ordering::Relaxed);
+        Value::Error(vg_core::ErrorKind::Calc)
+    }
+}
+
+impl Host for ParHost<'_> {
+    fn cell(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Value {
+        if let Some(fc) = self.cells.get(&(s, at)) {
+            return match (&fc.value, fc.dirty) {
+                (Some(v), false) => v.clone(),
+                _ => self.fail(ev),
+            };
+        }
+        if self.blocks.iter().any(|(bs, r)| *bs == s && r.contains(at)) {
+            return self.fail(ev);
+        }
+        self.p.value(s, at)
+    }
+
+    fn scan(&self, ev: &Ev<'_>, sr: &SheetRange, f: &mut dyn FnMut(CellRef, &Value) -> bool) {
+        let r = sr.range;
+        let stored = self.idx.get(&sr.sheet).is_some_and(|set| {
+            set.range((r.r0, r.c0)..=(r.r1, r.c1))
+                .any(|(_, c)| *c >= r.c0 && *c <= r.c1)
+        });
+        let blocks = self
+            .blocks
+            .iter()
+            .any(|(bs, br)| *bs == sr.sheet && crate::util_intersect(*br, r).is_some());
+        if stored || blocks {
+            self.fail(ev);
+            return;
+        }
+        let cancel = ev.cancel.cloned().unwrap_or_default();
+        let _ = self.p.scan(sr.sheet, r, &cancel, f);
+    }
+
+    fn used_range(&self, s: SheetId) -> CellRange {
+        merged_used(self.p, self.extent, s)
+    }
+}
+
 impl EHost<'_> {
     fn block_at(&self, s: SheetId, at: CellRef) -> Option<(u32, &Block)> {
         self.e.block_at(s, at)
+    }
+
+    /// True when the stored formula at the cell (a block template included) is a call to
+    /// SUBTOTAL or AGGREGATE at top level (those functions skip such cells in their ranges).
+    pub(crate) fn is_subtotal_cell_impl(&self, sheet: SheetId, row: Row, col: Col) -> bool {
+        self.e.is_subtotal_at(sheet, CellRef { row, col })
     }
 
     fn miss(&self, ev: &Ev<'_>, k: Key) -> Value {
@@ -190,7 +383,7 @@ impl EHost<'_> {
     }
 
     /// Evaluates a block cell inline (one level deep).
-    fn inline_block(&self, ev: &Ev<'_>, bi: u32, b: &Block, at: CellRef) -> Value {
+    fn inline_block(&self, ev: &Ev<'_>, b: &Block, at: CellRef) -> Value {
         let k = (b.sheet, at);
         if self.visiting.contains(&k) || self.depth.get() > 0 {
             return self.miss(ev, k);
@@ -211,17 +404,165 @@ impl EHost<'_> {
             ev.aborted.set(true);
             return Value::Error(vg_core::ErrorKind::Calc);
         }
-        let _ = bi;
         let mut c = b.cache.borrow_mut();
-        if c.len() < BLOCK_CACHE_CAP {
+        if c.len() < self.e.block_cache_cap {
             c.insert(at, v.clone());
         }
         b.stale.set(false);
         v
     }
+
+    /// Whether a scan may evaluate block `b` in parallel chunks: not volatile, and its template
+    /// reads no block cells (neither its own, as a running total does, nor another block's).
+    fn par_eligible(&self, b: &Block) -> bool {
+        if b.volatile || rayon::current_num_threads() < 2 {
+            return false;
+        }
+        let foot = self.e.block_footprint(self.p, b);
+        !foot.iter().any(|f| {
+            self.e
+                .blocks
+                .iter()
+                .flatten()
+                .any(|o| o.sheet == f.sheet && crate::util_intersect(o.range, f.range).is_some())
+        })
+    }
+
+    /// Evaluates the cells of `chunk` (inside block `b`) in parallel, row-major. None when a
+    /// cell needs something only the sequential path can provide.
+    fn par_eval(&self, ev: &Ev<'_>, b: &Block, chunk: CellRange) -> Option<Vec<Value>> {
+        let ranges: Vec<(SheetId, CellRange)> = self
+            .e
+            .blocks
+            .iter()
+            .flatten()
+            .map(|o| (o.sheet, o.range))
+            .collect();
+        let host = ParHost {
+            cells: &self.e.cells,
+            idx: &self.e.idx,
+            blocks: &ranges,
+            extent: &self.e.extent,
+            p: self.p,
+            abort: AtomicBool::new(false),
+        };
+        let cols = chunk.cols() as u64;
+        let task_rows = (PAR_TASK_CELLS / cols).max(1);
+        let mut tasks = Vec::new();
+        let mut r = chunk.r0;
+        loop {
+            let z = r.saturating_add(task_rows - 1).min(chunk.r1);
+            tasks.push((r, z));
+            if z >= chunk.r1 {
+                break;
+            }
+            r = z + 1;
+        }
+        let reg: &Registry = &self.e.reg;
+        let now = self.e.now;
+        let expr: &Expr = &b.expr;
+        let (sheet, origin) = (b.sheet, b.origin);
+        let cancel = ev.cancel;
+        let host = &host;
+        let parts: Vec<Option<Vec<Value>>> = tasks
+            .par_iter()
+            .map(|&(a, z)| {
+                let mut out = Vec::with_capacity(((z - a + 1) * cols) as usize);
+                for row in a..=z {
+                    if host.abort.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    for col in chunk.c0..=chunk.c1 {
+                        let at = CellRef { row, col };
+                        let mut sub = Ev::new(host.p, host, reg, sheet, at, now, Rand::Fixed(0.0));
+                        sub.shift = (
+                            row as i64 - origin.row as i64,
+                            col as i64 - origin.col as i64,
+                        );
+                        sub.cancel = cancel;
+                        let v = sub.eval_formula(expr);
+                        if sub.aborted.get() {
+                            host.abort.store(true, Ordering::Relaxed);
+                            return None;
+                        }
+                        out.push(v);
+                    }
+                }
+                Some(out)
+            })
+            .collect();
+        if host.abort.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut vals = Vec::with_capacity((chunk.rows() * cols) as usize);
+        for p in parts {
+            vals.extend(p?);
+        }
+        Some(vals)
+    }
+
+    /// Value of a block cell from (or into) the parallel chunk buffer of a scan.
+    fn par_value(
+        &self,
+        ev: &Ev<'_>,
+        pos: CellRef,
+        regions: &RefCell<Vec<ParRegion>>,
+        buf: &RefCell<Option<ParBuf>>,
+    ) -> Option<Value> {
+        let lookup = |pb: &ParBuf| -> Option<Value> {
+            if pos.row < pb.r0 || pos.row > pb.r1 || pos.col < pb.c0 {
+                return None;
+            }
+            let dc = (pos.col - pb.c0) as u64;
+            if dc >= pb.cols {
+                return None;
+            }
+            pb.vals
+                .get(((pos.row - pb.r0) * pb.cols + dc) as usize)
+                .cloned()
+        };
+        if let Some(v) = buf.borrow().as_ref().and_then(lookup) {
+            return Some(v);
+        }
+        let mut regs = regions.borrow_mut();
+        let reg = regs.iter_mut().find(|r| r.range.contains(pos))?;
+        let b = self.e.blocks.get(reg.block? as usize)?.as_ref()?;
+        let cols = reg.range.cols() as u64;
+        let rows = (PAR_CHUNK_CELLS / cols).max(1);
+        let chunk = CellRange {
+            r0: pos.row,
+            c0: reg.range.c0,
+            r1: pos.row.saturating_add(rows - 1).min(reg.range.r1),
+            c1: reg.range.c1,
+        };
+        match self.par_eval(ev, b, chunk) {
+            Some(vals) => {
+                // Values were handed out: the next invalidation must propagate again.
+                b.stale.set(false);
+                let pb = ParBuf {
+                    r0: chunk.r0,
+                    r1: chunk.r1,
+                    c0: chunk.c0,
+                    cols,
+                    vals,
+                };
+                let v = lookup(&pb);
+                *buf.borrow_mut() = Some(pb);
+                v
+            }
+            None => {
+                reg.block = None;
+                None
+            }
+        }
+    }
 }
 
 impl Host for EHost<'_> {
+    fn is_subtotal_cell(&self, s: SheetId, at: CellRef) -> bool {
+        self.is_subtotal_cell_impl(s, at.row, at.col)
+    }
+
     fn cell(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Value {
         let k = (s, at);
         if let Some(fc) = self.e.cells.get(&k) {
@@ -233,11 +574,14 @@ impl Host for EHost<'_> {
                 _ => self.miss(ev, k),
             };
         }
-        if let Some((bi, b)) = self.block_at(s, at) {
+        if let Some((_, b)) = self.block_at(s, at) {
+            if let Some(v) = self.e.scratch.borrow().get(&k) {
+                return v.clone();
+            }
             if let Some(v) = b.cache.borrow().get(&at) {
                 return v.clone();
             }
-            return self.inline_block(ev, bi, b, at);
+            return self.inline_block(ev, b, at);
         }
         self.p.value(s, at)
     }
@@ -252,19 +596,35 @@ impl Host for EHost<'_> {
                 .collect(),
             None => Vec::new(),
         };
-        let blocks: Vec<CellRange> = self
-            .e
-            .blocks
-            .iter()
-            .flatten()
-            .filter(|b| b.sheet == sr.sheet)
-            .filter_map(|b| crate::util_intersect(b.range, r))
-            .collect();
+        let mut regions: Vec<ParRegion> = Vec::new();
+        for (i, b) in self.e.blocks.iter().enumerate() {
+            let Some(b) = b else { continue };
+            if b.sheet != sr.sheet {
+                continue;
+            }
+            let Some(x) = crate::util_intersect(b.range, r) else {
+                continue;
+            };
+            let big = x.rows().saturating_mul(x.cols() as u64) >= PAR_MIN_CELLS;
+            let block = (big && self.par_eligible(b)).then_some(i as u32);
+            regions.push(ParRegion { range: x, block });
+        }
+        let blocks: Vec<CellRange> = regions.iter().map(|x| x.range).collect();
+        let regions = RefCell::new(regions);
+        let buf: RefCell<Option<ParBuf>> = RefCell::new(None);
         let cancel = ev.cancel.cloned().unwrap_or_default();
         if stored.is_empty() && blocks.is_empty() {
             let _ = self.p.scan(sr.sheet, r, &cancel, f);
             return;
         }
+        let value_at = |pos: CellRef| -> Value {
+            if !self.e.cells.contains_key(&(sr.sheet, pos)) {
+                if let Some(v) = self.par_value(ev, pos, &regions, &buf) {
+                    return v;
+                }
+            }
+            self.cell(ev, sr.sheet, pos)
+        };
         // Merge provider cells with formula positions in row-major order.
         let mut cursor: Option<CellRef> = None;
         let mut si = 0usize;
@@ -322,7 +682,7 @@ impl Host for EHost<'_> {
                 if limit.is_some_and(|l| pos > l) {
                     return (false, false);
                 }
-                let v = self.cell(ev, sr.sheet, pos);
+                let v = value_at(pos);
                 *cursor = Some(pos);
                 let hit = limit == Some(pos);
                 if !matches!(v, Value::Empty) && !f(pos, &v) {
@@ -354,16 +714,7 @@ impl Host for EHost<'_> {
     }
 
     fn used_range(&self, s: SheetId) -> CellRange {
-        let u = self.p.used_range(s);
-        match self.e.extent.get(&s) {
-            Some(x) => CellRange {
-                r0: u.r0.min(x.r0),
-                c0: u.c0.min(x.c0),
-                r1: u.r1.max(x.r1),
-                c1: u.c1.max(x.c1),
-            },
-            None => u,
-        }
+        merged_used(self.p, &self.e.extent, s)
     }
 
     fn memo_get(&self, key: &str) -> Option<Value> {
@@ -395,23 +746,35 @@ fn parse_at(src: &str, s: SheetId) -> Result<Expr, ParseError> {
     )
 }
 
+/// Single-cell, same-sheet references whose VALUE every evaluation reads: the lazy arguments
+/// of special forms are skipped, and so are references only inspected for their address
+/// (ROW, COLUMN, ROWS, COLUMNS, ISREF, AREAS, CELL, FORMULATEXT, ISFORMULA, the OFFSET base).
+/// Prefetching is purely an optimisation: it never decides a circular reference.
 fn static_cells(e: &Expr) -> SmallVec<[CellRef; 2]> {
     let mut out = SmallVec::new();
-    // Only references that are always evaluated: skip the lazy arguments of special forms.
     let mut eager = Vec::new();
     let mut st = vec![e];
     while let Some(e) = st.pop() {
         match e {
             Expr::Ref(r) => eager.push(r.clone()),
             Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
-            Expr::Binary(_, a, b) => {
-                st.push(a);
-                st.push(b);
+            Expr::Binary(op, a, b) => {
+                // Range/intersection/union operands are addresses, not values.
+                if !matches!(
+                    op,
+                    crate::BinOp::Range | crate::BinOp::Intersect | crate::BinOp::Union
+                ) {
+                    st.push(a);
+                    st.push(b);
+                }
             }
             Expr::Call { name, args } => match name.as_str() {
                 "IF" | "IFS" | "CHOOSE" | "SWITCH" | "IFERROR" | "IFNA" => {
                     st.extend(args.first());
                 }
+                "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "ISREF" | "AREAS" | "CELL"
+                | "FORMULATEXT" | "ISFORMULA" => {}
+                "OFFSET" => st.extend(args.iter().skip(1)),
                 _ => st.extend(args.iter()),
             },
             _ => {}
@@ -440,7 +803,8 @@ impl EngineImpl {
             blocks: Vec::new(),
             point_deps: FxHashMap::default(),
             range_deps: FxHashMap::default(),
-            dep_count: FxHashMap::default(),
+            node_deps: FxHashMap::default(),
+            epoch: 0,
             volatile: FxHashSet::default(),
             dirty: FxHashSet::default(),
             circular: FxHashSet::default(),
@@ -454,6 +818,8 @@ impl EngineImpl {
             version: 1,
             memo: RefCell::new(FxHashMap::default()),
             memo_version: Cell::new(0),
+            scratch: RefCell::new(FxHashMap::default()),
+            block_cache_cap: BLOCK_CACHE_CAP,
             fixed_now: None,
             fixed_rand: None,
         }
@@ -588,7 +954,8 @@ impl EngineImpl {
     /// Removes the part of every block on `s` that intersects `range` (splitting blocks).
     fn cut_blocks(&mut self, s: SheetId, range: CellRange) {
         let mut add = Vec::new();
-        for slot in self.blocks.iter_mut() {
+        let mut removed = Vec::new();
+        for (i, slot) in self.blocks.iter_mut().enumerate() {
             let Some(b) = slot else { continue };
             if b.sheet != s {
                 continue;
@@ -634,6 +1001,10 @@ impl EngineImpl {
                 add.push((p, b.origin, b.expr.clone(), b.src.clone(), b.volatile));
             }
             *slot = None;
+            removed.push(Node::Block(i as u32));
+        }
+        for n in removed {
+            self.forget_deps(n);
         }
         for (range, origin, expr, src, volatile) in add {
             let gen = self.next_gen();
@@ -672,20 +1043,30 @@ impl EngineImpl {
         }
     }
 
+    /// Drops the range dependencies registered for `n` (their index entries become tombstones).
     fn forget_deps(&mut self, n: Node) {
-        if let Some(c) = self.dep_count.remove(&n) {
-            for idx in self.range_deps.values_mut() {
-                idx.stale += c as usize;
+        if let Some(d) = self.node_deps.remove(&n) {
+            for r in &d.ranges {
+                if let Some(ri) = self.range_deps.get_mut(&r.sheet) {
+                    ri.stale += 1;
+                }
             }
         }
+    }
+
+    /// True when a range-index entry is the live registration of a live node.
+    fn range_entry_live(&self, n: Node, epoch: u64) -> bool {
+        self.node_deps.get(&n).is_some_and(|d| d.epoch == epoch)
     }
 
     /// Marks everything that depends on `rect` dirty, transitively (explicit stack).
     fn propagate(&mut self, s: SheetId, rect: CellRange) {
         let mut work: Vec<(SheetId, CellRange)> = vec![(s, rect)];
         let mut found: Vec<(Node, u32)> = Vec::new();
+        let mut ranged: Vec<(Node, u64)> = Vec::new();
         while let Some((s, rect)) = work.pop() {
             found.clear();
+            ranged.clear();
             if rect.r0 == rect.r1 && rect.c0 == rect.c1 {
                 if let Some(v) = self.point_deps.get(&(
                     s,
@@ -702,7 +1083,7 @@ impl EngineImpl {
                             row: rect.r0,
                             col: rect.c0,
                         },
-                        &mut found,
+                        &mut ranged,
                     );
                 }
             } else {
@@ -723,7 +1104,14 @@ impl EngineImpl {
                     }
                 }
                 if let Some(ri) = self.range_deps.get(&s) {
-                    ri.query_rect(rect, &mut found);
+                    ri.query_rect(rect, &mut ranged);
+                }
+            }
+            for &(n, e) in ranged.iter() {
+                if self.range_entry_live(n, e) {
+                    if let Some(g) = self.node_gen(n) {
+                        found.push((n, g));
+                    }
                 }
             }
             for &(n, g) in found.iter() {
@@ -755,10 +1143,12 @@ impl EngineImpl {
         }
     }
 
+    /// Records the references `n` resolved. Single cells go to the point index; ranges go to
+    /// the range index, re-registered only when the set changed (old entries become
+    /// tombstones), so re-evaluating a formula never grows the index.
     fn register_deps(&mut self, n: Node, deps: &[SheetRange]) {
         let Some(gen) = self.node_gen(n) else { return };
-        self.forget_deps(n);
-        let mut count = 0u32;
+        let mut ranges: Vec<SheetRange> = Vec::new();
         for d in deps {
             let r = d.range;
             if r.r0 == r.r1 && r.c0 == r.c1 {
@@ -770,41 +1160,55 @@ impl EngineImpl {
                     },
                 );
                 let v = self.point_deps.entry(k).or_default();
-                v.retain(|(m, g)| !(*m == n) && self_gen_ok(*g));
+                v.retain(|(m, _)| *m != n);
                 v.push((n, gen));
             } else {
-                self.range_deps
-                    .entry(d.sheet)
-                    .or_default()
-                    .insert(r, n, gen);
-                count += 1;
+                ranges.push(*d);
             }
         }
-        if count > 0 {
-            self.dep_count.insert(n, count);
+        if self
+            .node_deps
+            .get(&n)
+            .is_some_and(|old| old.ranges == ranges)
+        {
+            return;
         }
+        self.forget_deps(n);
+        if ranges.is_empty() {
+            self.maybe_compact();
+            return;
+        }
+        self.epoch += 1;
+        let epoch = self.epoch;
+        for d in &ranges {
+            self.range_deps
+                .entry(d.sheet)
+                .or_default()
+                .insert(d.range, n, epoch);
+        }
+        self.node_deps.insert(n, NodeDeps { epoch, ranges });
         self.maybe_compact();
     }
 
     fn maybe_compact(&mut self) {
-        let needs = self
+        let sheets: Vec<SheetId> = self
             .range_deps
-            .values()
-            .any(|ri| ri.stale > 4096 && ri.stale > ri.items.len() / 2);
-        if !needs {
-            return;
-        }
-        let old = std::mem::take(&mut self.range_deps);
-        for (s, ri) in old {
+            .iter()
+            .filter(|(_, ri)| ri.stale > 1024 && ri.stale > ri.items.len() / 2)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in sheets {
+            let Some(old) = self.range_deps.remove(&s) else {
+                continue;
+            };
             let mut fresh = RangeIndex::default();
-            for (r, n, g) in ri.items {
-                if self.node_gen(n) == Some(g) {
-                    fresh.insert(r, n, g);
+            for (r, n, e) in old.items {
+                if self.range_entry_live(n, e) {
+                    fresh.insert(r, n, e);
                 }
             }
             self.range_deps.insert(s, fresh);
         }
-        self.point_deps.retain(|_, v| !v.is_empty());
     }
 
     /// Evaluates one node once.
@@ -861,7 +1265,9 @@ impl EngineImpl {
             return fc.dirty || fc.value.is_none();
         }
         match self.block_at(k.0, k.1) {
-            Some((_, b)) => !b.cache.borrow().contains_key(&k.1),
+            Some((_, b)) => {
+                !b.cache.borrow().contains_key(&k.1) && !self.scratch.borrow().contains_key(k)
+            }
             None => false,
         }
     }
@@ -882,8 +1288,12 @@ impl EngineImpl {
             }
         } else if let Some((_, b)) = self.block_at(k.0, k.1) {
             let mut c = b.cache.borrow_mut();
-            if c.len() < BLOCK_CACHE_CAP {
+            if c.len() < self.block_cache_cap {
                 c.insert(k.1, v.clone());
+            } else {
+                // Beyond the cap: keep it for the rest of this compute so the work loop
+                // always progresses.
+                self.scratch.borrow_mut().insert(k, v.clone());
             }
             b.stale.set(false);
         }
@@ -985,7 +1395,7 @@ impl EngineImpl {
         }
     }
 
-    /// Runs the work stack until `root` is computed. Returns false on deadline/cancel.
+    /// Computes `root` (and whatever it needs). Returns None on deadline/cancel.
     fn compute(
         &mut self,
         p: &dyn CellProvider,
@@ -994,9 +1404,59 @@ impl EngineImpl {
         cancel: &Cancel,
     ) -> Option<Value> {
         self.ensure_block_deps(p);
+        self.scratch.borrow_mut().clear();
+        // With iterative calculation, dependents of a cycle evaluated against the seed values
+        // are re-dirtied after the cycle converges; further rounds recompute them.
+        let max_rounds = if self.opts.iterate {
+            self.opts.max_iter.max(1) as usize + 1
+        } else {
+            1
+        };
+        let mut done = true;
+        for _ in 0..max_rounds {
+            let (finished, iter_set) = self.work(p, root, deadline, cancel);
+            if !iter_set.is_empty() {
+                // Also when the deadline hit after the cycle was found: the members must not
+                // keep their seed values as if they were final.
+                self.iterate(p, &iter_set, cancel);
+            }
+            if !finished {
+                done = false;
+                break;
+            }
+            if !self.is_pending(&root) {
+                break;
+            }
+        }
+        let v = if done {
+            Some(
+                self.cached(root.0, root.1)
+                    .or_else(|| self.scratch.borrow().get(&root).cloned())
+                    .unwrap_or(Value::Empty),
+            )
+        } else {
+            None
+        };
+        self.scratch.borrow_mut().clear();
+        v
+    }
+
+    /// Runs the work stack until `root` is computed. Returns (finished, cells of cycles to
+    /// iterate); finished is false on deadline/cancel.
+    fn work(
+        &mut self,
+        p: &dyn CellProvider,
+        root: Key,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> (bool, Vec<Key>) {
         let mut stack: Vec<Key> = vec![root];
+        // Cells whose evaluation read a not-yet-computed cell: reading one of them again is
+        // a circular reference.
         let mut visiting: FxHashSet<Key> = FxHashSet::default();
-        let mut root_val = None;
+        // Cells whose static precedents were already queued (prefetch is speculative and
+        // never marks a cell visiting).
+        let mut prefetched: FxHashSet<Key> = FxHashSet::default();
         let mut iter_set: Vec<Key> = Vec::new();
         let mut steps = 0u64;
         while let Some(&k) = stack.last() {
@@ -1004,7 +1464,7 @@ impl EngineImpl {
             if steps % 64 == 0 {
                 let late = deadline.is_some_and(|d| Instant::now() >= d);
                 if late || cancel.is_cancelled() {
-                    return None;
+                    return (false, iter_set);
                 }
             }
             if !self.is_pending(&k) {
@@ -1012,25 +1472,30 @@ impl EngineImpl {
                 visiting.remove(&k);
                 continue;
             }
-            // Prefetch statically known single-cell precedents.
-            if !visiting.contains(&k) {
+            // Prefetch statically known single-cell precedents (once per cell).
+            if !visiting.contains(&k) && !prefetched.contains(&k) {
                 if let Some(fc) = self.cells.get(&k) {
                     let pre: Vec<Key> = fc
                         .statics
                         .iter()
                         .map(|c| (k.0, *c))
-                        .filter(|d| *d != k && self.is_pending(d) && !visiting.contains(d))
+                        .filter(|d| {
+                            *d != k
+                                && self.is_pending(d)
+                                && !visiting.contains(d)
+                                && !prefetched.contains(d)
+                        })
                         .collect();
+                    prefetched.insert(k);
                     if !pre.is_empty() {
-                        visiting.insert(k);
                         stack.extend(pre);
                         continue;
                     }
                 }
             }
             let (step, deps, vol) = self.step(p, k, &visiting, cancel);
-            if self.cells.contains_key(&k) {
-                self.register_deps(Node::Cell(k), &deps);
+            let is_cell = self.cells.contains_key(&k);
+            if is_cell {
                 if let Some(fc) = self.cells.get_mut(&k) {
                     fc.volatile = vol;
                 }
@@ -1042,14 +1507,15 @@ impl EngineImpl {
             }
             match step {
                 Step::Done(v) => {
-                    let v = self.store(k, v, false);
-                    if k == root {
-                        root_val = Some(v);
+                    if is_cell {
+                        self.register_deps(Node::Cell(k), &deps);
                     }
+                    self.store(k, v, false);
                     stack.pop();
                     visiting.remove(&k);
                 }
                 Step::Missing(m) => {
+                    // Partial dependencies are not registered: the cell is retried.
                     visiting.insert(k);
                     let before = stack.len();
                     for d in m {
@@ -1059,15 +1525,18 @@ impl EngineImpl {
                     }
                     if stack.len() == before {
                         // Nothing new to compute: treat as circular to guarantee progress.
-                        let v = self.store(k, Value::Number(0.0), true);
-                        if k == root {
-                            root_val = Some(v);
+                        if is_cell {
+                            self.register_deps(Node::Cell(k), &deps);
                         }
+                        self.store(k, Value::Number(0.0), true);
                         stack.pop();
                         visiting.remove(&k);
                     }
                 }
                 Step::Cycle(c) => {
+                    if is_cell {
+                        self.register_deps(Node::Cell(k), &deps);
+                    }
                     // Every visiting cell from `c` up to `k` is part of the cycle.
                     let start = stack.iter().rposition(|x| *x == c).unwrap_or(0);
                     let mut members: Vec<Key> = stack[start..]
@@ -1086,10 +1555,7 @@ impl EngineImpl {
                         } else {
                             Value::Number(0.0)
                         };
-                        let v = self.store(*m, seed, true);
-                        if *m == root {
-                            root_val = Some(v);
-                        }
+                        self.store(*m, seed, true);
                         visiting.remove(m);
                     }
                     if self.opts.iterate {
@@ -1113,27 +1579,27 @@ impl EngineImpl {
                 }
             }
         }
-        if !iter_set.is_empty() {
-            self.iterate(p, &iter_set, cancel);
-            if let Some(fc) = self.cells.get(&root) {
-                root_val = fc.value.clone();
-            }
-        }
-        if root_val.is_none() {
-            root_val = self.cached(root.0, root.1);
-        }
-        root_val.or(Some(Value::Empty))
+        (true, iter_set)
     }
 
-    /// Gauss-Seidel iteration over circular cells (CalcOptions::iterate).
+    /// Gauss-Seidel iteration over circular cells (CalcOptions::iterate). Afterwards the
+    /// dependents of members whose value moved are dirtied (they were evaluated against the
+    /// seed values), while the members themselves keep the converged values.
     fn iterate(&mut self, p: &dyn CellProvider, set: &[Key], cancel: &Cancel) {
         let empty = FxHashSet::default();
+        let seeds: Vec<Option<Value>> = set
+            .iter()
+            .map(|k| self.cells.get(k).and_then(|f| f.value.clone()))
+            .collect();
         for _ in 1..self.opts.max_iter.max(1) {
             let mut delta: f64 = 0.0;
             self.version += 1;
             for &k in set {
-                let (step, _, _) = self.step(p, k, &empty, cancel);
+                let (step, deps, _) = self.step(p, k, &empty, cancel);
                 if let Step::Done(v) = step {
+                    if self.cells.contains_key(&k) {
+                        self.register_deps(Node::Cell(k), &deps);
+                    }
                     let old = self.cells.get(&k).and_then(|f| f.value.clone());
                     if let (Some(Value::Number(a)), Value::Number(b)) = (&old, &v) {
                         delta = delta.max((a - b).abs());
@@ -1145,6 +1611,18 @@ impl EngineImpl {
             }
             if delta < self.opts.max_delta {
                 break;
+            }
+        }
+        for (k, seed) in set.iter().zip(seeds) {
+            let now = self.cells.get(k).and_then(|f| f.value.clone());
+            if now != seed {
+                self.propagate(k.0, cell_range(k.1));
+            }
+        }
+        for k in set {
+            if let Some(fc) = self.cells.get_mut(k) {
+                fc.dirty = false;
+                self.dirty.remove(k);
             }
         }
     }
@@ -1257,6 +1735,16 @@ impl EngineImpl {
         RecalcStatus::Done
     }
 
+    /// True when the formula stored at `at` (a block template included) is a top-level call
+    /// to SUBTOTAL or AGGREGATE.
+    fn is_subtotal_at(&self, s: SheetId, at: CellRef) -> bool {
+        if let Some(fc) = self.cells.get(&(s, at)) {
+            return is_subtotal_expr(&fc.expr);
+        }
+        self.block_at(s, at)
+            .is_some_and(|(_, b)| is_subtotal_expr(&b.expr))
+    }
+
     pub(crate) fn formula_text(&self, s: SheetId, at: CellRef) -> Option<String> {
         if let Some(fc) = self.cells.get(&(s, at)) {
             return Some(fc.src.to_string());
@@ -1281,6 +1769,145 @@ impl EngineImpl {
     }
 }
 
-fn self_gen_ok(_g: u32) -> bool {
-    true
+/// Introspection and tuning hooks for tests and benchmarks (not part of the stable API).
+impl crate::Engine {
+    /// Number of entries (live and tombstoned) in the range-precedent index of sheet `s`.
+    #[doc(hidden)]
+    pub fn range_index_entries(&self, s: SheetId) -> usize {
+        self.inner.range_deps.get(&s).map_or(0, |ri| ri.items.len())
+    }
+
+    /// Overrides the per-block value cache cap (default 2^20 cells).
+    #[doc(hidden)]
+    pub fn set_block_cache_cap(&mut self, cap: usize) {
+        self.inner.block_cache_cap = cap;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vg_core::DateSystem;
+
+    struct Empty;
+    impl CellProvider for Empty {
+        fn value(&self, _s: SheetId, _at: CellRef) -> Value {
+            Value::Empty
+        }
+        fn scan(
+            &self,
+            _s: SheetId,
+            _r: CellRange,
+            _c: &Cancel,
+            _f: &mut dyn FnMut(CellRef, &Value) -> bool,
+        ) -> vg_core::Result<()> {
+            Ok(())
+        }
+        fn used_range(&self, _s: SheetId) -> CellRange {
+            cell_range(CellRef { row: 0, col: 0 })
+        }
+        fn sheet_id(&self, _n: &str) -> Option<SheetId> {
+            None
+        }
+        fn date_system(&self) -> DateSystem {
+            DateSystem::Y1900
+        }
+    }
+
+    #[test]
+    fn is_subtotal_cell_sees_top_level_subtotal_and_aggregate() {
+        let s = SheetId(0);
+        let mut e = EngineImpl::new(Arc::new(Registry::default()), CalcOptions::default());
+        let at = |row: u64, col: u32| CellRef { row, col };
+        e.set_formula(s, at(0, 0), "SUBTOTAL(9,B1:B3)").unwrap();
+        e.set_formula(s, at(1, 0), "aggregate(9,4,B1:B3)").unwrap();
+        e.set_formula(s, at(2, 0), "1+SUBTOTAL(9,B1:B3)").unwrap();
+        e.set_formula(s, at(3, 0), "SUM(B1:B3)").unwrap();
+        e.set_formula_block(
+            s,
+            CellRange {
+                r0: 0,
+                c0: 3,
+                r1: 99,
+                c1: 3,
+            },
+            "SUBTOTAL(1,B1:B3)",
+        )
+        .unwrap();
+        let p = Empty;
+        let visiting = FxHashSet::default();
+        let host = EHost {
+            e: &e,
+            p: &p,
+            visiting: &visiting,
+            missing: RefCell::new(Vec::new()),
+            cycle: Cell::new(None),
+            depth: Cell::new(0),
+        };
+        assert!(host.is_subtotal_cell_impl(s, 0, 0));
+        assert!(host.is_subtotal_cell_impl(s, 1, 0), "names are upper-cased");
+        assert!(!host.is_subtotal_cell_impl(s, 2, 0), "not at top level");
+        assert!(!host.is_subtotal_cell_impl(s, 3, 0));
+        assert!(!host.is_subtotal_cell_impl(s, 4, 0), "no formula");
+        assert!(host.is_subtotal_cell_impl(s, 50, 3), "block template");
+        assert!(!host.is_subtotal_cell_impl(s, 100, 3), "outside the block");
+        assert!(!host.is_subtotal_cell_impl(SheetId(1), 0, 0), "other sheet");
+    }
+
+    #[test]
+    fn range_index_point_and_rect_queries() {
+        let mut ri = RangeIndex::default();
+        let r = |r0, c0, r1, c1| CellRange { r0, c0, r1, c1 };
+        let n = |i: u64| Node::Cell((SheetId(0), CellRef { row: i, col: 99 }));
+        ri.insert(r(0, 0, 9, 0), n(0), 1);
+        ri.insert(r(0, 0, u64::MAX, 0), n(1), 1);
+        ri.insert(r(5, 0, 5, 40), n(2), 1);
+        ri.insert(r(1023, 1, 1024, 1), n(3), 1);
+        ri.insert(r(0, 0, u64::MAX, crate::MAX_COL as u32), n(4), 1);
+        let pt = |row, col| {
+            let mut out = Vec::new();
+            ri.query_point(CellRef { row, col }, &mut out);
+            let mut v: Vec<u64> = out
+                .iter()
+                .map(|(x, _)| match x {
+                    Node::Cell((_, c)) => c.row,
+                    Node::Block(_) => u64::MAX,
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(pt(3, 0), vec![0, 1, 4]);
+        assert_eq!(pt(5, 0), vec![0, 1, 2, 4]);
+        assert_eq!(pt(5, 30), vec![2, 4]);
+        assert_eq!(pt(1_000_000, 0), vec![1, 4]);
+        assert_eq!(pt(1024, 1), vec![3, 4]);
+        assert_eq!(pt(1023, 1), vec![3, 4]);
+        assert_eq!(pt(1025, 1), vec![4]);
+        let mut out = Vec::new();
+        ri.query_rect(r(1000, 1, 2000, 2), &mut out);
+        assert_eq!(out.len(), 2, "{out:?}");
+        out.clear();
+        ri.query_rect(r(0, 0, 3, 0), &mut out);
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn speculative_prefetch_never_reports_a_cycle() {
+        // Force a prefetch of a reference whose value is never read.
+        let s = SheetId(0);
+        let p = Empty;
+        let reg = Arc::new(Registry::default());
+        let mut e = EngineImpl::new(reg, CalcOptions::default());
+        let a1 = CellRef { row: 0, col: 0 };
+        let b1 = CellRef { row: 0, col: 1 };
+        e.set_formula(s, a1, "IF(TRUE,5,B1)").unwrap();
+        e.set_formula(s, b1, "A1+1").unwrap();
+        if let Some(fc) = e.cells.get_mut(&(s, a1)) {
+            fc.statics.push(b1);
+        }
+        assert_eq!(e.ensure(&p, s, a1), Value::Number(5.0));
+        assert_eq!(e.ensure(&p, s, b1), Value::Number(6.0));
+        assert!(e.circular_cells().is_empty());
+    }
 }

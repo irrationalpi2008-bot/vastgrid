@@ -880,6 +880,7 @@ dependencies = [
  "criterion",
  "libm",
  "proptest",
+ "rayon",
  "rustc-hash",
  "smallvec",
  "vg-core",
