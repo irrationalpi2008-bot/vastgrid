@@ -1,11 +1,27 @@
 //! Excel formula language: lexer, Pratt parser, printer, reference shifting, evaluator with Excel
 //! coercion rules, special forms, dependency graph and incremental recalculation. Owned by WP4.
 //! Worksheet functions are NOT here (vg-fn); this crate only evaluates operators and special forms.
-#![allow(unused_variables)]
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use vg_core::{Cancel, CellProvider, CellRange, CellRef, ErrorKind, Registry, SheetId, Value};
+
+mod engine;
+mod eval;
+mod lexer;
+mod parse;
+mod shift;
+
+pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
+
+/// Intersection of two ranges.
+pub(crate) fn util_intersect(a: CellRange, b: CellRange) -> Option<CellRange> {
+    let r0 = a.r0.max(b.r0);
+    let r1 = a.r1.min(b.r1);
+    let c0 = a.c0.max(b.c0);
+    let c1 = a.c1.min(b.c1);
+    (r0 <= r1 && c0 <= c1).then_some(CellRange { r0, c0, r1, c1 })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -118,25 +134,33 @@ pub struct ParseCtx {
 
 /// `src` is the formula WITHOUT the leading '=' (the XLSX file dialect: comma separators, en-US names).
 pub fn parse(src: &str, ctx: &ParseCtx) -> Result<Expr, ParseError> {
-    todo!()
+    parse::parse(src, ctx)
 }
 /// Canonical text without leading '='.
 pub fn print(e: &Expr) -> String {
-    todo!()
+    let mut s = String::new();
+    parse::print_into(&mut s, e);
+    s
 }
 /// Copy/fill/shared-formula translation: relative parts move, `$` parts stay, off-grid => #REF!.
+///
+/// Only reference tokens are rewritten; spacing, parentheses and strings are preserved.
 pub fn shift_formula(src: &str, d_row: i64, d_col: i64) -> Result<String, ParseError> {
-    todo!()
+    shift::shift_formula(src, d_row, d_col)
 }
+/// Shifts the relative parts of every reference in `e`; references leaving the grid become
+/// `#REF!`.
 pub fn shift_expr(e: &Expr, d_row: i64, d_col: i64) -> Expr {
-    todo!()
+    shift::shift_expr(e, d_row, d_col)
 }
 /// All references the formula reads (for the dependency graph).
 pub fn precedents(e: &Expr) -> Vec<RefExpr> {
-    todo!()
+    shift::precedents(e)
 }
+/// True when the formula calls a volatile function (NOW, TODAY, RAND, RANDBETWEEN, OFFSET,
+/// INDIRECT, or any function registered with `FnFlags::VOLATILE`).
 pub fn is_volatile(e: &Expr, reg: &Registry) -> bool {
-    todo!()
+    shift::is_volatile(e, reg)
 }
 
 #[derive(Clone, Debug)]
@@ -169,15 +193,17 @@ pub enum RecalcStatus {
 /// (a CSV of 100M plain cells costs nothing). Range precedents are kept as rectangles in an
 /// interval index so an edit inside SUM(A:A) dirties its dependents in O(log n).
 pub struct Engine {
-    _private: (),
+    inner: engine::EngineImpl,
 }
 
 impl Engine {
     pub fn new(reg: Arc<Registry>, opts: CalcOptions) -> Self {
-        todo!()
+        Engine {
+            inner: engine::EngineImpl::new(reg, opts),
+        }
     }
     pub fn set_formula(&mut self, s: SheetId, at: CellRef, src: &str) -> Result<(), ParseError> {
-        todo!()
+        self.inner.set_formula(s, at, src)
     }
     /// "Calculated column": one relative-reference template over `range`, evaluated lazily per
     /// requested cell and never materialised (O(1) memory for 100M rows).
@@ -187,14 +213,14 @@ impl Engine {
         range: CellRange,
         anchor_src: &str,
     ) -> Result<(), ParseError> {
-        todo!()
+        self.inner.set_formula_block(s, range, anchor_src)
     }
     pub fn clear(&mut self, s: SheetId, range: CellRange) {
-        todo!()
+        self.inner.clear(s, range)
     }
     /// A plain input cell changed: dirty its dependents.
     pub fn mark_changed(&mut self, s: SheetId, at: CellRef) {
-        todo!()
+        self.inner.mark_changed(s, at)
     }
     /// Time-budgeted incremental recalculation (explicit work stack, no recursion).
     pub fn recalc(
@@ -203,29 +229,83 @@ impl Engine {
         budget: Duration,
         cancel: &Cancel,
     ) -> RecalcStatus {
-        todo!()
+        self.inner.recalc(p, budget, cancel)
     }
     /// Cached value only (no evaluation).
     pub fn value(&self, s: SheetId, at: CellRef) -> Option<Value> {
-        todo!()
+        self.inner.value(s, at)
     }
     /// Evaluates a dirty/virtual cell on demand (viewport pull).
     pub fn ensure(&mut self, p: &dyn CellProvider, s: SheetId, at: CellRef) -> Value {
-        todo!()
+        self.inner.ensure(p, s, at)
     }
     pub fn formula_text(&self, s: SheetId, at: CellRef) -> Option<String> {
-        todo!()
+        self.inner.formula_text(s, at)
     }
     /// Ranges whose values changed since the last call (UI invalidation).
     pub fn drain_changed(&mut self) -> Vec<(SheetId, CellRange)> {
-        todo!()
+        self.inner.drain_changed()
     }
     pub fn circular_cells(&self) -> Vec<(SheetId, CellRef)> {
-        todo!()
+        self.inner.circular_cells()
     }
 }
 
 /// Parse + evaluate one formula with no dependency tracking (golden tests, formula-bar preview).
+/// Evaluates at Sheet id 0, cell A1, with the current clock.
 pub fn eval_standalone(src: &str, p: &dyn CellProvider, reg: &Registry) -> Value {
-    todo!()
+    eval_with(
+        src,
+        p,
+        reg,
+        &EvalEnv {
+            sheet: SheetId(0),
+            at: CellRef { row: 0, col: 0 },
+            now: None,
+            rand: None,
+        },
+    )
+}
+
+/// Position and environment for [`eval_with`].
+#[derive(Clone, Debug)]
+pub struct EvalEnv {
+    /// Sheet the formula lives on.
+    pub sheet: SheetId,
+    /// Cell the formula lives in (ROW(), COLUMN(), implicit intersection).
+    pub at: CellRef,
+    /// Fixed NOW() serial; None = wall clock (UTC).
+    pub now: Option<f64>,
+    /// Fixed RAND() value; None = pseudo-random.
+    pub rand: Option<f64>,
+}
+
+/// Parse + evaluate one formula at a given position with no dependency tracking. Parse errors
+/// evaluate to `#NAME?` (Excel would refuse the entry).
+pub fn eval_with(src: &str, p: &dyn CellProvider, reg: &Registry, env: &EvalEnv) -> Value {
+    let e = match parse(
+        src,
+        &ParseCtx {
+            sheet: env.sheet,
+            sheet_names: Vec::new(),
+        },
+    ) {
+        Ok(e) => e,
+        Err(_) => return Value::Error(ErrorKind::Name),
+    };
+    let host = eval::ProviderHost(p);
+    let rand = match env.rand {
+        Some(x) => eval::Rand::Fixed(x),
+        None => eval::Rand::Xor(std::cell::Cell::new(eval::seed())),
+    };
+    let ev = eval::Ev::new(
+        p,
+        &host,
+        reg,
+        env.sheet,
+        env.at,
+        env.now.unwrap_or_else(eval::now_serial_utc),
+        rand,
+    );
+    ev.eval_formula(&e)
 }
