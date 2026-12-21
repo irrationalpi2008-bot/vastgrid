@@ -343,23 +343,174 @@ fn utf16_fixtures_are_transcoded() {
     }
 }
 
+/// UTF-16LE text of `rows` records (BOM included), and the same data as UTF-8.
+fn utf16_big(rows: usize) -> (Vec<u8>, String) {
+    let mut t = String::from("id;name;note\n");
+    for i in 0..rows {
+        t.push_str(&format!("{i};café {i};\"a;\"\"é\"\"\nb\"\n"));
+    }
+    let mut b = vec![0xFF, 0xFE];
+    for u in t.encode_utf16() {
+        b.extend_from_slice(&u.to_le_bytes());
+    }
+    (b, t)
+}
+
+/// Review finding: large non-UTF-8 files are transcoded in the background; open returns
+/// after the head, rows grow, the data matches, and the temp copy is deleted on drop.
 #[test]
-fn transcoded_temp_file_is_deleted_on_drop() {
-    let t = open_fixture("utf16le_bom.csv");
-    let before: Vec<_> = std::fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .contains(&format!("vastgrid-{}-", std::process::id()))
+fn large_utf16_transcodes_in_background() {
+    let (bytes, text) = utf16_big(60_000);
+    let (_d, p) = tmp_file(&bytes, "csv");
+    let (_d8, p8) = tmp_file(text.as_bytes(), "csv");
+    for chunk in [4096usize, 1 << 20] {
+        let t = CsvTable::open_with_chunk(&p, CsvOptions::default(), noop(), chunk).unwrap();
+        let first = t.info();
+        assert_eq!(t.sniffed().encoding, "utf-16le");
+        assert_eq!(t.sniffed().delimiter, b';');
+        assert!(first.has_header);
+        // Whatever is visible now must already be correct.
+        let mut got_head = Vec::new();
+        t.read(0..first.rows, 0..3, &mut |_, c| {
+            got_head.push(c.iter().map(cell_bytes).collect::<Vec<_>>())
         })
-        .map(|e| e.path())
-        .collect();
-    assert!(!before.is_empty());
+        .unwrap();
+        t.wait_indexed();
+        let tmp = t.transcoded_path().expect("temp copy exists");
+        assert!(tmp.exists());
+        let o = CsvOptions {
+            delimiter: Some(b';'),
+            has_header: Some(true),
+            ..Default::default()
+        };
+        let r = CsvTable::open(&p8, o, noop()).unwrap();
+        r.wait_indexed();
+        let want = all_rows(&r, 3);
+        assert_eq!(t.info().rows as usize, want.len());
+        assert_eq!(all_rows(&t, 3), want);
+        assert_eq!(got_head[..], want[..got_head.len()]);
+        assert_eq!(t.info().progress.fraction(), 1.0);
+        assert!(t.warnings().is_empty(), "{:?}", t.warnings());
+        drop(t);
+        assert!(!tmp.exists(), "temp copy deleted on drop");
+    }
+}
+
+#[test]
+fn drop_during_background_transcode() {
+    let (bytes, _) = utf16_big(200_000);
+    let (_d, p) = tmp_file(&bytes, "csv");
+    let t = CsvTable::open_with_chunk(&p, CsvOptions::default(), noop(), 4096).unwrap();
     drop(t);
-    // Other tests may run concurrently; at least one of the files seen must be gone.
-    assert!(before.iter().any(|p| !p.exists()));
+}
+
+/// Review finding: a file that is ASCII for its first 64 KB but windows-1252 later.
+#[test]
+fn legacy_bytes_after_the_sniffed_head() {
+    let mut data = Vec::new();
+    while data.len() < 70 << 10 {
+        data.extend_from_slice(b"abc,123\n");
+    }
+    data.extend_from_slice(b"caf\xE9,1\n");
+    let (_d, p) = tmp_file(&data, "csv");
+    let t = CsvTable::open(&p, CsvOptions::default(), noop()).unwrap();
+    t.wait_indexed();
+    // The tail sample catches it at open: decoded as windows-1252.
+    assert_eq!(t.sniffed().encoding, "windows-1252");
+    let rows = t.info().rows;
+    t.read(rows - 1..rows, 0..1, &mut |_, c| {
+        assert_eq!(cell_bytes(&c[0]), "café".as_bytes())
+    })
+    .unwrap();
+    // In the middle of a large file (not sampled), the indexer flags it instead.
+    let mut data = Vec::new();
+    while data.len() < 400 << 10 {
+        data.extend_from_slice(b"abc,123\n");
+    }
+    let bad_at = data.len() + 3;
+    data.extend_from_slice(b"caf\xE9,1\n");
+    while data.len() < 1200 << 10 {
+        data.extend_from_slice(b"abc,123\n");
+    }
+    let (_d2, p2) = tmp_file(&data, "csv");
+    for chunk in [7usize, 4096, 1 << 20] {
+        let t = CsvTable::open_with_chunk(&p2, CsvOptions::default(), noop(), chunk).unwrap();
+        t.wait_indexed();
+        assert_eq!(t.sniffed().encoding, "utf-8");
+        assert_eq!(t.invalid_utf8_at(), Some(bad_at as u64), "chunk {chunk}");
+        assert!(t.warnings().iter().any(|w| w.contains("invalid UTF-8")));
+    }
+    // Clean UTF-8 with multi-byte characters across chunk borders is not flagged.
+    let text = "é€😀,x\n".repeat(5000);
+    let (_d3, p3) = tmp_file(text.as_bytes(), "csv");
+    for chunk in [1usize, 7, 4096] {
+        let t = CsvTable::open_with_chunk(&p3, CsvOptions::default(), noop(), chunk).unwrap();
+        t.wait_indexed();
+        assert_eq!(t.invalid_utf8_at(), None, "chunk {chunk}");
+    }
+}
+
+/// Review finding: search while indexing must cover the whole file, not the indexed prefix.
+#[test]
+fn search_while_indexing_covers_whole_file() {
+    let mut data = b"id,v\n".to_vec();
+    for i in 0..300_000 {
+        data.extend_from_slice(format!("{i},x{i}\n").as_bytes());
+    }
+    data.extend_from_slice(b"300000,needle-at-end");
+    let (_d, p) = tmp_file(&data, "csv");
+    let t = CsvTable::open_with_chunk(
+        &p,
+        CsvOptions {
+            threads: 1,
+            ..Default::default()
+        },
+        noop(),
+        4096,
+    )
+    .unwrap();
+    let q = SearchQuery {
+        needle: "NEEDLE-AT".into(),
+        case_sensitive: false,
+        whole_cell: false,
+        col: None,
+    };
+    let mut hits = Vec::new();
+    t.byte_search(&q, &Cancel::new(), &mut |r, c| hits.push((r, c)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(hits, vec![(300_000, 1)]);
+}
+
+/// Review finding: a stray quote found mid-search switches to a decoded scan, so lenient
+/// cells (`"ab"cd` reads `abcd`) are still found.
+#[test]
+fn search_with_late_stray_quote_finds_lenient_cells() {
+    let mut data = b"id,v\n".to_vec();
+    for i in 0..100_000 {
+        data.extend_from_slice(format!("{i},x{i}\n").as_bytes());
+    }
+    data.extend_from_slice(b"100000,\"ab\"cd\n");
+    let (_d, p) = tmp_file(&data, "csv");
+    let t = CsvTable::open_with_chunk(&p, CsvOptions::default(), noop(), 4096).unwrap();
+    let q = SearchQuery {
+        needle: "bc".into(),
+        case_sensitive: true,
+        whole_cell: false,
+        col: None,
+    };
+    let mut hits = Vec::new();
+    // None is allowed only once the stray quote is already known (callers fall back).
+    match t.byte_search(&q, &Cancel::new(), &mut |r, c| hits.push((r, c))) {
+        Some(r) => {
+            r.unwrap();
+            assert_eq!(hits, vec![(100_000, 1)]);
+        }
+        None => {
+            t.wait_indexed();
+            assert!(t.warnings().iter().any(|w| w.contains("quote")));
+        }
+    }
 }
 
 #[test]
@@ -368,7 +519,11 @@ fn windows_1252_fallback() {
     assert_eq!(t.sniffed().encoding, "windows-1252");
     assert_eq!(
         texts(&t),
-        vec![vec!["café", "€5"], vec!["Smörgåsbord", "\u{201c}x\u{201d}"]]
+        vec![
+            vec!["name", "price"],
+            vec!["café", "€5"],
+            vec!["Smörgåsbord", "\u{201c}x\u{201d}"]
+        ]
     );
 }
 
@@ -380,7 +535,7 @@ fn explicit_encoding_option() {
     };
     let t = CsvTable::open(&fixture("cp1252.csv"), opts, noop()).unwrap();
     t.wait_indexed();
-    assert_eq!(texts(&t)[0][0], "café");
+    assert_eq!(texts(&t)[1][0], "café");
     let bad = CsvOptions {
         encoding: Some("no-such-encoding".into()),
         ..Default::default()
@@ -417,17 +572,17 @@ fn delimiter_fixtures() {
 #[test]
 fn header_detection_fixtures() {
     assert!(!open_fixture("no_header.csv").sniffed().has_header);
+    // All-text data: no header guessed (Excel never promotes a row).
     let t = open_fixture("text_header.csv");
-    assert!(t.sniffed().has_header);
-    assert_eq!(t.header(1), "country");
-    assert_eq!(t.header(5), "F");
-    assert_eq!(t.info().rows, 2);
+    assert!(!t.sniffed().has_header);
+    assert_eq!(t.header(1), "B");
+    assert_eq!(t.info().rows, 3);
     let t = open_fixture("no_header.csv");
     assert_eq!(t.info().rows, 3);
     assert_eq!(t.header(0), "A");
     // Override wins.
     let t = CsvTable::open(
-        &fixture("no_header.csv"),
+        &fixture("text_header.csv"),
         CsvOptions {
             has_header: Some(true),
             ..Default::default()
@@ -435,8 +590,12 @@ fn header_detection_fixtures() {
         noop(),
     )
     .unwrap();
-    assert_eq!(t.header(2), "3");
+    assert_eq!(t.header(1), "country");
     assert_eq!(t.info().rows, 2);
+    let t = open_fixture("semicolon_decimal_comma.csv");
+    assert_eq!(t.sniffed().delimiter, b';');
+    assert!(t.sniffed().has_header);
+    assert_eq!(texts(&t)[0], vec!["0,5", "1,25"]);
 }
 
 #[test]

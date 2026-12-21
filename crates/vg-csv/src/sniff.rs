@@ -154,26 +154,75 @@ fn mode(counts: &[u32]) -> (u32, f64) {
 
 /// Picks the candidate whose field counts are most consistent (then widest, then by priority).
 pub(crate) fn sniff_delimiter(head: &[u8], quote: u8, complete: bool) -> u8 {
-    let mut best = (0u32, 0u32, 0usize);
-    let mut choice = b',';
-    for (rank, &c) in CANDIDATES.iter().enumerate() {
+    // (candidate, exact consistency share, modal field count)
+    let mut scored: Vec<(u8, f64, u32)> = Vec::new();
+    for &c in &CANDIDATES {
         let counts = field_counts(head, Dialect { delim: c, quote }, complete);
         let (m, share) = mode(&counts);
-        if m <= 1 {
-            continue;
-        }
-        let key = ((share * 100.0).round() as u32, m, CANDIDATES.len() - rank);
-        if key > best {
-            best = key;
-            choice = c;
+        if m > 1 {
+            scored.push((c, share, m));
         }
     }
-    choice
+    let Some(top) = scored.iter().map(|s| s.1).reduce(f64::max) else {
+        return b',';
+    };
+    // Most consistent first (exact share, no rounding), then widest, then priority order.
+    let tied: Vec<(u8, f64, u32)> = scored.into_iter().filter(|s| s.1 >= top - 1e-9).collect();
+    let has = |c: u8| tied.iter().any(|s| s.0 == c);
+    // European CSV: ';' separator with decimal commas. The comma split is also consistent
+    // (and wider), but it cuts every number in two.
+    if has(b';') && has(b',') && semicolon_with_decimal_commas(head, quote, complete) {
+        return b';';
+    }
+    tied.iter()
+        .max_by_key(|s| {
+            (
+                s.2,
+                CANDIDATES.len() - CANDIDATES.iter().position(|&c| c == s.0).unwrap_or(0),
+            )
+        })
+        .map_or(b',', |s| s.0)
 }
 
-/// Header heuristic: the first record is all text and either some column is mostly
-/// numeric/date/bool below it, or its values are distinct, non-empty and never repeat in their
-/// column below it (`unverified`: Excel itself never guesses a header).
+/// `[+-]digits,digits` (optionally with `.` thousands groups and a trailing `%`).
+pub(crate) fn is_decimal_comma(s: &str) -> bool {
+    let t = s.trim();
+    let t = t.strip_suffix('%').unwrap_or(t);
+    let t = t.strip_prefix(['-', '+']).unwrap_or(t);
+    let Some((int, frac)) = t.split_once(',') else {
+        return false;
+    };
+    let int_ok = !int.is_empty()
+        && int.split('.').enumerate().all(|(i, g)| {
+            !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()) && (i == 0 || g.len() == 3)
+        });
+    int_ok && !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Every ';'-separated field that contains a comma is a decimal-comma number (and there is
+/// at least one).
+fn semicolon_with_decimal_commas(head: &[u8], quote: u8, complete: bool) -> bool {
+    let recs = sample_records(
+        head,
+        Dialect { delim: b';', quote },
+        SNIFF_RECORDS,
+        complete,
+    );
+    let mut any = false;
+    for f in recs.iter().flatten() {
+        if f.contains(',') {
+            if !is_decimal_comma(f) {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+/// Header heuristic: the first record is all text and some column is mostly numeric, date or
+/// bool (decimal-comma numbers count) below a non-empty first-row cell. All-text files are
+/// left headerless, as Excel never promotes a row.
 pub(crate) fn guess_header(records: &[Vec<String>]) -> bool {
     if records.len() < 2 {
         return false;
@@ -192,7 +241,7 @@ pub(crate) fn guess_header(records: &[Vec<String>]) -> bool {
             if let Some(s) = r.get(c) {
                 match classify(s) {
                     ColType::Empty => {}
-                    ColType::Text => nonempty += 1,
+                    ColType::Text if !is_decimal_comma(s) => nonempty += 1,
                     _ => {
                         typed += 1;
                         nonempty += 1;
@@ -204,19 +253,7 @@ pub(crate) fn guess_header(records: &[Vec<String>]) -> bool {
             return true;
         }
     }
-    if first.iter().any(|s| s.trim().is_empty()) {
-        return false;
-    }
-    let mut seen: Vec<&str> = first.iter().map(String::as_str).collect();
-    seen.sort_unstable();
-    seen.dedup();
-    if seen.len() != first.len() {
-        return false;
-    }
-    first
-        .iter()
-        .enumerate()
-        .all(|(c, h)| rest.iter().all(|r| r.get(c) != Some(h)))
+    false
 }
 
 /// First record terminator outside quotes decides the reported line ending.
@@ -276,6 +313,29 @@ mod tests {
         assert_eq!(sniff_delimiter(b"single\ncolumn\n", b'"', true), b',');
     }
 
+    /// Review finding: ';' + decimal commas must not sniff as ','.
+    #[test]
+    fn european_semicolon_with_decimal_commas() {
+        let mut f = b"Preis;Menge\n".to_vec();
+        for i in 0..300 {
+            f.extend_from_slice(format!("{},5;1,{}\n", i % 9, 10 + i % 80).as_bytes());
+        }
+        assert_eq!(sniff_delimiter(&f, b'"', true), b';');
+        let g = sniff_utf8(&f, b'"', None, None, true);
+        assert!(g.has_header);
+        // Headerless, every value a decimal comma: both splits are fully consistent.
+        assert_eq!(
+            sniff_delimiter(b"1,5;2,5\n3,25;4,0\n-1.234,5;7,7\n", b'"', true),
+            b';'
+        );
+        // A plain comma file with a ';' inside text stays comma.
+        assert_eq!(sniff_delimiter(b"a,b\nx;y,1\nz,2\n", b'"', true), b',');
+        assert!(is_decimal_comma("1.234,56"));
+        assert!(is_decimal_comma("-0,5%"));
+        assert!(!is_decimal_comma("1,234.5"));
+        assert!(!is_decimal_comma("a,b"));
+    }
+
     #[test]
     fn headers() {
         let r = |rows: &[&[&str]]| -> Vec<Vec<String>> {
@@ -290,7 +350,7 @@ mod tests {
         ])));
         assert!(!guess_header(&r(&[&["1", "2"], &["3", "4"]])));
         assert!(!guess_header(&r(&[&["only"]])));
-        assert!(guess_header(&r(&[
+        assert!(!guess_header(&r(&[
             &["name", "city"],
             &["Alice", "Paris"],
             &["Bob", "Rome"]

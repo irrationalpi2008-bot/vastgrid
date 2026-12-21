@@ -218,6 +218,23 @@ fn quote_count(c: &[u8], q: u8) -> usize {
     memchr_iter(q, c).count()
 }
 
+/// Offset (relative to `c`) of the first invalid UTF-8 sequence in a chunk cut at arbitrary
+/// byte positions: leading continuation bytes and a sequence cut by the chunk end are fine.
+pub(crate) fn first_invalid_utf8(c: &[u8]) -> Option<usize> {
+    let skip = c.iter().take(3).take_while(|&&b| b & 0xC0 == 0x80).count();
+    match simdutf8::compat::from_utf8(&c[skip..]) {
+        Ok(_) => None,
+        Err(e) => {
+            let at = skip + e.valid_up_to();
+            match e.error_len() {
+                // Truncated sequence at the very end of the chunk.
+                None if c.len() - at < 4 => None,
+                _ => Some(at),
+            }
+        }
+    }
+}
+
 /// Pass B: record starts within `[cs, ce)` given the in-quotes state at `cs`, verifying every
 /// quote against the canonical grammar.
 fn pass_b(
@@ -328,6 +345,12 @@ pub(crate) struct IndexRun<'a> {
     /// Chunks per batch (one parallel pass A + pass B per batch).
     pub batch: usize,
     pub pool: Option<&'a rayon::ThreadPool>,
+    /// Scan only up to here (`buf.len()` normally; less while only a transcoded head exists).
+    pub stop: usize,
+    /// `buf.len()` is the real end of the data (false while only a transcoded head exists).
+    pub eof: bool,
+    /// Validate UTF-8 per chunk (encoding was guessed from samples, not known).
+    pub validate_utf8: bool,
 }
 
 /// Resumable state of an indexing run.
@@ -345,6 +368,8 @@ pub(crate) struct RunState {
     pub first_stray: Option<usize>,
     /// The file ends inside a quoted field.
     pub unterminated_quote: bool,
+    /// First invalid UTF-8 byte seen (only with `validate_utf8`).
+    pub first_bad_utf8: Option<usize>,
 }
 
 impl RunState {
@@ -358,6 +383,7 @@ impl RunState {
             stray_quotes: 0,
             first_stray: None,
             unterminated_quote: false,
+            first_bad_utf8: None,
         }
     }
 }
@@ -375,33 +401,41 @@ impl IndexRun<'_> {
         use rayon::prelude::*;
         let buf = self.buf;
         let n = buf.len();
+        let stop = self.stop.min(n);
         let d = self.d;
         let chunk = self.chunk.clamp(1, 1 << 30);
         let batch = self.batch.max(1);
         let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(batch);
         let mut fallback: Vec<u64> = Vec::new();
-        'outer: while st.pos < n {
+        'outer: while st.pos < stop {
             bounds.clear();
             let mut s = st.pos;
-            while s < n && bounds.len() < batch {
-                let e = s.saturating_add(chunk).min(n);
+            while s < stop && bounds.len() < batch {
+                let e = s.saturating_add(chunk).min(stop);
                 bounds.push((s, e));
                 s = e;
             }
             // Pass A: per-chunk quote counts (parallel), then prefix-XOR of parities.
             let q = d.quote;
-            let counts: Vec<usize> = match self.pool {
-                Some(p) if bounds.len() > 1 => p.install(|| {
-                    bounds
-                        .par_iter()
-                        .map(|&(a, b)| quote_count(&buf[a..b], q))
-                        .collect()
-                }),
-                _ => bounds
-                    .iter()
-                    .map(|&(a, b)| quote_count(&buf[a..b], q))
-                    .collect(),
+            let validate = self.validate_utf8 && st.first_bad_utf8.is_none();
+            let pass_a = |&(a, b): &(usize, usize)| {
+                let bad = if validate {
+                    first_invalid_utf8(&buf[a..b]).map(|i| a + i)
+                } else {
+                    None
+                };
+                (quote_count(&buf[a..b], q), bad)
             };
+            let counted: Vec<(usize, Option<usize>)> = match self.pool {
+                Some(p) if bounds.len() > 1 => {
+                    p.install(|| bounds.par_iter().map(pass_a).collect())
+                }
+                _ => bounds.iter().map(pass_a).collect(),
+            };
+            if st.first_bad_utf8.is_none() {
+                st.first_bad_utf8 = counted.iter().find_map(|c| c.1);
+            }
+            let counts: Vec<usize> = counted.iter().map(|c| c.0).collect();
             let mut entry = Vec::with_capacity(bounds.len());
             let mut parity = st.inside;
             for &c in &counts {
@@ -431,6 +465,16 @@ impl IndexRun<'_> {
                     loop {
                         let nx = skip_record_from(buf, r, d);
                         if nx >= n {
+                            if !self.eof {
+                                // Only a head is available: resume later from a clean start.
+                                if !fallback.is_empty() {
+                                    emit(Starts::Abs(&fallback));
+                                    st.last_start = r;
+                                }
+                                st.pos = st.last_start;
+                                st.inside = false;
+                                return;
+                            }
                             r = n;
                             break;
                         }
@@ -464,8 +508,10 @@ impl IndexRun<'_> {
                 return;
             }
         }
-        st.unterminated_quote = st.inside;
-        st.completed = true;
+        if self.eof && stop == n {
+            st.unterminated_quote = st.inside;
+            st.completed = true;
+        }
     }
 }
 
@@ -502,6 +548,9 @@ mod tests {
             chunk,
             batch: 3,
             pool: None,
+            stop: buf.len(),
+            eof: true,
+            validate_utf8: false,
         };
         let mut st = RunState::at(0);
         run.run(

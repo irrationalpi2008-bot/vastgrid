@@ -1,8 +1,9 @@
 //! `CsvTable`: memory-mapped CSV with a progressively published sparse record index.
 use crate::scan::{
-    decode_field, for_each_field, skip_record_from, Dialect, IndexRun, RunState, Starts,
+    decode_field, first_invalid_utf8, for_each_field, skip_record_from, Dialect, IndexRun,
+    RunState, Starts,
 };
-use crate::sniff::{detect_encoding, sample_records, sniff_utf8, SNIFF_BYTES};
+use crate::sniff::{detect_encoding, sample_records, sniff_utf8, EncodingGuess, SNIFF_BYTES};
 use crate::types::{classify, TypeAcc};
 use crate::{CsvOptions, Sniffed};
 use memmap2::Mmap;
@@ -13,7 +14,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use vg_core::{
@@ -38,6 +39,8 @@ const MAX_WARNINGS: usize = 16;
 /// Owns the bytes the table reads from.
 enum Backing {
     Map(Mmap),
+    /// Small transcoded files are kept in memory.
+    Owned(Vec<u8>),
     Empty,
 }
 
@@ -46,9 +49,18 @@ impl Backing {
     fn bytes(&self) -> &[u8] {
         match self {
             Backing::Map(m) => m,
+            Backing::Owned(v) => v,
             Backing::Empty => &[],
         }
     }
+}
+
+/// Continuation of a transcode started inside `open` (finished on the indexer thread).
+struct Transcode {
+    src: Backing,
+    /// Offset in `src` where the not yet decoded input starts.
+    from: usize,
+    dec: encoding_rs::Decoder,
 }
 
 /// Deletes a transcoded temp file when dropped (after the map that views it).
@@ -76,6 +88,8 @@ struct Index {
     warnings: Mutex<Vec<String>>,
     /// Stray quotes seen so far: some cell texts are not verbatim byte ranges.
     stray: AtomicBool,
+    /// First invalid UTF-8 byte seen while indexing a file guessed to be UTF-8 (`u64::MAX` = none).
+    bad_utf8: AtomicU64,
 }
 
 impl Index {
@@ -90,12 +104,16 @@ impl Index {
             done_flag: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
             stray: AtomicBool::new(false),
+            bad_utf8: AtomicU64::new(u64::MAX),
         }
     }
     /// Records run-state facts readers need while indexing continues.
     fn note(&self, st: &RunState) {
         if st.stray_quotes > 0 {
             self.stray.store(true, Ordering::Release);
+        }
+        if let Some(b) = st.first_bad_utf8 {
+            self.bad_utf8.fetch_min(b as u64, Ordering::AcqRel);
         }
     }
     /// Final warnings + done flag.
@@ -111,6 +129,13 @@ impl Index {
             }
             if st.unterminated_quote {
                 self.warn("unterminated quoted field: the last field runs to end of file".into());
+            }
+            if let Some(b) = st.first_bad_utf8 {
+                self.warn(format!(
+                    "invalid UTF-8 at byte {b}: the file is probably in a legacy encoding \
+                     (e.g. windows-1252); invalid bytes read as U+FFFD, reopen with \
+                     CsvOptions::encoding to decode them"
+                ));
             }
         }
         self.finish();
@@ -190,8 +215,20 @@ impl<'a> Builder<'a> {
 
 pub(crate) struct Inner {
     // Field order matters: the map must drop before the temp file guard deletes its file.
-    data: Backing,
-    _temp: Option<TempGuard>,
+    /// All the UTF-8 data. Set at open, or by the indexer thread once a background transcode
+    /// finished; never replaced, so slices borrowed from it stay valid.
+    full: OnceLock<Backing>,
+    temp: OnceLock<TempGuard>,
+    /// Transcoded head of a non-UTF-8 file, read until `full` is set (a prefix of it).
+    head: Vec<u8>,
+    /// Records readable from `head` alone (the last head record may be cut).
+    head_visible: u64,
+    /// Input bytes (after any BOM) and the share already transcoded, for progress/estimates.
+    src_len: u64,
+    head_in: u64,
+    transcoded_in: AtomicU64,
+    /// UTF-8 was guessed from samples: validate while indexing.
+    validate_utf8: bool,
     path: PathBuf,
     name: String,
     sniffed: Sniffed,
@@ -225,12 +262,34 @@ impl Drop for CsvTable {
     }
 }
 
+/// Directory for transcoded copies: `VASTGRID_TMPDIR`, else (Linux) the disk-backed
+/// `$XDG_CACHE_HOME/vastgrid` or `~/.cache/vastgrid` because `/tmp` is often a RAM-backed
+/// tmpfs, else the system temp directory.
+pub(crate) fn transcode_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("VASTGRID_TMPDIR") {
+        return d.into();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+        if let Some(b) = base {
+            let d = b.join("vastgrid");
+            if std::fs::create_dir_all(&d).is_ok() {
+                return d;
+            }
+        }
+    }
+    std::env::temp_dir()
+}
+
 fn temp_path() -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    std::env::temp_dir().join(format!(
+    transcode_dir().join(format!(
         "vastgrid-{}-{}-{}.utf8.csv",
         std::process::id(),
         nanos,
@@ -238,11 +297,45 @@ fn temp_path() -> PathBuf {
     ))
 }
 
-/// Transcodes `src` (BOM already stripped) to UTF-8 in a new temp file.
-fn transcode(
+/// Decodes `src` with `dec` (state carries across calls) in 1 MB steps, handing UTF-8 output
+/// to `sink`. `step(consumed)` returns false to stop early. Returns false if stopped.
+fn decode_stream(
+    dec: &mut encoding_rs::Decoder,
     src: &[u8],
-    enc: &'static encoding_rs::Encoding,
-) -> std::io::Result<(TempGuard, File)> {
+    last: bool,
+    sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    step: &mut dyn FnMut(usize) -> bool,
+) -> std::io::Result<bool> {
+    let mut out = vec![0u8; 4 << 20];
+    let mut pos = 0;
+    loop {
+        let end = (pos + (1 << 20)).min(src.len());
+        let fin = last && end == src.len();
+        let mut chunk = &src[pos..end];
+        loop {
+            let (res, read, written, _) = dec.decode_to_utf8(chunk, &mut out, fin);
+            sink(&out[..written])?;
+            chunk = &chunk[read..];
+            if res == encoding_rs::CoderResult::InputEmpty {
+                break;
+            }
+        }
+        pos = end;
+        if pos == src.len() {
+            return Ok(true);
+        }
+        if !step(pos) {
+            return Ok(false);
+        }
+    }
+}
+
+/// Finishes a transcode on the indexer thread: head + rest into a temp file, then maps it.
+/// `Ok(None)` = stopped because the table was dropped.
+fn transcode_rest(
+    inner: &Inner,
+    mut t: Transcode,
+) -> std::io::Result<Option<(Backing, TempGuard)>> {
     let path = temp_path();
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -251,30 +344,41 @@ fn transcode(
         .open(&path)?;
     let guard = TempGuard(path);
     let mut w = std::io::BufWriter::with_capacity(1 << 20, &file);
-    let mut dec = enc.new_decoder_without_bom_handling();
-    let mut out = vec![0u8; 4 << 20];
-    let step = 1 << 20;
-    let mut pos = 0;
-    loop {
-        let end = (pos + step).min(src.len());
-        let last = end == src.len();
-        let mut chunk = &src[pos..end];
-        loop {
-            let (res, read, written, _) = dec.decode_to_utf8(chunk, &mut out, last);
-            w.write_all(&out[..written])?;
-            chunk = &chunk[read..];
-            if res == encoding_rs::CoderResult::InputEmpty {
-                break;
-            }
-        }
-        pos = end;
-        if last {
-            break;
-        }
+    w.write_all(&inner.head)?;
+    let src = &t.src.bytes()[t.from..];
+    let base = inner.head_in;
+    let complete = decode_stream(
+        &mut t.dec,
+        src,
+        true,
+        &mut |b| w.write_all(b),
+        &mut |done| {
+            inner
+                .transcoded_in
+                .store(base + done as u64, Ordering::Release);
+            !inner.stop.load(Ordering::Relaxed)
+        },
+    )?;
+    if !complete {
+        return Ok(None);
     }
     w.flush()?;
     drop(w);
-    Ok((guard, file))
+    inner.transcoded_in.store(inner.src_len, Ordering::Release);
+    Ok(Some((map_file(&file)?, guard)))
+}
+
+/// UTF-8 check of samples from the middle and the end of the file (the head is checked by
+/// the sniffer), so a legacy-encoded file with an ASCII head is still recognised.
+fn utf8_samples_ok(raw: &[u8]) -> bool {
+    let n = raw.len();
+    if n <= SNIFF_BYTES {
+        return true;
+    }
+    [n / 2, n.saturating_sub(SNIFF_BYTES)].iter().all(|&a| {
+        let b = (a + SNIFF_BYTES).min(n);
+        first_invalid_utf8(&raw[a..b]).is_none()
+    })
 }
 
 fn map_file(file: &File) -> std::io::Result<Backing> {
@@ -343,22 +447,69 @@ impl CsvTable {
             }
         }
         let file = File::open(path)?;
-        let mut data = map_file(&file)?;
-        let raw = data.bytes();
-        let enc = detect_encoding(&raw[..raw.len().min(SNIFF_BYTES)], opts.encoding.as_deref())
+        let src = map_file(&file)?;
+        let raw = src.bytes();
+        let mut enc = detect_encoding(&raw[..raw.len().min(SNIFF_BYTES)], opts.encoding.as_deref())
             .map_err(CoreError::Unsupported)?;
-        let bom = enc.bom_len > 0;
-        let mut temp = None;
-        let mut data_start = enc.bom_len;
-        if !enc.is_utf8() {
-            let (guard, tf) = transcode(&raw[enc.bom_len..], enc.enc)?;
-            data = map_file(&tf)?;
-            temp = Some(guard);
-            data_start = 0;
+        // Guessed (not BOM, not forced) UTF-8 is also checked further into the file.
+        let guessed = opts.encoding.is_none() && enc.bom_len == 0;
+        if guessed && enc.is_utf8() && !utf8_samples_ok(raw) {
+            enc = EncodingGuess {
+                enc: encoding_rs::WINDOWS_1252,
+                bom_len: 0,
+            };
         }
-        let buf = data.bytes();
+        let bom = enc.bom_len > 0;
+        let body_len = raw.len() - enc.bom_len;
+        let head_in = head_bytes.max(1);
+        let mut head = Vec::new();
+        let mut transcode = None;
+        let (full, data_start, head_mode) = if enc.is_utf8() {
+            (Some(src), enc.bom_len, false)
+        } else if body_len <= head_in {
+            // Small file: transcode it all, in memory.
+            let mut out = Vec::with_capacity(body_len * 3 / 2);
+            let mut dec = enc.enc.new_decoder_without_bom_handling();
+            decode_stream(
+                &mut dec,
+                &raw[enc.bom_len..],
+                true,
+                &mut |b| {
+                    out.extend_from_slice(b);
+                    Ok(())
+                },
+                &mut |_| true,
+            )?;
+            let b = if out.is_empty() {
+                Backing::Empty
+            } else {
+                Backing::Owned(out)
+            };
+            (Some(b), 0, false)
+        } else {
+            // Large file: transcode ~head_bytes of input now, the rest on the indexer thread.
+            let mut dec = enc.enc.new_decoder_without_bom_handling();
+            let from = enc.bom_len + head_in;
+            decode_stream(
+                &mut dec,
+                &raw[enc.bom_len..from],
+                false,
+                &mut |b| {
+                    head.extend_from_slice(b);
+                    Ok(())
+                },
+                &mut |_| true,
+            )?;
+            transcode = Some(Transcode { src, from, dec });
+            (None, 0, true)
+        };
+        let full_cell = OnceLock::new();
+        if let Some(f) = full {
+            let _ = full_cell.set(f);
+        }
+        let buf: &[u8] = full_cell.get().map_or(&head[..], Backing::bytes);
         let head_end = buf.len().min(data_start + SNIFF_BYTES);
-        let complete = head_end == buf.len();
+        let complete = head_end == buf.len() && !head_mode;
         let dg = sniff_utf8(
             &buf[data_start..head_end],
             q,
@@ -392,14 +543,27 @@ impl CsvTable {
                 buf,
                 data_start,
                 d,
-                chunk: head_bytes.max(1),
+                chunk: if head_mode {
+                    n.max(1)
+                } else {
+                    head_bytes.max(1)
+                },
                 batch: 1,
                 pool: None,
+                // In head mode keep one byte of look-ahead for the quote checks.
+                stop: if head_mode { n.saturating_sub(1) } else { n },
+                eof: !head_mode,
+                validate_utf8: guessed && enc.is_utf8(),
             };
             run.run(&mut st, &mut |s| b.push_starts(s), &mut |_| false);
-            b.publish(if st.completed { n } else { st.pos } as u64);
             idx.note(&st);
+            b.publish(if st.completed { n } else { st.pos } as u64);
         }
+        let head_visible = if head_mode {
+            idx.records.load(Ordering::Relaxed).saturating_sub(1)
+        } else {
+            u64::MAX
+        };
 
         // Header text, and column width from field counts of a head sample (no allocation).
         let header: Vec<String> = if dg.has_header {
@@ -427,8 +591,22 @@ impl CsvTable {
             .unwrap_or_else(|| "Sheet1".into());
         let finished = st.completed;
         let inner = Arc::new(Inner {
-            data,
-            _temp: temp,
+            full: full_cell,
+            temp: OnceLock::new(),
+            head,
+            head_visible,
+            src_len: body_len as u64,
+            head_in: if head_mode {
+                head_in as u64
+            } else {
+                body_len as u64
+            },
+            transcoded_in: AtomicU64::new(if head_mode {
+                head_in as u64
+            } else {
+                body_len as u64
+            }),
+            validate_utf8: guessed && enc.is_utf8(),
             path: path.to_path_buf(),
             name,
             sniffed,
@@ -460,7 +638,7 @@ impl CsvTable {
         };
         let handle = std::thread::Builder::new()
             .name("vg-csv-index".into())
-            .spawn(move || background_index(bg_inner, st, chunk, threads, notify))?;
+            .spawn(move || background_index(bg_inner, st, chunk, threads, notify, transcode))?;
         Ok(Arc::new(CsvTable {
             inner,
             bg: Mutex::new(Some(handle)),
@@ -512,6 +690,22 @@ impl CsvTable {
         self.inner.idx.warnings.lock().clone()
     }
 
+    /// First byte (in the UTF-8 data) that is not valid UTF-8, found while indexing a file whose
+    /// encoding was guessed as UTF-8 from samples. Such bytes read as U+FFFD; the app can offer
+    /// to reopen the file with [`CsvOptions::encoding`]. A warning is recorded as well.
+    pub fn invalid_utf8_at(&self) -> Option<u64> {
+        match self.inner.idx.bad_utf8.load(Ordering::Acquire) {
+            u64::MAX => None,
+            b => Some(b),
+        }
+    }
+
+    /// Path of the transcoded UTF-8 copy of a large non-UTF-8 file, once it exists (test hook).
+    #[doc(hidden)]
+    pub fn transcoded_path(&self) -> Option<PathBuf> {
+        self.inner.temp.get().map(|g| g.0.clone())
+    }
+
     /// Estimated total data rows while indexing (from the average record length of the indexed
     /// prefix); equals `info().rows` once indexing finished.
     pub fn estimated_rows(&self) -> u64 {
@@ -521,7 +715,7 @@ impl CsvTable {
     /// Length in bytes of the UTF-8 data being read (the transcoded copy for non-UTF-8 input),
     /// BOM included.
     pub fn byte_len(&self) -> u64 {
-        self.inner.buf().len() as u64
+        self.inner.total_bytes()
     }
 }
 
@@ -531,7 +725,30 @@ fn background_index(
     chunk: usize,
     threads: usize,
     notify: Arc<dyn Notifier>,
+    transcode: Option<Transcode>,
 ) {
+    if let Some(t) = transcode {
+        match transcode_rest(&inner, t) {
+            Ok(Some((backing, guard))) => {
+                let _ = inner.temp.set(guard);
+                let _ = inner.full.set(backing);
+                notify.wake();
+            }
+            Ok(None) => {
+                inner.idx.finish();
+                return;
+            }
+            Err(e) => {
+                inner.idx.warn(format!(
+                    "could not transcode to UTF-8 in {}: {e}; only the first rows are available",
+                    transcode_dir().display()
+                ));
+                inner.idx.finish();
+                notify.wake();
+                return;
+            }
+        }
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("vg-csv-{i}"))
@@ -545,12 +762,16 @@ fn background_index(
         chunk,
         batch: (threads * 2).max(2),
         pool: pool.as_ref(),
+        stop: buf.len(),
+        eof: true,
+        validate_utf8: inner.validate_utf8,
     };
     let b = std::cell::RefCell::new(Builder::new(&inner.idx));
     let mut last_wake = Instant::now();
     run.run(&mut st, &mut |s| b.borrow_mut().push_starts(s), &mut |st| {
-        b.borrow_mut().publish(st.pos as u64);
+        // Facts first, then the bytes they cover (searchers read in the opposite order).
         inner.idx.note(st);
+        b.borrow_mut().publish(st.pos as u64);
         if last_wake.elapsed() >= WAKE_INTERVAL {
             last_wake = Instant::now();
             notify.wake();
@@ -565,23 +786,74 @@ fn background_index(
 }
 
 impl Inner {
+    /// The readable UTF-8 bytes: the whole file, or only the transcoded head while a
+    /// background transcode runs. Call [`Inner::records`] (or `data_rows`) *before* this: a
+    /// record count taken while only the head existed is always valid for either buffer.
     #[inline]
     pub(crate) fn buf(&self) -> &[u8] {
-        self.data.bytes()
+        self.full.get().map_or(&self.head[..], Backing::bytes)
     }
 
-    /// Records known so far (header record included).
+    /// Records readable so far (header record included).
     #[inline]
     pub(crate) fn records(&self) -> u64 {
-        self.idx.records.load(Ordering::Acquire)
+        if self.full.get().is_some() {
+            self.idx.records.load(Ordering::Acquire)
+        } else {
+            self.idx
+                .records
+                .load(Ordering::Acquire)
+                .min(self.head_visible)
+        }
     }
 
-    /// Bytes whose record starts are all published.
-    pub(crate) fn indexed_bytes(&self) -> usize {
-        if self.idx.is_done() {
-            self.buf().len()
+    /// Estimated length of the UTF-8 data (exact once it is all available).
+    fn total_bytes(&self) -> u64 {
+        match self.full.get() {
+            Some(b) => b.bytes().len() as u64,
+            None => {
+                (self.head.len() as f64 * self.src_len as f64 / self.head_in.max(1) as f64) as u64
+            }
+        }
+    }
+
+    /// Search bound: (indexing finished, end offset of the records that are safe to search).
+    /// Records starting before the bound are complete and published.
+    pub(crate) fn search_bound(&self) -> (bool, usize) {
+        let done = self.idx.is_done();
+        let last = self.idx.last_start.load(Ordering::Acquire) as usize;
+        match self.full.get() {
+            Some(b) if done => (true, b.bytes().len()),
+            _ if done => (true, last.min(self.head.len())),
+            Some(_) => (false, last),
+            None => (false, last.min(self.head.len())),
+        }
+    }
+
+    /// Background progress: transcoding (if any) then indexing, as a fraction in millionths.
+    fn progress(&self, done: bool) -> Progress {
+        const SCALE: u64 = 1_000_000;
+        if done {
+            return Progress {
+                done: SCALE,
+                total: SCALE,
+            };
+        }
+        let total = self.total_bytes().max(1) as f64;
+        let indexed = if self.full.get().is_some() {
+            (self.idx.bytes.load(Ordering::Acquire) as f64 / total).min(1.0)
         } else {
-            self.idx.bytes.load(Ordering::Acquire) as usize
+            0.0
+        };
+        let f = if self.head_in < self.src_len {
+            let t = self.transcoded_in.load(Ordering::Acquire) as f64 / self.src_len as f64;
+            0.5 * t.min(1.0) + 0.5 * indexed
+        } else {
+            indexed
+        };
+        Progress {
+            done: (f * SCALE as f64) as u64,
+            total: SCALE,
         }
     }
 
@@ -601,7 +873,7 @@ impl Inner {
             return known;
         }
         let avg = bytes / recs as f64;
-        let total = (self.buf().len() - self.data_start) as f64 / avg;
+        let total = self.total_bytes().saturating_sub(self.data_start as u64) as f64 / avg;
         (total as u64).saturating_sub(self.h).max(known)
     }
 
@@ -729,7 +1001,6 @@ impl TableSource for CsvTable {
     fn info(&self) -> TableInfo {
         let i = &self.inner;
         let done = i.idx.is_done();
-        let total = (i.buf().len() as u64).max(1);
         TableInfo {
             name: i.name.clone(),
             rows: i.data_rows(),
@@ -737,14 +1008,7 @@ impl TableSource for CsvTable {
             cols: i.cols.load(Ordering::Relaxed),
             has_header: i.h == 1,
             date_system: DateSystem::Y1900,
-            progress: Progress {
-                done: if done {
-                    total
-                } else {
-                    i.idx.bytes.load(Ordering::Acquire).min(total)
-                },
-                total,
-            },
+            progress: i.progress(done),
         }
     }
 
@@ -905,7 +1169,7 @@ impl TableSource for CsvTable {
         }
         let last = inner.idx.last_start.load(Ordering::Acquire);
         let extra = (r + 1 - rows) as f64 * inner.avg_len();
-        RowAnchor::Byte((last + extra as u64).min(inner.buf().len() as u64))
+        RowAnchor::Byte((last + extra as u64).min(inner.total_bytes()))
     }
 
     fn byte_search(

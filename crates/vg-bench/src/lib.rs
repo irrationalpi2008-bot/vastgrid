@@ -11,7 +11,7 @@ use vg_csv::{CsvOptions, CsvTable};
 pub enum Profile {
     /// Mixed ints/floats/short text/dates.
     Numeric,
-    /// Wide text columns.
+    /// Wide text columns (column 0 is an integer id).
     Wide,
     /// Quoted fields with embedded delimiters, quotes and newlines.
     Quoted,
@@ -119,6 +119,10 @@ fn wide_cell(out: &mut Vec<u8>, rng: &mut Rng) {
 }
 
 fn quoted_cell(out: &mut Vec<u8>, rng: &mut Rng, r: u64, c: u32) {
+    if c == 0 {
+        // A typed id column keeps header detection deterministic.
+        return push_int(out, r as i64);
+    }
     match rng.below(6) {
         0 => numeric_cell(out, rng, r, c),
         1 => push_word(out, rng, 1, 10),
@@ -179,6 +183,7 @@ pub fn generate(
             }
             match profile {
                 Profile::Numeric => numeric_cell(&mut line, &mut rng, r, c),
+                Profile::Wide if c == 0 => push_int(&mut line, r as i64),
                 Profile::Wide => wide_cell(&mut line, &mut rng),
                 Profile::Quoted => quoted_cell(&mut line, &mut rng, r, c),
                 Profile::Ragged => {

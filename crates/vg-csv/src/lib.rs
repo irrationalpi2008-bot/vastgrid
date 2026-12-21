@@ -137,6 +137,9 @@ pub fn index_records_with(buf: &[u8], delim: u8, quote: u8, chunk: usize) -> Vec
         chunk,
         batch: 4,
         pool: None,
+        stop: buf.len(),
+        eof: true,
+        validate_utf8: false,
     };
     run.run(
         &mut scan::RunState::at(0),

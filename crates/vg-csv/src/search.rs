@@ -54,8 +54,8 @@ impl<'a> Cursor<'a> {
     /// Positions the cursor on the record containing `off`; false if unknown.
     fn locate(&mut self, off: usize) -> bool {
         let inner = self.inner;
-        let buf = inner.buf();
         let recs = inner.records();
+        let buf = inner.buf();
         if self.next == 0 || off < self.start || off >= self.next + RESEEK_GAP {
             match inner.record_containing(off as u64) {
                 Some((rec, p)) => {
@@ -79,12 +79,13 @@ fn search_chunk(
     inner: &Inner,
     a: usize,
     b: usize,
-    end: usize,
     needle: &[u8],
     q: &SearchQuery,
     stop: &AtomicBool,
 ) -> Vec<(Row, Col)> {
+    // Records before `b` are published, so `buf` covers them; a match may run past `b`.
     let buf = inner.buf();
+    let end = buf.len();
     let nl = needle.len();
     let mut hits: Vec<usize> = Vec::new();
     let finder = memmem::Finder::new(needle);
@@ -178,15 +179,103 @@ pub(crate) fn byte_search(
     } else {
         raw_needle.to_ascii_lowercase()
     };
-    if inner.data_rows() == 0 {
-        return Some(Ok(()));
+    let mut out = Delivery { sink, last: None };
+    // Search what is indexed, then follow the indexer until it finishes. The bound is read
+    // before the stray-quote flag; the indexer sets the flag before publishing bytes.
+    let mut from = inner.data_start;
+    loop {
+        let (done, bound) = inner.search_bound();
+        if inner.has_stray_quotes() {
+            // Lenient cells exist: finish with a decoded scan of the remaining records.
+            return Some(decoded_scan(inner, from, &needle, q, cancel, &mut out));
+        }
+        if bound > from {
+            if let Err(e) = search_range(inner, from, bound, &needle, q, cancel, &mut out) {
+                return Some(Err(e));
+            }
+            from = bound;
+        }
+        if done {
+            return Some(Ok(()));
+        }
+        if cancel.is_cancelled() {
+            return Some(Err(CoreError::Cancelled));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+}
+
+/// Hands hits to the caller's sink in file order, once per cell.
+struct Delivery<'s> {
+    sink: &'s mut dyn FnMut(Row, Col),
+    last: Option<(Row, Col)>,
+}
+
+impl Delivery<'_> {
+    fn hit(&mut self, h: (Row, Col)) {
+        if self.last != Some(h) {
+            (self.sink)(h.0, h.1);
+            self.last = Some(h);
+        }
+    }
+}
+
+/// Decoded (non-memmem) scan of every record starting at or after `from`, once indexing is
+/// complete. Used when stray quotes make cell texts differ from the raw bytes.
+fn decoded_scan(
+    inner: &Inner,
+    from: usize,
+    needle: &[u8],
+    q: &SearchQuery,
+    cancel: &Cancel,
+    out: &mut Delivery<'_>,
+) -> Result<()> {
+    while !inner.search_bound().0 {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let recs = inner.records();
+    let Some((mut rec, mut pos)) = inner.record_at_or_after(from as u64) else {
+        return Ok(());
+    };
     let buf = inner.buf();
-    let start = inner.seek(inner.h);
-    let end = inner.indexed_bytes().min(buf.len());
-    if start >= end {
-        return Some(Ok(()));
+    let d = inner.d;
+    while rec < recs {
+        if rec % (1 << 16) == 0 && cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let mut found = Vec::new();
+        let (next, _) = for_each_field(buf, pos, d, |i, raw| {
+            if q.col.is_none_or(|c| c == i) && cell_matches(&decode_field(raw, d.quote), needle, q)
+            {
+                found.push(i);
+            }
+            true
+        });
+        if rec >= inner.h {
+            for c in found {
+                out.hit((rec - inner.h, c));
+            }
+        }
+        rec += 1;
+        pos = next;
     }
+    Ok(())
+}
+
+/// memmem search of hits starting in `[start, end)` (record boundaries), in parallel tasks,
+/// delivered in file order.
+fn search_range(
+    inner: &Inner,
+    start: usize,
+    end: usize,
+    needle: &[u8],
+    q: &SearchQuery,
+    cancel: &Cancel,
+    out: &mut Delivery<'_>,
+) -> Result<()> {
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .saturating_sub(1)
@@ -210,14 +299,14 @@ pub(crate) fn byte_search(
     std::thread::scope(|s| {
         for _ in 0..threads.min(nchunks) {
             let tx = tx.clone();
-            let (next, stop, needle, bounds) = (&next, &stop, &needle, &bounds);
+            let (next, stop, bounds) = (&next, &stop, &bounds);
             s.spawn(move || loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 if k >= nchunks || stop.load(Ordering::Relaxed) {
                     break;
                 }
                 let (a, b) = (bounds[k], bounds[k + 1]);
-                let hits = search_chunk(inner, a, b, end, needle, q, stop);
+                let hits = search_chunk(inner, a, b, needle, q, stop);
                 if tx.send((k, hits)).is_err() {
                     break;
                 }
@@ -227,7 +316,6 @@ pub(crate) fn byte_search(
         // Deliver in file order, de-duplicating cells split across chunk borders.
         let mut pending: BTreeMap<usize, Vec<(Row, Col)>> = BTreeMap::new();
         let mut want = 0usize;
-        let mut last: Option<(Row, Col)> = None;
         loop {
             if cancel.is_cancelled() {
                 cancelled = true;
@@ -238,12 +326,7 @@ pub(crate) fn byte_search(
                 Ok((k, hits)) => {
                     pending.insert(k, hits);
                     while let Some(hits) = pending.remove(&want) {
-                        for h in hits {
-                            if last != Some(h) {
-                                sink(h.0, h.1);
-                                last = Some(h);
-                            }
-                        }
+                        hits.into_iter().for_each(|h| out.hit(h));
                         want += 1;
                     }
                 }
@@ -253,8 +336,8 @@ pub(crate) fn byte_search(
         }
     });
     if cancelled {
-        Some(Err(CoreError::Cancelled))
+        Err(CoreError::Cancelled)
     } else {
-        Some(Ok(()))
+        Ok(())
     }
 }
