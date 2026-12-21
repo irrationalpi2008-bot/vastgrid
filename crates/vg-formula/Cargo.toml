@@ -20,3 +20,8 @@ smallvec.workspace = true
 [dev-dependencies]
 vg-fn.workspace = true
 proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "formula"
+harness = false

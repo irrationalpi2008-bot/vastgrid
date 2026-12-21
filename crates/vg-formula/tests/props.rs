@@ -75,13 +75,17 @@ fn leaf() -> impl Strategy<Value = Expr> {
 
 fn array() -> impl Strategy<Value = Expr> {
     let el = prop_oneof![
-        (-1e6f64..1e6).prop_filter("no -0", |x| *x != 0.0).prop_map(Expr::Num),
+        (-1e6f64..1e6)
+            .prop_filter("no -0", |x| *x != 0.0)
+            .prop_map(Expr::Num),
         "[a-z\"]{0,4}".prop_map(|s| Expr::Str(Arc::from(s.as_str()))),
         any::<bool>().prop_map(Expr::Bool),
         err().prop_map(Expr::Err),
     ];
     (1usize..4, 1usize..4)
-        .prop_flat_map(move |(r, c)| proptest::collection::vec(proptest::collection::vec(el.clone(), c), r))
+        .prop_flat_map(move |(r, c)| {
+            proptest::collection::vec(proptest::collection::vec(el.clone(), c), r)
+        })
         .prop_map(Expr::Array)
 }
 
@@ -104,15 +108,27 @@ fn expr() -> impl Strategy<Value = Expr> {
         ];
         let refish = prop_oneof![refexpr(), Just(Expr::Name("nm".into()))];
         prop_oneof![
-            (prop_oneof![Just(UnOp::Neg), Just(UnOp::Plus)], inner.clone())
+            (
+                prop_oneof![Just(UnOp::Neg), Just(UnOp::Plus)],
+                inner.clone()
+            )
                 .prop_map(|(o, e)| Expr::Unary(o, Box::new(e))),
             inner.clone().prop_map(|e| Expr::Percent(Box::new(e))),
-            (binop, inner.clone(), inner.clone())
-                .prop_map(|(o, a, b)| Expr::Binary(o, Box::new(a), Box::new(b))),
-            (refish.clone(), refish.clone())
-                .prop_map(|(a, b)| Expr::Binary(BinOp::Intersect, Box::new(a), Box::new(b))),
-            (refish.clone(), refish)
-                .prop_map(|(a, b)| Expr::Binary(BinOp::Union, Box::new(a), Box::new(b))),
+            (binop, inner.clone(), inner.clone()).prop_map(|(o, a, b)| Expr::Binary(
+                o,
+                Box::new(a),
+                Box::new(b)
+            )),
+            (refish.clone(), refish.clone()).prop_map(|(a, b)| Expr::Binary(
+                BinOp::Intersect,
+                Box::new(a),
+                Box::new(b)
+            )),
+            (refish.clone(), refish).prop_map(|(a, b)| Expr::Binary(
+                BinOp::Union,
+                Box::new(a),
+                Box::new(b)
+            )),
             (
                 prop_oneof![
                     Just("SUM"),

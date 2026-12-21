@@ -46,7 +46,11 @@ impl CellProvider for Prov {
             if s != sheet.0 || row > range.r1 {
                 break;
             }
-            if col >= range.c0 && col <= range.c1 && !matches!(v, Value::Empty) && !f(CellRef { row, col }, v) {
+            if col >= range.c0
+                && col <= range.c1
+                && !matches!(v, Value::Empty)
+                && !f(CellRef { row, col }, v)
+            {
                 break;
             }
         }
@@ -54,9 +58,19 @@ impl CellProvider for Prov {
     }
     fn used_range(&self, _sheet: SheetId) -> CellRange {
         let cells = self.cells.read().unwrap();
-        let r1 = cells.keys().map(|k| k.1).max().unwrap_or(0).max(self.virtual_rows.saturating_sub(1));
+        let r1 = cells
+            .keys()
+            .map(|k| k.1)
+            .max()
+            .unwrap_or(0)
+            .max(self.virtual_rows.saturating_sub(1));
         let c1 = cells.keys().map(|k| k.2).max().unwrap_or(0);
-        CellRange { r0: 0, c0: 0, r1, c1 }
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1,
+            c1,
+        }
     }
     fn sheet_id(&self, name: &str) -> Option<SheetId> {
         match name.to_ascii_lowercase().as_str() {
@@ -93,13 +107,20 @@ fn simple_and_mark_changed() {
     assert_eq!(e.value(S, at("B1")), Some(n(20.0)));
     p.set("A1", n(3.0));
     e.mark_changed(S, at("A1"));
-    assert_eq!(e.recalc(&p, Duration::from_secs(10), &Cancel::new()), RecalcStatus::Done);
+    assert_eq!(
+        e.recalc(&p, Duration::from_secs(10), &Cancel::new()),
+        RecalcStatus::Done
+    );
     assert_eq!(e.value(S, at("C1")), Some(n(31.0)));
     let ch = e.drain_changed();
     assert!(ch.iter().any(|(_, r)| r.contains(at("C1"))));
     assert!(e.drain_changed().is_empty());
     assert_eq!(e.formula_text(S, at("C1")).as_deref(), Some("B1+1"));
-    assert_eq!(e.ensure(&p, S, at("A1")), n(3.0), "plain cells come from the provider");
+    assert_eq!(
+        e.ensure(&p, S, at("A1")),
+        n(3.0),
+        "plain cells come from the provider"
+    );
 }
 
 #[test]
@@ -109,7 +130,8 @@ fn chain_of_one_million_cells() {
     let mut e = eng();
     const N: u64 = 1_000_000;
     for r in 1..N {
-        e.set_formula(S, CellRef { row: r, col: 0 }, &format!("A{}+1", r)).unwrap();
+        e.set_formula(S, CellRef { row: r, col: 0 }, &format!("A{}+1", r))
+            .unwrap();
     }
     // Run on a small stack to prove there is no recursion between cells.
     let v = std::thread::Builder::new()
@@ -197,8 +219,10 @@ fn offset_and_indirect_dependencies_found_at_eval_time() {
     p.set("B1", n(1.0));
     p.set("B2", n(7.0));
     let mut e = eng();
-    e.set_formula(S, at("C1"), "INDIRECT(\"B\"&(A1+1))").unwrap();
-    e.set_formula(S, at("C2"), "SUM(OFFSET(B1,0,0,A1+1,1))").unwrap();
+    e.set_formula(S, at("C1"), "INDIRECT(\"B\"&(A1+1))")
+        .unwrap();
+    e.set_formula(S, at("C2"), "SUM(OFFSET(B1,0,0,A1+1,1))")
+        .unwrap();
     assert_eq!(e.ensure(&p, S, at("C1")), n(7.0));
     assert_eq!(e.ensure(&p, S, at("C2")), n(8.0));
     p.set("B2", n(9.0));
@@ -283,9 +307,23 @@ fn block_over_100m_virtual_rows_is_lazy() {
         c1: 1,
     };
     e.set_formula_block(S, block, "A1*$D$1").unwrap();
-    assert_eq!(e.ensure(&p, S, CellRef { row: 99_999_999, col: 1 }), n(299_999_997.0));
+    assert_eq!(
+        e.ensure(
+            &p,
+            S,
+            CellRef {
+                row: 99_999_999,
+                col: 1
+            }
+        ),
+        n(299_999_997.0)
+    );
     assert_eq!(e.ensure(&p, S, CellRef { row: 5, col: 1 }), n(15.0));
-    assert_eq!(e.value(S, CellRef { row: 7, col: 1 }), None, "not materialised");
+    assert_eq!(
+        e.value(S, CellRef { row: 7, col: 1 }),
+        None,
+        "not materialised"
+    );
     assert_eq!(
         e.formula_text(S, CellRef { row: 41, col: 1 }).as_deref(),
         Some("A42*$D$1")
@@ -299,7 +337,15 @@ fn block_over_100m_virtual_rows_is_lazy() {
     assert_eq!(e.value(S, at("E1")), Some(n(41.0)));
     assert!(e.drain_changed().iter().any(|(_, r)| *r == block));
     // Clearing part of a block splits it.
-    e.clear(S, CellRange { r0: 10, c0: 1, r1: 10, c1: 1 });
+    e.clear(
+        S,
+        CellRange {
+            r0: 10,
+            c0: 1,
+            r1: 10,
+            c1: 1,
+        },
+    );
     assert_eq!(e.formula_text(S, CellRef { row: 10, col: 1 }), None);
     assert_eq!(e.ensure(&p, S, CellRef { row: 11, col: 1 }), n(44.0));
     e.recalc(&p, Duration::from_secs(5), &Cancel::new());
@@ -314,7 +360,17 @@ fn running_total_block() {
     }
     let mut e = eng();
     e.set_formula(S, at("B1"), "A1").unwrap();
-    e.set_formula_block(S, CellRange { r0: 1, c0: 1, r1: 999, c1: 1 }, "B1+A2").unwrap();
+    e.set_formula_block(
+        S,
+        CellRange {
+            r0: 1,
+            c0: 1,
+            r1: 999,
+            c1: 1,
+        },
+        "B1+A2",
+    )
+    .unwrap();
     assert_eq!(e.ensure(&p, S, at("B1000")), n(1000.0));
     e.set_formula(S, at("C1"), "SUM(B1:B1000)").unwrap();
     assert_eq!(e.ensure(&p, S, at("C1")), n(500_500.0));
@@ -325,19 +381,32 @@ fn recalc_budget_and_cancel() {
     let p = Prov::default();
     let mut e = eng();
     for r in 0..20_000u64 {
-        e.set_formula(S, CellRef { row: r, col: 0 }, "SUM(1,2,3)").unwrap();
+        e.set_formula(S, CellRef { row: r, col: 0 }, "SUM(1,2,3)")
+            .unwrap();
     }
     let st = e.recalc(&p, Duration::from_nanos(1), &Cancel::new());
     assert!(matches!(st, RecalcStatus::Partial { remaining } if remaining > 0));
     let c = Cancel::new();
     c.cancel();
-    assert_eq!(e.recalc(&p, Duration::from_secs(5), &c), RecalcStatus::Cancelled);
+    assert_eq!(
+        e.recalc(&p, Duration::from_secs(5), &c),
+        RecalcStatus::Cancelled
+    );
     let mut rounds = 0;
     while e.recalc(&p, Duration::from_millis(5), &Cancel::new()) != RecalcStatus::Done {
         rounds += 1;
         assert!(rounds < 100_000);
     }
-    assert_eq!(e.value(S, CellRef { row: 19_999, col: 0 }), Some(n(6.0)));
+    assert_eq!(
+        e.value(
+            S,
+            CellRef {
+                row: 19_999,
+                col: 0
+            }
+        ),
+        Some(n(6.0))
+    );
 }
 
 #[test]
@@ -352,10 +421,18 @@ fn manual_mode_returns_cached_values() {
         },
     );
     e.set_formula(S, at("B1"), "A1+1").unwrap();
-    assert_eq!(e.ensure(&p, S, at("B1")), n(2.0), "first evaluation happens");
+    assert_eq!(
+        e.ensure(&p, S, at("B1")),
+        n(2.0),
+        "first evaluation happens"
+    );
     p.set("A1", n(5.0));
     e.mark_changed(S, at("A1"));
-    assert_eq!(e.ensure(&p, S, at("B1")), n(2.0), "manual: stale until recalc");
+    assert_eq!(
+        e.ensure(&p, S, at("B1")),
+        n(2.0),
+        "manual: stale until recalc"
+    );
     e.recalc(&p, Duration::from_secs(5), &Cancel::new());
     assert_eq!(e.ensure(&p, S, at("B1")), n(6.0));
 }
@@ -372,7 +449,15 @@ fn clear_and_cross_sheet() {
     e.mark_changed(SheetId(1), at("A1"));
     e.recalc(&p, Duration::from_secs(5), &Cancel::new());
     assert_eq!(e.value(S, at("A2")), Some(n(11.0)));
-    e.clear(S, CellRange { r0: 0, c0: 0, r1: 0, c1: 0 });
+    e.clear(
+        S,
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 0,
+            c1: 0,
+        },
+    );
     assert_eq!(e.formula_text(S, at("A1")), None);
     e.recalc(&p, Duration::from_secs(5), &Cancel::new());
     assert_eq!(e.value(S, at("A2")), Some(n(1.0)));

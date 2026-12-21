@@ -89,9 +89,15 @@ fn references() {
         })
     );
     assert!(matches!(p("XFD1"), Expr::Ref(_)));
-    assert!(matches!(p("XFE1"), Expr::Name(_)), "beyond column XFD is a name");
+    assert!(
+        matches!(p("XFE1"), Expr::Name(_)),
+        "beyond column XFD is a name"
+    );
     assert!(matches!(p("A0"), Expr::Name(_)));
-    assert!(matches!(p("A2000000"), Expr::Ref(_)), "rows beyond Excel's grid");
+    assert!(
+        matches!(p("A2000000"), Expr::Ref(_)),
+        "rows beyond Excel's grid"
+    );
     assert_eq!(p("Sheet1!#REF!"), Expr::Err(ErrorKind::Ref));
 }
 
@@ -190,7 +196,10 @@ fn shifting_text() {
         Ok("'My Sheet'!A1:B2")
     );
     assert_eq!(shift_formula("A1+1", -1, 0).as_deref(), Ok("#REF!+1"));
-    assert_eq!(shift_formula("SUM(A1:B5)", 0, -1).as_deref(), Ok("SUM(#REF!)"));
+    assert_eq!(
+        shift_formula("SUM(A1:B5)", 0, -1).as_deref(),
+        Ok("SUM(#REF!)")
+    );
     assert_eq!(shift_formula("SUM(A:A)", 5, 1).as_deref(), Ok("SUM(B:B)"));
     assert_eq!(shift_formula("SUM(2:3)", 1, 5).as_deref(), Ok("SUM(3:4)"));
     assert_eq!(shift_formula("SUM($2:3)", 1, 5).as_deref(), Ok("SUM($2:4)"));
