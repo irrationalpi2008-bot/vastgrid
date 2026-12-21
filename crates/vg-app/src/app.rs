@@ -414,6 +414,10 @@ impl VastgridApp {
                     self.index_progress = (f < 1.0).then_some(f);
                 }
                 HostEvent::Error(e) => {
+                    // A failed copy job cannot complete a pending cut.
+                    if matches!(self.cut, Some(Cut::Copying(_))) {
+                        self.cut = None;
+                    }
                     self.toasts.push(Toast {
                         text: e,
                         error: true,
@@ -465,6 +469,7 @@ impl VastgridApp {
                 self.toast("Nothing to undo", false);
             }
             self.formula = None;
+            self.cut = None;
         }
     }
 
@@ -474,6 +479,7 @@ impl VastgridApp {
                 self.toast("Nothing to redo", false);
             }
             self.formula = None;
+            self.cut = None;
         }
     }
 
@@ -792,9 +798,13 @@ impl VastgridApp {
                             .desired_width(width),
                     ),
                     None => {
+                        // Until the worker has answered for this cell the bar is read-only, so
+                        // an edit can never start from a blank stand-in for the real text.
+                        let ready = fresh_formula.is_some();
                         let original = fresh_formula.unwrap_or_default();
                         let mut text = original.clone();
-                        let r = ui.add(
+                        let r = ui.add_enabled(
+                            ready,
                             egui::TextEdit::singleline(&mut text)
                                 .id(bar_id)
                                 .desired_width(width),
@@ -1268,9 +1278,23 @@ impl VastgridApp {
                 GridAction::Paste { row, col, text } => match self.cut.take() {
                     // Pasting the text of a pending cut moves the cells: clear the source
                     // first so an overlapping destination keeps the pasted values.
-                    Some(Cut::Ready { range, text: cut }) if same_clipboard(&cut, &text) => host
-                        .clear_ranges(&[range])
-                        .and_then(|()| host.paste_tsv((row, col), &text)),
+                    Some(Cut::Ready { range, text: cut }) if same_clipboard(&cut, &text) => {
+                        // Like Excel, refuse a move that would not fit instead of clearing
+                        // the source and dropping the overflow.
+                        let rows = range.rows();
+                        let cols = range.cols() as u64;
+                        if row.saturating_add(rows) > shape.rows
+                            || (col as u64).saturating_add(cols) > shape.cols as u64
+                        {
+                            self.cut = Some(Cut::Ready { range, text: cut });
+                            Err("The cut cells don't fit here: paste them closer to the \
+                                 top-left of the table."
+                                .to_string())
+                        } else {
+                            host.clear_ranges(&[range])
+                                .and_then(|()| host.paste_tsv((row, col), &text))
+                        }
+                    }
                     _ => host.paste_tsv((row, col), &text),
                 },
                 GridAction::Sort { col, descending } => {

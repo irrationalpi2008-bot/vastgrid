@@ -692,3 +692,85 @@ fn thumb_to_bottom_and_wheel_rows() {
     ui.wheel(egui::MouseWheelUnit::Line, 1.0);
     assert_eq!(ui.app().grid.vp.first_row, 0);
 }
+
+fn key_event(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// A cut that would not fit at the paste position is refused and the source kept.
+#[test]
+fn cut_paste_that_does_not_fit_is_refused() {
+    let mut ui = app(Some((1000, 12)), ThemeChoice::Light);
+    let src = vg_grid::Selection {
+        active: vg_grid::Cursor::new(2, 2),
+        anchor: vg_grid::Cursor::new(1, 1),
+        extra: Vec::new(),
+    };
+    ui.select(src.clone());
+    ui.h.input_mut().events.push(Event::Cut);
+    ui.settle();
+    let model = ui.app().service().unwrap().model().clone();
+    let text = vg_grid::selection_to_tsv(&*model, &src);
+    ui.select(vg_grid::Selection::cell(40, 11));
+    ui.h.input_mut().events.push(Event::Paste(text));
+    ui.settle();
+    assert_eq!(ui.value(1, 1), Value::Number(3.25));
+    assert_eq!(ui.value(40, 11), Value::Text("row 40 col 11".into()));
+    assert!(!ui.dirty());
+    assert!(ui
+        .app()
+        .toast_texts()
+        .iter()
+        .any(|t| t.contains("don't fit")));
+}
+
+/// Keys typed after F2 but before the cell text arrives extend that text.
+#[test]
+fn typing_while_f2_text_is_pending() {
+    let mut ui = app(Some((1000, 12)), ThemeChoice::Light);
+    let p = ui.cell_pos(2, 1);
+    ui.click_at(p, Modifiers::NONE);
+    // Nothing is fetched before a frame runs.
+    ui.h.state_mut().grid.request_edit();
+    assert!(ui.app().grid.edit_pending());
+    ui.h.state_mut().grid.cancel_edit();
+    assert!(!ui.app().grid.edit_pending());
+    // F2 and a key in the same frame: the key arrives before the cell text can.
+    let input = ui.h.input_mut();
+    input.events.push(key_event(Key::F2));
+    input.events.push(Event::Text("9".into()));
+    ui.h.step();
+    ui.settle();
+    assert!(!ui.app().grid.edit_pending());
+    assert_eq!(
+        ui.app().grid.editor.as_ref().map(|e| e.text.as_str()),
+        Some("6.259")
+    );
+    ui.key(Key::Enter);
+    ui.settle();
+    assert_eq!(ui.value(2, 1), Value::Number(6.259));
+}
+
+/// Backspace then text in one frame types into the emptied cell; an arrow commits and moves.
+#[test]
+fn backspace_then_text_and_arrow_commit() {
+    let mut ui = app(Some((1000, 12)), ThemeChoice::Light);
+    let p = ui.cell_pos(2, 1);
+    ui.click_at(p, Modifiers::NONE);
+    let input = ui.h.input_mut();
+    input.events.push(key_event(Key::Backspace));
+    input.events.push(Event::Text("x".into()));
+    input.events.push(key_event(Key::ArrowRight));
+    ui.h.run_steps(4);
+    ui.settle();
+    assert!(ui.app().grid.editor.is_none());
+    assert_eq!(ui.value(2, 1), Value::Text("x".into()));
+    let a = ui.app().grid.sel.active;
+    assert_eq!((a.row, a.col), (2, 2));
+}

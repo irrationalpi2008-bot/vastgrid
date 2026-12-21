@@ -138,6 +138,9 @@ enum JobOut {
 struct Running {
     kind: JobKind,
     handle: JobHandle<JobOut>,
+    /// The host's `edit_seq` when the job started: a save only marks the document clean if
+    /// nothing changed since its own start (concurrent saves each keep their own).
+    seq: u64,
 }
 
 /// Search hits reported at most (the find bar shows "10,000+").
@@ -156,11 +159,8 @@ pub struct DemoHost {
     undo: Vec<Vec<CellChange>>,
     redo: Vec<Vec<CellChange>>,
     dirty: bool,
-    /// Bumped by every edit, undo and redo; a save only marks the document clean if nothing
-    /// changed while it ran.
+    /// Bumped by every edit, undo and redo.
     edit_seq: u64,
-    /// `edit_seq` when the running save started.
-    saving_at: Option<u64>,
     jobs: Vec<Running>,
 }
 
@@ -175,7 +175,6 @@ impl DemoHost {
             redo: Vec::new(),
             dirty: false,
             edit_seq: 0,
-            saving_at: None,
             jobs: Vec::new(),
         }
     }
@@ -204,7 +203,11 @@ impl DemoHost {
             j.handle.cancel();
         }
         let handle = JobHandle::spawn(kind.label(), self.notify.clone(), f);
-        self.jobs.push(Running { kind, handle });
+        self.jobs.push(Running {
+            kind,
+            handle,
+            seq: self.edit_seq,
+        });
     }
 
     fn apply(&mut self, changes: Vec<CellChange>) {
@@ -427,6 +430,7 @@ impl DocumentHost for DemoHost {
         let cells = sel.range().rows().saturating_mul(sel.range().cols() as u64);
         if cells > 10_000_000 {
             self.jobs.push(Running {
+                seq: self.edit_seq,
                 kind: JobKind::Copy,
                 handle: JobHandle::spawn("copy", self.notify.clone(), move |_| {
                     Err(CoreError::Unsupported(format!(
@@ -467,7 +471,6 @@ impl DocumentHost for DemoHost {
             }
             result
         });
-        self.saving_at = Some(self.edit_seq);
     }
 
     fn data_edge(&self, from: Cursor, key: NavKey) -> Cursor {
@@ -516,25 +519,16 @@ impl DocumentHost for DemoHost {
                         Ok(JobOut::Text(t)) => events.push(HostEvent::Copied(t)),
                         Ok(JobOut::Saved(p)) => {
                             // Clean only if no edit happened while the file was written.
-                            if self.saving_at.take() == Some(self.edit_seq) {
+                            if job.seq == self.edit_seq {
                                 self.dirty = false;
                             }
                             events.push(HostEvent::Saved(p))
                         }
-                        Err(CoreError::Cancelled) => {
-                            if job.kind == JobKind::Save {
-                                self.saving_at = None;
-                            }
-                        }
-                        Err(e) => {
-                            if job.kind == JobKind::Save {
-                                self.saving_at = None;
-                            }
-                            events.push(HostEvent::Error(format!(
-                                "{} failed: {e}",
-                                job.kind.label()
-                            )))
-                        }
+                        Err(CoreError::Cancelled) => {}
+                        Err(e) => events.push(HostEvent::Error(format!(
+                            "{} failed: {e}",
+                            job.kind.label()
+                        ))),
                     }
                 }
             }
@@ -600,6 +594,17 @@ pub mod doc {
 
         fn track(&mut self, id: JobId, kind: JobKind) {
             self.jobs.insert(id, (kind, 0.0));
+        }
+
+        /// A per-range summary job ended without a result: stop waiting for it, so the parts
+        /// that did finish are still reported (or the next request starts cleanly).
+        fn summary_part_lost(&mut self, kind: Option<JobKind>) {
+            if kind == Some(JobKind::Summary) {
+                self.summary_parts.0 = self.summary_parts.0.saturating_sub(1);
+                if self.summary_parts.0 == 0 {
+                    self.summary_parts.1 = None;
+                }
+            }
         }
     }
 
@@ -790,8 +795,11 @@ pub mod doc {
                             }
                             JobResult::Summary(_) => {}
                             JobResult::Saved(p) => out.push(HostEvent::Saved(p)),
-                            JobResult::Failed(msg) => out.push(HostEvent::Error(msg)),
-                            JobResult::Cancelled => {}
+                            JobResult::Failed(msg) => {
+                                self.summary_part_lost(kind);
+                                out.push(HostEvent::Error(msg));
+                            }
+                            JobResult::Cancelled => self.summary_part_lost(kind),
                         }
                         if kind == Some(JobKind::Search) {
                             out.push(HostEvent::SearchHits {

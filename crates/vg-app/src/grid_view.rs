@@ -298,6 +298,8 @@ pub struct GridView {
     autofit_pending: Option<Col>,
     /// F2 / double-click waiting for the cell's edit text from the viewport worker.
     pending_edit: Option<Cursor>,
+    /// Text typed while `pending_edit` waits; appended to the cell text once it arrives.
+    pending_typed: String,
     /// Fractional mouse-wheel lines not yet scrolled.
     wheel_lines: f32,
 }
@@ -340,6 +342,7 @@ impl GridView {
             last_gen: 0,
             autofit_pending: None,
             pending_edit: None,
+            pending_typed: String::new(),
             wheel_lines: 0.0,
         }
     }
@@ -400,6 +403,7 @@ impl GridView {
         ed.focus = focus_cell;
         self.editor = Some(ed);
         self.pending_edit = None;
+        self.pending_typed.clear();
     }
 
     /// Starts editing the active cell from its current edit text (formula bar click); an
@@ -416,6 +420,7 @@ impl GridView {
     pub fn request_edit(&mut self) {
         self.editor = None;
         self.pending_edit = Some(self.sel.active);
+        self.pending_typed.clear();
     }
 
     /// An F2 / double-click edit is waiting for the cell's text.
@@ -429,11 +434,17 @@ impl GridView {
         };
         if self.sel.active != at {
             self.pending_edit = None;
+            self.pending_typed.clear();
             return;
         }
         svc.request_edit_text(at.row, at.col);
         if let Some(t) = svc.edit_text(at.row, at.col) {
+            let typed = std::mem::take(&mut self.pending_typed);
             self.edit_existing(t.to_string(), true);
+            if let Some(ed) = &mut self.editor {
+                // Keys typed before the text arrived extend it, as F2 does in Excel.
+                ed.text.push_str(&typed);
+            }
         }
     }
 
@@ -462,6 +473,7 @@ impl GridView {
     pub fn cancel_edit(&mut self) {
         self.editor = None;
         self.pending_edit = None;
+        self.pending_typed.clear();
     }
 
     fn move_active(&mut self, drow: i64, dcol: i64, shape: Shape) {
@@ -811,13 +823,30 @@ impl GridView {
                 self.typed_event(ev, shape, actions, &mut typing);
                 continue;
             }
+            if self.pending_edit.is_some() {
+                // F2 is waiting for the cell text: buffer typing, Esc cancels.
+                match ev {
+                    Event::Text(t) | Event::Paste(t) => self.pending_typed.push_str(&t),
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    } => self.cancel_edit(),
+                    _ => {}
+                }
+                continue;
+            }
             match ev {
                 Event::Key {
                     key,
                     pressed: true,
                     modifiers,
                     ..
-                } => self.key(key, modifiers, shape, page, edge, actions),
+                } => {
+                    self.key(key, modifiers, shape, page, edge, actions);
+                    // Backspace opened an empty editor: the rest of the frame types into it.
+                    typing = self.editor.is_some();
+                }
                 Event::Text(t) => {
                     if !t.is_empty() && !t.chars().all(char::is_control) {
                         self.begin_edit(t, true);
@@ -835,10 +864,6 @@ impl GridView {
                     });
                 }
                 _ => {}
-            }
-            if self.editor.is_some() && !typing {
-                // F2/Backspace opened the editor: it handles further input from next frame.
-                break;
             }
         }
     }
@@ -875,6 +900,17 @@ impl GridView {
                 }
                 Key::Escape => {
                     self.cancel_edit();
+                    *typing = false;
+                }
+                // Arrows commit and move, like Excel's Enter mode.
+                Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
+                    let (dr, dc) = match key {
+                        Key::ArrowUp => (-1, 0),
+                        Key::ArrowDown => (1, 0),
+                        Key::ArrowLeft => (0, -1),
+                        _ => (0, 1),
+                    };
+                    self.commit_edit(dr, dc, shape, actions);
                     *typing = false;
                 }
                 Key::Backspace => {

@@ -99,6 +99,12 @@ pub fn format_number(n: f64, out: &mut String) {
     if n < 0.0 {
         out.push('-');
     }
+    if r / scale >= 100_000_000_000 {
+        // Rounding carried into a 12th integer digit (99999999999.5): too wide for General.
+        out.truncate(start);
+        push_scientific(n, out);
+        return;
+    }
     let _ = write!(out, "{}", r / scale);
     if digits > 0 {
         let _ = write!(out, ".{:0digits$}", r % scale);
@@ -139,16 +145,53 @@ fn significant_digits(s: &str) -> usize {
         .count()
 }
 
-/// Appends `n` as `d.ddddd` mantissa (trailing zeros trimmed) and `E±XX` exponent.
+/// Appends `n` as `d.ddddd` mantissa (trailing zeros trimmed) and `E±XX` exponent, rounding
+/// the 15-significant-digit decimal value half away from zero like Excel (`{:.5e}` would
+/// round half to even).
 fn push_scientific(n: f64, out: &mut String) {
     let start = out.len();
-    let _ = write!(out, "{n:.5e}");
+    let _ = write!(out, "{:.14e}", n.abs());
     let Some(e) = out[start..].find('e').map(|i| start + i) else {
         return;
     };
-    let exp: i32 = out[e + 1..].parse().unwrap_or(0);
-    out.truncate(e);
-    trim_fraction_zeros(out, start);
+    let mut exp: i32 = out[e + 1..].parse().unwrap_or(0);
+    let mut d = [0u8; 15];
+    let mut k = 0;
+    for b in out[start..e].bytes().filter(u8::is_ascii_digit) {
+        if k < d.len() {
+            d[k] = b - b'0';
+            k += 1;
+        }
+    }
+    out.truncate(start);
+    // Keep 6 significant digits, rounding on the 7th.
+    if d[6] >= 5 {
+        let mut i = 5;
+        loop {
+            if d[i] < 9 {
+                d[i] += 1;
+                break;
+            }
+            d[i] = 0;
+            if i == 0 {
+                d[0] = 1;
+                exp += 1;
+                break;
+            }
+            i -= 1;
+        }
+    }
+    if n < 0.0 {
+        out.push('-');
+    }
+    out.push((b'0' + d[0]) as char);
+    let last = (1..6).rev().find(|&i| d[i] != 0).unwrap_or(0);
+    if last > 0 {
+        out.push('.');
+        for &digit in &d[1..=last] {
+            out.push((b'0' + digit) as char);
+        }
+    }
     let sign = if exp < 0 { '-' } else { '+' };
     let _ = write!(out, "E{sign}{:02}", exp.abs());
 }
@@ -1066,6 +1109,13 @@ mod tests {
             (0.000012345678, "1.23457E-05"),
             (2.5e-7, "0.00000025"), // unverified against Excel (may show 2.5E-07)
             (1e100, "1E+100"),
+            (99_999_999_999.5, "1E+11"),
+            (-99_999_999_999.5, "-1E+11"),
+            (1_234_565_000_000.0, "1.23457E+12"),
+            (9_999_995_000_000.0, "1E+13"),
+            (-0.000012345678, "-1.23457E-05"),
+            // unverified against Excel: whether the sign counts against the 11 characters.
+            (-0.1234567891234, "-0.123456789"),
         ] {
             assert_eq!(fmt(n), want, "{n}");
         }
