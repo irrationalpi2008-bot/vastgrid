@@ -180,8 +180,8 @@ impl Dec {
     pub fn to_f64(self) -> f64 {
         let mut b = StackBuf::<40>::new();
         let _ = b.write_str("0.");
-        for i in 0..self.n {
-            let _ = b.write_char((b'0' + self.d[i]) as char);
+        for &c in &self.d[..self.n] {
+            let _ = b.write_char((b'0' + c) as char);
         }
         if self.n == 0 {
             let _ = b.write_char('0');

@@ -97,8 +97,8 @@ pub(crate) fn write_general(out: &mut String, x: f64, max_chars: usize) {
     push_digit(out, d.int_digit(0));
     if d.n > 1 {
         out.push('.');
-        for i in 1..d.n {
-            push_digit(out, d.d[i]);
+        for &c in &d.d[1..d.n] {
+            push_digit(out, c);
         }
     }
     out.push('E');
