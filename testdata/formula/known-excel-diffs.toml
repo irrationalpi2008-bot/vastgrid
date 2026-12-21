@@ -2326,3 +2326,24 @@ formula = "TEXTAFTER(\"abc\",\"x\",1,0,0,5)"
 excel = "num:5.0"
 libreoffice = "error:#NAME?"
 reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "operators.toml"
+formula = "\"a\"&FALSE"
+excel = "text:aFALSE"
+libreoffice = "text:a0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "operators.toml"
+formula = "\"x\"+#N/A"
+excel = "error:#VALUE!"
+libreoffice = "error:#N/A"
+reason = "same failure, different error code: Excel reports the left operand's #VALUE! first"
+
+[[diff]]
+file = "operators.toml"
+formula = "\"z\"<TRUE"
+excel = "bool:TRUE"
+libreoffice = "bool:FALSE"
+reason = "LibreOffice treats booleans as numbers (Excel orders numbers < text < logicals)"
