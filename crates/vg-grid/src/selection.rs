@@ -1,0 +1,347 @@
+//! Cell / range / row / column / multi-range selection and keyboard navigation.
+use vg_core::{CellRange, CellRef, Col, Shape};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NavKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    CtrlUp,
+    CtrlDown,
+    CtrlLeft,
+    CtrlRight,
+    CtrlHome,
+    CtrlEnd,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Cursor {
+    pub row: u64,
+    pub col: Col,
+}
+
+impl Cursor {
+    /// Shorthand constructor.
+    pub fn new(row: u64, col: Col) -> Self {
+        Cursor { row, col }
+    }
+}
+
+/// Cell / range / row / column / multi-range selection with an active cell.
+///
+/// The primary range spans `anchor` (where the selection started) and `active` (the cell the
+/// keyboard moves, the editor opens on and the view follows). `extra` holds additional ranges
+/// added with Ctrl+click, as `(anchor, active)` pairs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub active: Cursor,
+    pub anchor: Cursor,
+    pub extra: Vec<(Cursor, Cursor)>,
+}
+
+fn normalise(a: Cursor, b: Cursor) -> (Cursor, Cursor) {
+    (
+        Cursor::new(a.row.min(b.row), a.col.min(b.col)),
+        Cursor::new(a.row.max(b.row), a.col.max(b.col)),
+    )
+}
+
+fn clamp_to(c: Cursor, shape: Shape) -> Cursor {
+    Cursor::new(
+        c.row.min(shape.rows.saturating_sub(1)),
+        c.col.min(shape.cols.saturating_sub(1)),
+    )
+}
+
+impl Selection {
+    /// A single selected cell.
+    pub fn cell(row: u64, col: Col) -> Self {
+        let c = Cursor::new(row, col);
+        Selection {
+            active: c,
+            anchor: c,
+            extra: Vec::new(),
+        }
+    }
+
+    /// `shift` extends the range. Ctrl+Arrow jump-to-data-edge asks `edge(from, key)` (vg-doc
+    /// provides a cheap scan); page size comes from the viewport.
+    ///
+    /// Home goes to the first column, End to the last column of the active row, Ctrl+Home to
+    /// A1 and Ctrl+End to the last row and column. Without `shift` the selection collapses to
+    /// the new active cell and any extra ranges are dropped.
+    pub fn handle_key(
+        &mut self,
+        key: NavKey,
+        shift: bool,
+        shape: Shape,
+        page_rows: u64,
+        edge: &dyn Fn(Cursor, NavKey) -> Cursor,
+    ) {
+        if shape.rows == 0 || shape.cols == 0 {
+            *self = Selection::default();
+            return;
+        }
+        let last_row = shape.rows - 1;
+        let last_col = shape.cols - 1;
+        let a = clamp_to(self.active, shape);
+        let page = page_rows.max(1);
+        let next = match key {
+            NavKey::Up => Cursor::new(a.row.saturating_sub(1), a.col),
+            NavKey::Down => Cursor::new(a.row.saturating_add(1).min(last_row), a.col),
+            NavKey::Left => Cursor::new(a.row, a.col.saturating_sub(1)),
+            NavKey::Right => Cursor::new(a.row, a.col.saturating_add(1).min(last_col)),
+            NavKey::PageUp => Cursor::new(a.row.saturating_sub(page), a.col),
+            NavKey::PageDown => Cursor::new(a.row.saturating_add(page).min(last_row), a.col),
+            NavKey::Home => Cursor::new(a.row, 0),
+            NavKey::End => Cursor::new(a.row, last_col),
+            NavKey::CtrlHome => Cursor::new(0, 0),
+            NavKey::CtrlEnd => Cursor::new(last_row, last_col),
+            NavKey::CtrlUp | NavKey::CtrlDown | NavKey::CtrlLeft | NavKey::CtrlRight => {
+                clamp_to(edge(a, key), shape)
+            }
+        };
+        self.active = next;
+        if !shift {
+            self.anchor = next;
+            self.extra.clear();
+        } else {
+            self.anchor = clamp_to(self.anchor, shape);
+        }
+    }
+
+    /// Normalised primary range as (top-left, bottom-right).
+    pub fn bounds(&self) -> (Cursor, Cursor) {
+        normalise(self.anchor, self.active)
+    }
+
+    /// Primary range as a `vg_core::CellRange`.
+    pub fn range(&self) -> CellRange {
+        let (a, b) = self.bounds();
+        CellRange::new(
+            CellRef {
+                row: a.row,
+                col: a.col,
+            },
+            CellRef {
+                row: b.row,
+                col: b.col,
+            },
+        )
+    }
+
+    /// Every selected range, normalised, extra ranges first and the primary range last.
+    pub fn ranges(&self) -> impl Iterator<Item = (Cursor, Cursor)> + '_ {
+        self.extra
+            .iter()
+            .map(|&(a, b)| normalise(a, b))
+            .chain(std::iter::once(self.bounds()))
+    }
+
+    /// Whether `(row, col)` is in any selected range.
+    pub fn contains(&self, row: u64, col: Col) -> bool {
+        self.ranges()
+            .any(|(a, b)| (a.row..=b.row).contains(&row) && (a.col..=b.col).contains(&col))
+    }
+
+    /// Mouse selection: `extend` (Shift) moves only the active end, `add` (Ctrl) keeps the
+    /// current ranges and starts a new one; otherwise the selection becomes this single cell.
+    pub fn click(&mut self, row: u64, col: Col, extend: bool, add: bool) {
+        let c = Cursor::new(row, col);
+        if extend {
+            self.active = c;
+        } else if add {
+            self.extra.push((self.anchor, self.active));
+            self.anchor = c;
+            self.active = c;
+        } else {
+            *self = Selection::cell(row, col);
+        }
+    }
+
+    /// Selects whole rows `r0..=r1` (row header click/drag); `r0` is the anchor end.
+    pub fn select_rows(&mut self, r0: u64, r1: u64, shape: Shape) {
+        let last_col = shape.cols.saturating_sub(1);
+        self.extra.clear();
+        self.anchor = Cursor::new(r0, 0);
+        self.active = Cursor::new(r1, last_col);
+    }
+
+    /// Selects whole columns `c0..=c1` (column header click/drag).
+    pub fn select_cols(&mut self, c0: Col, c1: Col, shape: Shape) {
+        let last_row = shape.rows.saturating_sub(1);
+        self.extra.clear();
+        self.anchor = Cursor::new(0, c0);
+        self.active = Cursor::new(last_row, c1);
+    }
+
+    /// Selects the whole table (corner click, Ctrl+A).
+    pub fn select_all(&mut self, shape: Shape) {
+        self.extra.clear();
+        self.anchor = Cursor::new(0, 0);
+        self.active = Cursor::new(shape.rows.saturating_sub(1), shape.cols.saturating_sub(1));
+    }
+
+    /// True when some range covers every column of `row` (row header highlight).
+    pub fn is_full_row(&self, row: u64, shape: Shape) -> bool {
+        shape.cols > 0
+            && self.ranges().any(|(a, b)| {
+                a.col == 0 && b.col + 1 >= shape.cols && (a.row..=b.row).contains(&row)
+            })
+    }
+
+    /// True when some range covers every row of `col` (column header highlight).
+    pub fn is_full_col(&self, col: Col, shape: Shape) -> bool {
+        shape.rows > 0
+            && self.ranges().any(|(a, b)| {
+                a.row == 0 && b.row + 1 >= shape.rows && (a.col..=b.col).contains(&col)
+            })
+    }
+
+    /// Whether `row` intersects any range (header tint).
+    pub fn touches_row(&self, row: u64) -> bool {
+        self.ranges().any(|(a, b)| (a.row..=b.row).contains(&row))
+    }
+
+    /// Whether `col` intersects any range (header tint).
+    pub fn touches_col(&self, col: Col) -> bool {
+        self.ranges().any(|(a, b)| (a.col..=b.col).contains(&col))
+    }
+
+    /// Number of cells in all ranges (saturating; overlaps counted twice).
+    pub fn cell_count(&self) -> u64 {
+        self.ranges()
+            .map(|(a, b)| (b.row - a.row + 1).saturating_mul((b.col - a.col + 1) as u64))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Clamps every cursor to the table (after a filter shrinks it).
+    pub fn clamp(&mut self, shape: Shape) {
+        self.active = clamp_to(self.active, shape);
+        self.anchor = clamp_to(self.anchor, shape);
+        for (a, b) in &mut self.extra {
+            *a = clamp_to(*a, shape);
+            *b = clamp_to(*b, shape);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape() -> Shape {
+        Shape {
+            rows: 100,
+            cols: 10,
+            rows_exact: true,
+        }
+    }
+
+    fn no_edge(c: Cursor, _k: NavKey) -> Cursor {
+        c
+    }
+
+    /// Data edge mock: every column has data up to row 49.
+    fn edge(c: Cursor, k: NavKey) -> Cursor {
+        match k {
+            NavKey::CtrlDown => Cursor::new(if c.row < 49 { 49 } else { 99 }, c.col),
+            NavKey::CtrlUp => Cursor::new(0, c.col),
+            NavKey::CtrlRight => Cursor::new(c.row, 1_000),
+            NavKey::CtrlLeft => Cursor::new(c.row, 0),
+            _ => c,
+        }
+    }
+
+    #[test]
+    fn navigation_table() {
+        use NavKey::*;
+        // (start, key, shift, expected active, expected anchor)
+        type Pos = (u64, Col);
+        let cases: &[(Pos, NavKey, bool, Pos, Pos)] = &[
+            ((5, 5), Up, false, (4, 5), (4, 5)),
+            ((0, 5), Up, false, (0, 5), (0, 5)),
+            ((99, 5), Down, false, (99, 5), (99, 5)),
+            ((5, 0), Left, false, (5, 0), (5, 0)),
+            ((5, 9), Right, false, (5, 9), (5, 9)),
+            ((5, 5), Right, true, (5, 6), (5, 5)),
+            ((5, 5), PageDown, false, (25, 5), (25, 5)),
+            ((90, 5), PageDown, false, (99, 5), (99, 5)),
+            ((10, 5), PageUp, true, (0, 5), (10, 5)),
+            ((5, 5), Home, false, (5, 0), (5, 0)),
+            ((5, 5), End, true, (5, 9), (5, 5)),
+            ((5, 5), CtrlHome, false, (0, 0), (0, 0)),
+            ((5, 5), CtrlEnd, true, (99, 9), (5, 5)),
+            ((5, 5), CtrlDown, false, (49, 5), (49, 5)),
+            ((49, 5), CtrlDown, true, (99, 5), (49, 5)),
+            ((5, 5), CtrlRight, false, (5, 9), (5, 9)),
+            ((5, 5), CtrlLeft, false, (5, 0), (5, 0)),
+            ((5, 5), CtrlUp, false, (0, 5), (0, 5)),
+        ];
+        for &(start, key, shift, act, anc) in cases {
+            let mut s = Selection::cell(start.0, start.1);
+            s.handle_key(key, shift, shape(), 20, &edge);
+            assert_eq!(
+                (s.active, s.anchor),
+                (Cursor::new(act.0, act.1), Cursor::new(anc.0, anc.1)),
+                "{key:?} shift={shift} from {start:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shift_then_plain_collapses() {
+        let mut s = Selection::cell(3, 3);
+        s.handle_key(NavKey::Down, true, shape(), 10, &no_edge);
+        s.handle_key(NavKey::Right, true, shape(), 10, &no_edge);
+        assert_eq!(s.bounds(), (Cursor::new(3, 3), Cursor::new(4, 4)));
+        assert_eq!(s.cell_count(), 4);
+        s.handle_key(NavKey::Down, false, shape(), 10, &no_edge);
+        assert_eq!(s, Selection::cell(5, 4));
+    }
+
+    #[test]
+    fn empty_table_resets() {
+        let mut s = Selection::cell(3, 3);
+        s.handle_key(NavKey::Down, false, Shape::default(), 10, &no_edge);
+        assert_eq!(s, Selection::default());
+    }
+
+    #[test]
+    fn multi_range_and_headers() {
+        let sh = shape();
+        let mut s = Selection::cell(1, 1);
+        s.click(3, 2, true, false);
+        s.click(10, 5, false, true);
+        assert_eq!(s.extra.len(), 1);
+        assert!(s.contains(2, 2));
+        assert!(s.contains(10, 5));
+        assert!(!s.contains(5, 5));
+        assert_eq!(s.cell_count(), 7);
+        assert!(s.touches_row(2) && s.touches_col(5) && !s.touches_col(7));
+        s.select_rows(4, 6, sh);
+        assert!(s.is_full_row(5, sh) && !s.is_full_row(7, sh));
+        assert!(!s.is_full_col(0, sh));
+        s.select_cols(2, 2, sh);
+        assert!(s.is_full_col(2, sh) && !s.is_full_row(0, sh));
+        s.select_all(sh);
+        assert!(s.is_full_row(99, sh) && s.is_full_col(9, sh));
+        assert_eq!(s.range().rows(), 100);
+        s.click(7, 7, false, false);
+        assert_eq!(s, Selection::cell(7, 7));
+        let mut s = Selection::cell(99, 9);
+        s.extra.push((Cursor::new(50, 1), Cursor::new(80, 1)));
+        s.clamp(Shape {
+            rows: 10,
+            cols: 3,
+            rows_exact: true,
+        });
+        assert_eq!(s.active, Cursor::new(9, 2));
+        assert_eq!(s.extra[0].1, Cursor::new(9, 1));
+    }
+}
