@@ -1,6 +1,6 @@
 //! Test double for unit tests of the function families: an in-memory `EvalCtx` plus helpers
-#![allow(dead_code)]
 //! to build arguments and call registered functions by name.
+#![allow(dead_code)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use vg_core::{
