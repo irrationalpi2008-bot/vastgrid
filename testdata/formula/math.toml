@@ -1,0 +1,2161 @@
+[[case]]
+formula = "SUM(3,2)"
+inputs = { A2 = -5, A3 = 15, A4 = 30, A5 = "5", A6 = true }
+expected = 5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUM(\"5\",15,TRUE)"
+inputs = { A2 = -5, A3 = 15, A4 = 30, A5 = "5", A6 = true }
+expected = 21
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUM(A2:A4)"
+inputs = { A2 = -5, A3 = 15, A4 = 30, A5 = "5", A6 = true }
+expected = 40
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUM(A2:A4,15)"
+inputs = { A2 = -5, A3 = 15, A4 = 30, A5 = "5", A6 = true }
+expected = 55
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUM(A5,A6,2)"
+inputs = { A2 = -5, A3 = 15, A4 = 30, A5 = "5", A6 = true }
+expected = 2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUM(\"3\",TRUE)"
+expected = 4
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUM(A1:A3)"
+inputs = { A1 = 1, A2 = "3", A3 = true }
+expected = 1
+status = "verified"
+note = "range ignores text and bools: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUM(A1:A3)"
+inputs = { A1 = 1, A2 = "#N/A", A3 = 2 }
+expected = "#N/A"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "SUM(\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+note = "direct non-numeric text"
+
+[[case]]
+formula = "SUM({1,2;3,4})"
+expected = 10
+status = "verified"
+note = "array constant"
+
+[[case]]
+formula = "SUM({1,\"2\",TRUE})"
+expected = 1
+status = "verified"
+note = "arrays ignore text and bools like ranges"
+
+[[case]]
+formula = "SUM(A:A)"
+inputs = { A1 = 1, A5 = 2, A100 = 3 }
+expected = 6
+status = "verified"
+note = "whole column"
+
+[[case]]
+formula = "SUM(0.1,0.2,-0.3)"
+expected = 5.551115123125783e-17
+status = "verified"
+note = "plain sequential accumulation, no Kahan: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUM(A1:B2)"
+inputs = { A1 = 1, B1 = 2, A2 = 3, B2 = 4 }
+expected = 10
+status = "verified"
+note = "row-major area"
+
+[[case]]
+formula = "SUM(,1)"
+expected = 1
+status = "unverified"
+note = "omitted argument counts as 0"
+
+[[case]]
+formula = "SUM(1E+308,1E+308)"
+expected = "#NUM!"
+status = "unverified"
+note = "overflow"
+
+[[case]]
+formula = "SUMIF(A2:A5,\">160000\",B2:B5)"
+inputs = { A2 = 100000, A3 = 200000, A4 = 300000, A5 = 400000, B2 = 7000, B3 = 14000, B4 = 21000, B5 = 28000, C2 = 250000 }
+expected = 63000
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIF(A2:A5,\">160000\")"
+inputs = { A2 = 100000, A3 = 200000, A4 = 300000, A5 = 400000, B2 = 7000, B3 = 14000, B4 = 21000, B5 = 28000, C2 = 250000 }
+expected = 900000
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIF(A2:A5,300000,B2:B5)"
+inputs = { A2 = 100000, A3 = 200000, A4 = 300000, A5 = 400000, B2 = 7000, B3 = 14000, B4 = 21000, B5 = 28000, C2 = 250000 }
+expected = 21000
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIF(A2:A5,\">\"&C2,B2:B5)"
+inputs = { A2 = 100000, A3 = 200000, A4 = 300000, A5 = 400000, B2 = 7000, B3 = 14000, B4 = 21000, B5 = 28000, C2 = 250000 }
+expected = 49000
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIF(A2:A7,\"Fruits\",C2:C7)"
+inputs = { A2 = "Vegetables", A3 = "Vegetables", A4 = "Fruits", A6 = "Vegetables", A7 = "Fruits", B2 = "Tomatoes", B3 = "Celery", B4 = "Oranges", B5 = "Butter", B6 = "Carrots", B7 = "Apples", C2 = 2300, C3 = 5500, C4 = 800, C5 = 400, C6 = 4200, C7 = 1200 }
+expected = 2000
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIF(A2:A7,\"Vegetables\",C2:C7)"
+inputs = { A2 = "Vegetables", A3 = "Vegetables", A4 = "Fruits", A6 = "Vegetables", A7 = "Fruits", B2 = "Tomatoes", B3 = "Celery", B4 = "Oranges", B5 = "Butter", B6 = "Carrots", B7 = "Apples", C2 = 2300, C3 = 5500, C4 = 800, C5 = 400, C6 = 4200, C7 = 1200 }
+expected = 12000
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIF(B2:B7,\"*es\",C2:C7)"
+inputs = { A2 = "Vegetables", A3 = "Vegetables", A4 = "Fruits", A6 = "Vegetables", A7 = "Fruits", B2 = "Tomatoes", B3 = "Celery", B4 = "Oranges", B5 = "Butter", B6 = "Carrots", B7 = "Apples", C2 = 2300, C3 = 5500, C4 = 800, C5 = 400, C6 = 4200, C7 = 1200 }
+expected = 4300
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIF(A2:A7,\"\",C2:C7)"
+inputs = { A2 = "Vegetables", A3 = "Vegetables", A4 = "Fruits", A6 = "Vegetables", A7 = "Fruits", B2 = "Tomatoes", B3 = "Celery", B4 = "Oranges", B5 = "Butter", B6 = "Carrots", B7 = "Apples", C2 = 2300, C3 = 5500, C4 = 800, C5 = 400, C6 = 4200, C7 = 1200 }
+expected = 400
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIF(A2:A5,\">160000\",B2)"
+inputs = { A2 = 100000, A3 = 200000, A4 = 300000, A5 = 400000, B2 = 7000, B3 = 14000, B4 = 21000, B5 = 28000, C2 = 250000 }
+expected = 63000
+status = "verified"
+note = "sum_range resized from its top-left: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A2:A5,\"<=200000\",B2:B3)"
+inputs = { A2 = 100000, A3 = 200000, A4 = 300000, A5 = 400000, B2 = 7000, B3 = 14000, B4 = 21000, B5 = 28000, C2 = 250000 }
+expected = 21000
+status = "verified"
+note = "sum_range resized: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A4,\"=b\",B1:B4)"
+inputs = { A1 = "A", A2 = "b", A3 = "B", A4 = "c", B1 = 1, B2 = 2, B3 = 4, B4 = 8 }
+expected = 6
+status = "verified"
+note = "case-insensitive: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A4,\"<>b\",B1:B4)"
+inputs = { A1 = "A", A2 = "b", A3 = "B", A4 = "c", B1 = 1, B2 = 2, B3 = 4, B4 = 8 }
+expected = 9
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A4,5,B1:B4)"
+inputs = { A1 = 5, A2 = "5", A3 = 6, A4 = "x", B1 = 1, B2 = 2, B3 = 4, B4 = 8 }
+expected = 3
+status = "verified"
+note = "numeric criterion matches numeric text: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A4,\"5\",B1:B4)"
+inputs = { A1 = 5, A2 = "5", A3 = 6, A4 = "x", B1 = 1, B2 = 2, B3 = 4, B4 = 8 }
+expected = 3
+status = "verified"
+note = "numeric-looking text criterion: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A4,\">5\",B1:B4)"
+inputs = { A1 = 5, A2 = "7", A3 = 6, A4 = "x", B1 = 1, B2 = 2, B3 = 4, B4 = 8 }
+expected = 4
+status = "verified"
+note = "> criterion compares numbers only: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A4,\"a?c\",B1:B4)"
+inputs = { A1 = "abc", A2 = "ac", A3 = "AXC", A4 = "abbc", B1 = 1, B2 = 2, B3 = 4, B4 = 8 }
+expected = 5
+status = "verified"
+note = "? wildcard: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A4,\"~*\",B1:B4)"
+inputs = { A1 = "a", A2 = "*", A3 = "x*", A4 = "", B1 = 1, B2 = 2, B3 = 4, B4 = 8 }
+expected = 2
+status = "verified"
+note = "~ escape: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A4,\"=\",B1:B4)"
+inputs = { A1 = "a", A2 = "b", A3 = "c", B1 = 1, B2 = 2, B3 = 4, B4 = 8 }
+expected = 8
+status = "verified"
+note = "\"=\" matches empty cells: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A4,\"<>\",B1:B4)"
+inputs = { A1 = "a", A2 = "b", A3 = "c", B1 = 1, B2 = 2, B3 = 4, B4 = 8 }
+expected = 7
+status = "verified"
+note = "\"<>\" matches non-empty: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIF(A1:A3,\">1\",B1:B3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3, B1 = 1, B2 = "#DIV/0!", B3 = 4 }
+expected = "#DIV/0!"
+status = "unverified"
+note = "error in matched sum cell propagates"
+
+[[case]]
+formula = "SUMIF(A1:A3,\"<2\",B1:B3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3, B1 = 1, B2 = "#DIV/0!", B3 = 4 }
+expected = 1
+status = "unverified"
+note = "error in unmatched sum cell ignored"
+
+[[case]]
+formula = "SUMIF(A1:A3,TRUE,B1:B3)"
+inputs = { A1 = true, A2 = 1, A3 = true, B1 = 1, B2 = 2, B3 = 4 }
+expected = 5
+status = "unverified"
+note = "boolean criterion matches booleans only"
+
+[[case]]
+formula = "SUMIF(A:A,\">1\",B:B)"
+inputs = { A1 = 1, A2 = 2, A3 = 3, B1 = 1, B2 = 2, B3 = 4 }
+expected = 6
+status = "verified"
+note = "whole columns"
+
+[[case]]
+formula = "SUMIF(A1:A3,\">=2\")"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 5
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIFS(A2:A9,B2:B9,\"=A*\",C2:C9,\"Tom\")"
+inputs = { A2 = 5, A3 = 4, A4 = 15, A5 = 3, A6 = 22, A7 = 12, A8 = 10, A9 = 33, B2 = "Apples", B3 = "Apples", B4 = "Artichokes", B5 = "Artichokes", B6 = "Bananas", B7 = "Bananas", B8 = "Carrots", B9 = "Carrots", C2 = "Tom", C3 = "Sarah", C4 = "Tom", C5 = "Sarah", C6 = "Tom", C7 = "Sarah", C8 = "Tom", C9 = "Sarah" }
+expected = 20
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIFS(A2:A9,B2:B9,\"<>Bananas\",C2:C9,\"Tom\")"
+inputs = { A2 = 5, A3 = 4, A4 = 15, A5 = 3, A6 = 22, A7 = 12, A8 = 10, A9 = 33, B2 = "Apples", B3 = "Apples", B4 = "Artichokes", B5 = "Artichokes", B6 = "Bananas", B7 = "Bananas", B8 = "Carrots", B9 = "Carrots", C2 = "Tom", C3 = "Sarah", C4 = "Tom", C5 = "Sarah", C6 = "Tom", C7 = "Sarah", C8 = "Tom", C9 = "Sarah" }
+expected = 30
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMIFS(A2:A9,C2:C9,\"Sarah\")"
+inputs = { A2 = 5, A3 = 4, A4 = 15, A5 = 3, A6 = 22, A7 = 12, A8 = 10, A9 = 33, B2 = "Apples", B3 = "Apples", B4 = "Artichokes", B5 = "Artichokes", B6 = "Bananas", B7 = "Bananas", B8 = "Carrots", B9 = "Carrots", C2 = "Tom", C3 = "Sarah", C4 = "Tom", C5 = "Sarah", C6 = "Tom", C7 = "Sarah", C8 = "Tom", C9 = "Sarah" }
+expected = 52
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIFS(A2:A9,B2:B9,\"Carrots\",A2:A9,\">20\")"
+inputs = { A2 = 5, A3 = 4, A4 = 15, A5 = 3, A6 = 22, A7 = 12, A8 = 10, A9 = 33, B2 = "Apples", B3 = "Apples", B4 = "Artichokes", B5 = "Artichokes", B6 = "Bananas", B7 = "Bananas", B8 = "Carrots", B9 = "Carrots", C2 = "Tom", C3 = "Sarah", C4 = "Tom", C5 = "Sarah", C6 = "Tom", C7 = "Sarah", C8 = "Tom", C9 = "Sarah" }
+expected = 33
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIFS(A2:A8,B2:B9,\"Carrots\")"
+inputs = { A2 = 5, A3 = 4, A4 = 15, A5 = 3, A6 = 22, A7 = 12, A8 = 10, A9 = 33, B2 = "Apples", B3 = "Apples", B4 = "Artichokes", B5 = "Artichokes", B6 = "Bananas", B7 = "Bananas", B8 = "Carrots", B9 = "Carrots", C2 = "Tom", C3 = "Sarah", C4 = "Tom", C5 = "Sarah", C6 = "Tom", C7 = "Sarah", C8 = "Tom", C9 = "Sarah" }
+expected = "#VALUE!"
+status = "verified"
+note = "*IFS require equal-shaped ranges: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIFS(A2:A9,B2:B9,\"Kiwi\")"
+inputs = { A2 = 5, A3 = 4, A4 = 15, A5 = 3, A6 = 22, A7 = 12, A8 = 10, A9 = 33, B2 = "Apples", B3 = "Apples", B4 = "Artichokes", B5 = "Artichokes", B6 = "Bananas", B7 = "Bananas", B8 = "Carrots", B9 = "Carrots", C2 = "Tom", C3 = "Sarah", C4 = "Tom", C5 = "Sarah", C6 = "Tom", C7 = "Sarah", C8 = "Tom", C9 = "Sarah" }
+expected = 0
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMIFS(A:A,B:B,\"Apples\")"
+inputs = { A2 = 5, A3 = 4, A4 = 15, A5 = 3, A6 = 22, A7 = 12, A8 = 10, A9 = 33, B2 = "Apples", B3 = "Apples", B4 = "Artichokes", B5 = "Artichokes", B6 = "Bananas", B7 = "Bananas", B8 = "Carrots", B9 = "Carrots", C2 = "Tom", C3 = "Sarah", C4 = "Tom", C5 = "Sarah", C6 = "Tom", C7 = "Sarah", C8 = "Tom", C9 = "Sarah" }
+expected = 9
+status = "verified"
+note = "whole columns"
+
+[[case]]
+formula = "SUMIFS(A2:A9,B2:B9,\"*a*\",C2:C9,\"<>Tom\",A2:A9,\"<20\")"
+inputs = { A2 = 5, A3 = 4, A4 = 15, A5 = 3, A6 = 22, A7 = 12, A8 = 10, A9 = 33, B2 = "Apples", B3 = "Apples", B4 = "Artichokes", B5 = "Artichokes", B6 = "Bananas", B7 = "Bananas", B8 = "Carrots", B9 = "Carrots", C2 = "Tom", C3 = "Sarah", C4 = "Tom", C5 = "Sarah", C6 = "Tom", C7 = "Sarah", C8 = "Tom", C9 = "Sarah" }
+expected = 19
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMPRODUCT({3,4;8,6;1,9},{2,7;6,7;5,3})"
+expected = 156
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMPRODUCT(A1:B3,C1:D3)"
+inputs = { A1 = 3, A2 = 8, A3 = 1, B1 = 4, B2 = 6, B3 = 9, C1 = 2, C2 = 6, C3 = 5, D1 = 7, D2 = 7, D3 = 3 }
+expected = 156
+status = "verified"
+note = "Microsoft docs example data in ranges"
+
+[[case]]
+formula = "SUMPRODUCT(A1:A3)"
+inputs = { A1 = 3, A2 = 8, A3 = 1, B1 = 4, B2 = 6, B3 = 9, C1 = 2, C2 = 6, C3 = 5, D1 = 7, D2 = 7, D3 = 3 }
+expected = 12
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMPRODUCT(A1:A3,C1:D3)"
+inputs = { A1 = 3, A2 = 8, A3 = 1, B1 = 4, B2 = 6, B3 = 9, C1 = 2, C2 = 6, C3 = 5, D1 = 7, D2 = 7, D3 = 3 }
+expected = "#VALUE!"
+status = "verified"
+note = "dimensions must match: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMPRODUCT(A1:A3,B1:B3)"
+inputs = { A1 = 1, A2 = "x", A3 = 3, B1 = 2, B2 = 5, B3 = "0" }
+expected = 2
+status = "verified"
+note = "text treated as 0: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMPRODUCT(A1:A3,B1:B3)"
+inputs = { A1 = 1, A2 = "#N/A", A3 = 3, B1 = 2, B2 = 5, B3 = 0 }
+expected = "#N/A"
+status = "verified"
+note = "errors propagate: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMPRODUCT({1,2,3},{TRUE,TRUE,FALSE})"
+expected = 0
+status = "verified"
+note = "booleans in arrays are 0: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMPRODUCT(--(A1:A4>2),B1:B4)"
+inputs = { A1 = 1, A2 = 3, A3 = 2, A4 = 5, B1 = 1, B2 = 4, B3 = 2, B4 = 8 }
+expected = 12
+status = "verified"
+note = "classic conditional sum"
+
+[[case]]
+formula = "SUMPRODUCT((A1:A4>2)*B1:B4)"
+inputs = { A1 = 1, A2 = 3, A3 = 2, A4 = 5, B1 = 1, B2 = 4, B3 = 2, B4 = 8 }
+expected = 12
+status = "verified"
+note = "multiplied condition"
+
+[[case]]
+formula = "SUMPRODUCT(3,4)"
+expected = 12
+status = "verified"
+note = "scalar args allowed: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMPRODUCT({1,2},{3;4})"
+expected = "#VALUE!"
+status = "verified"
+note = "row vs column dims differ: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMSQ(3,4)"
+expected = 25
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMSQ(A1:A3,2)"
+inputs = { A1 = 1, A2 = "x", A3 = 3 }
+expected = 14
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SUMSQ(-2)"
+expected = 4
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "PRODUCT(A2:A4)"
+inputs = { A2 = 5, A3 = 15, A4 = 30 }
+expected = 2250
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PRODUCT(A2:A4,2)"
+inputs = { A2 = 5, A3 = 15, A4 = 30 }
+expected = 4500
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PRODUCT(B1:B3)"
+inputs = { B1 = "x" }
+expected = 0
+status = "unverified"
+note = "no numbers => 0"
+
+[[case]]
+formula = "PRODUCT(\"2\",3)"
+expected = 6
+status = "verified"
+note = "direct numeric text coerced: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "PRODUCT(A1:A3)"
+inputs = { A1 = 2, A2 = "x", A3 = 3 }
+expected = 6
+status = "verified"
+note = "text ignored in ranges: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ABS(2)"
+expected = 2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ABS(-2)"
+expected = 2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ABS(A2)"
+inputs = { A2 = -4 }
+expected = 4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ABS(\"-3\")"
+expected = 3
+status = "verified"
+note = "numeric text coerced"
+
+[[case]]
+formula = "ABS(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "text coercion: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ABS(TRUE)"
+expected = 1
+status = "verified"
+note = "TRUE coerces to 1"
+
+[[case]]
+formula = "SIGN(10)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SIGN(4-4)"
+expected = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SIGN(-0.00003)"
+expected = -1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INT(8.9)"
+expected = 8
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INT(-8.9)"
+expected = -9
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "A2-INT(A2)"
+inputs = { A2 = 19.5 }
+expected = 0.5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INT(-0.5)"
+expected = -1
+status = "verified"
+note = "INT floors: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "TRUNC(8.9)"
+expected = 8
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "TRUNC(-8.9)"
+expected = -8
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "TRUNC(0.45)"
+expected = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "TRUNC(3.14159,2)"
+expected = 3.14
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "TRUNC(-1234.567,-2)"
+expected = -1200
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(2.15,1)"
+expected = 2.2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(2.149,1)"
+expected = 2.1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(-1.475,2)"
+expected = -1.48
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(21.5,-1)"
+expected = 20
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(626.3,-3)"
+expected = 1000
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(1.98,-1)"
+expected = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(-50.55,-2)"
+expected = -100
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(2.675,2)"
+expected = 2.68
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(-2.5,0)"
+expected = -3
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(1234.5678,-2)"
+expected = 1200
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(2.5,0)"
+expected = 3
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(0.5,0)"
+expected = 1
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(1.005,2)"
+expected = 1.01
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(0.285,2)"
+expected = 0.29
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(-0.5,0)"
+expected = -1
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(1234.5678,2)"
+expected = 1234.57
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(5,-1)"
+expected = 10
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(4.9999,-1)"
+expected = 0
+status = "verified"
+note = "half away from zero on 15 significant digits: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(2.5,0.9)"
+expected = 3
+status = "unverified"
+note = "num_digits truncated"
+
+[[case]]
+formula = "ROUND(1/3,20)"
+expected = 0.3333333333333333
+status = "unverified"
+note = "more digits than precision returns input"
+
+[[case]]
+formula = "ROUND(\"x\",1)"
+expected = "#VALUE!"
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUNDUP(3.2,0)"
+expected = 4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDUP(76.9,0)"
+expected = 77
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDUP(3.14159,3)"
+expected = 3.142
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDUP(-3.14159,1)"
+expected = -3.2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDUP(31415.92654,-2)"
+expected = 31500
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDUP(0.001,0)"
+expected = 1
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUNDUP(5,-3)"
+expected = 1000
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUNDUP(2.0000001,0)"
+expected = 3
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUNDUP(-2.1,0)"
+expected = -3
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUNDDOWN(3.2,0)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDDOWN(76.9,0)"
+expected = 76
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDDOWN(3.14159,3)"
+expected = 3.141
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDDOWN(-3.14159,1)"
+expected = -3.1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDDOWN(31415.92654,-2)"
+expected = 31400
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUNDDOWN(-3.9,0)"
+expected = -3
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUNDDOWN(999,-3)"
+expected = 0
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUNDDOWN(2.675,2)"
+expected = 2.67
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "MROUND(10,3)"
+expected = 9
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MROUND(-10,-3)"
+expected = -9
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MROUND(1.3,0.2)"
+expected = 1.4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MROUND(5,-2)"
+expected = "#NUM!"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MROUND(7.5,5)"
+expected = 10
+status = "verified"
+note = "half away from zero: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "MROUND(5,0)"
+expected = 0
+status = "unverified"
+note = "multiple 0 => 0"
+
+[[case]]
+formula = "MROUND(0.3,0.1)"
+expected = 0.3
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "CEILING(2.5,1)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING(-2.5,-2)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING(-2.5,2)"
+expected = -2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING(1.5,0.1)"
+expected = 1.5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING(0.234,0.01)"
+expected = 0.24
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING(2.5,-2)"
+expected = "#NUM!"
+status = "unverified"
+note = "positive number with negative significance"
+
+[[case]]
+formula = "CEILING(5,0)"
+expected = 0
+status = "unverified"
+note = "significance 0 => 0"
+
+[[case]]
+formula = "CEILING(4.42,0.05)"
+expected = 4.45
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "FLOOR(3.7,2)"
+expected = 2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR(-2.5,-2)"
+expected = -2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR(2.5,-2)"
+expected = "#NUM!"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR(1.58,0.1)"
+expected = 1.5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR(0.234,0.01)"
+expected = 0.23
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR(-2.5,2)"
+expected = -4
+status = "verified"
+note = "Microsoft docs: negative number, positive significance rounds away from zero"
+
+[[case]]
+formula = "FLOOR(5,0)"
+expected = "#DIV/0!"
+status = "unverified"
+note = "significance 0"
+
+[[case]]
+formula = "FLOOR(0,2)"
+expected = 0
+status = "unverified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.MATH(24.3,5)"
+expected = 25
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.MATH(6.7)"
+expected = 7
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.MATH(-8.1,2)"
+expected = -8
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.MATH(-5.5,2,-1)"
+expected = -6
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.MATH(-5.5)"
+expected = -5
+status = "verified"
+note = "Microsoft docs rule"
+
+[[case]]
+formula = "CEILING.MATH(5.5,-2)"
+expected = 6
+status = "verified"
+note = "sign of significance ignored (docs)"
+
+[[case]]
+formula = "FLOOR.MATH(24.3,5)"
+expected = 20
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR.MATH(6.7)"
+expected = 6
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR.MATH(-8.1,2)"
+expected = -10
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR.MATH(-5.5,2,-1)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR.MATH(-5.5)"
+expected = -6
+status = "verified"
+note = "Microsoft docs rule"
+
+[[case]]
+formula = "EVEN(1.5)"
+expected = 2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "EVEN(3)"
+expected = 4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "EVEN(2)"
+expected = 2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "EVEN(-1)"
+expected = -2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ODD(1.5)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ODD(3)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ODD(2)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ODD(-1)"
+expected = -1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ODD(-2)"
+expected = -3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "EVEN(0)"
+expected = 0
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "ODD(0)"
+expected = 1
+status = "unverified"
+note = "ODD(0)"
+
+[[case]]
+formula = "EVEN(-2.5)"
+expected = -4
+status = "verified"
+note = "docs rule: away from zero"
+
+[[case]]
+formula = "MOD(3,2)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MOD(-3,2)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MOD(3,-2)"
+expected = -1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MOD(-3,-2)"
+expected = -1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MOD(5,0)"
+expected = "#DIV/0!"
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "MOD(10,3)"
+expected = 1
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "MOD(-10,3)"
+expected = 2
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "MOD(7.5,2)"
+expected = 1.5
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "MOD(0,5)"
+expected = 0
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "MOD(-7.5,2)"
+expected = 0.5
+status = "verified"
+note = "n - d*INT(n/d): ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "QUOTIENT(5,2)"
+expected = 2
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "QUOTIENT(4.5,3.1)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "QUOTIENT(-10,3)"
+expected = -3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "QUOTIENT(1,0)"
+expected = "#DIV/0!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "POWER(5,2)"
+expected = 25
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(POWER(98.6,3.2),3)"
+expected = 2401077.222
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(POWER(4,5/4),6)"
+expected = 5.656854
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "POWER(0,0)"
+expected = "#NUM!"
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "POWER(-8,1/3)"
+expected = "#NUM!"
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "POWER(10,400)"
+expected = "#NUM!"
+status = "verified"
+note = "overflow: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "POWER(-2,3)"
+expected = -8
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "POWER(0,-1)"
+expected = "#DIV/0!"
+status = "unverified"
+note = "0 to negative power"
+
+[[case]]
+formula = "POWER(2,-1)"
+expected = 0.5
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "POWER(2,0.5)"
+expected = 1.4142135623730951
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "2^10"
+expected = 1024
+status = "verified"
+note = "operator"
+
+[[case]]
+formula = "0^0"
+expected = "#NUM!"
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SQRT(16)"
+expected = 4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SQRT(A2)"
+inputs = { A2 = -16 }
+expected = "#NUM!"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SQRT(ABS(A2))"
+inputs = { A2 = -16 }
+expected = 4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SQRT(-1)"
+expected = "#NUM!"
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SQRT(2)"
+expected = 1.4142135623730951
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(SQRTPI(1),6)"
+expected = 1.772454
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(SQRTPI(2),6)"
+expected = 2.506628
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SQRTPI(-1)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "ROUND(EXP(1),8)"
+expected = 2.71828183
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(EXP(2),7)"
+expected = 7.3890561
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "EXP(0)"
+expected = 1
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "EXP(710)"
+expected = "#NUM!"
+status = "verified"
+note = "overflow: ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(LN(86),7)"
+expected = 4.4543473
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(LN(2.7182818),6)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LN(EXP(3))"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LN(0)"
+expected = "#NUM!"
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "LN(-1)"
+expected = "#NUM!"
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "LOG(10)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOG(8,2)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(LOG(86,2.7182818),7)"
+expected = 4.4543473
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOG(0)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "LOG(10,1)"
+expected = "#DIV/0!"
+status = "unverified"
+note = "base 1"
+
+[[case]]
+formula = "LOG(100,10)"
+expected = 2
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "LOG(1000)"
+expected = 3
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(LOG10(86),4)"
+expected = 1.9345
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOG10(10)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOG10(1E+5)"
+expected = 5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOG10(10^5)"
+expected = 5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOG10(-1)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "PI()"
+expected = 3.141592653589793
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PI()/2"
+expected = 1.5707963267948966
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(SQRT(PI()*2),6)"
+expected = 2.506628
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(PI()*(3^2),6)"
+expected = 28.274334
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "RAND()"
+expected = 0.5
+status = "unverified"
+note = "golden runner fixes RAND() at 0.5"
+
+[[case]]
+formula = "RANDBETWEEN(1,100)"
+expected = 51
+status = "unverified"
+note = "a+floor(rand*(b-a+1)) with rand=0.5"
+
+[[case]]
+formula = "RANDBETWEEN(-1,0)"
+expected = 0
+status = "unverified"
+note = "rand=0.5"
+
+[[case]]
+formula = "RANDBETWEEN(1.5,3.5)"
+expected = 3
+status = "unverified"
+note = "ceil(a)/floor(b) then rand=0.5"
+
+[[case]]
+formula = "RANDBETWEEN(5,1)"
+expected = "#NUM!"
+status = "unverified"
+note = "bottom > top"
+
+[[case]]
+formula = "FACT(5)"
+expected = 120
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FACT(1.9)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FACT(0)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FACT(-1)"
+expected = "#NUM!"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FACT(1)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FACT(170)"
+expected = 7.257415615307994e+306
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "FACT(171)"
+expected = "#NUM!"
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "FACT(20)"
+expected = 2432902008176640000
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "FACTDOUBLE(6)"
+expected = 48
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FACTDOUBLE(7)"
+expected = 105
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FACTDOUBLE(-1)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "FACTDOUBLE(0)"
+expected = 1
+status = "unverified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "COMBIN(8,2)"
+expected = 28
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "COMBIN(8.9,2.9)"
+expected = 28
+status = "verified"
+note = "arguments truncated (docs)"
+
+[[case]]
+formula = "COMBIN(2,3)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "COMBIN(-1,0)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "COMBIN(5,0)"
+expected = 1
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "COMBIN(52,5)"
+expected = 2598960
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "COMBIN(100,50)"
+expected = 1.0089134454556417e+29
+tol = 1000000000000000.0
+status = "unverified"
+note = "large result"
+
+[[case]]
+formula = "PERMUT(100,3)"
+expected = 970200
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERMUT(3,2)"
+expected = 6
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERMUT(3,4)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "PERMUT(3.9,2.9)"
+expected = 6
+status = "verified"
+note = "arguments truncated (docs)"
+
+[[case]]
+formula = "PERMUT(5,0)"
+expected = 1
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "GCD(5,2)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GCD(24,36)"
+expected = 12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GCD(7,1)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GCD(5,0)"
+expected = 5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GCD(24.9,36.2)"
+expected = 12
+status = "verified"
+note = "truncates (docs)"
+
+[[case]]
+formula = "GCD(-1,2)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "GCD(A1:A3)"
+inputs = { A1 = 12, A2 = 18, A3 = 30 }
+expected = 6
+status = "verified"
+note = "range argument"
+
+[[case]]
+formula = "LCM(5,2)"
+expected = 10
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LCM(24,36)"
+expected = 72
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LCM(3,0)"
+expected = 0
+status = "unverified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LCM(-1,2)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "LCM(2,3,4)"
+expected = 12
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "ROUND(SIN(PI()),10)"
+expected = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SIN(PI()/2)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(SIN(30*PI()/180),10)"
+expected = 0.5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(SIN(RADIANS(30)),10)"
+expected = 0.5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(COS(1.047),7)"
+expected = 0.5001711
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(COS(60*PI()/180),10)"
+expected = 0.5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(COS(RADIANS(60)),10)"
+expected = 0.5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(TAN(0.785),8)"
+expected = 0.99920399
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(TAN(45*PI()/180),10)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(TAN(RADIANS(45)),10)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ASIN(-0.5),7)"
+expected = -0.5235988
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ASIN(-0.5)*180/PI(),10)"
+expected = -30
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(DEGREES(ASIN(-0.5)),10)"
+expected = -30
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ASIN(2)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "ROUND(ACOS(-0.5),9)"
+expected = 2.094395102
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ACOS(-0.5)*180/PI(),10)"
+expected = 120
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ACOS(1.5)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "ROUND(ATAN(1),9)"
+expected = 0.785398163
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ATAN(1)*180/PI(),10)"
+expected = 45
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ATAN2(1,1),9)"
+expected = 0.785398163
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ATAN2(-1,-1),8)"
+expected = -2.35619449
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ATAN2(-1,-1)*180/PI(),10)"
+expected = -135
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ATAN2(0,0)"
+expected = "#DIV/0!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "ROUND(ATAN2(0,1),10)"
+expected = 1.5707963268
+status = "verified"
+note = "ATAN2(x,y): y over x"
+
+[[case]]
+formula = "ROUND(SINH(1),9)"
+expected = 1.175201194
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(COSH(4),8)"
+expected = 27.30823284
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(COSH(EXP(1)),9)"
+expected = 7.610125139
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(TANH(-2),5)"
+expected = -0.96403
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "TANH(0)"
+expected = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(TANH(0.5),6)"
+expected = 0.462117
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ASINH(-2.5),9)"
+expected = -1.647231146
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ASINH(10),8)"
+expected = 2.99822295
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ACOSH(1)"
+expected = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ACOSH(10),6)"
+expected = 2.993223
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ACOSH(0.5)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "ROUND(ATANH(0.76159416),8)"
+expected = 1.00000001
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(ATANH(-0.1),6)"
+expected = -0.100335
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ATANH(1)"
+expected = "#NUM!"
+status = "verified"
+note = "docs rule"
+
+[[case]]
+formula = "DEGREES(PI())"
+expected = 180
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROUND(RADIANS(270),6)"
+expected = 4.712389
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SIN(0)"
+expected = 0
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "COS(0)"
+expected = 1
+status = "verified"
+note = "ARCHITECTURE.md 7 / brief rule"
+
+[[case]]
+formula = "SIN(1E+10)"
+expected = "#NUM!"
+status = "unverified"
+note = "Excel limit |x| < 2^27 for trig"
+
+[[case]]
+formula = "SUBTOTAL(9,A2:A5)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 303
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUBTOTAL(1,A2:A5)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 75.75
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUBTOTAL(2,A2:A5)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 4
+status = "verified"
+note = "COUNT"
+
+[[case]]
+formula = "SUBTOTAL(3,A1:A5)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 4
+status = "verified"
+note = "COUNTA"
+
+[[case]]
+formula = "SUBTOTAL(4,A2:A5)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 150
+status = "verified"
+note = "MAX"
+
+[[case]]
+formula = "SUBTOTAL(5,A2:A5)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 10
+status = "verified"
+note = "MIN"
+
+[[case]]
+formula = "SUBTOTAL(6,A2:A3)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 1200
+status = "verified"
+note = "PRODUCT"
+
+[[case]]
+formula = "ROUND(SUBTOTAL(7,A2:A5),6)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 69.70593
+status = "verified"
+note = "STDEV"
+
+[[case]]
+formula = "ROUND(SUBTOTAL(8,A2:A5),6)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 60.367106
+status = "verified"
+note = "STDEVP"
+
+[[case]]
+formula = "ROUND(SUBTOTAL(10,A2:A5),6)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 4858.916667
+status = "verified"
+note = "VAR"
+
+[[case]]
+formula = "ROUND(SUBTOTAL(11,A2:A5),6)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 3644.1875
+status = "verified"
+note = "VARP"
+
+[[case]]
+formula = "SUBTOTAL(109,A2:A5)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 303
+status = "unverified"
+note = "hidden rows not detectable: 101-111 behave like 1-11"
+
+[[case]]
+formula = "SUBTOTAL(12,A2:A5)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = "#VALUE!"
+status = "unverified"
+note = "invalid function_num"
+
+[[case]]
+formula = "SUBTOTAL(9,A2:A5,A2)"
+inputs = { A2 = 120, A3 = 10, A4 = 150, A5 = 23 }
+expected = 423
+status = "verified"
+note = "several refs"
+
+[[case]]
+formula = "AGGREGATE(4,6,A1:A11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 96
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "AGGREGATE(14,6,A1:A11,3)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 72
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "AGGREGATE(15,6,A1:A11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = "#VALUE!"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "AGGREGATE(12,6,A1:A11,B1:B11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 68
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "AGGREGATE(13,6,A1:A11,B1:B11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 53
+status = "verified"
+note = "MODE ignoring errors"
+
+[[case]]
+formula = "AGGREGATE(15,6,A1:A11,2)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 31
+status = "verified"
+note = "SMALL ignoring errors"
+
+[[case]]
+formula = "AGGREGATE(9,0,A1:A11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = "#DIV/0!"
+status = "verified"
+note = "option 0 propagates errors"
+
+[[case]]
+formula = "AGGREGATE(9,2,A1:A11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 462
+status = "verified"
+note = "option 2 ignores errors"
+
+[[case]]
+formula = "AGGREGATE(9,3,B1:B11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 847
+status = "verified"
+note = "option 3"
+
+[[case]]
+formula = "AGGREGATE(1,6,B1:B11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 77
+status = "verified"
+note = "AVERAGE"
+
+[[case]]
+formula = "AGGREGATE(2,6,A1:A11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 9
+status = "verified"
+note = "COUNT"
+
+[[case]]
+formula = "AGGREGATE(3,6,A1:A11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 9
+status = "unverified"
+note = "COUNTA ignoring errors"
+
+[[case]]
+formula = "AGGREGATE(16,6,B1:B11,0.5)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 82
+status = "verified"
+note = "PERCENTILE.INC"
+
+[[case]]
+formula = "AGGREGATE(17,6,B1:B11,1)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 64
+status = "verified"
+note = "QUARTILE.INC"
+
+[[case]]
+formula = "AGGREGATE(18,6,B1:B11,0.5)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 82
+status = "verified"
+note = "PERCENTILE.EXC"
+
+[[case]]
+formula = "AGGREGATE(19,6,B1:B11,1)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 63
+status = "verified"
+note = "QUARTILE.EXC"
+
+[[case]]
+formula = "AGGREGATE(20,6,B1:B11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = "#VALUE!"
+status = "unverified"
+note = "function_num out of range"
+
+[[case]]
+formula = "AGGREGATE(9,8,B1:B11)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = "#VALUE!"
+status = "unverified"
+note = "options out of range"
+
+[[case]]
+formula = "AGGREGATE(14,6,A1:A11/(A1:A11>40),1)"
+inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 = 32, A8 = 81, A9 = 33, A10 = 53, A11 = 34, B1 = 82, B2 = 65, B3 = 95, B4 = 63, B5 = 53, B6 = 71, B7 = 55, B8 = 83, B9 = 100, B10 = 91, B11 = 89 }
+expected = 96
+status = "verified"
+note = "array form with computed errors"

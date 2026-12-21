@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="6" uniqueCount="5">
+<si><t>Header</t></si>
+<si><r><rPr><b/><sz val="11"/></rPr><t>Rich</t></r><r><rPr><i/><sz val="11"/></rPr><t xml:space="preserve"> text</t></r><rPh sb="0" eb="4"><t>リッチ</t></rPh><phoneticPr fontId="1"/></si>
+<si><t>carriage_x000D_return</t></si>
+<si><t xml:space="preserve">  spaces  </t></si>
+<si><t>Ünïcödé 😀 &amp; &lt;xml&gt;</t></si>
+</sst>

@@ -1,0 +1,615 @@
+//! Workbook-level parts: workbook.xml (sheets, props, defined names), styles.xml and
+//! sharedStrings.xml.
+use crate::datefmt::numfmt_is_date;
+use crate::opc::{attr, truthy, xml_err, xml_reader, Package, Rel};
+use crate::shift::strip_xlfn;
+use crate::store::StringPool;
+use crate::util::{decode_text, utf16_len};
+use quick_xml::events::{BytesStart, Event};
+use rustc_hash::FxHashMap;
+use std::io::Read;
+use std::sync::Arc;
+use vg_core::{
+    CellXf, CoreError, DateSystem, DefinedName, HAlign, Result, SheetId, StyleId, StyleSheet,
+    WorkbookProps, MAX_CELL_CHARS,
+};
+
+/// Text captured for one cell / shared string is capped (the rest is dropped with a warning).
+pub(crate) const MAX_TEXT_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SheetKind {
+    Work,
+    Chart,
+    Dialog,
+    Macro,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SheetEntry {
+    pub name: String,
+    pub hidden: bool,
+    pub part: Option<String>,
+    pub kind: SheetKind,
+}
+
+pub(crate) struct Structure {
+    pub sheets: Vec<SheetEntry>,
+    pub props: WorkbookProps,
+    pub names: Vec<DefinedName>,
+    pub sst_part: Option<String>,
+    pub styles_part: Option<String>,
+}
+
+/// Locates and parses the workbook part. Rejects macro-enabled and binary workbooks.
+pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
+    let root = pkg.rels("")?;
+    let wb = root
+        .iter()
+        .find(|r| r.is("officeDocument") && !r.external)
+        .map(|r| r.target.clone())
+        .filter(|t| pkg.has(t))
+        .or_else(|| {
+            pkg.has("xl/workbook.xml")
+                .then(|| "xl/workbook.xml".to_string())
+        })
+        .ok_or_else(|| CoreError::Parse("no workbook part found".into()))?;
+    if let Some(ct) = pkg.content_type(&wb) {
+        let ct = ct.to_ascii_lowercase();
+        if ct.contains("macroenabled") {
+            return Err(CoreError::Unsupported(
+                "macro-enabled workbook (.xlsm/.xltm/.xlsb): VBA is not supported".into(),
+            ));
+        }
+        if ct.contains("binary") {
+            return Err(CoreError::Unsupported("binary workbook (.xlsb)".into()));
+        }
+    }
+    let rels = pkg.rels(&wb)?;
+    let by_id: FxHashMap<&str, &Rel> = rels.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut s = Structure {
+        sheets: Vec::new(),
+        props: WorkbookProps::default(),
+        names: Vec::new(),
+        sst_part: rels
+            .iter()
+            .find(|r| r.is("sharedStrings") && !r.external)
+            .map(|r| r.target.clone()),
+        styles_part: rels
+            .iter()
+            .find(|r| r.is("styles") && !r.external)
+            .map(|r| r.target.clone()),
+    };
+    let Some((r, _)) = pkg.open_part(&wb, None)? else {
+        return Err(CoreError::Parse("workbook part missing".into()));
+    };
+    let mut x = xml_reader(r);
+    let mut buf = Vec::new();
+    let mut name: Option<DefinedName> = None;
+    let mut text = Vec::new();
+    loop {
+        let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+        match ev {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let empty = matches!(ev, Event::Empty(_));
+                match e.local_name().as_ref() {
+                    b"workbookPr" => {
+                        if truthy(attr(e, b"date1904")) {
+                            s.props.date_system = DateSystem::Y1904;
+                        }
+                    }
+                    b"calcPr" => {
+                        s.props.manual_calc = attr(e, b"calcMode").as_deref() == Some("manual");
+                        s.props.iterate = truthy(attr(e, b"iterate"));
+                        s.props.full_calc_on_load = truthy(attr(e, b"fullCalcOnLoad"));
+                    }
+                    b"sheet" => {
+                        let rid = attr(e, b"id");
+                        let rel = rid.as_deref().and_then(|id| by_id.get(id));
+                        let kind = match rel {
+                            Some(r) if r.is("chartsheet") => SheetKind::Chart,
+                            Some(r) if r.is("dialogsheet") => SheetKind::Dialog,
+                            Some(r) if r.is("xlMacrosheet") || r.is("xlIntlMacrosheet") => {
+                                SheetKind::Macro
+                            }
+                            _ => SheetKind::Work,
+                        };
+                        let state = attr(e, b"state").unwrap_or_default();
+                        s.sheets.push(SheetEntry {
+                            name: attr(e, b"name")
+                                .unwrap_or_else(|| format!("Sheet{}", s.sheets.len() + 1)),
+                            hidden: state == "hidden" || state == "veryHidden",
+                            part: rel.filter(|r| !r.external).map(|r| r.target.clone()),
+                            kind,
+                        });
+                    }
+                    b"definedName" => {
+                        let dn = DefinedName {
+                            name: attr(e, b"name").unwrap_or_default(),
+                            refers_to: String::new(),
+                            scope: attr(e, b"localSheetId")
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .map(SheetId),
+                        };
+                        if empty {
+                            s.names.push(dn);
+                        } else {
+                            name = Some(dn);
+                            text.clear();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(ref t) if name.is_some() => {
+                if text.len() < MAX_TEXT_BYTES {
+                    text.extend_from_slice(t.as_ref());
+                }
+            }
+            Event::End(ref e) if e.local_name().as_ref() == b"definedName" => {
+                if let Some(mut dn) = name.take() {
+                    dn.refers_to = strip_xlfn(&decode_text(&text));
+                    s.names.push(dn);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(s)
+}
+
+/// Parsed styles: the deduplicated `StyleSheet` plus the raw-xf-index -> StyleId map.
+pub(crate) struct Styles {
+    pub sheet: Arc<StyleSheet>,
+    pub xf_map: Vec<StyleId>,
+    /// Per StyleId: does its number format display a date/time?
+    pub is_date: Vec<bool>,
+    pub features: Vec<String>,
+}
+
+impl Styles {
+    pub fn empty() -> Styles {
+        Styles {
+            sheet: Arc::new(StyleSheet {
+                custom_numfmts: Vec::new(),
+                xfs: vec![CellXf::default()],
+            }),
+            xf_map: vec![0],
+            is_date: vec![false],
+            features: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn map(&self, raw: u32) -> StyleId {
+        self.xf_map.get(raw as usize).copied().unwrap_or(0)
+    }
+}
+
+#[derive(Default, Clone)]
+struct Font {
+    bold: bool,
+    italic: bool,
+    color: Option<[u8; 3]>,
+    /// size, name, underline, strike: anything the writer cannot reproduce.
+    extra: String,
+}
+
+#[derive(Default, Clone)]
+struct RawXf {
+    numfmt: u32,
+    font: usize,
+    fill: usize,
+    border: usize,
+    xf_id: usize,
+    apply_numfmt_off: bool,
+    halign: HAlign,
+    wrap: bool,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Sect {
+    None,
+    NumFmts,
+    Fonts,
+    Fills,
+    Borders,
+    StyleXfs,
+    CellXfs,
+    Other,
+}
+
+fn rgb(e: &BytesStart<'_>) -> Option<[u8; 3]> {
+    let v = attr(e, b"rgb")?;
+    // Byte-based: attribute values are arbitrary text and may hold multibyte characters.
+    let b = v.as_bytes();
+    let hex = if b.len() == 8 { &b[2..] } else { b };
+    if hex.len() != 6 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let n = hex
+        .iter()
+        .fold(0u32, |n, &c| n << 4 | (c as char).to_digit(16).unwrap_or(0));
+    Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
+}
+
+fn on_flag(e: &BytesStart<'_>) -> bool {
+    !matches!(
+        attr(e, b"val").as_deref(),
+        Some("0") | Some("false") | Some("none")
+    )
+}
+
+pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
+    let mut x = xml_reader(r);
+    let mut buf = Vec::new();
+    let mut sect = Sect::None;
+    let mut numfmts: Vec<(u32, Arc<str>)> = Vec::new();
+    let mut fonts: Vec<Font> = Vec::new();
+    let mut fills: Vec<Option<[u8; 3]>> = Vec::new();
+    let mut fill_solid = false;
+    let mut borders: Vec<bool> = Vec::new();
+    let mut style_xfs: Vec<u32> = Vec::new();
+    let mut xfs: Vec<RawXf> = Vec::new();
+    loop {
+        let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+        match ev {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let start = matches!(ev, Event::Start(_));
+                let ln = e.local_name();
+                let n = ln.as_ref();
+                match (sect, n) {
+                    (_, b"numFmts") if start => sect = Sect::NumFmts,
+                    (_, b"fonts") if start => sect = Sect::Fonts,
+                    (_, b"fills") if start => sect = Sect::Fills,
+                    (_, b"borders") if start => sect = Sect::Borders,
+                    (_, b"cellStyleXfs") if start => sect = Sect::StyleXfs,
+                    (_, b"cellXfs") if start => sect = Sect::CellXfs,
+                    (
+                        Sect::None,
+                        b"dxfs" | b"cellStyles" | b"colors" | b"extLst" | b"tableStyles",
+                    ) if start => sect = Sect::Other,
+                    (Sect::NumFmts, b"numFmt") => {
+                        if let (Some(id), Some(code)) = (
+                            attr(e, b"numFmtId").and_then(|v| v.parse().ok()),
+                            attr(e, b"formatCode"),
+                        ) {
+                            numfmts.retain(|(i, _)| *i != id);
+                            numfmts.push((id, Arc::from(code)));
+                        }
+                    }
+                    (Sect::Fonts, b"font") => fonts.push(Font::default()),
+                    (Sect::Fonts, _) => {
+                        if let Some(f) = fonts.last_mut() {
+                            match n {
+                                b"b" => f.bold = on_flag(e),
+                                b"i" => f.italic = on_flag(e),
+                                b"color" => f.color = rgb(e),
+                                b"sz" | b"name" | b"u" | b"strike"
+                                    if n != b"strike" || on_flag(e) =>
+                                {
+                                    f.extra.push_str(&String::from_utf8_lossy(n));
+                                    f.extra.push('=');
+                                    f.extra.push_str(&attr(e, b"val").unwrap_or_default());
+                                    f.extra.push(';');
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    (Sect::Fills, b"fill") => {
+                        fills.push(None);
+                        fill_solid = false;
+                    }
+                    (Sect::Fills, b"patternFill") => {
+                        fill_solid = attr(e, b"patternType").as_deref() == Some("solid");
+                    }
+                    (Sect::Fills, b"fgColor") => {
+                        if fill_solid {
+                            if let Some(f) = fills.last_mut() {
+                                *f = rgb(e);
+                            }
+                        }
+                    }
+                    (Sect::Borders, b"border") => {
+                        borders.push(false);
+                    }
+                    (
+                        Sect::Borders,
+                        b"left" | b"right" | b"top" | b"bottom" | b"start" | b"end" | b"diagonal",
+                    ) => {
+                        let styled = attr(e, b"style").is_some_and(|s| s != "none");
+                        if styled {
+                            if let Some(b) = borders.last_mut() {
+                                *b = true;
+                            }
+                        }
+                    }
+                    (Sect::StyleXfs, b"xf") => style_xfs.push(
+                        attr(e, b"numFmtId")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0),
+                    ),
+                    (Sect::CellXfs, b"xf") => {
+                        let num = |k: &[u8]| {
+                            attr(e, k)
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(0)
+                        };
+                        let apply = attr(e, b"applyNumberFormat");
+                        xfs.push(RawXf {
+                            numfmt: num(b"numFmtId") as u32,
+                            font: num(b"fontId"),
+                            fill: num(b"fillId"),
+                            border: num(b"borderId"),
+                            xf_id: num(b"xfId"),
+                            apply_numfmt_off: matches!(apply.as_deref(), Some("0") | Some("false")),
+                            ..RawXf::default()
+                        });
+                    }
+                    (Sect::CellXfs, b"alignment") => {
+                        if let Some(xf) = xfs.last_mut() {
+                            xf.halign = match attr(e, b"horizontal").as_deref() {
+                                Some("left") => HAlign::Left,
+                                Some("center") | Some("centerContinuous") => HAlign::Center,
+                                Some("right") => HAlign::Right,
+                                _ => HAlign::General,
+                            };
+                            xf.wrap = truthy(attr(e, b"wrapText"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(ref e) => {
+                let ln = e.local_name();
+                match ln.as_ref() {
+                    b"numFmts" | b"fonts" | b"fills" | b"borders" | b"cellStyleXfs"
+                    | b"cellXfs" | b"dxfs" | b"cellStyles" | b"colors" | b"extLst"
+                    | b"tableStyles" => sect = Sect::None,
+                    _ => {}
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(build_styles(numfmts, fonts, fills, borders, style_xfs, xfs))
+}
+
+type XfKey = (u32, bool, bool, u8, bool, Option<[u8; 3]>, Option<[u8; 3]>);
+
+fn build_styles(
+    numfmts: Vec<(u32, Arc<str>)>,
+    fonts: Vec<Font>,
+    fills: Vec<Option<[u8; 3]>>,
+    borders: Vec<bool>,
+    style_xfs: Vec<u32>,
+    mut raw: Vec<RawXf>,
+) -> Styles {
+    if raw.is_empty() {
+        raw.push(RawXf::default());
+    }
+    let default_font = fonts.first().cloned().unwrap_or_default();
+    let mut xfs: Vec<CellXf> = Vec::new();
+    let mut dedupe: FxHashMap<XfKey, StyleId> = FxHashMap::default();
+    let mut xf_map = Vec::with_capacity(raw.len());
+    let (mut uses_border, mut uses_font) = (false, false);
+    for r in &raw {
+        let font = fonts.get(r.font).cloned().unwrap_or_default();
+        uses_border |= borders.get(r.border).copied().unwrap_or(false);
+        uses_font |= font.extra != default_font.extra;
+        let numfmt_id = if r.apply_numfmt_off {
+            style_xfs.get(r.xf_id).copied().unwrap_or(0)
+        } else {
+            r.numfmt
+        };
+        let xf = CellXf {
+            numfmt_id,
+            bold: font.bold,
+            italic: font.italic,
+            halign: r.halign,
+            wrap: r.wrap,
+            font_color: font.color,
+            fill: fills.get(r.fill).copied().flatten(),
+        };
+        let key = (
+            xf.numfmt_id,
+            xf.bold,
+            xf.italic,
+            xf.halign as u8,
+            xf.wrap,
+            xf.font_color,
+            xf.fill,
+        );
+        let id = *dedupe.entry(key).or_insert_with(|| {
+            xfs.push(xf);
+            (xfs.len() - 1) as StyleId
+        });
+        xf_map.push(id);
+    }
+    let sheet = StyleSheet {
+        custom_numfmts: numfmts,
+        xfs,
+    };
+    let is_date = sheet
+        .xfs
+        .iter()
+        .map(|x| numfmt_is_date(x.numfmt_id, sheet.custom_code(x.numfmt_id)))
+        .collect();
+    let mut features = Vec::new();
+    if uses_border {
+        features.push("cell borders".to_string());
+    }
+    if uses_font {
+        features.push("font sizes/names/underline".to_string());
+    }
+    Styles {
+        sheet: Arc::new(sheet),
+        xf_map,
+        is_date,
+        features,
+    }
+}
+
+/// Shared strings: returns sst index -> pool id, plus diagnostic counters.
+pub(crate) struct SstInfo {
+    pub ids: Vec<u32>,
+    pub rich: usize,
+    pub too_long: usize,
+    pub truncated: usize,
+}
+
+pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool) -> Result<SstInfo> {
+    let mut x = xml_reader(r);
+    let mut buf = Vec::new();
+    let mut info = SstInfo {
+        ids: Vec::new(),
+        rich: 0,
+        too_long: 0,
+        truncated: 0,
+    };
+    let mut text: Vec<u8> = Vec::new();
+    let (mut in_si, mut in_t, mut rph, mut rich) = (false, false, 0u32, false);
+    loop {
+        let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+        match ev {
+            Event::Start(ref e) => match e.local_name().as_ref() {
+                b"sst" => {
+                    let n: usize = attr(e, b"uniqueCount")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    info.ids.reserve(n.min(1 << 20));
+                }
+                b"si" => {
+                    in_si = true;
+                    rich = false;
+                    text.clear();
+                }
+                b"rPh" => rph += 1,
+                b"t" if in_si && rph == 0 => in_t = true,
+                b"rPr" if in_si => rich = true,
+                _ => {}
+            },
+            Event::Empty(ref e) => match e.local_name().as_ref() {
+                b"si" => {
+                    info.ids.push(pool.intern(""));
+                }
+                b"rPr" if in_si => rich = true,
+                _ => {}
+            },
+            Event::Text(ref t) if in_t => {
+                if text.len() + t.len() <= MAX_TEXT_BYTES {
+                    text.extend_from_slice(t.as_ref());
+                } else {
+                    info.truncated += 1;
+                }
+            }
+            Event::CData(ref t) if in_t => {
+                let esc =
+                    quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref())).into_owned();
+                if text.len() + esc.len() <= MAX_TEXT_BYTES {
+                    text.extend_from_slice(esc.as_bytes());
+                }
+            }
+            Event::End(ref e) => match e.local_name().as_ref() {
+                b"t" => in_t = false,
+                b"rPh" => rph = rph.saturating_sub(1),
+                b"si" => {
+                    let s = decode_text(&text);
+                    if utf16_len(&s) > MAX_CELL_CHARS {
+                        info.too_long += 1;
+                    }
+                    info.rich += rich as usize;
+                    info.ids.push(pool.intern(&s));
+                    in_si = false;
+                    in_t = false;
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb_never_panics_on_non_ascii() {
+        let xml = "<styleSheet><fonts><font><color rgb=\"a\u{e9}\u{e9}\u{e9}x\"/></font>\
+<font><color rgb=\"FF\u{e9}\u{e9}AB\"/></font><font><color rgb=\"FF12345G\"/></font>\
+<font><color rgb=\"+1234567\"/></font><font><color rgb=\"FF00FF00\"/></font></fonts>\
+<cellXfs><xf fontId=\"0\"/><xf fontId=\"4\"/></cellXfs></styleSheet>";
+        let st = read_styles(xml.as_bytes()).unwrap();
+        assert!(!st.sheet.xfs.is_empty());
+    }
+
+    #[test]
+    fn styles_parse_and_dedupe() {
+        let xml = br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="2"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/><numFmt numFmtId="165" formatCode="0.000"/></numFmts>
+<fonts><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFF0000"/><name val="Calibri"/></font><font><b val="0"/><i/><sz val="14"/><name val="Arial"/></font></fonts>
+<fills><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF00FF00"/></patternFill></fill></fills>
+<borders><border><left/><right/></border><border><left style="thin"/></border></borders>
+<cellStyleXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellStyleXfs>
+<cellXfs>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+<xf numFmtId="164" fontId="1" fillId="2" borderId="0" xfId="0" applyNumberFormat="1"><alignment horizontal="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+<xf numFmtId="165" fontId="2" fillId="0" borderId="1" xfId="0"/>
+<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="1" applyNumberFormat="0"/>
+<xf numFmtId="22" fontId="0" fillId="0" borderId="0" xfId="0"/>
+</cellXfs>
+<dxfs><dxf><font><b/></font><numFmt numFmtId="200" formatCode="yyyy"/></dxf></dxfs>
+</styleSheet>"#;
+        let st = read_styles(&xml[..]).unwrap();
+        assert_eq!(st.xf_map, vec![0, 1, 0, 2, 3, 4]);
+        let x1 = st.sheet.xf(1);
+        assert_eq!(x1.numfmt_id, 164);
+        assert!(x1.bold && !x1.italic);
+        assert_eq!(x1.font_color, Some([255, 0, 0]));
+        assert_eq!(x1.fill, Some([0, 255, 0]));
+        assert_eq!(x1.halign, HAlign::Center);
+        assert!(x1.wrap);
+        let x2 = st.sheet.xf(2);
+        assert!(!x2.bold && x2.italic);
+        // applyNumberFormat="0" falls back to the cell style's format (14 = date).
+        assert_eq!(st.sheet.xf(3).numfmt_id, 14);
+        assert_eq!(st.is_date, vec![false, true, false, true, true]);
+        assert_eq!(st.sheet.custom_code(165), Some("0.000"));
+        assert!(
+            st.sheet.custom_code(200).is_none(),
+            "dxf numFmts are not cell formats"
+        );
+        assert!(st.features.contains(&"cell borders".to_string()));
+        assert!(st.features.iter().any(|f| f.starts_with("font")));
+    }
+
+    #[test]
+    fn sst_rich_runs_phonetic_and_escapes() {
+        let xml = br#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">
+<si><t>plain</t></si>
+<si><r><t>bo</t></r><r><rPr><b/></rPr><t xml:space="preserve">ld </t></r><rPh sb="0" eb="1"><t>PHONETIC</t></rPh><phoneticPr fontId="1"/></si>
+<si><t>line_x000D_break &amp; more</t></si>
+<si/>
+<si><t>plain</t></si>
+</sst>"#;
+        let mut pool = StringPool::default();
+        let info = read_sst(&xml[..], &mut pool).unwrap();
+        let got: Vec<&str> = info.ids.iter().map(|&i| pool.get(i)).collect();
+        assert_eq!(
+            got,
+            vec!["plain", "bold ", "line\rbreak & more", "", "plain"]
+        );
+        assert_eq!(info.ids[0], info.ids[4], "deduplicated");
+        assert_eq!(info.rich, 1);
+    }
+}

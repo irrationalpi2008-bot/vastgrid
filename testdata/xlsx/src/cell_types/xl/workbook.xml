@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<workbookPr defaultThemeVersion="164011"/>
+<sheets>
+<sheet name="Types &amp; Formulas" sheetId="5" r:id="rId7"/>
+<sheet name="Secret" sheetId="2" state="hidden" r:id="rId3"/>
+</sheets>
+<definedNames>
+<definedName name="_xlnm.Print_Area" localSheetId="0">'Types &amp; Formulas'!$A$1:$H$6</definedName>
+<definedName name="TaxRate">0.2</definedName>
+<definedName name="Local" localSheetId="1">Secret!$A$1</definedName>
+</definedNames>
+<calcPr calcId="191029"/>
+</workbook>
