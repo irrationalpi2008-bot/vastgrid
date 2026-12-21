@@ -1,0 +1,1350 @@
+# Golden cases for operators, syntax, coercion, references and special forms (vg-formula).
+# Excel behaviour as documented in ARCHITECTURE.md section 7 and Microsoft's operator/precedence docs.
+
+[[case]]
+formula = "-2^2"
+expected = 4
+status = "verified"
+note = "unary minus binds tighter than ^"
+
+[[case]]
+formula = "2^3^2"
+expected = 64
+status = "verified"
+note = "^ is left-associative"
+
+[[case]]
+formula = "(2^3)^2"
+expected = 64
+status = "verified"
+
+[[case]]
+formula = "2^(3^2)"
+expected = 512
+status = "verified"
+
+[[case]]
+formula = "0-2^2"
+expected = -4
+status = "verified"
+note = "binary minus is below ^"
+
+[[case]]
+formula = "-(2^2)"
+expected = -4
+status = "verified"
+
+[[case]]
+formula = "2^-1"
+expected = 0.5
+status = "verified"
+
+[[case]]
+formula = "1+2*3"
+expected = 7
+status = "verified"
+
+[[case]]
+formula = "(1+2)*3"
+expected = 9
+status = "verified"
+
+[[case]]
+formula = "10-4-3"
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "100/10/5"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "2*3^2"
+expected = 18
+status = "verified"
+
+[[case]]
+formula = "1+2&3"
+expected = "33"
+status = "verified"
+note = "& is below + -"
+
+[[case]]
+formula = "\"a\"&1+1"
+expected = "a2"
+status = "verified"
+
+[[case]]
+formula = "1+1=2"
+expected = true
+status = "verified"
+note = "comparisons are lowest"
+
+[[case]]
+formula = "1&2=12"
+expected = false
+status = "verified"
+note = "text \"12\" vs number 12: text > number"
+
+[[case]]
+formula = "1&2=\"12\""
+expected = true
+status = "verified"
+
+[[case]]
+formula = "5%"
+expected = 0.05
+status = "verified"
+
+[[case]]
+formula = "50%*2"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "-5%"
+expected = -0.05
+status = "verified"
+
+[[case]]
+formula = "200%%"
+expected = 0.02
+status = "verified"
+
+[[case]]
+formula = "2^200%"
+expected = 4
+status = "verified"
+note = "% binds tighter than ^"
+
+[[case]]
+formula = "--5"
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "+-+5"
+expected = -5
+status = "verified"
+
+[[case]]
+formula = "---1"
+expected = -1
+status = "verified"
+
+[[case]]
+formula = "3-2-1"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "2*-3"
+expected = -6
+status = "verified"
+
+[[case]]
+formula = "-3^2+1"
+expected = 10
+status = "verified"
+
+[[case]]
+formula = "\"3\"+1"
+expected = 4
+status = "verified"
+note = "numeric text coerces in arithmetic"
+
+[[case]]
+formula = "\"abc\"+1"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "TRUE+1"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "FALSE*5"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "TRUE+TRUE"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "A1+1"
+expected = 1
+status = "verified"
+note = "empty cell is 0"
+
+[[case]]
+formula = "A1&\"x\""
+expected = "x"
+status = "verified"
+note = "empty cell is \"\" in concatenation"
+
+[[case]]
+formula = "\" 12 \"*2"
+expected = 24
+status = "verified"
+
+[[case]]
+formula = "\"1,000\"+1"
+expected = 1001
+status = "verified"
+
+[[case]]
+formula = "\"$5\"*2"
+expected = 10
+status = "verified"
+
+[[case]]
+formula = "\"50%\"*2"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "\"1e3\"+0"
+expected = 1000
+status = "verified"
+
+[[case]]
+formula = "\"\"+1"
+expected = "#VALUE!"
+status = "verified"
+note = "empty text is not a number"
+
+[[case]]
+formula = "A1*2"
+inputs = { A1 = "3" }
+expected = 6
+status = "verified"
+
+[[case]]
+formula = "A1+1"
+inputs = { A1 = true }
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "A1+1"
+inputs = { A1 = "x" }
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "-\"2\""
+expected = -2
+status = "verified"
+
+[[case]]
+formula = "\"2\"^2"
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "\"10\"/\"4\""
+expected = 2.5
+status = "verified"
+
+[[case]]
+formula = "1&TRUE"
+expected = "1TRUE"
+status = "verified"
+
+[[case]]
+formula = "\"a\"&FALSE"
+expected = "aFALSE"
+status = "verified"
+
+[[case]]
+formula = "1/3&\"\""
+expected = "0.333333333333333"
+status = "verified"
+note = "15 significant digits"
+
+[[case]]
+formula = "0.1+0.2&\"\""
+expected = "0.3"
+status = "verified"
+
+[[case]]
+formula = "1E+20&\"\""
+expected = "1E+20"
+status = "verified"
+
+[[case]]
+formula = "123456789012345&\"\""
+expected = "123456789012345"
+status = "verified"
+
+[[case]]
+formula = "1E15&\"\""
+expected = "1E+15"
+status = "unverified"
+note = "General switches to scientific at 1E15 (threshold unverified)"
+
+[[case]]
+formula = "0.00001&\"\""
+expected = "0.00001"
+status = "unverified"
+
+[[case]]
+formula = "0.000001&\"\""
+expected = "1E-06"
+status = "unverified"
+
+[[case]]
+formula = "-1.5&\"\""
+expected = "-1.5"
+status = "verified"
+
+[[case]]
+formula = "100&\"\""
+expected = "100"
+status = "verified"
+
+[[case]]
+formula = "2.50&\"\""
+expected = "2.5"
+status = "verified"
+
+[[case]]
+formula = "\"a\"&\"b\"&\"c\""
+expected = "abc"
+status = "verified"
+
+[[case]]
+formula = "A1&B1"
+inputs = { A1 = "x", B1 = "y" }
+expected = "xy"
+status = "verified"
+
+[[case]]
+formula = "1/0"
+expected = "#DIV/0!"
+status = "verified"
+
+[[case]]
+formula = "0/0"
+expected = "#DIV/0!"
+status = "verified"
+
+[[case]]
+formula = "A1/0"
+expected = "#DIV/0!"
+status = "verified"
+
+[[case]]
+formula = "1/A1"
+expected = "#DIV/0!"
+status = "verified"
+
+[[case]]
+formula = "0^0"
+expected = "#NUM!"
+status = "verified"
+note = "0^0 is #NUM!"
+
+[[case]]
+formula = "0^-1"
+expected = "#DIV/0!"
+status = "verified"
+
+[[case]]
+formula = "(-8)^(1/3)"
+expected = "#NUM!"
+status = "verified"
+note = "negative base, fractional exponent"
+
+[[case]]
+formula = "(-2)^3"
+expected = -8
+status = "verified"
+
+[[case]]
+formula = "(-2)^2"
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "10^308*10"
+expected = "#NUM!"
+status = "verified"
+note = "overflow"
+
+[[case]]
+formula = "2^1024"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "1E308+1E308"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "-1E308-1E308"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "#N/A+1"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "1+#N/A"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "#DIV/0!+#N/A"
+expected = "#DIV/0!"
+status = "verified"
+note = "first error wins, left to right"
+
+[[case]]
+formula = "#N/A+#DIV/0!"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "\"x\"+#N/A"
+expected = "#VALUE!"
+status = "verified"
+note = "left operand's coercion error comes first"
+
+[[case]]
+formula = "#REF!&\"a\""
+expected = "#REF!"
+status = "verified"
+
+[[case]]
+formula = "A1+1"
+inputs = { A1 = "#NUM!" }
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "A1=1"
+inputs = { A1 = "#N/A" }
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "#NULL!"
+expected = "#NULL!"
+status = "verified"
+
+[[case]]
+formula = "#n/a"
+expected = "#N/A"
+status = "verified"
+note = "error literals are case-insensitive"
+
+[[case]]
+formula = "-#VALUE!"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "#DIV/0!%"
+expected = "#DIV/0!"
+status = "verified"
+
+[[case]]
+formula = "0.1+0.2-0.3"
+expected = 0
+status = "verified"
+note = "final +/- result within 1e-15 relative snaps to 0"
+
+[[case]]
+formula = "1-0.9-0.1"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "0.3-0.1-0.2"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "0.1+0.2=0.3"
+expected = true
+status = "verified"
+note = "15-digit equality"
+
+[[case]]
+formula = "(0.1+0.2)*1=0.3"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "1/3*3=1"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "0.1*3"
+expected = 0.30000000000000004
+status = "unverified"
+note = "no snapping for *"
+
+[[case]]
+formula = "1-1"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "-0"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "0*-1"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "1<2"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "2<=2"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "3>2"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "2>=3"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "1<>1"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "1<>2"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "\"a\"=\"A\""
+expected = true
+status = "verified"
+note = "text comparison is case-insensitive"
+
+[[case]]
+formula = "\"a\"<\"B\""
+expected = true
+status = "verified"
+
+[[case]]
+formula = "\"abc\"<\"abd\""
+expected = true
+status = "verified"
+
+[[case]]
+formula = "\"b\">\"abc\""
+expected = true
+status = "verified"
+
+[[case]]
+formula = "1<\"a\""
+expected = true
+status = "verified"
+note = "Number < Text"
+
+[[case]]
+formula = "\"z\"<TRUE"
+expected = true
+status = "verified"
+note = "Text < Bool"
+
+[[case]]
+formula = "999999<FALSE"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "TRUE>FALSE"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "TRUE=1"
+expected = false
+status = "verified"
+note = "no cross-type equality"
+
+[[case]]
+formula = "\"1\"=1"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "A1=0"
+expected = true
+status = "verified"
+note = "empty equals 0"
+
+[[case]]
+formula = "A1=\"\""
+expected = true
+status = "verified"
+note = "empty equals \"\""
+
+[[case]]
+formula = "A1=FALSE"
+expected = true
+status = "verified"
+note = "empty equals FALSE"
+
+[[case]]
+formula = "A1<1"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "A1=B1"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "\"\"=0"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "A1>0"
+inputs = { A1 = "x" }
+expected = true
+status = "verified"
+note = "text > number"
+
+[[case]]
+formula = "1.0000000000000001=1"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "1.0000000000001=1"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "\"abc\"=\"abc \""
+expected = false
+status = "verified"
+
+[[case]]
+formula = "A1"
+inputs = { A1 = 5 }
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "$A$1+A$1+$A1"
+inputs = { A1 = 5 }
+expected = 15
+status = "verified"
+
+[[case]]
+formula = "Sheet2!A1*2"
+inputs = { "Sheet2!A1" = 7 }
+expected = 14
+status = "verified"
+
+[[case]]
+formula = "'My Sheet'!B2"
+inputs = { "My Sheet!B2" = 3 }
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "'Sheet2'!A1"
+inputs = { "Sheet2!A1" = 7 }
+expected = 7
+status = "verified"
+
+[[case]]
+formula = "sheet2!A1"
+inputs = { "Sheet2!A1" = 7 }
+expected = 7
+status = "verified"
+note = "sheet names case-insensitive"
+
+[[case]]
+formula = "NoSuch!A1"
+expected = "#REF!"
+status = "verified"
+note = "unknown sheet"
+
+[[case]]
+formula = "SUM(A1:B2)"
+inputs = { A1 = 1, A2 = 2, B1 = 3, B2 = 4 }
+expected = 10
+status = "verified"
+
+[[case]]
+formula = "SUM(B2:A1)"
+inputs = { A1 = 1, A2 = 2, B1 = 3, B2 = 4 }
+expected = 10
+status = "verified"
+note = "reversed corners normalise"
+
+[[case]]
+formula = "SUM(A:A)"
+inputs = { A1 = 1, A2 = 2, A5 = 3 }
+expected = 6
+status = "verified"
+
+[[case]]
+formula = "SUM(A:B)"
+inputs = { A1 = 1, B3 = 9 }
+expected = 10
+status = "verified"
+
+[[case]]
+formula = "SUM(1:1)"
+inputs = { A1 = 1, C1 = 3, A2 = 100 }
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "SUM($1:$2)"
+inputs = { A1 = 1, C1 = 3, A2 = 100 }
+expected = 104
+status = "verified"
+
+[[case]]
+formula = "SUM($A:$A)"
+inputs = { A1 = 1, A3 = 2 }
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "ROWS(A:A)"
+expected = 1048576
+status = "verified"
+
+[[case]]
+formula = "COLUMNS(1:1)"
+expected = 16384
+status = "verified"
+
+[[case]]
+formula = "ROWS(A1:A10)"
+expected = 10
+status = "verified"
+
+[[case]]
+formula = "SUM(A1:A2 A2:B2)"
+inputs = { A1 = 1, A2 = 2, B2 = 4 }
+expected = 2
+status = "verified"
+note = "space is intersection"
+
+[[case]]
+formula = "SUM(A1:A2 B1:B2)"
+expected = "#NULL!"
+status = "verified"
+note = "empty intersection"
+
+[[case]]
+formula = "SUM((A1,B2))"
+inputs = { A1 = 1, B2 = 4 }
+expected = 5
+status = "verified"
+note = "union inside parentheses"
+
+[[case]]
+formula = "SUM((A1:A2,B1:B2),1)"
+inputs = { A1 = 1, A2 = 2, B1 = 3, B2 = 4 }
+expected = 11
+status = "verified"
+
+[[case]]
+formula = "SUM(A1:A2:B3)"
+inputs = { A1 = 1, A2 = 2, B1 = 3, B2 = 4, B3 = 5 }
+expected = 15
+status = "verified"
+note = "range of range = bounding box"
+
+[[case]]
+formula = "SUM(A1:OFFSET(A1,2,0))"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 6
+status = "verified"
+note = "range operator with a reference function"
+
+[[case]]
+formula = "SUM(INDEX(A1:A3,2):A3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "ROW(INDEX(A:A,5))"
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "COLUMN(INDEX(1:1,1,4))"
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "SUM(OFFSET(A1,1,0,2,1))"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "ROWS(OFFSET(A1,0,0,5,2))"
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "COLUMNS(OFFSET(A1,0,0,5,2))"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "OFFSET(B2,-1,-1)"
+inputs = { A1 = 1 }
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "OFFSET(A1,-1,0)"
+expected = "#REF!"
+status = "verified"
+
+[[case]]
+formula = "OFFSET(A1,0,0,0,1)"
+expected = "#REF!"
+status = "verified"
+
+[[case]]
+formula = "SUM(INDIRECT(\"A1:A3\"))"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 6
+status = "verified"
+
+[[case]]
+formula = "INDIRECT(\"Sheet2!B1\")"
+inputs = { "Sheet2!B1" = 8 }
+expected = 8
+status = "verified"
+
+[[case]]
+formula = "INDIRECT(\"'My Sheet'!A1\")"
+inputs = { "My Sheet!A1" = 9 }
+expected = 9
+status = "verified"
+
+[[case]]
+formula = "INDIRECT(\"R1C2\",FALSE)"
+inputs = { B1 = 4 }
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "INDIRECT(\"R[-99]C[-8]\",FALSE)"
+inputs = { B1 = 3 }
+expected = 3
+status = "verified"
+note = "relative to J100"
+
+[[case]]
+formula = "INDIRECT(\"nonsense!!\")"
+expected = "#REF!"
+status = "verified"
+
+[[case]]
+formula = "ROWS(INDIRECT(\"A:A\"))"
+expected = 1048576
+status = "verified"
+
+[[case]]
+formula = "INDIRECT(\"A\"&2)"
+inputs = { A2 = 7 }
+expected = 7
+status = "verified"
+
+[[case]]
+formula = "A1:A3"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 2
+status = "verified"
+note = "implicit intersection with the formula's row"
+cell = "B2"
+
+[[case]]
+formula = "A1:C1"
+inputs = { A1 = 1, B1 = 2, C1 = 3 }
+expected = 3
+status = "verified"
+note = "implicit intersection with the formula's column"
+cell = "C5"
+
+[[case]]
+formula = "A1:A3"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 1
+status = "unverified"
+note = "no intersection: top-left of the would-be spill (Excel 365)"
+cell = "B9"
+
+[[case]]
+formula = "A1:A3*10"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 20
+status = "verified"
+note = "operators intersect ranges at top level"
+cell = "B2"
+
+[[case]]
+formula = "SUM(A1:A3*10)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 60
+status = "verified"
+note = "inside functions ranges become arrays"
+
+[[case]]
+formula = "SUMPRODUCT((A1:A3>1)*B1:B3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3, B1 = 10, B2 = 20, B3 = 30 }
+expected = 50
+status = "verified"
+
+[[case]]
+formula = "SUMPRODUCT(--(A1:A3=\"x\"))"
+inputs = { A1 = "x", A2 = "y", A3 = "X" }
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "SUM({1,2;3,4}*{10;100})"
+expected = 730
+status = "verified"
+note = "array broadcasting"
+
+[[case]]
+formula = "SUM({1,2,3}+{1;2})"
+expected = 21
+status = "verified"
+
+[[case]]
+formula = "SUM({1,2}*{1,2,3})"
+expected = "#N/A"
+status = "verified"
+note = "mismatched shapes give #N/A elements"
+
+[[case]]
+formula = "{1,2;3,4}"
+expected = 1
+status = "verified"
+note = "top-left element"
+
+[[case]]
+formula = "INDEX({1,2;3,4},2,1)"
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "INDEX({1,-2.5,\"a\",TRUE},2)"
+expected = -2.5
+status = "verified"
+
+[[case]]
+formula = "INDEX({\"a\",#N/A},2)"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "ROWS({1;2;3})"
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "COLUMNS({1,2,3})"
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "SUM({1,\"2\",TRUE})"
+expected = 1
+status = "verified"
+note = "aggregates ignore text/bools inside arrays"
+
+[[case]]
+formula = "1.5E-3"
+expected = 0.0015
+status = "verified"
+
+[[case]]
+formula = ".5"
+expected = 0.5
+status = "verified"
+
+[[case]]
+formula = "5."
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "1E3"
+expected = 1000
+status = "verified"
+
+[[case]]
+formula = "1e+3"
+expected = 1000
+status = "verified"
+
+[[case]]
+formula = "2.5e-1"
+expected = 0.25
+status = "verified"
+
+[[case]]
+formula = "\"he said \"\"hi\"\"\""
+expected = "he said \"hi\""
+status = "verified"
+note = "doubled quotes escape"
+
+[[case]]
+formula = "LEN(\"\"\"\")"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "TRUE"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "false"
+expected = false
+status = "verified"
+
+[[case]]
+formula = "TRUE()"
+expected = true
+status = "verified"
+
+[[case]]
+formula = "sum(1,2)"
+expected = 3
+status = "verified"
+note = "function names are case-insensitive"
+
+[[case]]
+formula = "Sum(A1)"
+inputs = { A1 = 4 }
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "_xlfn.XLOOKUP(2,{1,2},{\"a\",\"b\"})"
+expected = "b"
+status = "verified"
+note = "_xlfn. prefix accepted"
+
+[[case]]
+formula = "NOSUCHFN(1)"
+expected = "#NAME?"
+status = "verified"
+note = "unknown function"
+
+[[case]]
+formula = "foo+1"
+expected = "#NAME?"
+status = "verified"
+note = "undefined name"
+
+[[case]]
+formula = "LOG10(100)"
+expected = 2
+status = "verified"
+note = "LOG10 is a valid cell address but followed by ( it is a function"
+
+[[case]]
+formula = "SUM( 1 , 2 )"
+expected = 3
+status = "verified"
+note = "whitespace inside calls"
+
+[[case]]
+formula = " 1 + 2 "
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "IF(TRUE,1,2)"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "IF(FALSE,1,2)"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "IF(FALSE,1)"
+expected = false
+status = "verified"
+note = "missing else is FALSE"
+
+[[case]]
+formula = "IF(TRUE,,2)"
+expected = 0
+status = "verified"
+note = "omitted then-branch is 0"
+
+[[case]]
+formula = "IF(FALSE,1,)"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "IF(A1,\"y\",\"n\")"
+expected = "n"
+status = "verified"
+note = "empty is FALSE"
+
+[[case]]
+formula = "IF(1,\"y\",\"n\")"
+expected = "y"
+status = "verified"
+
+[[case]]
+formula = "IF(\"TRUE\",1,2)"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "IF(\"x\",1,2)"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "IF(#N/A,1,2)"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "IF(TRUE,1,1/0)"
+expected = 1
+status = "verified"
+note = "lazy: untaken branch not evaluated"
+
+[[case]]
+formula = "IF(FALSE,1/0,2)"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "SUM(IF(A1:A3>1,A1:A3,0))"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 5
+status = "verified"
+note = "array IF"
+
+[[case]]
+formula = "SUM(IF(TRUE,A1:A3))"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 6
+status = "verified"
+note = "IF can return a reference"
+
+[[case]]
+formula = "IFERROR(1/0,\"oops\")"
+expected = "oops"
+status = "verified"
+
+[[case]]
+formula = "IFERROR(5,\"oops\")"
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "IFERROR(#N/A,7)"
+expected = 7
+status = "verified"
+
+[[case]]
+formula = "IFERROR(A1,1)"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "IFNA(#N/A,1)"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "IFNA(1/0,1)"
+expected = "#DIV/0!"
+status = "verified"
+
+[[case]]
+formula = "IFNA(3,1)"
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "SUM(IFERROR({1,#N/A,3},0))"
+expected = 4
+status = "verified"
+note = "elementwise IFERROR"
+
+[[case]]
+formula = "IFS(FALSE,1,TRUE,2)"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "IFS(1>2,\"a\",2>1,\"b\")"
+expected = "b"
+status = "verified"
+
+[[case]]
+formula = "IFS(FALSE,1)"
+expected = "#N/A"
+status = "verified"
+note = "no true condition"
+
+[[case]]
+formula = "IFS(\"x\",1)"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "CHOOSE(2,\"a\",\"b\",\"c\")"
+expected = "b"
+status = "verified"
+
+[[case]]
+formula = "CHOOSE(2.9,\"a\",\"b\",\"c\")"
+expected = "b"
+status = "verified"
+note = "index truncated"
+
+[[case]]
+formula = "CHOOSE(4,\"a\",\"b\",\"c\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "CHOOSE(0,1)"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "CHOOSE(1,1/0,2)"
+expected = "#DIV/0!"
+status = "verified"
+
+[[case]]
+formula = "CHOOSE(2,1/0,2)"
+expected = 2
+status = "verified"
+note = "lazy"
+
+[[case]]
+formula = "SUM(CHOOSE(2,A1:A2,B1:B2))"
+inputs = { B1 = 3, B2 = 4 }
+expected = 7
+status = "verified"
+note = "CHOOSE returns references"
+
+[[case]]
+formula = "SWITCH(2,1,\"a\",2,\"b\")"
+expected = "b"
+status = "verified"
+
+[[case]]
+formula = "SWITCH(3,1,\"a\",2,\"b\",\"other\")"
+expected = "other"
+status = "verified"
+
+[[case]]
+formula = "SWITCH(3,1,\"a\",2,\"b\")"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "SWITCH(\"B\",\"a\",1,\"b\",2)"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "SWITCH(1/0,1,2)"
+expected = "#DIV/0!"
+status = "verified"
+
+[[case]]
+formula = "NOW()"
+expected = 45366.5
+status = "verified"
+note = "golden runner fixes NOW()"
+
+[[case]]
+formula = "RAND()"
+expected = 0.5
+status = "verified"
+
+[[case]]
+formula = "ROW()"
+expected = 100
+status = "verified"
+
+[[case]]
+formula = "COLUMN()"
+expected = 10
+status = "verified"
+
+[[case]]
+formula = "ROW()"
+expected = 3
+status = "verified"
+cell = "C3"
+
+[[case]]
+formula = "1+2+3+4+5+6+7+8+9+10"
+expected = 55
+status = "verified"
+
+[[case]]
+formula = "2*2*2*2*2*2*2*2*2*2"
+expected = 1024
+status = "verified"
+
+[[case]]
+formula = "((((((1))))))"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "\"a\"&\"b\"&\"c\"&\"d\"&\"e\""
+expected = "abcde"
+status = "verified"
+
+[[case]]
+formula = "1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1"
+expected = 300
+status = "verified"
+note = "long left-associative chain evaluates iteratively"

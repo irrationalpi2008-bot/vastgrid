@@ -1,0 +1,260 @@
+//! Property tests: parse/print round trip, shift inverse, coercion tables, no-panic evaluation.
+mod common;
+use common::{Book, TVal};
+use proptest::prelude::*;
+use std::sync::Arc;
+use vg_core::{CellRef, ErrorKind, SheetId, Value};
+use vg_formula::*;
+
+fn ctx() -> ParseCtx {
+    ParseCtx {
+        sheet: SheetId(0),
+        sheet_names: Vec::new(),
+    }
+}
+
+fn axis(max: u64) -> impl Strategy<Value = Axis> {
+    (0..=max, any::<bool>()).prop_map(|(idx, abs)| Axis { idx, abs })
+}
+
+fn sheet() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        4 => Just(None),
+        1 => Just(Some("Sheet2".to_string())),
+        1 => Just(Some("My Sheet".to_string())),
+        1 => Just(Some("it's".to_string())),
+        1 => Just(Some("A1".to_string())),
+        1 => Just(Some("2019".to_string())),
+    ]
+}
+
+fn refexpr() -> impl Strategy<Value = Expr> {
+    let kind = prop_oneof![
+        (axis(2_000_000), axis(16_383)).prop_map(|(row, col)| RefKind::Cell { row, col }),
+        (axis(5000), axis(200), axis(5000), axis(200))
+            .prop_map(|(r0, c0, r1, c1)| RefKind::Range { r0, c0, r1, c1 }),
+        (axis(16_383), axis(16_383)).prop_map(|(c0, c1)| RefKind::Cols { c0, c1 }),
+        (axis(100_000), axis(100_000)).prop_map(|(r0, r1)| RefKind::Rows { r0, r1 }),
+    ];
+    (sheet(), kind).prop_map(|(sheet, kind)| Expr::Ref(RefExpr { sheet, kind }))
+}
+
+fn num() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        (0u32..100_000).prop_map(|n| n as f64),
+        (0.0f64..1e6),
+        (-300i32..300).prop_map(|e| 1.2345 * 10f64.powi(e)),
+    ]
+}
+
+fn err() -> impl Strategy<Value = ErrorKind> {
+    prop_oneof![
+        Just(ErrorKind::Null),
+        Just(ErrorKind::Div0),
+        Just(ErrorKind::Value),
+        Just(ErrorKind::Ref),
+        Just(ErrorKind::Name),
+        Just(ErrorKind::Num),
+        Just(ErrorKind::NA),
+        Just(ErrorKind::Spill),
+        Just(ErrorKind::Calc),
+    ]
+}
+
+fn leaf() -> impl Strategy<Value = Expr> {
+    prop_oneof![
+        num().prop_map(Expr::Num),
+        "[a-zA-Z0-9 \"'!:;,(){}é😀]{0,8}".prop_map(|s| Expr::Str(Arc::from(s.as_str()))),
+        any::<bool>().prop_map(Expr::Bool),
+        err().prop_map(Expr::Err),
+        refexpr(),
+        prop_oneof![Just("nm"), Just("total_x"), Just("my.name")]
+            .prop_map(|s| Expr::Name(s.to_string())),
+    ]
+}
+
+fn array() -> impl Strategy<Value = Expr> {
+    let el = prop_oneof![
+        (-1e6f64..1e6).prop_filter("no -0", |x| *x != 0.0).prop_map(Expr::Num),
+        "[a-z\"]{0,4}".prop_map(|s| Expr::Str(Arc::from(s.as_str()))),
+        any::<bool>().prop_map(Expr::Bool),
+        err().prop_map(Expr::Err),
+    ];
+    (1usize..4, 1usize..4)
+        .prop_flat_map(move |(r, c)| proptest::collection::vec(proptest::collection::vec(el.clone(), c), r))
+        .prop_map(Expr::Array)
+}
+
+fn expr() -> impl Strategy<Value = Expr> {
+    let base = prop_oneof![4 => leaf(), 1 => array()];
+    base.prop_recursive(5, 48, 4, |inner| {
+        let binop = prop_oneof![
+            Just(BinOp::Add),
+            Just(BinOp::Sub),
+            Just(BinOp::Mul),
+            Just(BinOp::Div),
+            Just(BinOp::Pow),
+            Just(BinOp::Concat),
+            Just(BinOp::Eq),
+            Just(BinOp::Ne),
+            Just(BinOp::Lt),
+            Just(BinOp::Le),
+            Just(BinOp::Gt),
+            Just(BinOp::Ge),
+        ];
+        let refish = prop_oneof![refexpr(), Just(Expr::Name("nm".into()))];
+        prop_oneof![
+            (prop_oneof![Just(UnOp::Neg), Just(UnOp::Plus)], inner.clone())
+                .prop_map(|(o, e)| Expr::Unary(o, Box::new(e))),
+            inner.clone().prop_map(|e| Expr::Percent(Box::new(e))),
+            (binop, inner.clone(), inner.clone())
+                .prop_map(|(o, a, b)| Expr::Binary(o, Box::new(a), Box::new(b))),
+            (refish.clone(), refish.clone())
+                .prop_map(|(a, b)| Expr::Binary(BinOp::Intersect, Box::new(a), Box::new(b))),
+            (refish.clone(), refish)
+                .prop_map(|(a, b)| Expr::Binary(BinOp::Union, Box::new(a), Box::new(b))),
+            (
+                prop_oneof![
+                    Just("SUM"),
+                    Just("IF"),
+                    Just("FOO"),
+                    Just("STDEV.S"),
+                    Just("INDEX"),
+                    Just("OFFSET")
+                ],
+                proptest::collection::vec(prop_oneof![5 => inner, 1 => Just(Expr::Missing)], 0..4)
+            )
+                .prop_filter("single missing arg prints as no args", |(_, a)| {
+                    !(a.len() == 1 && a[0] == Expr::Missing)
+                })
+                .prop_map(|(n, args)| Expr::Call {
+                    name: n.to_string(),
+                    args
+                }),
+        ]
+    })
+}
+
+fn book() -> Book {
+    let mut inputs = Vec::new();
+    for (i, v) in [
+        TVal::Num(1.0),
+        TVal::Num(-2.5),
+        TVal::Str("abc".into()),
+        TVal::Str("12".into()),
+        TVal::Bool(true),
+        TVal::Str("#N/A".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        inputs.push((format!("A{}", i + 1), v.clone()));
+        inputs.push((format!("B{}", i + 3), v));
+    }
+    Book::new(&inputs)
+}
+
+fn env() -> EvalEnv {
+    EvalEnv {
+        sheet: SheetId(0),
+        at: CellRef { row: 4, col: 2 },
+        now: Some(45000.25),
+        rand: Some(0.3),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn parse_print_round_trip(e in expr()) {
+        let s = print(&e);
+        let back = parse(&s, &ctx());
+        prop_assert!(back.is_ok(), "{s}: {:?}", back);
+        let back = back.unwrap();
+        prop_assert_eq!(&back, &e, "text {}", s);
+        prop_assert_eq!(print(&back), s);
+    }
+
+    #[test]
+    fn eval_never_panics_or_leaks_nan(e in expr()) {
+        let reg = vg_fn::default_registry();
+        let b = book();
+        let v = eval_with(&print(&e), &b, &reg, &env());
+        if let Value::Number(n) = v {
+            prop_assert!(n.is_finite());
+            prop_assert!(!(n == 0.0 && n.is_sign_negative()));
+        }
+        prop_assert!(!matches!(v, Value::Array(_)));
+    }
+
+    #[test]
+    fn parser_never_panics(s in "\\PC{0,64}") {
+        let _ = parse(&s, &ctx());
+        let _ = shift_formula(&s, 3, -2);
+    }
+
+    #[test]
+    fn parser_never_panics_on_formula_alphabet(s in "[A-Z$0-9:!'\"(),;{}+*/^&=<>%#. -]{0,40}") {
+        let _ = parse(&s, &ctx());
+        let reg = vg_fn::default_registry();
+        let _ = eval_with(&s, &book(), &reg, &env());
+    }
+
+    #[test]
+    fn shift_inverse(e in expr(), dr in -5i64..=5, dc in -5i64..=5) {
+        // Shift only formulas whose relative refs stay on the grid both ways.
+        let s = print(&e);
+        let fwd = shift_formula(&s, dr, dc).unwrap();
+        prop_assume!(!fwd.contains("#REF!") || s.contains("#REF!"));
+        let back = shift_formula(&fwd, -dr, -dc).unwrap();
+        prop_assert_eq!(back, s);
+        // Text and AST shifting agree.
+        prop_assert_eq!(parse(&fwd, &ctx()).unwrap(), shift_expr(&e, dr, dc));
+    }
+
+    #[test]
+    fn coercion_numeric_text(x in prop_oneof![-1e12f64..1e12, (-50i32..50).prop_map(|e| 3.7 * 10f64.powi(e))]) {
+        // A number rendered as text coerces back to the same 15-digit value.
+        let reg = vg_fn::default_registry();
+        let b = Book::new(&[("A1".into(), TVal::Num(x))]);
+        let t = eval_with("A1&\"\"", &b, &reg, &env());
+        let Value::Text(t) = t else { panic!("not text") };
+        let b2 = Book::new(&[("A1".into(), TVal::Str(t.to_string()))]);
+        let v = eval_with("A1+0", &b2, &reg, &env());
+        let Value::Number(n) = v else { panic!("{t} -> {v:?}") };
+        prop_assert!(vg_core::coerce::num_eq15(n, x) || (n - x).abs() <= x.abs() * 1e-14, "{} {} {}", x, t, n);
+    }
+
+    #[test]
+    fn comparison_trichotomy(a in scalar(), b in scalar()) {
+        let reg = vg_fn::default_registry();
+        let bk = Book::new(&[("A1".into(), a), ("B1".into(), b)]);
+        let lt = eval_with("A1<B1", &bk, &reg, &env());
+        let eq = eval_with("A1=B1", &bk, &reg, &env());
+        let gt = eval_with("A1>B1", &bk, &reg, &env());
+        let t = |v: &Value| *v == Value::Bool(true);
+        prop_assert_eq!(t(&lt) as u8 + t(&eq) as u8 + t(&gt) as u8, 1);
+        let le = eval_with("A1<=B1", &bk, &reg, &env());
+        prop_assert_eq!(t(&le), t(&lt) || t(&eq));
+        let ne = eval_with("A1<>B1", &bk, &reg, &env());
+        prop_assert_eq!(t(&ne), !t(&eq));
+    }
+
+    #[test]
+    fn bool_and_empty_arithmetic(b in any::<bool>(), x in -1e6f64..1e6) {
+        let reg = vg_fn::default_registry();
+        let bk = Book::new(&[("A1".into(), TVal::Bool(b)), ("B1".into(), TVal::Num(x))]);
+        let v = eval_with("A1+B1+C1", &bk, &reg, &env());
+        let want = x + if b { 1.0 } else { 0.0 };
+        prop_assert!(matches!(v, Value::Number(n) if (n - want).abs() <= 1e-9 * want.abs().max(1.0)));
+    }
+}
+
+fn scalar() -> impl Strategy<Value = TVal> {
+    prop_oneof![
+        (-100i32..100).prop_map(|n| TVal::Num(n as f64 / 4.0)),
+        "[a-cA-C]{0,3}".prop_map(TVal::Str),
+        any::<bool>().prop_map(TVal::Bool),
+    ]
+}

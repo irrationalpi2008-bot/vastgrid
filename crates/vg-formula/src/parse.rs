@@ -194,7 +194,8 @@ impl P<'_> {
                 continue;
             }
             // Intersection: whitespace followed by something that starts a reference operand.
-            let starts_operand = matches!(t, Tok::Word(_) | Tok::Sheet(_) | Tok::Op('('));
+            let starts_operand = matches!(t, Tok::Word(_) | Tok::Sheet(_) | Tok::Op('('))
+                || (matches!(t, Tok::Num(_)) && self.tok_at(1) == &Tok::Op(':'));
             if self.tok().ws && starts_operand && is_refish(&lhs) {
                 if BP_INTERSECT.0 < min_bp {
                     break;
@@ -660,10 +661,10 @@ fn print_union_inner(out: &mut String, e: &Expr) {
         if matches!(**b, Expr::Binary(BinOp::Union, _, _)) {
             print_into(out, b);
         } else {
-            print_child(out, b, 12);
+            print_child(out, b, 11);
         }
     } else {
-        print_child(out, e, 12);
+        print_child(out, e, 11);
     }
 }
 
