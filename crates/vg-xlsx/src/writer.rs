@@ -1,20 +1,17 @@
 //! Streaming, constant-memory XLSX writer.
 //!
 //! Sheets are streamed from `SheetFeed::for_each_row` straight into deflated ZIP entries; shared
-//! strings go to a temp file (deduplicated through a 128-bit hash map up to a bounded number of
-//! unique strings) and are copied into `xl/sharedStrings.xml` at the end. Element order follows
+//! strings go to a temp file (deduplicated by exact text up to a fixed memory budget) and are copied into `xl/sharedStrings.xml` at the end. Element order follows
 //! the ECMA-376 schema so Excel opens the file without a repair prompt.
-use crate::datefmt::civil_from_days;
 use crate::opc::zip_err;
 use crate::shift::{restore_xlfn, strip_xlfn};
 use crate::util::{
     push_col_name, push_number, push_ooxml_text, push_xml_attr, truncate_utf16, utf16_len,
 };
 use crate::{WriteBook, WriteOptions};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::fs::File;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use vg_core::{
@@ -49,7 +46,11 @@ impl Default for WriteOptions {
 
 const MAX_WARNINGS: usize = 50;
 const FLUSH_AT: usize = 1 << 16;
-const SST_DEDUPE_LIMIT: usize = 4 << 20;
+/// Memory budget for the shared-string dedupe map (text bytes plus per-entry overhead). Past it,
+/// new strings are still written but no longer deduplicated, keeping memory bounded.
+const SST_DEDUPE_BYTES: usize = 192 << 20;
+/// Estimated per-entry cost of the dedupe map beyond the text itself (box, index, table slot).
+const SST_ENTRY_OVERHEAD: usize = 40;
 const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
@@ -342,16 +343,12 @@ impl StyleOut {
 
 struct Sst {
     file: BufWriter<File>,
-    map: FxHashMap<u128, u32>,
+    /// Exact text -> index. Keys are compared in full, so distinct strings never share an index.
+    map: FxHashMap<Box<str>, u32>,
+    /// Approximate heap bytes held by `map`; deduplication stops past [`SST_DEDUPE_BYTES`].
+    map_bytes: usize,
     unique: u32,
     count: u64,
-}
-
-fn hash128(s: &str) -> u128 {
-    let a = FxBuildHasher.hash_one(s);
-    let mut h = std::hash::DefaultHasher::new();
-    h.write(s.as_bytes());
-    ((a as u128) << 64) | h.finish() as u128
 }
 
 impl Sst {
@@ -363,6 +360,7 @@ impl Sst {
         Ok(Sst {
             file: BufWriter::with_capacity(1 << 16, f),
             map: FxHashMap::default(),
+            map_bytes: 0,
             unique: 0,
             count: 0,
         })
@@ -370,13 +368,14 @@ impl Sst {
 
     fn add(&mut self, s: &str) -> io::Result<u32> {
         self.count += 1;
-        let h = hash128(s);
-        if let Some(&i) = self.map.get(&h) {
+        if let Some(&i) = self.map.get(s) {
             return Ok(i);
         }
         let id = self.unique;
-        if self.map.len() < SST_DEDUPE_LIMIT {
-            self.map.insert(h, id);
+        let cost = s.len() + SST_ENTRY_OVERHEAD;
+        if self.map_bytes + cost <= SST_DEDUPE_BYTES {
+            self.map_bytes += cost;
+            self.map.insert(s.into(), id);
         }
         self.unique += 1;
         let mut b = Vec::with_capacity(s.len() + 32);
@@ -775,7 +774,8 @@ fn now_w3c() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs()) as i64;
-    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let c = vg_datetime::civil_from_days(secs.div_euclid(86_400));
+    let (y, m, d) = (c.y, c.m, c.d);
     let t = secs.rem_euclid(86_400);
     format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
@@ -1107,6 +1107,28 @@ xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sst_dedupe_is_exact() {
+        let mut sst = Sst::new(None).unwrap();
+        let a = sst.add("alpha").unwrap();
+        let b = sst.add("beta").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(sst.add("alpha").unwrap(), a);
+        // Many distinct strings never share an index (a hash-only key could collide).
+        let mut seen = FxHashSet::default();
+        for i in 0..50_000u32 {
+            assert!(seen.insert(sst.add(&format!("s{i}")).unwrap()));
+        }
+        assert_eq!(sst.unique, 50_002);
+        assert_eq!(sst.count, 50_003);
+        // Past the memory budget new strings are written undeduplicated but still exact.
+        sst.map_bytes = SST_DEDUPE_BYTES;
+        let x = sst.add("over budget").unwrap();
+        let y = sst.add("over budget").unwrap();
+        assert_ne!(x, y);
+        assert_eq!(sst.add("alpha").unwrap(), a);
+    }
 
     #[test]
     fn sheet_name_rules() {

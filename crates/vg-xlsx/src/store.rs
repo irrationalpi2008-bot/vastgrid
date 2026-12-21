@@ -1,7 +1,7 @@
 //! Columnar in-memory cell store.
 //!
-//! Each column is a vector of 4096-row chunks; a chunk is absent for blank runs, sparse
-//! (`(offset, cell)` pairs) while less than a quarter full and dense otherwise. A cell is 8 bytes:
+//! Each column is a sorted list of its populated 4096-row chunks (blank runs cost nothing); a
+//! chunk is sparse (`(offset, cell)` pairs) while less than a quarter full and dense otherwise. A cell is 8 bytes:
 //! an `f64` for numbers, otherwise a NaN-boxed tag + payload (shared-string id, bool, error).
 //! Styles are per-column runs, formulas live in a sparse side table. A dense numeric sheet costs
 //! about 8 bytes per cell plus the style runs.
@@ -144,30 +144,70 @@ struct StyleRun {
     style: StyleId,
 }
 
+/// One column: populated chunks sorted by chunk index, plus style runs.
+///
+/// Memory is proportional to the number of populated chunks, not to the highest row. Lookups
+/// are O(1) whenever the populated chunks form a contiguous range (the usual case) and fall
+/// back to a binary search over a short prefix otherwise.
 #[derive(Default)]
 pub(crate) struct Column {
-    chunks: Vec<Option<Chunk>>,
+    /// `(chunk index, chunk)`, strictly increasing by chunk index.
+    chunks: Vec<(u32, Chunk)>,
     styles: Vec<StyleRun>,
 }
 
 impl Column {
+    /// Position of chunk `ci` in `self.chunks`, or the insertion point.
+    #[inline]
+    fn find(&self, ci: u32) -> Result<usize, usize> {
+        let Some(&(base, _)) = self.chunks.first() else {
+            return Err(0);
+        };
+        if ci < base {
+            return Err(0);
+        }
+        // Keys are unique and increasing, so `chunks[i].0 >= base + i`: chunk `ci` can only sit
+        // at an index `<= ci - base`. If the chunks are contiguous it sits exactly there.
+        let guess = (ci - base) as usize;
+        match self.chunks.get(guess) {
+            Some(&(k, _)) if k == ci => Ok(guess),
+            Some(_) => self.chunks[..guess].binary_search_by_key(&ci, |e| e.0),
+            None => self.chunks.binary_search_by_key(&ci, |e| e.0),
+        }
+    }
+
     #[inline]
     pub fn get(&self, row: u32) -> u64 {
-        let ci = (row >> CHUNK_BITS) as usize;
-        match self.chunks.get(ci) {
-            Some(Some(c)) => c.get(row as usize & (CHUNK - 1)),
-            _ => EMPTY,
+        match self.find(row >> CHUNK_BITS) {
+            Ok(i) => self.chunks[i].1.get(row as usize & (CHUNK - 1)),
+            Err(_) => EMPTY,
         }
     }
 
     pub fn set(&mut self, row: u32, v: u64) {
-        let ci = (row >> CHUNK_BITS) as usize;
-        if self.chunks.len() <= ci {
-            self.chunks.resize_with(ci + 1, || None);
-        }
-        self.chunks[ci]
-            .get_or_insert_with(|| Chunk::Sparse(Vec::new()))
-            .set(row as usize & (CHUNK - 1), v);
+        let ci = row >> CHUNK_BITS;
+        let off = row as usize & (CHUNK - 1);
+        // Fast path: sequential loading writes into the last chunk or appends a new one.
+        let i = match self.chunks.last() {
+            Some(&(k, _)) if k == ci => self.chunks.len() - 1,
+            Some(&(k, _)) if k > ci => match self.find(ci) {
+                Ok(i) => i,
+                Err(i) => {
+                    self.chunks
+                        .insert(i, (ci, Chunk::Sparse(Vec::with_capacity(1))));
+                    i
+                }
+            },
+            _ => {
+                if self.chunks.is_empty() {
+                    // Most columns of a sparse sheet hold a single chunk.
+                    self.chunks.reserve_exact(1);
+                }
+                self.chunks.push((ci, Chunk::Sparse(Vec::with_capacity(1))));
+                self.chunks.len() - 1
+            }
+        };
+        self.chunks[i].1.set(off, v);
     }
 
     pub fn style(&self, row: u32) -> StyleId {
@@ -245,12 +285,8 @@ impl Column {
 
     /// Approximate heap bytes.
     pub fn bytes(&self) -> usize {
-        self.chunks
-            .iter()
-            .flatten()
-            .map(Chunk::bytes)
-            .sum::<usize>()
-            + self.chunks.capacity() * std::mem::size_of::<Option<Chunk>>()
+        self.chunks.iter().map(|(_, c)| c.bytes()).sum::<usize>()
+            + self.chunks.capacity() * std::mem::size_of::<(u32, Chunk)>()
             + self.styles.capacity() * std::mem::size_of::<StyleRun>()
     }
 }
@@ -349,6 +385,7 @@ impl SheetData {
     /// Approximate heap bytes (for budgets and the PR's bytes-per-cell numbers).
     pub fn bytes(&self) -> usize {
         self.cols.iter().map(Column::bytes).sum::<usize>()
+            + self.cols.capacity() * std::mem::size_of::<Column>()
             + self.formulas.capacity() * 16
             + self.ftexts.iter().map(|t| t.len() + 16).sum::<usize>()
     }
@@ -435,7 +472,7 @@ mod tests {
         for r in 0..CHUNK as u32 {
             col.set(r, Cell::Number(r as f64).encode());
         }
-        assert!(matches!(col.chunks[0], Some(Chunk::Dense(_))));
+        assert!(matches!(col.chunks[0], (0, Chunk::Dense(_))));
         assert_eq!(Cell::decode(col.get(4095)), Cell::Number(4095.0));
         assert_eq!(Cell::decode(col.get(99_999)), Cell::Empty);
     }
@@ -477,5 +514,125 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(p.get(b), "y");
         assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn far_row_in_every_column_is_cheap() {
+        // One value at the last Excel row in all 16,384 columns: used to cost ~97 MiB because
+        // each column allocated a slot for every chunk up to row 1,048,575.
+        let mut d = SheetData::default();
+        for c in 0..16_384 {
+            d.set(1_048_575, c, Cell::Number(c as f64 + 1.0).encode());
+        }
+        let bytes = d.bytes();
+        assert!(bytes < 4 << 20, "store uses {bytes} bytes");
+        for c in [0, 1, 8_000, 16_383] {
+            assert_eq!(
+                Cell::decode(d.get(1_048_575, c)),
+                Cell::Number(c as f64 + 1.0)
+            );
+            assert_eq!(Cell::decode(d.get(1_048_574, c)), Cell::Empty);
+            assert_eq!(Cell::decode(d.get(0, c)), Cell::Empty);
+        }
+    }
+
+    #[test]
+    fn contiguous_chunks_not_starting_at_zero() {
+        let mut col = Column::default();
+        let base = 100 * CHUNK as u32;
+        for r in base..base + 3 * CHUNK as u32 {
+            col.set(r, Cell::Number(r as f64).encode());
+        }
+        assert_eq!(col.chunks.len(), 3);
+        assert_eq!(col.find(100), Ok(0));
+        assert_eq!(col.find(102), Ok(2));
+        assert_eq!(col.find(99), Err(0));
+        assert_eq!(col.find(103), Err(3));
+        assert_eq!(
+            Cell::decode(col.get(base + 5)),
+            Cell::Number((base + 5) as f64)
+        );
+        assert_eq!(Cell::decode(col.get(base - 1)), Cell::Empty);
+        // A gap-filling chunk keeps order.
+        col.set(0, Cell::Bool(true).encode());
+        col.set(50 * CHUNK as u32, Cell::Bool(false).encode());
+        let keys: Vec<u32> = col.chunks.iter().map(|e| e.0).collect();
+        assert_eq!(keys, [0, 50, 100, 101, 102]);
+        assert_eq!(Cell::decode(col.get(0)), Cell::Bool(true));
+        assert_eq!(Cell::decode(col.get(50 * CHUNK as u32)), Cell::Bool(false));
+        assert_eq!(
+            Cell::decode(col.get(base + 5)),
+            Cell::Number((base + 5) as f64)
+        );
+    }
+
+    /// SplitMix64, deterministic.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn random_set_get_matches_model() {
+        const MAX_ROW: u64 = 1 << 20;
+        for seed in 0..8u64 {
+            let mut rng = Rng(seed);
+            let mut d = SheetData::default();
+            let mut model: FxHashMap<(u32, u32), u64> = FxHashMap::default();
+            let mut written: Vec<(u32, u32)> = Vec::new();
+            for step in 0..60_000u32 {
+                let col = rng.below(4) as u32;
+                let row = match rng.below(4) {
+                    // Anywhere, out of order across chunks.
+                    0 => rng.below(MAX_ROW) as u32,
+                    // A handful of hot chunks so some become dense (sparse -> dense).
+                    1 | 2 => {
+                        (rng.below(3) as u32 * 37 + 1) * CHUNK as u32
+                            + rng.below(CHUNK as u64) as u32
+                    }
+                    // Overwrite an existing cell if any.
+                    _ if !written.is_empty() => {
+                        let (r, c) = written[rng.below(written.len() as u64) as usize];
+                        d.set(r, c, Cell::Number(-1.0).encode());
+                        model.insert((r, c), Cell::Number(-1.0).encode());
+                        r
+                    }
+                    _ => rng.below(MAX_ROW) as u32,
+                };
+                let v = match rng.below(4) {
+                    0 => Cell::Number(step as f64 + 0.5),
+                    1 => Cell::Text(step),
+                    2 => Cell::Bool(step % 2 == 0),
+                    _ => Cell::Empty,
+                }
+                .encode();
+                d.set(row, col, v);
+                model.insert((row, col), v);
+                written.push((row, col));
+                if step % 997 == 0 {
+                    let (r, c) = (rng.below(MAX_ROW) as u32, rng.below(5) as u32);
+                    assert_eq!(d.get(r, c), model.get(&(r, c)).copied().unwrap_or(EMPTY));
+                }
+            }
+            for (&(r, c), &v) in &model {
+                assert_eq!(d.get(r, c), v, "seed {seed} row {r} col {c}");
+            }
+            for col in &d.cols {
+                assert!(col.chunks.windows(2).all(|w| w[0].0 < w[1].0));
+            }
+            assert!(d.cols[0]
+                .chunks
+                .iter()
+                .any(|(_, c)| matches!(c, Chunk::Dense(_))));
+        }
     }
 }

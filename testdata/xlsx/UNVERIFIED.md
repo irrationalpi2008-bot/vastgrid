@@ -17,3 +17,13 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
   truncated to 32,767 code units on write.
 - unverified: Excel opens writer output that has no theme part and no `calcChain` without a
   repair prompt (to be confirmed by the Phase 2 conformance job).
+- unverified: the writer's `_xlfn.` table (src/shift.rs `XLFN`) assumes `PY` takes the double
+  prefix `_xlfn._xlws.` like FILTER and SORT, that COPILOT, DETECTLANGUAGE and TRANSLATE take
+  `_xlfn.`, and that `ISO.CEILING` takes none.
+- unverified: LET/LAMBDA parameter names are stored with `_xlpm.` and kept verbatim on read.
+  A formula typed without `_xlpm.` (`LET(x,2,x*3)`) is written as `_xlfn.LET(x,2,x*3)`, which
+  Excel may reject; adding `_xlpm.` needs a parse of the parameter lists.
+- unverified: cells with a malformed reference, cells outside the grid and the unreferenced
+  cells of a row with a bad `r` are skipped with a warning (Excel offers to repair the file).
+- unverified: shared-formula dependents that appear before their master are linked once the
+  whole sheet has been read.

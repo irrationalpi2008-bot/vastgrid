@@ -223,11 +223,15 @@ enum Sect {
 
 fn rgb(e: &BytesStart<'_>) -> Option<[u8; 3]> {
     let v = attr(e, b"rgb")?;
-    let hex = if v.len() == 8 { &v[2..] } else { &v[..] };
-    if hex.len() != 6 {
+    // Byte-based: attribute values are arbitrary text and may hold multibyte characters.
+    let b = v.as_bytes();
+    let hex = if b.len() == 8 { &b[2..] } else { b };
+    if hex.len() != 6 || !hex.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    let n = u32::from_str_radix(hex, 16).ok()?;
+    let n = hex
+        .iter()
+        .fold(0u32, |n, &c| n << 4 | (c as char).to_digit(16).unwrap_or(0));
     Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
 }
 
@@ -537,6 +541,16 @@ pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool) -> Result<SstInfo> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_never_panics_on_non_ascii() {
+        let xml = "<styleSheet><fonts><font><color rgb=\"a\u{e9}\u{e9}\u{e9}x\"/></font>\
+<font><color rgb=\"FF\u{e9}\u{e9}AB\"/></font><font><color rgb=\"FF12345G\"/></font>\
+<font><color rgb=\"+1234567\"/></font><font><color rgb=\"FF00FF00\"/></font></fonts>\
+<cellXfs><xf fontId=\"0\"/><xf fontId=\"4\"/></cellXfs></styleSheet>";
+        let st = read_styles(xml.as_bytes()).unwrap();
+        assert!(!st.sheet.xfs.is_empty());
+    }
 
     #[test]
     fn styles_parse_and_dedupe() {

@@ -204,7 +204,10 @@ fn to_raw<'p>(v: u64, pool: &'p StringPool) -> Raw<'p> {
 
 impl TableSource for XlsxSheet {
     fn info(&self) -> TableInfo {
-        let done = self.is_loaded();
+        // A load that ended in an error is incomplete: rows stay inexact for good, so consumers
+        // never mistake a truncated sheet for the whole one (the error is in `load_error`,
+        // `wait_loaded` and `dropped_on_save`).
+        let done = matches!(*self.state.lock(), LoadState::Done(None));
         TableInfo {
             name: self.name.clone(),
             rows: self.rows.load(Ordering::Acquire),
@@ -476,6 +479,13 @@ struct Parser<'a> {
     too_long: u64,
     truncated: u64,
     bad_sst: u64,
+    /// Cells skipped because their reference or row was malformed or outside the grid.
+    bad_cells: u64,
+    /// Set by `begin_row` when the row element itself is unusable; its cells without an explicit
+    /// reference are skipped.
+    skip_row: bool,
+    /// Shared-formula dependents whose master was not seen yet (resolved at the end).
+    pending_deps: Vec<(u32, u32, u32)>,
     features: Vec<&'static str>,
 }
 
@@ -529,6 +539,9 @@ impl<'a> Parser<'a> {
             too_long: 0,
             truncated: 0,
             bad_sst: 0,
+            bad_cells: 0,
+            skip_row: false,
+            pending_deps: Vec::new(),
             features: Vec::new(),
         }
     }
@@ -539,7 +552,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn run<R: Read>(&mut self, r: R) -> Result<()> {
+    /// Parses the whole sheet. On an error the rows staged so far are still committed (unless the
+    /// load was cancelled or hit the cell budget) and warnings and features are recorded, so the
+    /// sheet holds everything read before the failure.
+    pub(crate) fn run<R: Read>(&mut self, r: R) -> Result<()> {
+        let res = self.parse(r).and_then(|()| self.commit());
+        match &res {
+            Ok(()) => {}
+            Err(CoreError::Cancelled | CoreError::Unsupported(_)) => {}
+            Err(_) => self.apply(),
+        }
+        if !matches!(res, Err(CoreError::Cancelled)) {
+            self.resolve_pending();
+            self.finish_diagnostics();
+        }
+        res
+    }
+
+    fn parse<R: Read>(&mut self, r: R) -> Result<()> {
         let mut x = xml_reader(r);
         let mut buf = Vec::with_capacity(1 << 12);
         loop {
@@ -579,7 +609,34 @@ impl<'a> Parser<'a> {
             }
             buf.clear();
         }
-        self.commit()?;
+        Ok(())
+    }
+
+    /// Links shared-formula dependents that appeared before their master cell.
+    fn resolve_pending(&mut self) {
+        if self.pending_deps.is_empty() {
+            return;
+        }
+        let mut lost = 0u64;
+        {
+            let mut d = self.sheet.data.write();
+            for (row, col, si) in self.pending_deps.drain(..) {
+                match self.si_map.get(&si) {
+                    Some(&g) => d.set_formula_group(row, col, g),
+                    None => lost += 1,
+                }
+            }
+        }
+        if lost > 0 {
+            self.book.warnings.lock().push(format!(
+                "sheet '{}': {lost} shared-formula cells reference a missing master formula \
+                 (kept as values)",
+                self.sheet.name
+            ));
+        }
+    }
+
+    fn finish_diagnostics(&mut self) {
         let mut w = Vec::new();
         if self.too_long > 0 {
             w.push(format!(
@@ -601,9 +658,15 @@ impl<'a> Parser<'a> {
                 self.sheet.name, self.bad_sst
             ));
         }
+        if self.bad_cells > 0 {
+            w.push(format!(
+                "sheet '{}': {} cells with a malformed or out-of-grid reference were skipped",
+                self.sheet.name, self.bad_cells
+            ));
+            self.feature("unreadable cells (skipped while loading)");
+        }
         self.book.warnings.lock().extend(w);
         *self.sheet.features.lock() = std::mem::take(&mut self.features);
-        Ok(())
     }
 
     fn push_text(&mut self, t: &[u8]) {
@@ -696,18 +759,21 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
-        self.cur_row = match row {
-            Some(r) if r >= 1 => r - 1,
-            Some(_) => return Err(CoreError::Parse("row number 0".into())),
-            None => self.next_row,
+        // A malformed `r` (row 0, garbage) or a row past the grid skips the row's unreferenced
+        // cells instead of failing the whole sheet.
+        let r = match row {
+            Some(r) if r >= 1 => Some(r - 1),
+            Some(_) => None,
+            None => Some(self.next_row),
         };
-        if self.cur_row as u64 >= MAX_ROWS_XLSX {
-            return Err(CoreError::Parse(format!(
-                "row {} is beyond the XLSX limit of {MAX_ROWS_XLSX} rows",
-                self.cur_row as u64 + 1
-            )));
+        match r.filter(|&r| (r as u64) < MAX_ROWS_XLSX) {
+            Some(r) => {
+                self.cur_row = r;
+                self.next_row = r + 1;
+                self.skip_row = false;
+            }
+            None => self.skip_row = true,
         }
-        self.next_row = self.cur_row + 1;
         self.next_col = 0;
         Ok(())
     }
@@ -728,18 +794,15 @@ impl<'a> Parser<'a> {
 
     fn begin_cell(&mut self, e: &BytesStart<'_>) -> Result<()> {
         let mut pos = None;
+        let mut bad_ref = false;
         self.c_t = CellT::N;
         self.c_style = 0;
         for a in e.attributes().with_checks(false).flatten() {
             match a.key.local_name().as_ref() {
-                b"r" => {
-                    pos = Some(parse_cell_ref(&a.value).ok_or_else(|| {
-                        CoreError::Parse(format!(
-                            "bad cell reference '{}'",
-                            String::from_utf8_lossy(&a.value)
-                        ))
-                    })?)
-                }
+                b"r" => match parse_cell_ref(&a.value) {
+                    Some(p) => pos = Some(p),
+                    None => bad_ref = true,
+                },
                 b"t" => {
                     self.c_t = match a.value.as_ref() {
                         b"s" => CellT::S,
@@ -757,24 +820,26 @@ impl<'a> Parser<'a> {
         }
         let (row, col) = match pos {
             Some((r, c)) => (r, c),
+            None if self.skip_row => (MAX_ROWS_XLSX, 0),
             None => (self.cur_row as u64, self.next_col),
         };
-        if row >= MAX_ROWS_XLSX || col >= MAX_COLS_XLSX {
-            return Err(CoreError::Parse(format!(
-                "cell {} is beyond the XLSX grid",
-                vg_core::a1(row, col)
-            )));
+        self.has_v = false;
+        self.has_is = false;
+        self.has_f = false;
+        self.cap = Cap::None;
+        if bad_ref || row >= MAX_ROWS_XLSX || col >= MAX_COLS_XLSX {
+            // Skip the cell (its children are parsed but `end_cell` ignores them).
+            self.bad_cells += 1;
+            self.in_cell = false;
+            self.next_col = self.next_col.saturating_add(1);
+            return Ok(());
         }
         self.c_row = row as u32;
         self.c_col = col;
         self.next_col = col + 1;
         self.in_cell = true;
-        self.has_v = false;
-        self.has_is = false;
-        self.has_f = false;
         self.f_si = None;
         self.f_kind = FKind::Normal;
-        self.cap = Cap::None;
         Ok(())
     }
 
@@ -788,7 +853,12 @@ impl<'a> Parser<'a> {
                 b"t" => {
                     self.f_kind = match a.value.as_ref() {
                         b"shared" => FKind::Shared,
-                        b"array" => FKind::Array,
+                        b"array" => {
+                            // The frozen TableSource/SheetFeed formula API carries only the text,
+                            // so the array range (`ref`) cannot round-trip yet.
+                            self.feature("array formulas (saved as ordinary formulas)");
+                            FKind::Array
+                        }
                         b"dataTable" => FKind::DataTable,
                         _ => FKind::Normal,
                     }
@@ -937,6 +1007,20 @@ impl<'a> Parser<'a> {
                 )));
             }
         }
+        self.apply();
+        if !self.first_done {
+            self.first_done = true;
+            self.sheet.mark_first_rows();
+        }
+        if self.last_wake.elapsed() >= WAKE_EVERY {
+            self.last_wake = Instant::now();
+            self.book.notify.wake();
+        }
+        Ok(())
+    }
+
+    /// Moves the staged cells and formulas into the sheet and publishes the new extent.
+    fn apply(&mut self) {
         {
             let mut d = self.sheet.data.write();
             for s in self.staged.drain(..) {
@@ -954,25 +1038,15 @@ impl<'a> Parser<'a> {
                         let g = d.add_group(row, col, t);
                         self.si_map.insert(si, g);
                     }
-                    FStage::Dep(si) => {
-                        if let Some(&g) = self.si_map.get(&si) {
-                            d.set_formula_group(row, col, g);
-                        }
-                    }
+                    FStage::Dep(si) => match self.si_map.get(&si) {
+                        Some(&g) => d.set_formula_group(row, col, g),
+                        None => self.pending_deps.push((row, col, si)),
+                    },
                 }
             }
         }
         self.sheet.rows.fetch_max(self.max_row, Ordering::AcqRel);
         self.sheet.cols.fetch_max(self.max_col, Ordering::AcqRel);
         self.batch_rows = 0;
-        if !self.first_done {
-            self.first_done = true;
-            self.sheet.mark_first_rows();
-        }
-        if self.last_wake.elapsed() >= WAKE_EVERY {
-            self.last_wake = Instant::now();
-            self.book.notify.wake();
-        }
-        Ok(())
     }
 }

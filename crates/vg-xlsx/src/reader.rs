@@ -1,7 +1,7 @@
 //! `XlsxBook`: workbook structure, lazy per-sheet loading and dropped-feature detection.
 use crate::book::{read_sst, read_structure, read_styles, SheetEntry, SheetKind, Styles};
 use crate::opc::{Package, Source};
-use crate::sheet::{spawn_load, XlsxSheet};
+use crate::sheet::{spawn_load, LoadErr, XlsxSheet};
 use crate::store::StringPool;
 use crate::ReadOptions;
 use parking_lot::{Mutex, RwLock};
@@ -207,7 +207,10 @@ impl XlsxBook {
         };
         if !book.entries.is_empty() {
             let s0 = book.sheet_table(0);
-            if let Some(e) = s0.wait_first_rows() {
+            // Only a cancel or an exceeded cell budget fails the open. Other errors in sheet 0
+            // (a missing or corrupt part) stay on that sheet, which keeps the rows read so far
+            // and reports itself as incomplete, so the remaining sheets stay readable.
+            if let Some(e @ (LoadErr::Cancelled | LoadErr::Unsupported(_))) = s0.wait_first_rows() {
                 return Err(e.to_core());
             }
         }
@@ -343,7 +346,13 @@ impl WorkbookSource for XlsxBook {
                 SheetKind::Work => {}
             }
             let t = self.sheet_table(i);
-            let _ = t.wait_loaded();
+            if let Err(err) = t.wait_loaded() {
+                v.push(format!(
+                    "rows after row {} (the sheet failed to load: {err}) on {}",
+                    t.info().rows,
+                    e.name
+                ));
+            }
             let mut feats = self.rel_features[i].clone();
             for f in t.features() {
                 if !feats.contains(&f) {

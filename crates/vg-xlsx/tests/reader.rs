@@ -153,13 +153,24 @@ fn max_row_index_and_limits() {
     let t = sheet0(&b);
     assert_eq!((t.info().rows, t.info().cols), (1_048_576, 16_384));
     assert_eq!(cell(&*t, 1_048_575, 16_383), n(7.0));
+    // Malformed or out-of-grid cells are skipped (and reported), not fatal for the sheet.
     for bad in [
-        r#"<row r="1048577"><c><v>1</v></c></row>"#,
-        r#"<row r="1"><c r="XFE1"><v>1</v></c></row>"#,
-        r#"<row r="1"><c r="A0"><v>1</v></c></row>"#,
+        r#"<row r="1048577"><c><v>1</v></c></row><row r="2"><c><v>2</v></c></row>"#,
+        r#"<row r="0"><c><v>1</v></c></row><row r="2"><c><v>2</v></c></row>"#,
+        r#"<row r="2"><c r="XFE1"><v>1</v></c><c r="A2"><v>2</v></c></row>"#,
+        r#"<row r="2"><c r="A0"><v>1</v></c><c r="ZZZZ3"><v>1</v></c><c r="A2"><v>2</v></c></row>"#,
     ] {
-        let e = open(Book::new().sheet("S", sheet_xml(bad, "")).build()).err();
-        assert!(matches!(e, Some(CoreError::Parse(_))), "{bad}: {e:?}");
+        let b = open_all(Book::new().sheet("S", sheet_xml(bad, "")).build());
+        let t = sheet0(&b);
+        assert!(t.info().rows_exact, "{bad}");
+        assert_eq!(grid(&*t), vec![vec![Value::Empty], vec![n(2.0)]], "{bad}");
+        assert!(
+            b.warnings().iter().any(|w| w.contains("were skipped")),
+            "{bad}"
+        );
+        assert!(b
+            .dropped_on_save()
+            .contains(&"unreadable cells (skipped while loading) on S".to_string()));
     }
 }
 
@@ -502,7 +513,7 @@ fn cancel_before_open_and_during_load() {
     c.cancel();
     let t = b.sheet_table(1);
     assert!(matches!(t.wait_loaded(), Err(CoreError::Cancelled)));
-    assert!(t.info().rows_exact, "loading ended");
+    assert!(!t.info().rows_exact, "a cancelled load is incomplete");
     assert!(t.load_error().is_some());
     // scan_col honours its own cancel token.
     let c2 = Cancel::new();
@@ -626,4 +637,110 @@ fn zip_bomb_part_is_rejected() {
         Ok(b) => assert!(b.sheet_table(0).wait_loaded().is_err()),
         Err(e) => panic!("unexpected {e}"),
     }
+}
+
+fn rows_xml(from: u32, to: u32) -> String {
+    let mut d = String::new();
+    for r in from..=to {
+        d.push_str(&format!(r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#));
+    }
+    d
+}
+
+#[test]
+fn failed_load_is_incomplete_and_keeps_parsed_rows() {
+    // Rows 1..=3000 parse (row 2 is hidden); then the XML breaks (unterminated comment).
+    let data = rows_xml(1, 3000).replacen(r#"<row r="2">"#, r#"<row r="2" hidden="1">"#, 1)
+        + "<!-- unterminated";
+    let b = open(Book::new().sheet("S", sheet_xml(&data, "")).build()).unwrap();
+    let t = b.sheet_table(0);
+    let r = t.wait_loaded();
+    assert!(matches!(r, Err(CoreError::Parse(_))), "{r:?}");
+    let info = t.info();
+    assert!(!info.rows_exact, "a failed load must not look complete");
+    assert_eq!(
+        info.rows, 3000,
+        "staged rows are committed before the error"
+    );
+    assert_eq!(cell(&*t, 2999, 0), n(3000.0));
+    let dropped = b.dropped_on_save();
+    assert!(
+        dropped.iter().any(
+            |d| d.starts_with("rows after row 3000 (the sheet failed to load")
+                && d.ends_with(" on S")
+        ),
+        "{dropped:?}"
+    );
+    // Features seen before the failure are still reported.
+    assert!(
+        dropped.contains(&"hidden rows on S".to_string()),
+        "{dropped:?}"
+    );
+}
+
+#[test]
+fn max_cells_is_reported_as_unsupported() {
+    let bytes = Book::new()
+        .sheet("S", sheet_xml(&rows_xml(1, 3000), ""))
+        .build();
+    let opts = |m| ReadOptions {
+        max_cells: Some(m),
+        ..ReadOptions::default()
+    };
+    let notify = || Arc::new(vg_core::NoopNotifier);
+    // Exceeded while reading the first rows: open itself fails.
+    let e = open_workbook_bytes(bytes.clone(), &opts(100), &Cancel::new(), notify()).err();
+    assert!(matches!(e, Some(CoreError::Unsupported(_))), "{e:?}");
+    // Exceeded later: the sheet ends with Unsupported and never claims to be complete.
+    let b = open_workbook_bytes(bytes, &opts(1000), &Cancel::new(), notify()).unwrap();
+    let t = b.sheet_table(0);
+    assert!(matches!(t.wait_loaded(), Err(CoreError::Unsupported(_))));
+    assert!(!t.info().rows_exact);
+    assert!(t.info().rows <= 1000);
+}
+
+#[test]
+fn broken_first_sheet_does_not_hide_other_sheets() {
+    let broken = r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row><!-- unterminated"#;
+    let b = open(
+        Book::new()
+            .sheet("Bad", sheet_xml(broken, ""))
+            .sheet("Good", sheet_xml(&rows_xml(1, 3), ""))
+            .build(),
+    )
+    .unwrap();
+    assert!(b.sheet_table(0).wait_loaded().is_err());
+    assert!(!b.sheet_table(0).info().rows_exact);
+    let good = b.sheet_table(1);
+    good.wait_loaded().unwrap();
+    assert_eq!(grid(&*good), vec![vec![n(1.0)], vec![n(2.0)], vec![n(3.0)]]);
+}
+
+#[test]
+fn shared_dependent_before_master_is_resolved() {
+    let data = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="shared" si="0"/><v>2</v></c></row>
+<row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="shared" si="0" ref="B1:B2">A2*2</f><v>4</v></c></row>"#;
+    let b = open_all(Book::new().sheet("S", sheet_xml(data, "")).build());
+    let t = sheet0(&b);
+    assert_eq!(t.formula(1, 1).as_deref(), Some("A2*2"));
+    assert_eq!(t.formula(0, 1).as_deref(), Some("A1*2"));
+    // A dependent whose master never appears is kept as a value, with a warning.
+    let data = r#"<row r="1"><c r="B1"><f t="shared" si="7"/><v>2</v></c></row>"#;
+    let b = open_all(Book::new().sheet("S", sheet_xml(data, "")).build());
+    assert_eq!(sheet0(&b).formula(0, 1), None);
+    assert_eq!(cell(&*sheet0(&b), 0, 1), n(2.0));
+    assert!(b
+        .warnings()
+        .iter()
+        .any(|w| w.contains("missing master formula")));
+}
+
+#[test]
+fn array_formulas_are_reported_as_dropped() {
+    let data = r#"<row r="1"><c r="D1"><f t="array" ref="D1:D3">A1:A3*2</f><v>2</v></c></row>"#;
+    let b = open_all(Book::new().sheet("S", sheet_xml(data, "")).build());
+    assert_eq!(sheet0(&b).formula(0, 3).as_deref(), Some("A1:A3*2"));
+    assert!(b
+        .dropped_on_save()
+        .contains(&"array formulas (saved as ordinary formulas) on S".to_string()));
 }

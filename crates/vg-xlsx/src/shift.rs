@@ -309,50 +309,166 @@ pub(crate) fn strip_xlfn(formula: &str) -> String {
     out
 }
 
-/// Functions that Excel stores with a future-function prefix (it shows `#NAME?` otherwise).
+/// Every function Excel stores with a future-function prefix (it shows `#NAME?` for the bare
+/// name): the Excel 2010+ functions from the [MS-XLSX] 2.2.2 future-function list, the 365
+/// dynamic-array/LAMBDA functions, and the internal `SINGLE` (the `@` operator) and
+/// `ANCHORARRAY` (spill reference `A1#`). `FILTER`, `SORT` and `PY` carry the double
+/// `_xlfn._xlws.` prefix. Sorted by byte order for `binary_search`; see the `xlfn_table_*` tests.
+///
+/// LAMBDA/LET parameter names keep their `_xlpm.` prefix in the formula text: `strip_xlfn` does
+/// not remove it and `restore_xlfn` never adds it (a `_xlpm.` name is one identifier that is not
+/// in this table), so `_xlfn.LET(_xlpm.x,2,_xlpm.x*3)` round-trips byte for byte.
+///
+/// Not verified against Excel: `PY` (assumed `_xlfn._xlws.`), `COPILOT`, `DETECTLANGUAGE`,
+/// `TRANSLATE`. `ISO.CEILING` is left out (also unverified; common writers do not prefix it).
 const XLFN: &[(&str, &str)] = &[
+    ("ACOT", "_xlfn."),
+    ("ACOTH", "_xlfn."),
     ("AGGREGATE", "_xlfn."),
+    ("ANCHORARRAY", "_xlfn."),
+    ("ARABIC", "_xlfn."),
     ("ARRAYTOTEXT", "_xlfn."),
+    ("BASE", "_xlfn."),
+    ("BETA.DIST", "_xlfn."),
+    ("BETA.INV", "_xlfn."),
+    ("BINOM.DIST", "_xlfn."),
+    ("BINOM.DIST.RANGE", "_xlfn."),
+    ("BINOM.INV", "_xlfn."),
     ("BITAND", "_xlfn."),
+    ("BITLSHIFT", "_xlfn."),
     ("BITOR", "_xlfn."),
+    ("BITRSHIFT", "_xlfn."),
     ("BITXOR", "_xlfn."),
+    ("BYCOL", "_xlfn."),
+    ("BYROW", "_xlfn."),
     ("CEILING.MATH", "_xlfn."),
+    ("CEILING.PRECISE", "_xlfn."),
+    ("CHISQ.DIST", "_xlfn."),
+    ("CHISQ.DIST.RT", "_xlfn."),
+    ("CHISQ.INV", "_xlfn."),
+    ("CHISQ.INV.RT", "_xlfn."),
+    ("CHISQ.TEST", "_xlfn."),
     ("CHOOSECOLS", "_xlfn."),
     ("CHOOSEROWS", "_xlfn."),
+    ("COMBINA", "_xlfn."),
     ("CONCAT", "_xlfn."),
+    ("CONFIDENCE.NORM", "_xlfn."),
+    ("CONFIDENCE.T", "_xlfn."),
+    ("COPILOT", "_xlfn."),
+    ("COT", "_xlfn."),
+    ("COTH", "_xlfn."),
     ("COVARIANCE.P", "_xlfn."),
     ("COVARIANCE.S", "_xlfn."),
+    ("CSC", "_xlfn."),
+    ("CSCH", "_xlfn."),
     ("DAYS", "_xlfn."),
+    ("DECIMAL", "_xlfn."),
+    ("DETECTLANGUAGE", "_xlfn."),
     ("DROP", "_xlfn."),
+    ("ECMA.CEILING", "_xlfn."),
+    ("ENCODEURL", "_xlfn."),
+    ("ERF.PRECISE", "_xlfn."),
+    ("ERFC.PRECISE", "_xlfn."),
     ("EXPAND", "_xlfn."),
+    ("EXPON.DIST", "_xlfn."),
+    ("F.DIST", "_xlfn."),
+    ("F.DIST.RT", "_xlfn."),
+    ("F.INV", "_xlfn."),
+    ("F.INV.RT", "_xlfn."),
+    ("F.TEST", "_xlfn."),
+    ("FIELDVALUE", "_xlfn."),
     ("FILTER", "_xlfn._xlws."),
+    ("FILTERXML", "_xlfn."),
     ("FLOOR.MATH", "_xlfn."),
+    ("FLOOR.PRECISE", "_xlfn."),
+    ("FORECAST.ETS", "_xlfn."),
+    ("FORECAST.ETS.CONFINT", "_xlfn."),
+    ("FORECAST.ETS.SEASONALITY", "_xlfn."),
+    ("FORECAST.ETS.STAT", "_xlfn."),
+    ("FORECAST.LINEAR", "_xlfn."),
+    ("FORMULATEXT", "_xlfn."),
+    ("GAMMA", "_xlfn."),
+    ("GAMMA.DIST", "_xlfn."),
+    ("GAMMA.INV", "_xlfn."),
+    ("GAMMALN.PRECISE", "_xlfn."),
+    ("GAUSS", "_xlfn."),
+    ("GROUPBY", "_xlfn."),
     ("HSTACK", "_xlfn."),
+    ("HYPGEOM.DIST", "_xlfn."),
     ("IFNA", "_xlfn."),
     ("IFS", "_xlfn."),
+    ("IMAGE", "_xlfn."),
+    ("IMCOSH", "_xlfn."),
+    ("IMCOT", "_xlfn."),
+    ("IMCSC", "_xlfn."),
+    ("IMCSCH", "_xlfn."),
+    ("IMSEC", "_xlfn."),
+    ("IMSECH", "_xlfn."),
+    ("IMSINH", "_xlfn."),
+    ("IMTAN", "_xlfn."),
+    ("ISFORMULA", "_xlfn."),
+    ("ISOMITTED", "_xlfn."),
     ("ISOWEEKNUM", "_xlfn."),
+    ("LAMBDA", "_xlfn."),
+    ("LET", "_xlfn."),
+    ("LOGNORM.DIST", "_xlfn."),
+    ("LOGNORM.INV", "_xlfn."),
+    ("MAKEARRAY", "_xlfn."),
+    ("MAP", "_xlfn."),
     ("MAXIFS", "_xlfn."),
     ("MINIFS", "_xlfn."),
     ("MODE.MULT", "_xlfn."),
     ("MODE.SNGL", "_xlfn."),
+    ("MUNIT", "_xlfn."),
+    ("NEGBINOM.DIST", "_xlfn."),
     ("NETWORKDAYS.INTL", "_xlfn."),
     ("NORM.DIST", "_xlfn."),
     ("NORM.INV", "_xlfn."),
     ("NORM.S.DIST", "_xlfn."),
     ("NORM.S.INV", "_xlfn."),
+    ("NUMBERVALUE", "_xlfn."),
+    ("PDURATION", "_xlfn."),
     ("PERCENTILE.EXC", "_xlfn."),
     ("PERCENTILE.INC", "_xlfn."),
+    ("PERCENTOF", "_xlfn."),
+    ("PERCENTRANK.EXC", "_xlfn."),
+    ("PERCENTRANK.INC", "_xlfn."),
+    ("PERMUTATIONA", "_xlfn."),
+    ("PHI", "_xlfn."),
+    ("PIVOTBY", "_xlfn."),
+    ("POISSON.DIST", "_xlfn."),
+    ("PY", "_xlfn._xlws."),
     ("QUARTILE.EXC", "_xlfn."),
     ("QUARTILE.INC", "_xlfn."),
+    ("QUERYSTRING", "_xlfn."),
     ("RANDARRAY", "_xlfn."),
     ("RANK.AVG", "_xlfn."),
     ("RANK.EQ", "_xlfn."),
+    ("REDUCE", "_xlfn."),
+    ("REGEXEXTRACT", "_xlfn."),
+    ("REGEXREPLACE", "_xlfn."),
+    ("REGEXTEST", "_xlfn."),
+    ("RRI", "_xlfn."),
+    ("SCAN", "_xlfn."),
+    ("SEC", "_xlfn."),
+    ("SECH", "_xlfn."),
     ("SEQUENCE", "_xlfn."),
+    ("SHEET", "_xlfn."),
+    ("SHEETS", "_xlfn."),
+    ("SINGLE", "_xlfn."),
+    ("SKEW.P", "_xlfn."),
     ("SORT", "_xlfn._xlws."),
     ("SORTBY", "_xlfn."),
     ("STDEV.P", "_xlfn."),
     ("STDEV.S", "_xlfn."),
+    ("STOCKHISTORY", "_xlfn."),
     ("SWITCH", "_xlfn."),
+    ("T.DIST", "_xlfn."),
+    ("T.DIST.2T", "_xlfn."),
+    ("T.DIST.RT", "_xlfn."),
+    ("T.INV", "_xlfn."),
+    ("T.INV.2T", "_xlfn."),
+    ("T.TEST", "_xlfn."),
     ("TAKE", "_xlfn."),
     ("TEXTAFTER", "_xlfn."),
     ("TEXTBEFORE", "_xlfn."),
@@ -360,16 +476,24 @@ const XLFN: &[(&str, &str)] = &[
     ("TEXTSPLIT", "_xlfn."),
     ("TOCOL", "_xlfn."),
     ("TOROW", "_xlfn."),
+    ("TRANSLATE", "_xlfn."),
+    ("TRIMRANGE", "_xlfn."),
+    ("UNICHAR", "_xlfn."),
+    ("UNICODE", "_xlfn."),
     ("UNIQUE", "_xlfn."),
+    ("VALUETOTEXT", "_xlfn."),
     ("VAR.P", "_xlfn."),
     ("VAR.S", "_xlfn."),
     ("VSTACK", "_xlfn."),
+    ("WEBSERVICE", "_xlfn."),
+    ("WEIBULL.DIST", "_xlfn."),
     ("WORKDAY.INTL", "_xlfn."),
     ("WRAPCOLS", "_xlfn."),
     ("WRAPROWS", "_xlfn."),
     ("XLOOKUP", "_xlfn."),
     ("XMATCH", "_xlfn."),
     ("XOR", "_xlfn."),
+    ("Z.TEST", "_xlfn."),
 ];
 
 fn xlfn_prefix(name: &str) -> Option<&'static str> {
@@ -492,5 +616,89 @@ mod tests {
         let mut sorted = XLFN.to_vec();
         sorted.sort();
         assert_eq!(sorted, XLFN, "XLFN table must stay sorted");
+    }
+    #[test]
+    fn xlfn_table_sorted_unique() {
+        for w in XLFN.windows(2) {
+            assert!(w[0].0 < w[1].0, "XLFN not strictly sorted at {:?}", w);
+        }
+        for (n, p) in XLFN {
+            assert_eq!(*n, n.to_ascii_uppercase(), "{n} must be upper case");
+            assert!(
+                matches!(*p, "_xlfn." | "_xlfn._xlws."),
+                "{n}: bad prefix {p}"
+            );
+        }
+        assert!(XLFN.len() >= 170, "table shrank to {}", XLFN.len());
+    }
+
+    #[test]
+    fn xlfn_table_round_trips_every_entry() {
+        for (n, p) in XLFN {
+            let stored = format!("{p}{n}(1)");
+            let bare = strip_xlfn(&stored);
+            assert_eq!(bare, format!("{n}(1)"));
+            assert_eq!(restore_xlfn(&bare), stored);
+            assert_eq!(restore_xlfn(&stored), stored, "{n}: must not double-prefix");
+            let lower = n.to_ascii_lowercase();
+            assert_eq!(
+                restore_xlfn(&format!("{lower}(1)")),
+                format!("{p}{lower}(1)")
+            );
+        }
+    }
+
+    #[test]
+    fn xlfn_exact_round_trips() {
+        for f in [
+            "_xlfn.LET(_xlpm.x,2,_xlpm.x*3)",
+            "_xlfn.LAMBDA(_xlpm.a,_xlpm.b,_xlpm.a+_xlpm.b)(1,2)",
+            "_xlfn.MAP(A1:A3,_xlfn.LAMBDA(_xlpm.v,_xlpm.v*2))",
+            "_xlfn.SINGLE(C1:C3)",
+            "_xlfn.ANCHORARRAY(A1)",
+            "SUM(_xlfn.ANCHORARRAY(Sheet1!A1))",
+            "_xlfn.FORECAST.LINEAR(1,A1:A3,B1:B3)",
+            "_xlfn._xlws.SORT(A1:A3)",
+            "_xlfn._xlws.FILTER(A1:A3,B1:B3>0)",
+            "_xlfn.T.TEST(A1:A3,B1:B3,2,1)",
+            "_xlfn.F.DIST.RT(1,2,3)",
+            "_xlfn.CHISQ.INV.RT(0.5,2)",
+            "IF(_xlfn.ISOMITTED(_xlpm.x),0,1)",
+        ] {
+            let bare = strip_xlfn(f);
+            assert!(
+                !bare.contains("_xlfn.") && !bare.contains("_xlws."),
+                "{bare}"
+            );
+            assert_eq!(restore_xlfn(&bare), f);
+        }
+        // `_xlpm.` stays in the canonical (stripped) text.
+        assert_eq!(
+            strip_xlfn("_xlfn.LET(_xlpm.x,2,_xlpm.x*3)"),
+            "LET(_xlpm.x,2,_xlpm.x*3)"
+        );
+    }
+
+    #[test]
+    fn xlfn_leaves_non_functions_alone() {
+        for f in [
+            "LETTERS+1",
+            "LET+1",
+            "'LET'!A1",
+            "'SORT('!A1+LET!B2",
+            "\"LET(1)\"&\"SINGLE(\"",
+            "MyLET(1)",
+            "Table1[LET(]",
+            "SUM(LETTERS)",
+            "SHEETNAME(1)",
+            "_xlpm.SORT(1)",
+            "FILTERS(A1)",
+        ] {
+            assert_eq!(restore_xlfn(f), f);
+        }
+        assert_eq!(
+            restore_xlfn("LET(_xlpm.x,\"MAP(\",'SCAN'!A1&_xlpm.x)"),
+            "_xlfn.LET(_xlpm.x,\"MAP(\",'SCAN'!A1&_xlpm.x)"
+        );
     }
 }
