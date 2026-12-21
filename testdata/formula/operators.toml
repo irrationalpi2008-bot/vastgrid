@@ -903,9 +903,9 @@ cell = "C5"
 [[case]]
 formula = "A1:A3"
 inputs = { A1 = 1, A2 = 2, A3 = 3 }
-expected = 1
+expected = "#VALUE!"
 status = "unverified"
-note = "no intersection: top-left of the would-be spill (Excel 365)"
+note = "implicit intersection (file semantics): no shared row => #VALUE! (was 1, the Excel 365 spill top-left)"
 cell = "B9"
 
 [[case]]
@@ -1348,3 +1348,198 @@ formula = "1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1
 expected = 300
 status = "verified"
 note = "long left-associative chain evaluates iteratively"
+
+# --- INDEX reference form: row/col arguments given as references ---
+
+[[case]]
+formula = "INDEX(A1:A3,B1)"
+inputs = { A1 = 10, A2 = 20, A3 = 30, B1 = 2 }
+expected = 20
+status = "unverified"
+note = "row index from a cell reference (not a second area)"
+
+[[case]]
+formula = "SUM(INDEX(A1:A3,B1))"
+inputs = { A1 = 10, A2 = 20, A3 = 30, B1 = 2 }
+expected = 20
+status = "unverified"
+note = "INDEX returns the single cell A2"
+
+[[case]]
+formula = "INDEX(A1:B3,C1,2)"
+inputs = { A1 = 1, A2 = 2, A3 = 3, B1 = 4, B2 = 5, B3 = 6, C1 = 3 }
+expected = 6
+status = "unverified"
+note = "row from a reference, column literal => B3"
+
+[[case]]
+formula = "INDEX((A1:A3,B1:B3),2,1,C1)"
+inputs = { A1 = 1, A2 = 2, A3 = 3, B1 = 4, B2 = 5, B3 = 6, C1 = 2 }
+expected = 5
+status = "unverified"
+note = "union areas come from the first argument only; area number from a reference"
+
+[[case]]
+formula = "INDEX((A1:A3,B1:B3),2,1,3)"
+inputs = { A1 = 1, B1 = 4 }
+expected = "#REF!"
+status = "unverified"
+note = "area number beyond the union's areas"
+
+# --- Implicit intersection of multi-cell references in scalar context (file semantics) ---
+
+[[case]]
+formula = "ABS(A1:A3)"
+inputs = { A1 = -1, A2 = -2, A3 = -3 }
+expected = 2
+status = "unverified"
+note = "implicit intersection: scalar parameter gets A2 (formula in B2)"
+cell = "B2"
+
+[[case]]
+formula = "ABS(A1:A3)"
+inputs = { A1 = -1, A2 = -2, A3 = -3 }
+expected = "#VALUE!"
+status = "unverified"
+note = "implicit intersection: no shared row => #VALUE!"
+cell = "B9"
+
+[[case]]
+formula = "LEN(A:A)"
+inputs = { A1 = "x", A5 = "hello", A9 = "longer text" }
+expected = 5
+status = "unverified"
+note = "implicit intersection of a whole column: LEN(A5)"
+cell = "C5"
+
+[[case]]
+formula = "A1:A3"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 2
+status = "verified"
+note = "implicit intersection of a bare range result"
+cell = "B2"
+
+[[case]]
+formula = "ABS(A1:A3)+0"
+inputs = { A1 = -1, A2 = -2, A3 = -3 }
+expected = 3
+status = "unverified"
+note = "scalar context propagates through operators"
+cell = "B3"
+
+[[case]]
+formula = "MID(A1:A3,2,B1:B3)"
+inputs = { A1 = "abc", A2 = "defg", A3 = "hij", B1 = 1, B2 = 2, B3 = 3 }
+expected = "ef"
+status = "unverified"
+note = "every scalar parameter is intersected (A2, B2)"
+cell = "C2"
+
+[[case]]
+formula = "SUMPRODUCT(LEN(A1:A3))"
+inputs = { A1 = "a", A2 = "bb", A3 = "ccc" }
+expected = 6
+status = "verified"
+note = "array context: LEN is lifted over the range"
+cell = "B2"
+
+[[case]]
+formula = "SUM(A1:A3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 6
+status = "verified"
+note = "aggregates keep whole ranges in scalar context"
+cell = "B2"
+
+[[case]]
+formula = "ISREF(A1:A3)"
+inputs = { A1 = 1 }
+expected = true
+status = "verified"
+note = "reference parameters are not intersected"
+
+[[case]]
+formula = "SUM(ABS(A1:A3))"
+inputs = { A1 = -1, A2 = -2, A3 = -3 }
+expected = 6
+status = "unverified"
+note = "nested function argument is an array context (Excel 365); pre-dynamic Excel needs CSE"
+cell = "B2"
+
+# --- Unions passed to functions ---
+
+[[case]]
+formula = "LARGE((A1:A2,A3),C1)"
+inputs = { A1 = 1, A2 = 2, A3 = 3, C1 = 1 }
+expected = 3
+status = "unverified"
+note = "a union is one positional argument"
+
+[[case]]
+formula = "SMALL((A1:A2,A3),2)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 2
+status = "unverified"
+
+[[case]]
+formula = "COUNT((A1:A2,A3))"
+inputs = { A1 = 1, A2 = "x", A3 = 3 }
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "SUM((A1:A2,A3))"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 6
+status = "verified"
+
+[[case]]
+formula = "SUM((A1,A2),A3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 6
+status = "verified"
+note = "union before another argument"
+
+[[case]]
+formula = "COUNTA((A1:A3,B1:B3),C1)"
+inputs = { A1 = 1, A3 = "x", B2 = true, C1 = 5 }
+expected = 4
+status = "unverified"
+note = "blank cells of a union are not counted"
+
+[[case]]
+formula = "AREAS((A1,B1:B2,C1))"
+expected = 3
+status = "verified"
+
+# --- Intersection with a parenthesised operand ---
+
+[[case]]
+formula = "A1 (A1:B2)"
+inputs = { A1 = 7 }
+expected = 7
+status = "unverified"
+note = "space before '(' after a cell reference is the intersection operator, not a call"
+
+[[case]]
+formula = "A1 (B1)"
+inputs = { A1 = 7, B1 = 8 }
+expected = "#NULL!"
+status = "unverified"
+note = "intersection of disjoint cells"
+
+# --- _xlfn. prefixes ---
+
+[[case]]
+formula = "_xlfn._xlws.FILTER(A1:A3,B1:B3)"
+inputs = { A1 = 1 }
+expected = "#NAME?"
+status = "unverified"
+note = "unimplemented future function keeps its prefix and evaluates to #NAME?"
+
+[[case]]
+formula = "_xlfn.IFNA(NA(),2)"
+expected = 2
+status = "unverified"
+note = "prefixed special form"

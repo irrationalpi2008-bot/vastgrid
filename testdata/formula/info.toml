@@ -39,7 +39,7 @@ formula = "ISBLANK(A1:A3)"
 inputs = { A1 = 1 }
 expected = false
 status = "verified"
-note = "broadcast; top-left"
+note = "implicit intersection at J100 fails => ISBLANK(#VALUE!) = FALSE"
 
 [[case]]
 formula = "ISERROR(A4)"
