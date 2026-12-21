@@ -273,6 +273,20 @@ impl Viewport {
         self.y_off = 0.0;
     }
 
+    /// Like [`Viewport::scroll_to_row`] followed by [`Viewport::clamp`], except that a target at
+    /// or past the last scroll row lands on the true table end ([`Viewport::max_row_pos`],
+    /// including its pixel offset), so a thumb dragged to the bottom shows the last row whole.
+    pub fn jump_to_row(&mut self, m: &GridMetrics, shape: Shape, row: u64) {
+        let (mr, mo) = self.max_row_pos(m, shape);
+        if row >= mr {
+            self.first_row = mr;
+            self.y_off = mo;
+        } else {
+            self.scroll_to_row(row, shape);
+        }
+        self.clamp(m, shape);
+    }
+
     /// Scrolls the minimum amount so that cell `(row, col)` is fully visible.
     pub fn ensure_visible(&mut self, m: &GridMetrics, shape: Shape, row: u64, col: Col) {
         let row = row.min(shape.rows.saturating_sub(1));
@@ -741,6 +755,16 @@ mod tests {
         let f = v.drag_fraction(&m, s, mid, 400.0);
         let row = (f * s.rows as f64) as u64;
         assert_eq!(row, (mr as f64 * 0.5).round() as u64);
+        // Dragging to the very bottom reaches the true end, including the pixel remainder.
+        let mut end = vp();
+        let free = 400.0 - 24.0;
+        let bottom = ScrollbarGeom {
+            thumb_start: free,
+            thumb_len: 24.0,
+        };
+        let f = end.drag_fraction(&m, s, bottom, 400.0);
+        end.jump_to_row(&m, s, (f * s.rows as f64) as u64);
+        assert_eq!((end.first_row, end.y_off), end.max_row_pos(&m, s));
         let small = shape(10, 3);
         let v = vp();
         assert_eq!(v.v_scrollbar(&m, small, 400.0, 24.0).thumb_len, 400.0);

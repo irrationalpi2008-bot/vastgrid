@@ -183,6 +183,8 @@ fn selection_and_editing() {
     // F2 edits the existing text; Escape cancels.
     ui.key(Key::ArrowUp);
     ui.key(Key::F2);
+    // The edit text comes from the viewport worker, a frame or two later.
+    ui.settle();
     assert_eq!(
         ui.app().grid.editor.as_ref().map(|e| e.text.as_str()),
         Some("42")
@@ -418,4 +420,275 @@ impl Ui {
             .grid_action(vg_app::grid_view::GridAction::ClearFilter);
         self.h.run_steps(4);
     }
+}
+
+// ---- Regression tests for review findings -------------------------------------------------
+
+impl Ui {
+    fn press(&mut self, p: Pos2) {
+        let input = self.h.input_mut();
+        input.events.push(Event::PointerMoved(p));
+        input.events.push(Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        self.h.step();
+    }
+
+    fn move_to(&mut self, p: Pos2) {
+        self.h.input_mut().events.push(Event::PointerMoved(p));
+        self.h.step();
+    }
+
+    fn release(&mut self, p: Pos2) {
+        self.h.input_mut().events.push(Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        self.h.run_steps(4);
+    }
+
+    fn wheel(&mut self, unit: egui::MouseWheelUnit, dy: f32) {
+        let p = self.app().grid.grid_rect.center();
+        self.h.input_mut().events.push(Event::PointerMoved(p));
+        self.h.input_mut().events.push(Event::MouseWheel {
+            unit,
+            delta: egui::vec2(0.0, dy),
+            modifiers: Modifiers::NONE,
+        });
+        self.h.run_steps(4);
+    }
+
+    fn dirty(&self) -> bool {
+        self.app().host().is_some_and(|h| h.is_dirty())
+    }
+
+    fn select(&mut self, sel: vg_grid::Selection) {
+        self.h.state_mut().grid.sel = sel;
+        self.h.run_steps(4);
+    }
+}
+
+/// F2 + Enter on a cell whose display is rounded must not change it (full-precision edit text).
+#[test]
+fn unchanged_edit_is_a_no_op() {
+    let mut ui = app(Some((100_000_000, 30)), ThemeChoice::Light);
+    let shape = ui.app().service().unwrap().model().shape();
+    ui.h.state_mut().grid.go_to(40_000_000, 1, shape);
+    ui.settle();
+    assert_eq!(ui.value(40_000_000, 1), Value::Number(300_000_000.25));
+    ui.key(Key::F2);
+    ui.settle();
+    assert_eq!(
+        ui.app().grid.editor.as_ref().map(|e| e.text.as_str()),
+        Some("300000000.25")
+    );
+    ui.key(Key::Enter);
+    ui.settle();
+    assert!(ui.app().grid.editor.is_none());
+    assert_eq!(ui.value(40_000_000, 1), Value::Number(300_000_000.25));
+    assert!(
+        !ui.dirty(),
+        "an unchanged commit must not dirty the document"
+    );
+}
+
+/// A cut is cleared by pasting it, not by a later unrelated copy.
+#[test]
+fn cut_moves_on_paste_and_copy_cancels_it() {
+    let mut ui = app(Some((1000, 12)), ThemeChoice::Light);
+    let src = vg_grid::Selection {
+        active: vg_grid::Cursor::new(2, 1),
+        anchor: vg_grid::Cursor::new(1, 0),
+        extra: Vec::new(),
+    };
+    ui.select(src.clone());
+    ui.h.input_mut().events.push(Event::Cut);
+    ui.settle();
+    // Cutting alone leaves the cells in place (Excel clears them on paste).
+    assert_eq!(ui.value(1, 0), Value::Number(3.0));
+    // A plain copy elsewhere cancels the pending cut.
+    ui.select(vg_grid::Selection::cell(20, 4));
+    ui.h.input_mut().events.push(Event::Copy);
+    ui.settle();
+    let model = ui.app().service().unwrap().model().clone();
+    let cut_text = vg_grid::selection_to_tsv(&*model, &src);
+    ui.select(vg_grid::Selection::cell(30, 6));
+    ui.h.input_mut().events.push(Event::Paste(cut_text.clone()));
+    ui.settle();
+    assert_eq!(
+        ui.value(1, 0),
+        Value::Number(3.0),
+        "copy must cancel the cut"
+    );
+    // Cut then paste moves the cells.
+    ui.select(src);
+    ui.h.input_mut().events.push(Event::Cut);
+    ui.settle();
+    ui.select(vg_grid::Selection::cell(40, 6));
+    ui.h.input_mut().events.push(Event::Paste(cut_text));
+    ui.settle();
+    assert_eq!(ui.value(1, 0), Value::Empty);
+    assert_eq!(ui.value(2, 1), Value::Empty);
+    assert_eq!(ui.value(40, 6), Value::Number(3.0));
+    assert_eq!(ui.value(41, 7), Value::Number(6.25));
+}
+
+/// Dragging over the row gutter in a grid narrower than the gutter must not panic.
+#[test]
+fn drag_in_grid_narrower_than_gutter() {
+    let mut ui = app(Some((100_000_000, 30)), ThemeChoice::Light);
+    ui.h.set_size(egui::vec2(60.0, 300.0));
+    ui.h.run_steps(4);
+    let g = &ui.app().grid;
+    assert!(g.grid_rect.width() < g.metrics.gutter_w);
+    let p = g.grid_rect.min + egui::vec2(8.0, g.metrics.header_h + 30.0);
+    ui.press(p);
+    ui.move_to(p + egui::vec2(0.0, 25.0));
+    ui.move_to(p + egui::vec2(0.0, 300.0));
+    ui.release(p + egui::vec2(0.0, 300.0));
+    assert!(ui
+        .app()
+        .grid
+        .sel
+        .is_full_row(1, ui.app().service().unwrap().model().shape()));
+}
+
+/// Typing keeps working when the edited cell scrolls out of view.
+#[test]
+fn editor_keeps_focus_when_scrolled_away() {
+    let mut ui = app(Some((1000, 12)), ThemeChoice::Light);
+    let p = ui.cell_pos(2, 1);
+    ui.click_at(p, Modifiers::NONE);
+    ui.type_text("7");
+    assert!(ui.app().grid.editor.is_some());
+    ui.wheel(egui::MouseWheelUnit::Line, -30.0);
+    assert!(ui.app().grid.vp.first_row > 50);
+    ui.type_text("8");
+    ui.key(Key::Enter);
+    ui.settle();
+    assert!(ui.app().grid.editor.is_none());
+    assert_eq!(ui.value(2, 1), Value::Number(78.0));
+}
+
+/// Find hits are dropped when the view changes; sort/filter cancels an open edit safely.
+#[test]
+fn view_change_resets_find_and_editor() {
+    let mut ui = app(Some((1000, 12)), ThemeChoice::Light);
+    ui.key_mod(Modifiers::COMMAND, Key::F);
+    ui.type_text("row 5 col 3");
+    ui.key(Key::Enter);
+    ui.settle();
+    assert_eq!(ui.app().find.hits.len(), 1);
+    // Start editing, then let a sort finish underneath the editor.
+    let p = ui.cell_pos(4, 0);
+    ui.click_at(p, Modifiers::NONE);
+    ui.type_text("999");
+    assert!(ui.app().grid.editor.is_some());
+    ui.h.state_mut()
+        .grid_action(vg_app::grid_view::GridAction::Sort {
+            col: 0,
+            descending: true,
+        });
+    ui.settle();
+    assert!(ui.app().find.hits.is_empty());
+    assert!(ui.app().find.current.is_none());
+    assert!(ui.app().grid.editor.is_none());
+    assert!(!ui.dirty(), "the edit must not land on another record");
+    assert!(ui
+        .app()
+        .toast_texts()
+        .iter()
+        .any(|t| t.contains("not applied")));
+}
+
+/// The status-bar summary follows edits, and covers every range of a multi-range selection;
+/// Delete clears all of them.
+#[test]
+fn summary_tracks_edits_and_multi_range_delete() {
+    let mut ui = app(Some((1000, 12)), ThemeChoice::Light);
+    // B2:B3 = 3.25 + 6.25.
+    ui.select(vg_grid::Selection {
+        active: vg_grid::Cursor::new(2, 1),
+        anchor: vg_grid::Cursor::new(1, 1),
+        extra: Vec::new(),
+    });
+    ui.settle();
+    assert_eq!(ui.app().summary().map(|s| s.sum), Some(9.5));
+    ui.h.state_mut()
+        .grid_action(vg_app::grid_view::GridAction::SetCell {
+            row: 2,
+            col: 1,
+            text: "100".into(),
+        });
+    ui.settle();
+    assert_eq!(ui.app().summary().map(|s| s.sum), Some(103.25));
+    // Add E6:E7 (= 16.0 + 19.0) as a second range.
+    ui.select(vg_grid::Selection {
+        active: vg_grid::Cursor::new(6, 4),
+        anchor: vg_grid::Cursor::new(5, 4),
+        extra: vec![(vg_grid::Cursor::new(1, 1), vg_grid::Cursor::new(2, 1))],
+    });
+    ui.settle();
+    let s = ui.app().summary().expect("summary").clone();
+    assert_eq!(s.count, 4);
+    assert_eq!(s.sum, 103.25 + 16.0 + 19.0);
+    ui.key(Key::Delete);
+    ui.settle();
+    for (r, c) in [(1, 1), (2, 1), (5, 4), (6, 4)] {
+        assert_eq!(ui.value(r, c), Value::Empty, "({r}, {c})");
+    }
+}
+
+/// Several characters and Enter in one frame all reach the editor.
+#[test]
+fn typing_burst_in_one_frame() {
+    let mut ui = app(Some((1000, 12)), ThemeChoice::Light);
+    let p = ui.cell_pos(0, 0);
+    ui.click_at(p, Modifiers::NONE);
+    let input = ui.h.input_mut();
+    input.events.push(Event::Text("a".into()));
+    input.events.push(Event::Text("b".into()));
+    input.events.push(Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    ui.h.run_steps(4);
+    ui.settle();
+    assert!(ui.app().grid.editor.is_none());
+    assert_eq!(ui.value(0, 0), Value::Text("ab".into()));
+    assert_eq!(ui.app().grid.sel.active.row, 1);
+}
+
+/// Dragging the thumb to the bottom reaches the true table end; a wheel notch moves whole rows.
+#[test]
+fn thumb_to_bottom_and_wheel_rows() {
+    let mut ui = app(Some((100_000_000, 30)), ThemeChoice::Light);
+    let g = &ui.app().grid;
+    let x = g.grid_rect.max.x + 7.0;
+    let top = g.grid_rect.min.y + g.metrics.header_h + 5.0;
+    let bottom = g.grid_rect.max.y + 200.0;
+    ui.press(pos2(x, top));
+    for y in [top + 50.0, top + 150.0, bottom] {
+        ui.move_to(pos2(x, y));
+    }
+    ui.release(pos2(x, bottom));
+    let g = &ui.app().grid;
+    let shape = ui.app().service().unwrap().model().shape();
+    let end = g.vp.max_row_pos(&g.metrics, shape);
+    assert_eq!((g.vp.first_row, g.vp.y_off), end);
+    // Back to the top, then one wheel notch = 3 whole rows.
+    ui.key_mod(Modifiers::COMMAND, Key::Home);
+    ui.wheel(egui::MouseWheelUnit::Line, -1.0);
+    let vp = ui.app().grid.vp;
+    assert_eq!((vp.first_row, vp.y_off), (3, 0.0));
+    ui.wheel(egui::MouseWheelUnit::Line, 1.0);
+    assert_eq!(ui.app().grid.vp.first_row, 0);
 }

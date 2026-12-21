@@ -19,9 +19,13 @@
 //! - No IME composition in the cell editor beyond what egui's `TextEdit` offers.
 //! - No native macOS menu bar: the menu is drawn inside the window on every platform.
 //! - Partial accessibility: the grid is exposed as one widget, not as individual cells.
-//! - The egui frame itself allocates (shape lists, labels); the grid's own per-frame path
-//!   (scroll math, `ViewportService::request/latest`, layout) is allocation-free and covered by
-//!   `vg-grid`'s `frame_budget` test.
+//! - egui's painting allocates every frame (shape lists, tessellated meshes, labels), and so
+//!   does the "Row N" label while the scrollbar thumb is dragged. The grid's own per-frame path
+//!   is allocation-free: scroll math and `ViewportService::request/latest` are covered by
+//!   `vg-grid`'s `frame_budget` test, column layout, header lookup and selection geometry by
+//!   `grid_view::tests::grid_frame_work_does_not_allocate`.
+//! - Cut+paste is two undo steps (clear source, paste), and under the `doc` feature a
+//!   multi-range Delete is one undo step per range.
 pub mod app;
 pub mod args;
 pub mod filter;

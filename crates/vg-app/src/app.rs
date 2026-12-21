@@ -4,11 +4,12 @@
 use crate::args::Args;
 use crate::filter::{FilterDialog, FilterOutcome};
 use crate::fmt::{group_digits, short_number};
-use crate::grid_view::{GridAction, GridView, Palette};
+use crate::grid_view::{selected_ranges, GridAction, GridView, Palette};
 use crate::host::{DemoHost, DocumentHost, HostEvent, SaveKind};
 use crate::notifier::EguiNotifier;
 use crate::settings::{Settings, ThemeChoice};
 use egui::{vec2, Color32, Context, Key, KeyboardShortcut, Modifiers, RichText};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,6 +43,20 @@ pub struct AppOptions {
 enum OpenReq {
     Demo(u64, Col),
     File(PathBuf),
+}
+
+/// A pending cut: the clipboard copy is being built, or is on the clipboard and the next paste
+/// of that text moves the cells.
+#[derive(Clone, Debug)]
+enum Cut {
+    Copying(CellRange),
+    Ready { range: CellRange, text: String },
+}
+
+/// Whether pasted text is the text we put on the clipboard (platforms may rewrite line ends).
+fn same_clipboard(ours: &str, pasted: &str) -> bool {
+    let norm = |s: &str| s.replace("\r\n", "\n").trim_end_matches('\n').to_owned();
+    norm(ours) == norm(pasted)
 }
 
 #[derive(Clone, Debug)]
@@ -85,12 +100,13 @@ pub struct VastgridApp {
     filter: Option<FilterDialog>,
     stats: Option<StatsView>,
     summary: Option<RangeSummary>,
-    summary_for: Option<CellRange>,
+    /// Hash of the selected ranges and model epoch the current summary answers.
+    summary_for: Option<u64>,
     toasts: Vec<Toast>,
     actions: Vec<GridAction>,
     formula: Option<(Cursor, u64, String)>,
     name_box: String,
-    cut_range: Option<CellRange>,
+    cut: Option<Cut>,
     title: String,
     applied_theme: Option<ThemeChoice>,
     index_progress: Option<f32>,
@@ -124,7 +140,7 @@ impl VastgridApp {
             actions: Vec::new(),
             formula: None,
             name_box: String::new(),
-            cut_range: None,
+            cut: None,
             title: String::new(),
             applied_theme: None,
             index_progress: None,
@@ -187,7 +203,7 @@ impl VastgridApp {
 
     fn install(&mut self, host: Box<dyn DocumentHost>, ctx: &Context) {
         let notify: Arc<dyn Notifier> = self.notifier(ctx);
-        self.svc = None; // joins the old worker before the new one starts
+        self.svc = None; // detaches the old worker (it exits once its fetch returns)
         self.svc = Some(ViewportService::new(host.grid(), notify));
         self.host = Some(host);
         self.grid.reset();
@@ -198,8 +214,30 @@ impl VastgridApp {
         self.summary = None;
         self.summary_for = None;
         self.formula = None;
+        self.cut = None;
         self.index_progress = None;
         ctx.memory_mut(|m| m.request_focus(GridView::id()));
+    }
+
+    /// The rows under view coordinates moved (sort, filter, clear): anything that remembers a
+    /// view row is now stale.
+    fn view_changed(&mut self) {
+        let shape = self.shape();
+        self.grid.sel.clamp(shape);
+        self.grid.vp.clamp(&self.grid.metrics, shape);
+        self.formula = None;
+        self.summary_for = None;
+        self.find.hits.clear();
+        self.find.current = None;
+        self.find.searched = None;
+        self.cut = None;
+        if self.grid.editor.is_some() {
+            self.grid.cancel_edit();
+            self.toast(
+                "The rows changed order while you were editing; the edit was not applied.",
+                true,
+            );
+        }
     }
 
     fn process_open(&mut self, ctx: &Context) {
@@ -310,11 +348,9 @@ impl VastgridApp {
             .show(ctx, |ui| {
                 if let (Some(svc), Some(host)) = (&self.svc, &self.host) {
                     let rect = ui.available_rect_before_wrap();
-                    let model = svc.model().clone();
                     let edge = |c: Cursor, k| host.data_edge(c, k);
-                    let edit_text = |r, c| model.edit_text(r, c);
                     self.grid
-                        .show(ui, rect, svc, &edge, &edit_text, &pal, &mut self.actions);
+                        .show(ui, rect, svc, &edge, &pal, &mut self.actions);
                 } else {
                     self.empty_state(ui);
                 }
@@ -335,15 +371,10 @@ impl VastgridApp {
         let Some(host) = &mut self.host else {
             return;
         };
+        let mut pending_view = false;
         for ev in host.poll() {
             match ev {
-                HostEvent::ViewChanged => {
-                    let shape = self.shape();
-                    self.grid.sel.clamp(shape);
-                    self.grid.vp.clamp(&self.grid.metrics, shape);
-                    self.formula = None;
-                    self.summary_for = None;
-                }
+                HostEvent::ViewChanged => pending_view = true,
                 HostEvent::Stats { col, stats } => {
                     if let Some(sv) = &mut self.stats {
                         if sv.col == col {
@@ -364,12 +395,17 @@ impl VastgridApp {
                 }
                 HostEvent::Copied(text) => {
                     let cells = text.matches('\t').count() + text.matches('\n').count();
-                    ctx.copy_text(text);
-                    if let Some(range) = self.cut_range.take() {
-                        self.actions.push(GridAction::Clear(range));
+                    if let Some(Cut::Copying(range)) = self.cut.take() {
+                        // Excel semantics: the source is cleared when the cut is pasted.
+                        self.cut = Some(Cut::Ready {
+                            range,
+                            text: text.clone(),
+                        });
+                        self.toast("Cut: paste to move the cells", false);
                     } else if cells > 1000 {
                         self.toast("Copied to the clipboard", false);
                     }
+                    ctx.copy_text(text);
                 }
                 HostEvent::Saved(p) => {
                     self.toast(format!("Saved {}", p.display()), false);
@@ -385,6 +421,9 @@ impl VastgridApp {
                     });
                 }
             }
+        }
+        if pending_view {
+            self.view_changed();
         }
     }
 
@@ -619,7 +658,8 @@ impl VastgridApp {
                         }
                         if ui.button("Clear Contents").clicked() {
                             ui.close_menu();
-                            self.actions.push(GridAction::Clear(self.grid.sel.range()));
+                            self.actions
+                                .push(GridAction::Clear(selected_ranges(&self.grid.sel)));
                         }
                         ui.separator();
                         if ui.button("Select All").clicked() {
@@ -703,13 +743,19 @@ impl VastgridApp {
             .as_ref()
             .is_none_or(|(c, e, _)| *c != active || *e != epoch);
         if stale && shape.rows > 0 {
-            let text = self
-                .svc
-                .as_ref()
-                .map(|s| s.model().edit_text(active.row, active.col))
-                .unwrap_or_default();
-            self.formula = Some((active, epoch, text));
+            // Answered by the viewport worker: the UI thread never reads the model itself.
+            if let Some(svc) = &self.svc {
+                svc.request_edit_text(active.row, active.col);
+                if let Some(t) = svc.edit_text(active.row, active.col) {
+                    self.formula = Some((active, epoch, t.to_string()));
+                }
+            }
         }
+        let fresh_formula = self
+            .formula
+            .as_ref()
+            .filter(|(c, e, _)| *c == active && *e == epoch)
+            .map(|f| f.2.clone());
         let name_id = egui::Id::new("vastgrid-name-box");
         let bar_id = egui::Id::new("vastgrid-formula-bar");
         egui::TopBottomPanel::top("formula").show(ctx, |ui| {
@@ -746,11 +792,8 @@ impl VastgridApp {
                             .desired_width(width),
                     ),
                     None => {
-                        let mut text = self
-                            .formula
-                            .as_ref()
-                            .map(|f| f.2.clone())
-                            .unwrap_or_default();
+                        let original = fresh_formula.unwrap_or_default();
+                        let mut text = original.clone();
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut text)
                                 .id(bar_id)
@@ -758,6 +801,9 @@ impl VastgridApp {
                         );
                         if r.gained_focus() || r.changed() {
                             self.grid.begin_edit(text, false);
+                            if let Some(ed) = &mut self.grid.editor {
+                                ed.initial = Some(original);
+                            }
                         }
                         r
                     }
@@ -771,7 +817,7 @@ impl VastgridApp {
                         )
                     });
                     if esc {
-                        self.grid.editor = None;
+                        self.grid.cancel_edit();
                     } else if enter || tab {
                         let (dr, dc) = if tab { (0, 1) } else { (1, 0) };
                         self.grid.commit_edit(dr, dc, shape, &mut self.actions);
@@ -1201,18 +1247,32 @@ impl VastgridApp {
                 continue;
             };
             let result = match a {
-                GridAction::SetCell { row, col, text } => host.set_cell(row, col, &text),
-                GridAction::Clear(range) => host.clear_range(range),
+                GridAction::SetCell { row, col, text } => {
+                    self.cut = None;
+                    host.set_cell(row, col, &text)
+                }
+                GridAction::Clear(ranges) => {
+                    self.cut = None;
+                    host.clear_ranges(&ranges)
+                }
                 GridAction::Copy => {
+                    self.cut = None;
                     host.copy(&self.grid.sel);
                     Ok(())
                 }
                 GridAction::Cut => {
-                    self.cut_range = Some(self.grid.sel.range());
+                    self.cut = Some(Cut::Copying(self.grid.sel.range()));
                     host.copy(&self.grid.sel);
                     Ok(())
                 }
-                GridAction::Paste { row, col, text } => host.paste_tsv((row, col), &text),
+                GridAction::Paste { row, col, text } => match self.cut.take() {
+                    // Pasting the text of a pending cut moves the cells: clear the source
+                    // first so an overlapping destination keeps the pasted values.
+                    Some(Cut::Ready { range, text: cut }) if same_clipboard(&cut, &text) => host
+                        .clear_ranges(&[range])
+                        .and_then(|()| host.paste_tsv((row, col), &text)),
+                    _ => host.paste_tsv((row, col), &text),
+                },
                 GridAction::Sort { col, descending } => {
                     host.sort(vec![SortKey {
                         col,
@@ -1234,8 +1294,7 @@ impl VastgridApp {
                     host.clear_view();
                     self.grid.sort_mark = None;
                     self.grid.filter_mark = false;
-                    let s = self.shape();
-                    self.grid.sel.clamp(s);
+                    self.view_changed();
                     Ok(())
                 }
                 GridAction::Stats(col) => {
@@ -1267,16 +1326,24 @@ impl VastgridApp {
         if ctx.input(|i| i.pointer.primary_down()) {
             return; // wait until a drag selection is finished
         }
-        let range = self.grid.sel.range();
         if self.grid.sel.cell_count() <= 1 {
             self.summary = None;
             self.summary_for = None;
             return;
         }
-        if self.summary_for != Some(range) {
-            self.summary_for = Some(range);
+        // Recompute when any selected range or the data (epoch) changes; hashing avoids
+        // building the range list every frame.
+        let epoch = self.svc.as_ref().map_or(0, |s| s.model().epoch());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        epoch.hash(&mut h);
+        for (a, b) in self.grid.sel.ranges() {
+            (a.row, a.col, b.row, b.col).hash(&mut h);
+        }
+        let key = h.finish();
+        if self.summary_for != Some(key) {
+            self.summary_for = Some(key);
             self.summary = None;
-            host.selection_summary(range);
+            host.selection_summary(&selected_ranges(&self.grid.sel));
         }
     }
 

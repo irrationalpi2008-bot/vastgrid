@@ -12,7 +12,7 @@ use egui::{
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use vg_core::{CellFlags, CellRange, CellWindow, Col, Shape};
+use vg_core::{CellFlags, CellRange, CellRef, CellWindow, Col, Shape};
 use vg_grid::{
     autofit_from_window, Cursor, GridMetrics, Hit, NavKey, ScrollbarGeom, Selection, Viewport,
     ViewportService,
@@ -24,21 +24,55 @@ const MIN_THUMB: f32 = 28.0;
 const CELL_PAD: f32 = 5.0;
 const RESIZE_GRIP: f32 = 4.0;
 const MENU_BTN_W: f32 = 18.0;
+/// Rows scrolled per mouse-wheel notch (Excel's default).
+const WHEEL_ROWS_PER_LINE: f32 = 3.0;
+/// Points scrolled horizontally per wheel notch.
+const WHEEL_COL_PX: f32 = 48.0;
 /// Columns beyond which frozen columns are not fetched together with the scrolled ones.
 const FROZEN_FETCH_LIMIT: Col = 256;
 
 /// What the grid asks the application to do (the document layer applies data changes).
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridAction {
-    SetCell { row: u64, col: Col, text: String },
-    Clear(CellRange),
+    SetCell {
+        row: u64,
+        col: Col,
+        text: String,
+    },
+    /// Clear all these ranges as one step.
+    Clear(Vec<CellRange>),
     Copy,
     Cut,
-    Paste { row: u64, col: Col, text: String },
-    Sort { col: Col, descending: bool },
+    Paste {
+        row: u64,
+        col: Col,
+        text: String,
+    },
+    Sort {
+        col: Col,
+        descending: bool,
+    },
     OpenFilter(Col),
     ClearFilter,
     Stats(Col),
+}
+
+/// Every range of a (possibly Ctrl+click multi-range) selection, primary range last.
+pub fn selected_ranges(sel: &Selection) -> Vec<CellRange> {
+    sel.ranges()
+        .map(|(a, b)| {
+            CellRange::new(
+                CellRef {
+                    row: a.row,
+                    col: a.col,
+                },
+                CellRef {
+                    row: b.row,
+                    col: b.col,
+                },
+            )
+        })
+        .collect()
 }
 
 /// In-cell / formula-bar editor state.
@@ -51,6 +85,9 @@ pub struct Editor {
     pub(crate) place_cursor: bool,
     /// Focus the in-cell editor on the next frame.
     pub(crate) focus: bool,
+    /// The cell's own edit text when editing started from it (F2, double-click, formula bar);
+    /// committing it unchanged is a no-op. `None` when typing replaced the content.
+    pub initial: Option<String>,
 }
 
 impl Editor {
@@ -61,6 +98,7 @@ impl Editor {
             text,
             place_cursor: true,
             focus: true,
+            initial: None,
         }
     }
 }
@@ -208,6 +246,18 @@ impl GalleyCache {
     }
 }
 
+/// Up to two screen rects of one range: its frozen-pane part and its scrolled part.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct PaneRects([Option<Rect>; 2]);
+
+impl IntoIterator for PaneRects {
+    type Item = Rect;
+    type IntoIter = std::iter::Flatten<std::array::IntoIter<Option<Rect>, 2>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter().flatten()
+    }
+}
+
 /// A column as laid out this frame.
 #[derive(Copy, Clone, Debug)]
 struct ColSeg {
@@ -246,6 +296,10 @@ pub struct GridView {
     /// Generation returned by the last `ViewportService::request`.
     pub last_gen: u64,
     autofit_pending: Option<Col>,
+    /// F2 / double-click waiting for the cell's edit text from the viewport worker.
+    pending_edit: Option<Cursor>,
+    /// Fractional mouse-wheel lines not yet scrolled.
+    wheel_lines: f32,
 }
 
 impl Default for GridView {
@@ -285,6 +339,8 @@ impl GridView {
             grid_rect: Rect::NOTHING,
             last_gen: 0,
             autofit_pending: None,
+            pending_edit: None,
+            wheel_lines: 0.0,
         }
     }
 
@@ -312,12 +368,16 @@ impl GridView {
         Id::new("vastgrid-cell-editor")
     }
 
-    fn header_name(&mut self, svc: &ViewportService, col: Col) -> &str {
+    fn header_name<'a>(
+        headers: &'a mut Vec<Option<String>>,
+        svc: &ViewportService,
+        col: Col,
+    ) -> &'a str {
         let i = col as usize;
-        if self.headers.len() <= i {
-            self.headers.resize(i + 1, None);
+        if headers.len() <= i {
+            headers.resize(i + 1, None);
         }
-        self.headers[i].get_or_insert_with(|| svc.model().col_header(col))
+        headers[i].get_or_insert_with(|| svc.model().col_header(col))
     }
 
     /// Selects the cell and scrolls it into view.
@@ -334,14 +394,51 @@ impl GridView {
         );
     }
 
-    /// Starts editing the active cell with `text` (formula bar click, F2, typing).
+    /// Starts editing the active cell with typed `text` that replaces its content.
     pub fn begin_edit(&mut self, text: String, focus_cell: bool) {
         let mut ed = Editor::new(self.sel.active.row, self.sel.active.col, text);
         ed.focus = focus_cell;
         self.editor = Some(ed);
+        self.pending_edit = None;
     }
 
-    /// Commits the editor, emitting `SetCell`, then moves by (`drow`, `dcol`).
+    /// Starts editing the active cell from its current edit text (formula bar click); an
+    /// unchanged commit then leaves the cell alone.
+    pub fn edit_existing(&mut self, text: String, focus_cell: bool) {
+        self.begin_edit(text.clone(), focus_cell);
+        if let Some(ed) = &mut self.editor {
+            ed.initial = Some(text);
+        }
+    }
+
+    /// Starts editing the active cell once the viewport worker has its edit text (F2,
+    /// double-click). The UI thread never asks the model directly.
+    pub fn request_edit(&mut self) {
+        self.editor = None;
+        self.pending_edit = Some(self.sel.active);
+    }
+
+    /// An F2 / double-click edit is waiting for the cell's text.
+    pub fn edit_pending(&self) -> bool {
+        self.pending_edit.is_some()
+    }
+
+    fn resolve_pending_edit(&mut self, svc: &ViewportService) {
+        let Some(at) = self.pending_edit else {
+            return;
+        };
+        if self.sel.active != at {
+            self.pending_edit = None;
+            return;
+        }
+        svc.request_edit_text(at.row, at.col);
+        if let Some(t) = svc.edit_text(at.row, at.col) {
+            self.edit_existing(t.to_string(), true);
+        }
+    }
+
+    /// Commits the editor, emitting `SetCell` unless the text is unchanged, then moves by
+    /// (`drow`, `dcol`).
     pub fn commit_edit(
         &mut self,
         drow: i64,
@@ -350,13 +447,21 @@ impl GridView {
         actions: &mut Vec<GridAction>,
     ) {
         if let Some(ed) = self.editor.take() {
-            actions.push(GridAction::SetCell {
-                row: ed.row,
-                col: ed.col,
-                text: ed.text,
-            });
+            if ed.initial.as_deref() != Some(ed.text.as_str()) {
+                actions.push(GridAction::SetCell {
+                    row: ed.row,
+                    col: ed.col,
+                    text: ed.text,
+                });
+            }
             self.move_active(drow, dcol, shape);
         }
+    }
+
+    /// Drops the editor without applying it (Esc, or the rows under it moved).
+    pub fn cancel_edit(&mut self) {
+        self.editor = None;
+        self.pending_edit = None;
     }
 
     fn move_active(&mut self, drow: i64, dcol: i64, shape: Shape) {
@@ -369,16 +474,14 @@ impl GridView {
         self.go_to(r, c, shape);
     }
 
-    /// Draws the grid in `rect` and handles its input. `edge` answers Ctrl+Arrow jumps and
-    /// `edit_text` gives the editor text for F2.
-    #[allow(clippy::too_many_arguments)]
+    /// Draws the grid in `rect` and handles its input. `edge` answers Ctrl+Arrow jumps; edit
+    /// texts come from the viewport worker.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
         svc: &ViewportService,
         edge: &dyn Fn(Cursor, NavKey) -> Cursor,
-        edit_text: &dyn Fn(u64, Col) -> String,
         pal: &Palette,
         actions: &mut Vec<GridAction>,
     ) -> Response {
@@ -435,8 +538,9 @@ impl GridView {
         );
         self.scrollbars(ui, vbar, hbar, svc, shape, pal);
         if response.has_focus() && self.editor.is_none() {
-            self.handle_keys(ui, shape, edge, edit_text, actions);
+            self.handle_keys(ui, shape, edge, actions);
         }
+        self.resolve_pending_edit(svc);
 
         // Ask for the visible block (plus frozen columns) and draw whatever is ready.
         let rows = self.vp.visible_rows(&self.metrics, shape);
@@ -463,16 +567,49 @@ impl GridView {
         if !hovered {
             return;
         }
-        let (delta, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
-        if delta == Vec2::ZERO {
-            return;
+        // Raw wheel events rather than egui's smoothed delta: a mouse wheel notch (`Line`)
+        // moves whole rows like Excel, trackpads (`Point`) scroll by pixels.
+        let (mut points, mut lines, mut pages) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+        ui.input(|i| {
+            for ev in &i.events {
+                if let Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } = ev
+                {
+                    if modifiers.command {
+                        continue; // zoom
+                    }
+                    let d = if modifiers.shift && delta.x == 0.0 {
+                        vec2(delta.y, 0.0)
+                    } else {
+                        *delta
+                    };
+                    match unit {
+                        egui::MouseWheelUnit::Point => points += d,
+                        egui::MouseWheelUnit::Line => lines += d,
+                        egui::MouseWheelUnit::Page => pages += d,
+                    }
+                }
+            }
+        });
+        let m = &self.metrics;
+        let page_h = self.vp.page_rows(m) as f32 * m.row_h;
+        let dx = -points.x - lines.x * WHEEL_COL_PX - pages.x * self.vp.size_px.0 * 0.8;
+        let dy = -points.y - pages.y * page_h;
+        if dx != 0.0 || dy != 0.0 {
+            self.vp.scroll_by(dx, dy, &self.metrics, shape);
         }
-        let (dx, dy) = if shift && delta.x == 0.0 {
-            (-delta.y, 0.0)
-        } else {
-            (-delta.x, -delta.y)
-        };
-        self.vp.scroll_by(dx, dy, &self.metrics, shape);
+        if lines.y != 0.0 {
+            self.wheel_lines += -lines.y * WHEEL_ROWS_PER_LINE;
+            let whole = self.wheel_lines.trunc();
+            self.wheel_lines -= whole;
+            if whole != 0.0 {
+                let target = (self.vp.first_row as i128 + whole as i128).max(0) as u64;
+                self.vp.jump_to_row(&self.metrics, shape, target);
+            }
+        }
     }
 
     fn local(grid_rect: Rect, p: Pos2) -> (f32, f32) {
@@ -540,7 +677,7 @@ impl GridView {
             }
             if let Hit::Cell(r, c) = self.vp.hit_zone(&self.metrics, shape, x, y) {
                 self.sel = Selection::cell(r, c);
-                self.editor = Some(Editor::new(r, c, svc.model().edit_text(r, c)));
+                self.request_edit();
                 self.drag = Drag::None;
                 return;
             }
@@ -617,8 +754,13 @@ impl GridView {
                         self.vp.scroll_by(dx * 0.5, dy * 0.5, &self.metrics, shape);
                         ui.ctx().request_repaint();
                     }
-                    let cx = x.clamp(self.metrics.gutter_w + 1.0, grid_rect.width() - 1.0);
-                    let cy = y.clamp(self.metrics.header_h + 1.0, grid_rect.height() - 1.0);
+                    // Not `clamp`: the grid can be narrower than the gutter (min > max).
+                    let cx = x
+                        .min(grid_rect.width() - 1.0)
+                        .max(self.metrics.gutter_w + 1.0);
+                    let cy = y
+                        .min(grid_rect.height() - 1.0)
+                        .max(self.metrics.header_h + 1.0);
                     if let Some((r, c)) = self.vp.hit_test(&self.metrics, cx, cy) {
                         let r = r.min(shape.rows.saturating_sub(1));
                         let c = c.min(shape.cols.saturating_sub(1));
@@ -650,25 +792,36 @@ impl GridView {
         ui: &Ui,
         shape: Shape,
         edge: &dyn Fn(Cursor, NavKey) -> Cursor,
-        edit_text: &dyn Fn(u64, Col) -> String,
         actions: &mut Vec<GridAction>,
     ) {
-        let events = ui.input(|i| i.events.clone());
-        if events.is_empty() || shape.rows == 0 || shape.cols == 0 {
+        let n = ui.input(|i| i.events.len());
+        if n == 0 || shape.rows == 0 || shape.cols == 0 {
             return;
         }
         let page = self.vp.page_rows(&self.metrics);
-        for ev in events {
+        // An editor opened by typing this frame receives the rest of the frame's input: the
+        // TextEdit only takes over from the next frame.
+        let mut typing = false;
+        for idx in 0..n {
+            // Clone one event at a time (key events own no heap data).
+            let Some(ev) = ui.input(|i| i.events.get(idx).cloned()) else {
+                break;
+            };
+            if typing {
+                self.typed_event(ev, shape, actions, &mut typing);
+                continue;
+            }
             match ev {
                 Event::Key {
                     key,
                     pressed: true,
                     modifiers,
                     ..
-                } => self.key(key, modifiers, shape, page, edge, edit_text, actions),
+                } => self.key(key, modifiers, shape, page, edge, actions),
                 Event::Text(t) => {
                     if !t.is_empty() && !t.chars().all(char::is_control) {
                         self.begin_edit(t, true);
+                        typing = true;
                     }
                 }
                 Event::Copy => actions.push(GridAction::Copy),
@@ -683,6 +836,53 @@ impl GridView {
                 }
                 _ => {}
             }
+            if self.editor.is_some() && !typing {
+                // F2/Backspace opened the editor: it handles further input from next frame.
+                break;
+            }
+        }
+    }
+
+    /// Input that arrives in the same frame after typing opened the editor.
+    fn typed_event(
+        &mut self,
+        ev: Event,
+        shape: Shape,
+        actions: &mut Vec<GridAction>,
+        typing: &mut bool,
+    ) {
+        let Some(ed) = &mut self.editor else {
+            *typing = false;
+            return;
+        };
+        match ev {
+            Event::Text(t) | Event::Paste(t) => ed.text.push_str(&t),
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => match key {
+                Key::Enter => {
+                    let d = if modifiers.shift { -1 } else { 1 };
+                    self.commit_edit(d, 0, shape, actions);
+                    *typing = false;
+                }
+                Key::Tab => {
+                    let d = if modifiers.shift { -1 } else { 1 };
+                    self.commit_edit(0, d, shape, actions);
+                    *typing = false;
+                }
+                Key::Escape => {
+                    self.cancel_edit();
+                    *typing = false;
+                }
+                Key::Backspace => {
+                    ed.text.pop();
+                }
+                _ => {}
+            },
+            _ => {}
         }
     }
 
@@ -694,7 +894,6 @@ impl GridView {
         shape: Shape,
         page: u64,
         edge: &dyn Fn(Cursor, NavKey) -> Cursor,
-        edit_text: &dyn Fn(u64, Col) -> String,
         actions: &mut Vec<GridAction>,
     ) {
         let cmd = mods.command;
@@ -731,11 +930,8 @@ impl GridView {
         match key {
             Key::Enter => self.move_active(if mods.shift { -1 } else { 1 }, 0, shape),
             Key::Tab => self.move_active(0, if mods.shift { -1 } else { 1 }, shape),
-            Key::F2 => {
-                let a = self.sel.active;
-                self.begin_edit(edit_text(a.row, a.col), true);
-            }
-            Key::Delete => actions.push(GridAction::Clear(self.sel.range())),
+            Key::F2 => self.request_edit(),
+            Key::Delete => actions.push(GridAction::Clear(selected_ranges(&self.sel))),
             Key::Backspace => self.begin_edit(String::new(), true),
             Key::A if cmd => self.sel.select_all(shape),
             Key::Escape => {
@@ -774,6 +970,11 @@ impl GridView {
             )
         });
         self.drag_row_label = None;
+        // Scrollbars are part of the grid: keyboard navigation keeps working after using them.
+        if pressed_at.is_some_and(|p| vbar.contains(p) || hbar.contains(p)) && self.editor.is_none()
+        {
+            ui.memory_mut(|m| m.request_focus(Self::id()));
+        }
         if let Some(p) = pressed_at.filter(|p| vbar.contains(*p)) {
             if thumb.contains(p) {
                 self.drag = Drag::VThumb {
@@ -795,8 +996,7 @@ impl GridView {
                 };
                 let f = self.vp.drag_fraction(&self.metrics, shape, geom, track);
                 let row = svc.model().row_at_fraction(f);
-                self.vp.scroll_to_row(row, shape);
-                self.vp.clamp(&self.metrics, shape);
+                self.vp.jump_to_row(&self.metrics, shape, row);
                 self.drag_row_label = Some(self.vp.first_row);
             } else {
                 self.drag = Drag::None;
@@ -930,7 +1130,7 @@ impl GridView {
         let ppp = ui.ctx().pixels_per_point();
         let px = 1.0 / ppp;
         let snap = |v: f32| (v * ppp).round() / ppp;
-        let m = self.metrics.clone();
+        let m = &self.metrics;
         let painter = ui.painter_at(grid_rect);
         let data_rect =
             Rect::from_min_max(grid_rect.min + vec2(m.gutter_w, m.header_h), grid_rect.max);
@@ -941,7 +1141,7 @@ impl GridView {
         let bottom_edge = if rows.is_empty() {
             data_rect.min.y
         } else {
-            (grid_rect.min.y + self.vp.row_top(&m, rows.end - 1) + m.row_h).min(grid_rect.max.y)
+            (grid_rect.min.y + self.vp.row_top(m, rows.end - 1) + m.row_h).min(grid_rect.max.y)
         };
 
         // 1. Background, cell fills, selection fill and gridlines: one mesh.
@@ -953,7 +1153,7 @@ impl GridView {
             for r in rows.clone() {
                 if let Some((_, cell)) = win.get(r, seg.col) {
                     if let Some(fill) = cell.fill {
-                        let top = grid_rect.min.y + self.vp.row_top(&m, r);
+                        let top = grid_rect.min.y + self.vp.row_top(m, r);
                         let rc = Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_h))
                             .intersect(seg.clip)
                             .intersect(data_rect);
@@ -977,7 +1177,7 @@ impl GridView {
             mesh.add_colored_rect(rc.intersect(data_rect), fill);
         }
         for r in rows.clone() {
-            let y = snap(grid_rect.min.y + self.vp.row_top(&m, r) + m.row_h) - px;
+            let y = snap(grid_rect.min.y + self.vp.row_top(m, r) + m.row_h) - px;
             if y >= data_rect.min.y && y <= grid_rect.max.y {
                 mesh.add_colored_rect(
                     Rect::from_min_max(pos2(data_rect.min.x, y), pos2(right_edge, y + px)),
@@ -1007,17 +1207,25 @@ impl GridView {
             }
             let cp = painter.with_clip_rect(clip);
             for r in rows.clone() {
-                let top = grid_rect.min.y + self.vp.row_top(&m, r);
+                let top = grid_rect.min.y + self.vp.row_top(m, r);
                 let cell_rect = Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_h));
                 match win.get(r, seg.col) {
                     Some((text, cell)) => {
                         if cell.flags.contains(CellFlags::EDITED) {
+                            // Corner mark as a stack of 1-point rects (shape lists of rects do
+                            // not allocate, unlike polygons).
                             let c = cell_rect.min + vec2(px, px);
-                            cp.add(EShape::convex_polygon(
-                                vec![c, c + vec2(6.0, 0.0), c + vec2(0.0, 6.0)],
-                                pal.accent,
-                                Stroke::NONE,
-                            ));
+                            for i in 0..6 {
+                                let y = c.y + i as f32;
+                                cp.rect_filled(
+                                    Rect::from_min_max(
+                                        pos2(c.x, y),
+                                        pos2(c.x + (6 - i) as f32, y + 1.0),
+                                    ),
+                                    0.0,
+                                    pal.accent,
+                                );
+                            }
                         }
                         if text.is_empty() {
                             continue;
@@ -1122,8 +1330,8 @@ impl GridView {
                     pal.accent,
                 );
             }
-            let name = self.header_name(svc, seg.col).to_owned();
-            let g = self.galleys.get(ui, &name, &header_font);
+            let name = Self::header_name(&mut self.headers, svc, seg.col);
+            let g = self.galleys.get(ui, name, &header_font);
             let tc = if touched {
                 pal.header_sel_text
             } else {
@@ -1195,7 +1403,7 @@ impl GridView {
         painter.rect_filled(gutter, 0.0, pal.header_bg);
         let gp = painter.with_clip_rect(gutter);
         for r in rows.clone() {
-            let top = grid_rect.min.y + self.vp.row_top(&m, r);
+            let top = grid_rect.min.y + self.vp.row_top(m, r);
             let rc = Rect::from_min_size(pos2(gutter.min.x, top), vec2(m.gutter_w, m.row_h));
             let touched = self.sel.touches_row(r);
             if touched {
@@ -1266,7 +1474,7 @@ impl GridView {
     }
 
     /// Screen rects of the range `a..=b` split into the frozen and scrolled panes, clipped.
-    fn range_rects(&self, grid_rect: Rect, data_rect: Rect, a: Cursor, b: Cursor) -> Vec<Rect> {
+    fn range_rects(&self, grid_rect: Rect, data_rect: Rect, a: Cursor, b: Cursor) -> PaneRects {
         let m = &self.metrics;
         let (a, b) = (
             Cursor::new(a.row.min(b.row), a.col.min(b.col)),
@@ -1276,16 +1484,16 @@ impl GridView {
         let bottom = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_h;
         let top = top.max(data_rect.min.y - 4.0);
         let bottom = bottom.min(data_rect.max.y + 4.0);
+        let mut out = PaneRects::default();
         if bottom <= top {
-            return Vec::new();
+            return out;
         }
         let frozen_right = data_rect.min.x + m.frozen_width();
-        let mut out = Vec::with_capacity(2);
         if a.col < m.frozen_cols {
             let left = grid_rect.min.x + self.vp.col_left(m, a.col);
             let last = b.col.min(m.frozen_cols - 1);
             let right = grid_rect.min.x + self.vp.col_left(m, last) + m.col_width(last);
-            out.push(Rect::from_min_max(pos2(left, top), pos2(right, bottom)));
+            out.0[0] = Some(Rect::from_min_max(pos2(left, top), pos2(right, bottom)));
         }
         if b.col >= m.frozen_cols {
             let c0 = a.col.max(m.frozen_cols);
@@ -1304,7 +1512,7 @@ impl GridView {
             };
             let left = left.max(frozen_right - if a.col < m.frozen_cols { 0.0 } else { 4.0 });
             if right > left {
-                out.push(Rect::from_min_max(pos2(left, top), pos2(right, bottom)));
+                out.0[1] = Some(Rect::from_min_max(pos2(left, top), pos2(right, bottom)));
             }
         }
         out
@@ -1317,11 +1525,14 @@ impl GridView {
         p.rect_filled(corner, 0.0, pal.header_bg);
         // Small "select all" triangle like desktop spreadsheets.
         let c = corner.max - vec2(5.0, 5.0);
-        p.add(EShape::convex_polygon(
-            vec![c, c - vec2(9.0, 0.0), c - vec2(0.0, 9.0)],
-            pal.header_line,
-            Stroke::NONE,
-        ));
+        for i in 0..9 {
+            let y = c.y - 1.0 - i as f32;
+            p.rect_filled(
+                Rect::from_min_max(pos2(c.x - (9 - i) as f32, y), pos2(c.x, y + 1.0)),
+                0.0,
+                pal.header_line,
+            );
+        }
         let sq = Rect::from_min_max(pos2(grid_rect.max.x, grid_rect.max.y), rect.max);
         p.rect_filled(sq, 0.0, pal.track);
         p.rect_filled(
@@ -1351,7 +1562,25 @@ impl GridView {
         let rect = Rect::from_min_size(pos2(left, top), vec2(w, m.row_h)).expand(1.0);
         let data_rect =
             Rect::from_min_max(grid_rect.min + vec2(m.gutter_w, m.header_h), grid_rect.max);
-        let visible = data_rect.intersects(rect);
+        // A TextEdit that is not shown loses keyboard focus, so when the edited cell scrolls
+        // out of view the editor stays pinned to the nearest edge of the data area and keeps
+        // typing working; it snaps back onto the cell when that returns.
+        let rect = if data_rect.contains_rect(rect.shrink(1.0)) || data_rect.width() < w {
+            rect
+        } else {
+            let x = rect
+                .min
+                .x
+                .min(data_rect.max.x - rect.width())
+                .max(data_rect.min.x);
+            let y = rect
+                .min
+                .y
+                .min(data_rect.max.y - rect.height())
+                .max(data_rect.min.y);
+            Rect::from_min_size(pos2(x, y), rect.size())
+        };
+        let visible = data_rect.width() > 0.0 && data_rect.height() > 0.0;
         let id = Self::editor_id();
         if ed.place_cursor {
             let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
@@ -1484,7 +1713,7 @@ impl GridView {
 
     /// Auto-fits column `col` from the cells currently fetched (never touches the model).
     pub fn autofit(&mut self, svc: &ViewportService, col: Col) {
-        let header = self.header_name(svc, col).to_owned();
+        let header = Self::header_name(&mut self.headers, svc, col).to_owned();
         let win = svc.latest();
         let w = autofit_from_window(&win, col, &header, self.digit_w * 1.05).max(40.0);
         self.metrics.set_col_width(col, w);
@@ -1493,5 +1722,91 @@ impl GridView {
     /// Whether the header menu is open (and for which column).
     pub fn menu_col(&self) -> Option<Col> {
         self.menu.map(|m| m.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use vg_core::NoopNotifier;
+    use vg_grid::DemoModel;
+
+    struct CountingAlloc;
+    thread_local! {
+        static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    }
+    // SAFETY: forwards to the system allocator; only bumps a thread-local counter.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            // SAFETY: same contract as the caller's.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: same contract as the caller's.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            // SAFETY: same contract as the caller's.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    /// The grid's own per-frame work (column layout, header lookup, selection geometry) does
+    /// not allocate once warm, even with resized and frozen columns and a multi-range selection.
+    /// (egui's painting and tessellation still allocate; see the crate docs.)
+    #[test]
+    fn grid_frame_work_does_not_allocate() {
+        let model = Arc::new(DemoModel::new(100_000_000, 30));
+        let svc = ViewportService::new(model, Arc::new(NoopNotifier));
+        let shape = svc.model().shape();
+        let mut g = GridView::new();
+        g.metrics.set_col_width(3, 180.0);
+        g.metrics.frozen_cols = 1;
+        g.vp.first_row = 40_000_000;
+        g.vp.first_col = 2;
+        g.vp.size_px = (1400.0, 900.0);
+        g.sel = Selection {
+            active: Cursor::new(40_000_010, 5),
+            anchor: Cursor::new(40_000_002, 0),
+            extra: vec![(Cursor::new(39_999_990, 4), Cursor::new(40_000_020, 8))],
+        };
+        let grid_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0));
+        let data_rect =
+            Rect::from_min_max(pos2(g.metrics.gutter_w, g.metrics.header_h), grid_rect.max);
+        let frame = |g: &mut GridView| {
+            g.layout_cols(grid_rect, shape);
+            let mut acc = 0.0;
+            for i in 0..g.segs.len() {
+                let col = g.segs[i].col;
+                acc += GridView::header_name(&mut g.headers, &svc, col).len() as f32;
+            }
+            for (a, b) in g.sel.ranges() {
+                for rc in g.range_rects(grid_rect, data_rect, a, b) {
+                    acc += rc.width();
+                }
+            }
+            let act = g.sel.active;
+            for rc in g.range_rects(grid_rect, data_rect, act, act) {
+                acc += rc.height();
+            }
+            acc
+        };
+        let warm = frame(&mut g);
+        assert!(warm > 0.0);
+        assert!(g.segs.len() > 10);
+        let before = ALLOCS.with(Cell::get);
+        let mut sum = 0.0;
+        for _ in 0..200 {
+            sum += frame(&mut g);
+        }
+        let allocated = ALLOCS.with(Cell::get) - before;
+        assert!(sum > 0.0);
+        assert_eq!(allocated, 0, "grid frame work allocated {allocated} times");
     }
 }

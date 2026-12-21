@@ -69,27 +69,100 @@ pub fn parse_input(text: &str) -> Value {
     Value::Text(text.into())
 }
 
-/// General-style number display: integers without decimals, at most 10 significant digits,
-/// scientific notation for very large or tiny magnitudes.
+/// Excel General-style number display for a default-width column: at most 11 characters, so
+/// 10 significant digits (9 below 1); integers without decimals; scientific notation with six
+/// significant digits, trailing zeros trimmed and a signed two-digit exponent (`1.23457E+11`,
+/// `1E-10`) from 1e11 up, below 1e-9, or for small values where it keeps more digits than the
+/// fixed form (`0.000012345678` shows as `1.23457E-05`). Writes into `out` without allocating
+/// beyond its growth.
 pub fn format_number(n: f64, out: &mut String) {
     let a = n.abs();
     if n == 0.0 {
         out.push('0');
-    } else if !(1e-9..1e11).contains(&a) {
-        let _ = write!(out, "{n:.5E}");
-    } else if n.fract() == 0.0 {
+        return;
+    }
+    if !(1e-9..1e11).contains(&a) {
+        push_scientific(n, out);
+        return;
+    }
+    let start = out.len();
+    if n.fract() == 0.0 {
         let _ = write!(out, "{n:.0}");
-    } else {
-        let digits = (10 - (a.log10().floor() as i32 + 1)).clamp(0, 10) as usize;
-        let start = out.len();
-        let _ = write!(out, "{n:.digits$}");
-        if out[start..].contains('.') {
-            while out.ends_with('0') {
-                out.pop();
-            }
-            if out.ends_with('.') {
-                out.pop();
-            }
+        return;
+    }
+    let int_digits = (a.log10().floor() as i32 + 1).max(1);
+    let digits = (10 - int_digits).clamp(0, 10) as usize;
+    // Round half away from zero like Excel (`{:.N}` would round half to even). The scaled value
+    // stays below 1e10, well inside f64's exact integer range.
+    let scale = 10u64.pow(digits as u32);
+    let r = (a * scale as f64).round() as u64;
+    if n < 0.0 {
+        out.push('-');
+    }
+    let _ = write!(out, "{}", r / scale);
+    if digits > 0 {
+        let _ = write!(out, ".{:0digits$}", r % scale);
+    }
+    trim_fraction_zeros(out, start);
+    if a < 1.0 {
+        let fixed_sig = significant_digits(&out[start..]);
+        let sci_start = out.len();
+        push_scientific(n, out);
+        let mant_end = out[sci_start..]
+            .find('E')
+            .map_or(out.len(), |i| sci_start + i);
+        let sci_sig = significant_digits(&out[sci_start..mant_end]);
+        if sci_sig > fixed_sig {
+            out.replace_range(start..sci_start, "");
+        } else {
+            out.truncate(sci_start);
+        }
+    }
+}
+
+/// Removes trailing zeros (and a dangling '.') after a decimal point in `out[start..]`.
+fn trim_fraction_zeros(out: &mut String, start: usize) {
+    if out[start..].contains('.') {
+        while out.ends_with('0') {
+            out.pop();
+        }
+        if out.ends_with('.') {
+            out.pop();
+        }
+    }
+}
+
+fn significant_digits(s: &str) -> usize {
+    s.bytes()
+        .filter(u8::is_ascii_digit)
+        .skip_while(|&b| b == b'0')
+        .count()
+}
+
+/// Appends `n` as `d.ddddd` mantissa (trailing zeros trimmed) and `E±XX` exponent.
+fn push_scientific(n: f64, out: &mut String) {
+    let start = out.len();
+    let _ = write!(out, "{n:.5e}");
+    let Some(e) = out[start..].find('e').map(|i| start + i) else {
+        return;
+    };
+    let exp: i32 = out[e + 1..].parse().unwrap_or(0);
+    out.truncate(e);
+    trim_fraction_zeros(out, start);
+    let sign = if exp < 0 { '-' } else { '+' };
+    let _ = write!(out, "E{sign}{:02}", exp.abs());
+}
+
+/// Full-precision edit text for a value: what the formula bar and in-cell editor start with.
+/// Numbers use the shortest text that parses back to the same `f64`, so committing an
+/// unchanged edit never alters the cell.
+fn edit_display(v: &Value, out: &mut String) {
+    match v {
+        Value::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
+        other => {
+            display(other, out);
         }
     }
 }
@@ -243,6 +316,10 @@ impl DemoModel {
         }
     }
 
+    fn synthetic_blank(&self, src_row: u64, col: Col) -> bool {
+        src_row >= self.rows || col >= self.cols || (src_row + col as u64) % 11 == 0
+    }
+
     /// Current value at a SOURCE row (edits applied).
     pub fn value_at_source(&self, src_row: u64, col: Col) -> Value {
         if let Some(e) = self.edits.read().get(&(src_row, col)) {
@@ -254,10 +331,6 @@ impl DemoModel {
     /// Current value at a VIEW row.
     pub fn value(&self, view_row: u64, col: Col) -> Value {
         self.value_at_source(self.source_row(view_row), col)
-    }
-
-    fn is_blank(&self, view_row: u64, col: Col) -> bool {
-        matches!(self.value(view_row, col), Value::Empty)
     }
 
     /// Writes typed text at a VIEW row (empty text makes the cell blank) and bumps the epoch.
@@ -832,7 +905,20 @@ impl DemoModel {
         let Some(next) = step(from) else {
             return from;
         };
-        let filled = |c: Cursor| !self.is_blank(c.row, c.col);
+        // One lock acquisition for the whole scan and no value clones: a 1M-cell scan stays
+        // within a few milliseconds.
+        let view = self.view.read();
+        let edits = self.edits.read();
+        let filled = |c: Cursor| {
+            let src = match &*view {
+                Some(v) => v.get(c.row as usize).copied().unwrap_or(c.row),
+                None => c.row,
+            };
+            match edits.get(&(src, c.col)) {
+                Some(e) => !matches!(e.value, Value::Empty),
+                None => !self.synthetic_blank(src, c.col),
+            }
+        };
         let mut cur = next;
         let mut scanned = 0u64;
         if filled(from) && filled(next) {
@@ -934,7 +1020,7 @@ impl GridModel for DemoModel {
             return e.text.clone();
         }
         let mut s = String::new();
-        display(&self.synthetic_value(src, col), &mut s);
+        edit_display(&self.synthetic_value(src, col), &mut s);
         s
     }
 
@@ -954,6 +1040,44 @@ mod tests {
 
     fn ctl() -> JobCtl {
         JobCtl::new(0)
+    }
+
+    fn fmt(n: f64) -> String {
+        let mut s = String::new();
+        format_number(n, &mut s);
+        s
+    }
+
+    #[test]
+    fn general_format_matches_excel() {
+        for (n, want) in [
+            (0.0, "0"),
+            (42.0, "42"),
+            (-3.5, "-3.5"),
+            (300000000.25, "300000000.3"),
+            (99999999999.0, "99999999999"),
+            (123456789012.0, "1.23457E+11"),
+            (1e12, "1E+12"),
+            (-1e15, "-1E+15"),
+            (1e-10, "1E-10"),
+            (0.1234567891234, "0.123456789"),
+            (1.0 / 3.0, "0.333333333"),
+            (0.0001234, "0.0001234"),
+            (0.000012345678, "1.23457E-05"),
+            (2.5e-7, "0.00000025"), // unverified against Excel (may show 2.5E-07)
+            (1e100, "1E+100"),
+        ] {
+            assert_eq!(fmt(n), want, "{n}");
+        }
+    }
+
+    #[test]
+    fn edit_text_round_trips_full_precision() {
+        let m = DemoModel::new(100_000_000, 30);
+        let row = 40_000_000;
+        let shown = m.edit_text(row, 1);
+        assert_eq!(parse_input(&shown), m.value(row, 1), "{shown}");
+        assert_eq!(shown, "300000000.25");
     }
 
     #[test]
@@ -1012,9 +1136,9 @@ mod tests {
         assert_eq!(f(3.0), "3");
         assert_eq!(f(12.25), "12.25");
         assert_eq!(f(-0.1), "-0.1");
-        assert_eq!(f(1.0 / 3.0), "0.3333333333");
+        assert_eq!(f(1.0 / 3.0), "0.333333333");
         assert_eq!(f(749_999_999.75), "749999999.8");
-        assert_eq!(f(1e12), "1.00000E12");
+        assert_eq!(f(1e12), "1E+12");
         assert_eq!(parse_input(" 1e3 "), Value::Number(1000.0));
         assert_eq!(parse_input(""), Value::Empty);
         assert_eq!(parse_input("false"), Value::Bool(false));

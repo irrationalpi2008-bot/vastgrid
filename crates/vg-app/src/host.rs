@@ -62,7 +62,8 @@ pub trait DocumentHost {
     /// Pastes clipboard TSV with its top-left at `at`; one undo step.
     fn paste_tsv(&mut self, at: (u64, Col), tsv: &str) -> Result<(), String>;
     /// Clears the contents of a range; one undo step.
-    fn clear_range(&mut self, range: CellRange) -> Result<(), String>;
+    /// Clears every range as one undo step (where the backend allows).
+    fn clear_ranges(&mut self, ranges: &[CellRange]) -> Result<(), String>;
     fn undo(&mut self) -> bool;
     fn redo(&mut self) -> bool;
     /// Unsaved edits exist.
@@ -75,7 +76,8 @@ pub trait DocumentHost {
     fn view_active(&self) -> bool;
     fn search(&mut self, q: SearchQuery);
     fn column_stats(&mut self, col: Col);
-    fn selection_summary(&mut self, range: CellRange);
+    /// Count/sum/min/max over all `ranges` (answered by `Summary`); replaces a pending one.
+    fn selection_summary(&mut self, ranges: &[CellRange]);
     /// Builds clipboard TSV for the selection in the background (answered by `Copied`).
     fn copy(&mut self, sel: &Selection);
     fn save(&mut self, path: &Path, kind: SaveKind);
@@ -154,6 +156,11 @@ pub struct DemoHost {
     undo: Vec<Vec<CellChange>>,
     redo: Vec<Vec<CellChange>>,
     dirty: bool,
+    /// Bumped by every edit, undo and redo; a save only marks the document clean if nothing
+    /// changed while it ran.
+    edit_seq: u64,
+    /// `edit_seq` when the running save started.
+    saving_at: Option<u64>,
     jobs: Vec<Running>,
 }
 
@@ -167,8 +174,15 @@ impl DemoHost {
             undo: Vec::new(),
             redo: Vec::new(),
             dirty: false,
+            edit_seq: 0,
+            saving_at: None,
             jobs: Vec::new(),
         }
+    }
+
+    fn touched(&mut self) {
+        self.dirty = true;
+        self.edit_seq += 1;
     }
 
     /// The underlying model (tests and benches).
@@ -206,7 +220,7 @@ impl DemoHost {
             self.undo.remove(0);
         }
         self.redo.clear();
-        self.dirty = true;
+        self.touched();
     }
 
     fn change(&self, view_row: u64, col: Col, after: Option<String>) -> CellChange {
@@ -287,14 +301,19 @@ impl DocumentHost for DemoHost {
         Ok(())
     }
 
-    fn clear_range(&mut self, range: CellRange) -> Result<(), String> {
+    fn clear_ranges(&mut self, ranges: &[CellRange]) -> Result<(), String> {
         let s = self.model.shape();
         if s.rows == 0 || s.cols == 0 {
             return Ok(());
         }
-        let r1 = range.r1.min(s.rows - 1);
-        let c1 = range.c1.min(s.cols - 1);
-        let cells = (r1.saturating_sub(range.r0) + 1).saturating_mul((c1 - range.c0 + 1) as u64);
+        let clipped = |r: &CellRange| (r.r1.min(s.rows - 1), r.c1.min(s.cols - 1));
+        let cells: u64 = ranges
+            .iter()
+            .map(|r| {
+                let (r1, c1) = clipped(r);
+                (r1.saturating_sub(r.r0) + 1).saturating_mul((c1.saturating_sub(r.c0) + 1) as u64)
+            })
+            .fold(0u64, u64::saturating_add);
         if cells > PASTE_LIMIT as u64 {
             return Err(format!(
                 "Clearing {} cells is too large for the demo (limit {}).",
@@ -303,9 +322,12 @@ impl DocumentHost for DemoHost {
             ));
         }
         let mut changes = Vec::new();
-        for r in range.r0..=r1 {
-            for c in range.c0..=c1 {
-                changes.push(self.change(r, c, Some(String::new())));
+        for range in ranges {
+            let (r1, c1) = clipped(range);
+            for r in range.r0..=r1 {
+                for c in range.c0..=c1 {
+                    changes.push(self.change(r, c, Some(String::new())));
+                }
             }
         }
         self.apply(changes);
@@ -321,7 +343,7 @@ impl DocumentHost for DemoHost {
                 .restore_at_source(ch.src, ch.col, ch.before.as_deref());
         }
         self.redo.push(changes);
-        self.dirty = true;
+        self.touched();
         true
     }
 
@@ -334,7 +356,7 @@ impl DocumentHost for DemoHost {
                 .restore_at_source(ch.src, ch.col, ch.after.as_deref());
         }
         self.undo.push(changes);
-        self.dirty = true;
+        self.touched();
         true
     }
 
@@ -383,10 +405,19 @@ impl DocumentHost for DemoHost {
         });
     }
 
-    fn selection_summary(&mut self, range: CellRange) {
+    fn selection_summary(&mut self, ranges: &[CellRange]) {
         let m = self.model.clone();
+        let ranges = ranges.to_vec();
         self.spawn(JobKind::Summary, move |ctl| {
-            Ok(JobOut::Summary(m.range_summary(range, ctl)?))
+            let mut total: Option<RangeSummary> = None;
+            for r in ranges {
+                let s = m.range_summary(r, ctl)?;
+                total = Some(match total {
+                    Some(t) => merge_summary(t, s),
+                    None => s,
+                });
+            }
+            Ok(JobOut::Summary(total.unwrap_or_default()))
         });
     }
 
@@ -436,7 +467,7 @@ impl DocumentHost for DemoHost {
             }
             result
         });
-        self.dirty = false;
+        self.saving_at = Some(self.edit_seq);
     }
 
     fn data_edge(&self, from: Cursor, key: NavKey) -> Cursor {
@@ -483,11 +514,21 @@ impl DocumentHost for DemoHost {
                         }
                         Ok(JobOut::Summary(s)) => events.push(HostEvent::Summary(s)),
                         Ok(JobOut::Text(t)) => events.push(HostEvent::Copied(t)),
-                        Ok(JobOut::Saved(p)) => events.push(HostEvent::Saved(p)),
-                        Err(CoreError::Cancelled) => {}
+                        Ok(JobOut::Saved(p)) => {
+                            // Clean only if no edit happened while the file was written.
+                            if self.saving_at.take() == Some(self.edit_seq) {
+                                self.dirty = false;
+                            }
+                            events.push(HostEvent::Saved(p))
+                        }
+                        Err(CoreError::Cancelled) => {
+                            if job.kind == JobKind::Save {
+                                self.saving_at = None;
+                            }
+                        }
                         Err(e) => {
                             if job.kind == JobKind::Save {
-                                self.dirty = true;
+                                self.saving_at = None;
                             }
                             events.push(HostEvent::Error(format!(
                                 "{} failed: {e}",
@@ -499,6 +540,23 @@ impl DocumentHost for DemoHost {
             }
         }
         events
+    }
+}
+
+/// Combines the summaries of two ranges (overlapping cells count twice, as in Excel).
+pub fn merge_summary(a: RangeSummary, b: RangeSummary) -> RangeSummary {
+    let pick = |x: Option<f64>, y: Option<f64>, f: fn(f64, f64) -> f64| match (x, y) {
+        (Some(x), Some(y)) => Some(f(x, y)),
+        (x, None) => x,
+        (None, y) => y,
+    };
+    RangeSummary {
+        count: a.count + b.count,
+        numeric: a.numeric + b.numeric,
+        sum: a.sum + b.sum,
+        min: pick(a.min, b.min, f64::min),
+        max: pick(a.max, b.max, f64::max),
+        approximate: a.approximate || b.approximate,
     }
 }
 
@@ -519,6 +577,8 @@ pub mod doc {
         indexing: Option<f32>,
         notify: Arc<dyn Notifier>,
         copy_job: Option<JobHandle<String>>,
+        /// Outstanding per-range summary jobs and the merged result so far.
+        summary_parts: (usize, Option<RangeSummary>),
     }
 
     impl DocHost {
@@ -534,6 +594,7 @@ pub mod doc {
                 indexing: None,
                 notify,
                 copy_job: None,
+                summary_parts: (0, None),
             })
         }
 
@@ -565,10 +626,14 @@ pub mod doc {
                 .paste_tsv(self.sheet, at, tsv)
                 .map_err(|e| e.to_string())
         }
-        fn clear_range(&mut self, range: CellRange) -> Result<(), String> {
-            self.doc
-                .clear_range(self.sheet, range)
-                .map_err(|e| e.to_string())
+        fn clear_ranges(&mut self, ranges: &[CellRange]) -> Result<(), String> {
+            // vg-doc clears one range per call (one undo step each).
+            for &range in ranges {
+                self.doc
+                    .clear_range(self.sheet, range)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
         }
         fn undo(&mut self) -> bool {
             self.doc.undo()
@@ -602,9 +667,23 @@ pub mod doc {
             let id = self.doc.column_stats(self.sheet, col);
             self.track(id, JobKind::Stats(col));
         }
-        fn selection_summary(&mut self, range: CellRange) {
-            let id = self.doc.selection_summary(self.sheet, range);
-            self.track(id, JobKind::Summary);
+        fn selection_summary(&mut self, ranges: &[CellRange]) {
+            // One vg-doc job per range, merged as they finish; a new request replaces them.
+            let old: Vec<JobId> = self
+                .jobs
+                .iter()
+                .filter(|(_, (k, _))| *k == JobKind::Summary)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in old {
+                self.doc.cancel(id);
+                self.jobs.remove(&id);
+            }
+            self.summary_parts = (ranges.len(), None);
+            for &range in ranges {
+                let id = self.doc.selection_summary(self.sheet, range);
+                self.track(id, JobKind::Summary);
+            }
         }
         fn copy(&mut self, sel: &Selection) {
             // vg-doc has no copy job: build the TSV on a background thread.
@@ -696,7 +775,20 @@ pub mod doc {
                                     out.push(HostEvent::Stats { col, stats });
                                 }
                             }
-                            JobResult::Summary(s) => out.push(HostEvent::Summary(s)),
+                            JobResult::Summary(s) if kind == Some(JobKind::Summary) => {
+                                let (left, acc) = &mut self.summary_parts;
+                                *left = left.saturating_sub(1);
+                                let total = match acc.take() {
+                                    Some(t) => merge_summary(t, s),
+                                    None => s,
+                                };
+                                if *left == 0 {
+                                    out.push(HostEvent::Summary(total));
+                                } else {
+                                    *acc = Some(total);
+                                }
+                            }
+                            JobResult::Summary(_) => {}
                             JobResult::Saved(p) => out.push(HostEvent::Saved(p)),
                             JobResult::Failed(msg) => out.push(HostEvent::Error(msg)),
                             JobResult::Cancelled => {}
@@ -754,15 +846,29 @@ mod tests {
         assert!(!h.undo());
         assert!(h.redo());
         assert_eq!(h.model().value(1, 1), Value::Number(42.0));
-        h.clear_range(CellRange {
-            r0: 0,
-            c0: 0,
-            r1: 1,
-            c1: 1,
-        })
+        // Several ranges clear as one undo step.
+        h.clear_ranges(&[
+            CellRange {
+                r0: 0,
+                c0: 0,
+                r1: 1,
+                c1: 1,
+            },
+            CellRange {
+                r0: 5,
+                c0: 2,
+                r1: 6,
+                c1: 2,
+            },
+        ])
         .unwrap();
         assert_eq!(h.model().value(1, 1), Value::Empty);
+        assert_eq!(h.model().value(5, 2), Value::Empty);
         assert!(!h.redo());
+        assert!(h.undo());
+        assert_eq!(h.model().value(1, 1), Value::Number(42.0));
+        assert_eq!(h.model().value(5, 2), Value::Number(6.75));
+        assert!(h.redo());
         assert!(h.set_cell(1000, 0, "x").is_err());
     }
 
@@ -788,12 +894,20 @@ mod tests {
             col: None,
         });
         h.column_stats(0);
-        h.selection_summary(CellRange {
-            r0: 1,
-            c0: 0,
-            r1: 2,
-            c1: 0,
-        });
+        h.selection_summary(&[
+            CellRange {
+                r0: 1,
+                c0: 0,
+                r1: 1,
+                c1: 0,
+            },
+            CellRange {
+                r0: 2,
+                c0: 0,
+                r1: 2,
+                c1: 0,
+            },
+        ]);
         h.copy(&Selection::cell(1, 3));
         let ev = wait(&mut h);
         assert!(ev
@@ -828,8 +942,34 @@ mod tests {
         h.save(&dir.join("out.xlsx"), SaveKind::Xlsx);
         let ev = wait(&mut h);
         assert!(ev.iter().any(|e| matches!(e, HostEvent::Error(_))));
+        // Nothing changed since the CSV save.
+        assert!(!h.is_dirty());
+        // An edit made while a save runs keeps the document dirty.
+        h.set_cell(0, 0, "y").unwrap();
+        h.save(&path, SaveKind::Csv);
+        h.set_cell(0, 1, "z").unwrap();
+        let ev = wait(&mut h);
+        assert!(ev.contains(&HostEvent::Saved(path.clone())));
         assert!(h.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(h.job_status().is_none());
+    }
+
+    #[test]
+    fn cancelled_save_stays_dirty() {
+        let dir = std::env::temp_dir().join(format!("vastgrid-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = DemoHost::new(20_000_000, 26, Arc::new(NoopNotifier));
+        h.set_cell(0, 0, "x").unwrap();
+        h.save(&dir.join("big.csv"), SaveKind::Csv);
+        h.cancel_jobs();
+        let ev = wait(&mut h);
+        assert!(
+            !ev.iter().any(|e| matches!(e, HostEvent::Saved(_))),
+            "{ev:?}"
+        );
+        assert!(h.is_dirty());
+        assert!(!dir.join("big.csv").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

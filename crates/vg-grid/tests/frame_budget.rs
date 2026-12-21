@@ -59,6 +59,21 @@ fn frame(svc: &ViewportService, v: &mut Viewport, m: &GridMetrics, dy: f32) -> u
     acc
 }
 
+/// Makes this thread block once on a contended parking_lot lock.
+fn warm_up_parking() {
+    let lock = Arc::new(parking_lot::Mutex::new(()));
+    let ready = Arc::new(std::sync::Barrier::new(2));
+    let (other, go) = (Arc::clone(&lock), Arc::clone(&ready));
+    let t = std::thread::spawn(move || {
+        let _g = other.lock();
+        go.wait();
+        std::thread::sleep(Duration::from_millis(20));
+    });
+    ready.wait();
+    drop(lock.lock());
+    let _ = t.join();
+}
+
 #[test]
 fn frame_budget_and_no_steady_state_allocation() {
     let model = Arc::new(DemoModel::new(100_000_000, 30));
@@ -82,7 +97,11 @@ fn frame_budget_and_no_steady_state_allocation() {
         50
     );
     assert_eq!(v.visible_cols(&m, shape), 0..30);
-    // Warm up (first fetch, thread start, lazy statics).
+    // Warm up (first fetch, thread start, lazy statics). parking_lot allocates its per-thread
+    // parking data the first time a thread blocks on a contended lock; force that once here so
+    // a chance contention with the worker during the measured loop is not counted as a
+    // steady-state allocation.
+    warm_up_parking();
     for _ in 0..50 {
         frame(&svc, &mut v, &m, 7.0);
     }

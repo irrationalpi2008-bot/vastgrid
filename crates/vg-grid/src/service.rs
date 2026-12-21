@@ -35,12 +35,16 @@ struct Slot {
     last_cols: Range<Col>,
     last_epoch: u64,
     dir: i8,
+    /// Cell whose edit text the UI wants, with the model epoch it was asked at.
+    edit_req: Option<(u64, Col, u64)>,
 }
 
 struct Published {
     gen: u64,
     epoch: u64,
     window: Arc<CellWindow>,
+    /// Edit text answered by the worker: (row, col, epoch, text).
+    edit: Option<(u64, Col, u64, Arc<str>)>,
 }
 
 struct Shared {
@@ -68,6 +72,7 @@ impl ViewportService {
                 gen: 0,
                 epoch: u64::MAX,
                 window: Arc::new(CellWindow::default()),
+                edit: None,
             }),
         });
         let (wake, rx) = bounded(1);
@@ -130,6 +135,38 @@ impl ViewportService {
         self.shared.published.read().window.clone()
     }
 
+    /// Asks the worker for `GridModel::edit_text(row, col)` so the UI thread never calls the
+    /// model itself (it may touch disk). Cheap and idempotent: repeating the same cell at the
+    /// same epoch does nothing. The answer appears in [`ViewportService::edit_text`].
+    pub fn request_edit_text(&self, row: u64, col: Col) {
+        let epoch = self.model.epoch();
+        let key = (row, col, epoch);
+        {
+            let p = self.shared.published.read();
+            if matches!(&p.edit, Some((r, c, e, _)) if (*r, *c, *e) == key) {
+                return;
+            }
+        }
+        let mut s = self.shared.slot.lock();
+        if s.edit_req == Some(key) {
+            return;
+        }
+        s.edit_req = Some(key);
+        drop(s);
+        let _ = self.wake.try_send(());
+    }
+
+    /// The edit text of `(row, col)` at the model's current epoch, once the worker answered a
+    /// [`ViewportService::request_edit_text`] for it; `None` while pending. Never blocks on the
+    /// model and does not allocate.
+    pub fn edit_text(&self, row: u64, col: Col) -> Option<Arc<str>> {
+        let epoch = self.model.epoch();
+        match &self.shared.published.read().edit {
+            Some((r, c, e, t)) if (*r, *c, *e) == (row, col, epoch) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
     /// Generation of the newest request the published window answers (0 before the first).
     pub fn generation(&self) -> u64 {
         self.shared.published.read().gen
@@ -175,11 +212,12 @@ impl ViewportService {
 
 impl Drop for ViewportService {
     fn drop(&mut self) {
+        // Detach rather than join: the worker may be inside a slow `fetch` (page faults on a
+        // huge file) and the UI thread must not wait for it. It exits at its next wake-up, or
+        // as soon as the channel disconnects, and drops its model reference then.
         self.shared.slot.lock().shutdown = true;
         let _ = self.wake.try_send(());
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        drop(self.thread.take());
     }
 }
 
@@ -228,14 +266,20 @@ fn worker(
 ) {
     let mut spare: Option<Arc<CellWindow>> = None;
     while rx.recv().is_ok() {
-        let (req, invalidate) = {
+        let (req, invalidate, edit_req) = {
             let mut s = shared.slot.lock();
             if s.shutdown {
                 return;
             }
             let inv = std::mem::take(&mut s.invalidate);
-            (s.pending.take(), inv)
+            (s.pending.take(), inv, s.edit_req.take())
         };
+        if let Some((row, col, epoch)) = edit_req {
+            // Small and latency-sensitive (formula bar, F2): answer before the window fetch.
+            let text: Arc<str> = model.edit_text(row, col).into();
+            shared.published.write().edit = Some((row, col, epoch, text));
+            notify.wake();
+        }
         let Some(req) = req else { continue };
         let epoch = model.epoch();
         let shape = model.shape();
@@ -441,6 +485,54 @@ mod tests {
         let svc = ViewportService::new(model.clone(), Arc::new(NoopNotifier));
         svc.request(0..20, 0..4);
         drop(svc);
+        let deadline = Instant::now() + T;
+        while Arc::strong_count(&model) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(Arc::strong_count(&model), 1);
+    }
+
+    #[test]
+    fn drop_does_not_wait_for_a_slow_fetch() {
+        let model = Arc::new(SlowModel::new(0));
+        let svc = ViewportService::new(model.clone(), Arc::new(NoopNotifier));
+        model.gate.store(false, Ordering::Release);
+        svc.request(0..20, 0..4);
+        std::thread::sleep(Duration::from_millis(20));
+        let t = Instant::now();
+        drop(svc);
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        model.gate.store(true, Ordering::Release);
+        let deadline = Instant::now() + T;
+        while Arc::strong_count(&model) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(Arc::strong_count(&model), 1);
+    }
+
+    #[test]
+    fn edit_text_is_answered_off_thread_and_tracks_epoch() {
+        let model = Arc::new(DemoModel::new(1000, 10));
+        let svc = ViewportService::new(model.clone(), Arc::new(NoopNotifier));
+        assert!(svc.edit_text(5, 1).is_none());
+        svc.request_edit_text(5, 1);
+        let deadline = Instant::now() + T;
+        while svc.edit_text(5, 1).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(svc.edit_text(5, 1).as_deref(), Some("12.75"));
+        assert!(svc.edit_text(5, 2).is_none());
+        model.set(5, 1, "hello");
+        // A new epoch makes the old answer stale until it is asked again.
+        assert!(svc.edit_text(5, 1).is_none());
+        svc.request_edit_text(5, 1);
+        while svc.edit_text(5, 1).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(svc.edit_text(5, 1).as_deref(), Some("hello"));
     }
 }
