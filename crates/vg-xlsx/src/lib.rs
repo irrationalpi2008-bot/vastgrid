@@ -1,61 +1,52 @@
 //! XLSX (OOXML SpreadsheetML) reader and writer. Owned by WP2. Reader implements WorkbookSource.
-#![allow(unused_variables)]
+//!
+//! # Reader
+//! [`open_workbook`] resolves parts through `[Content_Types].xml` and relationships, parses
+//! `styles.xml` and `sharedStrings.xml`, then streams each worksheet's XML once (quick-xml pull
+//! parser) into a per-sheet columnar store (8-byte NaN-boxed cells in 4096-row chunks, one
+//! deduplicated string pool per workbook, run-length styles, sparse formula side table with shared
+//! formula groups). Sheet 0 starts loading immediately and `open_workbook` returns as soon as its
+//! first rows are readable; other sheets load on their first `sheet(i)` call.
+//!
+//! # Writer
+//! [`write_workbook`] streams `SheetFeed`s into `<out>.tmp` and renames it over `out`. Memory is
+//! constant apart from the shared-string dedupe map (bounded), see [`WriteReport`].
+//!
+//! # Conformance tooling
+//! * `cargo run -p vg-xlsx --example roundtrip -- in.xlsx out.xlsx` reads a workbook with the
+//!   reader and writes it back with the writer (values, formulas, styles, names, date system).
+//! * `python3 crates/vg-xlsx/tests/conformance/check_xlsx.py file.xlsx` (needs `openpyxl`) loads a
+//!   file the way a third-party consumer does and dumps every sheet's cells (value + formula +
+//!   number format) as JSON on stdout, so outputs can be diffed against the input or against a
+//!   LibreOffice re-save (`soffice --headless --convert-to xlsx`).
+//! * `crates/vg-xlsx/tests/conformance/validate_xsd.sh file.xlsx <schema-dir>` unzips a package and
+//!   validates each part with `xmllint --schema` against the ECMA-376 transitional XSDs
+//!   (`sml.xsd`, `opc-contentTypes.xsd`, `opc-relationships.xsd`, ...), which the maintainer's
+//!   conformance workflow downloads; it exits non-zero on the first invalid part.
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use vg_core::{
-    Cancel, DateSystem, DefinedName, Notifier, Result, SheetFeed, SheetMeta, StyleSheet,
-    TableSource, WorkbookProps, WorkbookSource,
-};
+use vg_core::{Cancel, DateSystem, DefinedName, Result, SheetFeed, StyleSheet};
+
+mod book;
+mod datefmt;
+mod opc;
+mod reader;
+mod sheet;
+mod shift;
+mod store;
+mod util;
+mod writer;
+
+pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
+pub use sheet::XlsxSheet;
+pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};
 
 #[derive(Clone, Debug, Default)]
 pub struct ReadOptions {
     /// Refuse (CoreError::Unsupported) workbooks with more populated cells than this.
     pub max_cells: Option<u64>,
     /// Where to spill cold column chunks; None = std::env::temp_dir().
+    /// Reserved: spilling is not implemented yet (the store is in memory, ~8-16 B per cell).
     pub spill_dir: Option<PathBuf>,
-}
-
-/// A loaded workbook: one columnar in-memory (optionally spilled) store per sheet.
-pub struct XlsxBook {
-    _private: (),
-}
-
-/// Cheap: reads [Content_Types].xml, workbook.xml and rels only (no sheet data).
-pub fn list_sheets(path: &Path) -> Result<Vec<SheetMeta>> {
-    todo!()
-}
-
-/// Streams the sheet XML once. Returns when the workbook structure and the first rows of sheet 0
-/// are readable; the remaining rows keep loading in the background (`info().rows_exact` flips to
-/// true, `notify.wake()` fires as rows grow).
-pub fn open_workbook(
-    path: &Path,
-    opts: &ReadOptions,
-    cancel: &Cancel,
-    notify: Arc<dyn Notifier>,
-) -> Result<XlsxBook> {
-    todo!()
-}
-
-impl WorkbookSource for XlsxBook {
-    fn sheets(&self) -> Vec<SheetMeta> {
-        todo!()
-    }
-    fn sheet(&self, index: usize) -> Arc<dyn TableSource> {
-        todo!()
-    }
-    fn styles(&self) -> Arc<StyleSheet> {
-        todo!()
-    }
-    fn props(&self) -> WorkbookProps {
-        todo!()
-    }
-    fn defined_names(&self) -> Vec<DefinedName> {
-        todo!()
-    }
-    fn dropped_on_save(&self) -> Vec<String> {
-        todo!()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -83,5 +74,5 @@ pub fn write_workbook(
     cancel: &Cancel,
     progress: &dyn Fn(f32),
 ) -> Result<()> {
-    todo!()
+    write_workbook_report(out, book, opts, cancel, progress).map(|_| ())
 }

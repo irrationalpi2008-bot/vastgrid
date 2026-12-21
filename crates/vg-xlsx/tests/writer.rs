@@ -1,0 +1,432 @@
+//! Writer tests: writer -> reader round trips and raw-XML assertions on the output.
+mod common;
+
+use common::*;
+use std::cell::Cell;
+use vg_core::{
+    Cancel, CellXf, CoreError, DateSystem, DefinedName, ErrorKind, HAlign, SheetFeed, SheetId,
+    StyleSheet, Value, WorkbookSource,
+};
+use vg_xlsx::{write_workbook, write_workbook_report, WriteBook, WriteOptions};
+
+fn write(
+    feeds: &[&dyn SheetFeed],
+    styles: &StyleSheet,
+    names: &[DefinedName],
+    opts: &WriteOptions,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.xlsx");
+    let book = WriteBook {
+        sheets: feeds,
+        styles,
+        names,
+    };
+    write_workbook(&p, &book, opts, &Cancel::new(), &|_| {}).unwrap();
+    (dir, p)
+}
+
+fn styles() -> StyleSheet {
+    StyleSheet {
+        custom_numfmts: vec![(170, "yyyy-mm-dd".into()), (171, "0.000".into())],
+        xfs: vec![
+            CellXf::default(),
+            CellXf {
+                numfmt_id: 170,
+                ..Default::default()
+            },
+            CellXf {
+                numfmt_id: 171,
+                bold: true,
+                italic: true,
+                font_color: Some([255, 0, 0]),
+                ..Default::default()
+            },
+            CellXf {
+                fill: Some([0, 128, 255]),
+                halign: HAlign::Center,
+                wrap: true,
+                ..Default::default()
+            },
+            CellXf {
+                numfmt_id: 14,
+                ..Default::default()
+            },
+        ],
+    }
+}
+
+#[test]
+fn roundtrip_values_formulas_styles_and_props() {
+    let mut f = MemFeed::values("Data", vec![]);
+    f.rows = vec![
+        vec![
+            (n(1.0), None, 0),
+            (n(-0.5), None, 2),
+            (text("  padded "), None, 3),
+            (Value::Bool(true), None, 0),
+            (Value::Error(ErrorKind::NA), None, 0),
+            (n(43845.0), None, 1),
+        ],
+        vec![
+            (n(3.0), Some("A1*3".into()), 0),
+            (text("x"), Some("=XLOOKUP(A1,A:A,C:C)".into()), 0),
+            (Value::Bool(false), Some("ISBLANK(Z9)".into()), 0),
+            (Value::Error(ErrorKind::Div0), Some("1/0".into()), 0),
+            (Value::Empty, Some("NOW()".into()), 4),
+            (Value::Empty, None, 3),
+        ],
+        vec![
+            (text("ctrl\u{1}\r\nchars _x000D_ & <tags>"), None, 0),
+            (n(0.1 + 0.2), None, 0),
+            (n(1e300), None, 0),
+            (n(123456789012345.0), None, 0),
+            (n(-1.5e-310), None, 0),
+            (text("x"), None, 0),
+        ],
+    ];
+    let st = styles();
+    let names = vec![
+        DefinedName {
+            name: "Rate".into(),
+            refers_to: "=Data!$A$1".into(),
+            scope: None,
+        },
+        DefinedName {
+            name: "Local".into(),
+            refers_to: "Data!$B$1:$B$2".into(),
+            scope: Some(SheetId(0)),
+        },
+        DefinedName {
+            name: "Bad".into(),
+            refers_to: "1".into(),
+            scope: Some(SheetId(7)),
+        },
+    ];
+    let opts = WriteOptions {
+        date_system: DateSystem::Y1904,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("rt.xlsx");
+    let feeds: [&dyn SheetFeed; 1] = [&f];
+    let report = write_workbook_report(
+        &p,
+        &WriteBook {
+            sheets: &feeds,
+            styles: &st,
+            names: &names,
+        },
+        &opts,
+        &Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(report.sheets, vec!["Data"]);
+    assert_eq!(report.rows, 3);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("Bad")),
+        "{:?}",
+        report.warnings
+    );
+
+    let b = open_all(std::fs::read(&p).unwrap());
+    let t = b.sheet(0);
+    let g = grid(&*t);
+    for (r, row) in f.rows.iter().enumerate() {
+        for (c, (v, _, _)) in row.iter().enumerate() {
+            assert_eq!(g[r][c], *v, "cell r{r} c{c}");
+        }
+    }
+    assert_eq!(t.formula(1, 0).as_deref(), Some("A1*3"));
+    assert_eq!(t.formula(1, 1).as_deref(), Some("XLOOKUP(A1,A:A,C:C)"));
+    assert_eq!(t.formula(1, 4).as_deref(), Some("NOW()"));
+    assert_eq!(t.formula(0, 0), None);
+    let rs = b.styles();
+    let x = |r, c| rs.xf(t.style(r, c));
+    let code = |id: u32| rs.custom_code(id).map(str::to_string);
+    assert_eq!(code(x(0, 5).numfmt_id).as_deref(), Some("yyyy-mm-dd"));
+    let bold = x(0, 1);
+    assert!(bold.bold && bold.italic && bold.font_color == Some([255, 0, 0]));
+    assert_eq!(code(bold.numfmt_id).as_deref(), Some("0.000"));
+    let filled = x(0, 2);
+    assert_eq!(
+        (filled.fill, filled.halign, filled.wrap),
+        (Some([0, 128, 255]), HAlign::Center, true)
+    );
+    assert_eq!(x(1, 5), filled, "styled empty cell kept");
+    assert_eq!(x(1, 4).numfmt_id, 14);
+    assert_eq!(t.col_hint(5), vg_core::ColType::Mixed);
+    let p2 = b.props();
+    assert_eq!(p2.date_system, DateSystem::Y1904);
+    assert!(p2.full_calc_on_load);
+    let dn = b.defined_names();
+    assert_eq!(dn.len(), 2);
+    assert_eq!(
+        (dn[0].name.as_str(), dn[0].refers_to.as_str(), dn[0].scope),
+        ("Rate", "Data!$A$1", None)
+    );
+    assert_eq!(dn[1].scope, Some(SheetId(0)));
+    assert!(b.dropped_on_save().is_empty());
+}
+
+#[test]
+fn raw_xml_order_and_encoding() {
+    let mut f = MemFeed::values("Sheet", vec![]);
+    f.header = Some(vec!["Name".into(), " Space".into()]);
+    f.widths = vec![Some(20.0), None];
+    f.rows = vec![vec![
+        (
+            n(1.0),
+            Some("CONCAT(\"a\",TEXTJOIN(\",\",TRUE,A1:A2))".into()),
+            0,
+        ),
+        (n(2.5), None, 0),
+    ]];
+    let st = StyleSheet::default();
+    let (_d, p) = write(&[&f], &st, &[], &WriteOptions::default());
+    let bytes = std::fs::read(&p).unwrap();
+    let ws = part(&bytes, "xl/worksheets/sheet1.xml");
+    let order = [
+        "<dimension",
+        "<sheetViews",
+        "<sheetFormatPr",
+        "<cols",
+        "<sheetData",
+        "<pageMargins",
+    ];
+    let pos: Vec<usize> = order
+        .iter()
+        .map(|t| ws.find(t).unwrap_or_else(|| panic!("{t} in {ws}")))
+        .collect();
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "{ws}");
+    assert!(ws.contains(r#"<dimension ref="A1:B2"/>"#), "{ws}");
+    assert!(ws.contains(r#"state="frozen""#) && ws.contains(r#"ySplit="1""#));
+    assert!(ws.contains(r#"<col min="1" max="1" width="20" customWidth="1"/>"#));
+    assert!(
+        ws.contains("<f>_xlfn.CONCAT(\"a\",_xlfn.TEXTJOIN(\",\",TRUE,A1:A2))</f><v>1</v>"),
+        "{ws}"
+    );
+    assert!(ws.contains(r#"<c r="B2"><v>2.5</v></c>"#));
+    assert!(!ws.contains("calcChain"));
+    let wb = part(&bytes, "xl/workbook.xml");
+    let order = ["<workbookPr", "<bookViews", "<sheets", "<calcPr"];
+    let pos: Vec<usize> = order.iter().map(|t| wb.find(t).unwrap()).collect();
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "{wb}");
+    assert!(wb.contains(r#"fullCalcOnLoad="1""#));
+    let sst = part(&bytes, "xl/sharedStrings.xml");
+    assert!(sst.contains(r#"count="2" uniqueCount="2""#), "{sst}");
+    assert!(sst.contains(r#"<t xml:space="preserve"> Space</t>"#));
+    let ct = part(&bytes, "[Content_Types].xml");
+    assert!(!ct.contains("calcChain"));
+    for p in [
+        "xl/styles.xml",
+        "_rels/.rels",
+        "xl/_rels/workbook.xml.rels",
+        "docProps/core.xml",
+        "docProps/app.xml",
+    ] {
+        assert!(!part(&bytes, p).is_empty());
+    }
+    // Header row is bold and readable as data row 0.
+    let b = open_all(bytes);
+    let t = b.sheet(0);
+    assert_eq!(cell(&*t, 0, 1), text(" Space"));
+    assert!(b.styles().xf(t.style(0, 0)).bold);
+    assert!(!b.styles().xf(t.style(1, 0)).bold);
+}
+
+#[test]
+fn shared_strings_are_deduplicated() {
+    let rows = (0..100)
+        .map(|i| vec![text(if i % 2 == 0 { "even" } else { "odd" })])
+        .collect();
+    let f = MemFeed::values("S", rows);
+    let (_d, p) = write(&[&f], &StyleSheet::default(), &[], &WriteOptions::default());
+    let sst = part(&std::fs::read(&p).unwrap(), "xl/sharedStrings.xml");
+    assert!(sst.contains(r#"count="100" uniqueCount="2""#), "{sst}");
+}
+
+#[test]
+fn long_strings_truncated_with_warning() {
+    let long = "é".repeat(40_000);
+    let f = MemFeed::values("S", vec![vec![text(&long)], vec![n(f64::NAN)]]);
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.xlsx");
+    let st = StyleSheet::default();
+    let feeds: [&dyn SheetFeed; 1] = [&f];
+    let r = write_workbook_report(
+        &p,
+        &WriteBook {
+            sheets: &feeds,
+            styles: &st,
+            names: &[],
+        },
+        &WriteOptions::default(),
+        &Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("S!A1") && w.contains("truncated")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("S!A2") && w.contains("#NUM!")),
+        "{:?}",
+        r.warnings
+    );
+    let b = open_all(std::fs::read(&p).unwrap());
+    match cell(&*b.sheet(0), 0, 0) {
+        Value::Text(s) => assert_eq!(s.chars().count(), 32_767),
+        v => panic!("{v:?}"),
+    }
+    assert_eq!(cell(&*b.sheet(0), 1, 0), Value::Error(ErrorKind::Num));
+}
+
+#[test]
+fn sheet_names_sanitised_and_unique() {
+    let a = MemFeed::values("Q1/Q2: [draft]?", vec![vec![n(1.0)]]);
+    let b = MemFeed::values("q1_q2_ _draft__", vec![vec![n(2.0)]]);
+    let c = MemFeed::values("", vec![vec![n(3.0)]]);
+    let d = MemFeed::values(&"L".repeat(40), vec![vec![n(4.0)]]);
+    let (_d, p) = write(
+        &[&a, &b, &c, &d],
+        &StyleSheet::default(),
+        &[],
+        &WriteOptions::default(),
+    );
+    let names: Vec<String> = vg_xlsx::list_sheets(&p)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    assert_eq!(names[0], "Q1_Q2_ _draft__");
+    assert_eq!(names[1], "q1_q2_ _draft__ (2)");
+    assert_eq!(names[2], "Sheet");
+    assert_eq!(names[3], "L".repeat(31));
+}
+
+#[test]
+fn over_limit_rows_split_or_error() {
+    let big = GenFeed {
+        name: "Big".into(),
+        rows: 1_048_576,
+        cols: 1,
+        header: true,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("big.xlsx");
+    let st = StyleSheet::default();
+    let feeds: [&dyn SheetFeed; 1] = [&big];
+    let wbk = WriteBook {
+        sheets: &feeds,
+        styles: &st,
+        names: &[],
+    };
+    // Header + 1,048,576 data rows do not fit one sheet.
+    let e = write_workbook(&p, &wbk, &WriteOptions::default(), &Cancel::new(), &|_| {});
+    assert!(matches!(e, Err(CoreError::Unsupported(_))));
+    assert!(!p.exists());
+
+    let opts = WriteOptions {
+        split_over_limit: true,
+        ..Default::default()
+    };
+    let last = Cell::new(0.0f32);
+    let r = write_workbook_report(&p, &wbk, &opts, &Cancel::new(), &|x| last.set(x)).unwrap();
+    assert_eq!(last.get(), 1.0);
+    assert_eq!(r.sheets, vec!["Big", "Big (2)"]);
+    assert_eq!(r.rows, 1_048_576);
+    let b = open_all(std::fs::read(&p).unwrap());
+    let s2 = b.sheet(1);
+    // The continuation sheet repeats the header, then holds the one remaining row.
+    assert_eq!(s2.info().rows, 2);
+    assert_eq!(cell(&*s2, 0, 0), text("H0"));
+    assert_eq!(cell(&*s2, 1, 0), n(1_048_575.0));
+    let s1 = b.sheet(0);
+    assert_eq!(s1.info().rows, 1_048_576);
+    assert_eq!(cell(&*s1, 1_048_575, 0), n(1_048_574.0));
+}
+
+#[test]
+fn cancel_leaves_no_files() {
+    let big = GenFeed {
+        name: "S".into(),
+        rows: 200_000,
+        cols: 2,
+        header: false,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("c.xlsx");
+    std::fs::write(&p, b"previous").unwrap();
+    let st = StyleSheet::default();
+    let feeds: [&dyn SheetFeed; 1] = [&big];
+    let c = Cancel::new();
+    let c2 = c.clone();
+    let r = write_workbook(
+        &p,
+        &WriteBook {
+            sheets: &feeds,
+            styles: &st,
+            names: &[],
+        },
+        &WriteOptions::default(),
+        &c,
+        &move |x| {
+            if x > 0.0 {
+                c2.cancel()
+            }
+        },
+    );
+    assert!(matches!(r, Err(CoreError::Cancelled)), "{r:?}");
+    assert_eq!(std::fs::read(&p).unwrap(), b"previous", "target untouched");
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+    let c = Cancel::new();
+    c.cancel();
+    let r = write_workbook(
+        &p,
+        &WriteBook {
+            sheets: &feeds,
+            styles: &st,
+            names: &[],
+        },
+        &WriteOptions::default(),
+        &c,
+        &|_| {},
+    );
+    assert!(matches!(r, Err(CoreError::Cancelled)));
+}
+
+#[test]
+fn empty_book_and_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("e.xlsx");
+    std::fs::write(&p, b"old").unwrap();
+    let st = StyleSheet::default();
+    write_workbook(
+        &p,
+        &WriteBook {
+            sheets: &[],
+            styles: &st,
+            names: &[],
+        },
+        &WriteOptions::default(),
+        &Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+    let b = open_all(std::fs::read(&p).unwrap());
+    assert_eq!(b.sheets().len(), 1);
+    assert_eq!(b.sheet(0).info().rows, 0);
+    assert!(!dir.path().join("e.xlsx.tmp").exists());
+}
