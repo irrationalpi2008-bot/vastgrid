@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bf77d792645972552a6939f0197071bf91c5d37c963445763d79700489ac78b5 # shrinks to e = Call { name: "SUM", args: [Binary(Intersect, Ref(RefExpr { sheet: None, kind: Cell { row: Axis { idx: 0, abs: false }, col: Axis { idx: 0, abs: false } } }), Ref(RefExpr { sheet: None, kind: Rows { r0: Axis { idx: 0, abs: false }, r1: Axis { idx: 0, abs: false } } }))] }

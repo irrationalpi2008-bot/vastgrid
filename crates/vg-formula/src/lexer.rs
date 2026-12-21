@@ -1,0 +1,244 @@
+//! Tokenizer for the file dialect of Excel formulas (no leading '=', comma separators).
+use crate::ParseError;
+use vg_core::ErrorKind;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Tok {
+    Num(f64),
+    Str(String),
+    Err(ErrorKind),
+    /// Identifier-like run: cell refs, names, function names, TRUE/FALSE, `$A`, `$1`.
+    Word(String),
+    /// Sheet prefix (`Sheet1!` or `'My Sheet'!`), unquoted/unescaped name.
+    Sheet(String),
+    /// Single punctuation / operator: one of `+ - * / ^ & = < > % : , ; ( ) { } @`
+    /// or the two-char operators `<= >= <>` (encoded as `L G N`).
+    Op(char),
+    Eof,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Token {
+    pub t: Tok,
+    /// Byte span in the source.
+    pub start: usize,
+    pub end: usize,
+    /// Whitespace immediately precedes the token (intersection operator detection).
+    pub ws: bool,
+}
+
+fn is_word_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_' || c == '\\' || c == '$'
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '\\' || c == '?'
+}
+
+fn err(msg: &str, pos: usize) -> ParseError {
+    ParseError {
+        msg: msg.to_string(),
+        pos,
+    }
+}
+
+/// Tokenizes the whole formula. Never panics.
+pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut ws = false;
+    while i < b.len() {
+        let c = match src[i..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        let start = i;
+        if c.is_whitespace() {
+            ws = true;
+            i += c.len_utf8();
+            continue;
+        }
+        let t = if c.is_ascii_digit()
+            || (c == '.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit()))
+        {
+            let (n, end) = lex_number(src, i)?;
+            i = end;
+            Tok::Num(n)
+        } else if c == '"' {
+            let mut s = String::new();
+            i += 1;
+            loop {
+                match src[i..].chars().next() {
+                    None => return Err(err("unterminated string", start)),
+                    Some('"') => {
+                        if b.get(i + 1) == Some(&b'"') {
+                            s.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    Some(ch) => {
+                        s.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            Tok::Str(s)
+        } else if c == '\'' {
+            let mut s = String::new();
+            i += 1;
+            loop {
+                match src[i..].chars().next() {
+                    None => return Err(err("unterminated sheet name", start)),
+                    Some('\'') => {
+                        if b.get(i + 1) == Some(&b'\'') {
+                            s.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    Some(ch) => {
+                        s.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            if b.get(i) != Some(&b'!') {
+                return Err(err("expected '!' after quoted sheet name", i));
+            }
+            i += 1;
+            if s.is_empty() {
+                return Err(err("empty sheet name", start));
+            }
+            Tok::Sheet(s)
+        } else if c == '#' {
+            let rest = &src[i..];
+            let mut best: Option<(ErrorKind, usize)> = None;
+            for k in ALL_ERRORS {
+                let s = k.as_str();
+                if rest.len() >= s.len()
+                    && rest.is_char_boundary(s.len())
+                    && rest[..s.len()].eq_ignore_ascii_case(s)
+                    && best.is_none_or(|(_, l)| s.len() > l)
+                {
+                    best = Some((k, s.len()));
+                }
+            }
+            match best {
+                Some((k, l)) => {
+                    i += l;
+                    Tok::Err(k)
+                }
+                None => return Err(err("unknown error literal", start)),
+            }
+        } else if is_word_start(c) {
+            let mut j = i;
+            while let Some(ch) = src[j..].chars().next() {
+                if is_word_char(ch) {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let w = &src[i..j];
+            i = j;
+            if b.get(i) == Some(&b'!') {
+                i += 1;
+                Tok::Sheet(w.to_string())
+            } else {
+                Tok::Word(w.to_string())
+            }
+        } else {
+            let two = |a: u8, x: u8| b.get(i) == Some(&a) && b.get(i + 1) == Some(&x);
+            let t = if two(b'<', b'=') {
+                i += 2;
+                'L'
+            } else if two(b'>', b'=') {
+                i += 2;
+                'G'
+            } else if two(b'<', b'>') {
+                i += 2;
+                'N'
+            } else {
+                match c {
+                    '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | '%' | ':' | ',' | ';'
+                    | '(' | ')' | '{' | '}' | '@' => {
+                        i += 1;
+                        c
+                    }
+                    _ => return Err(err(&format!("unexpected character '{c}'"), start)),
+                }
+            };
+            Tok::Op(t)
+        };
+        out.push(Token {
+            t,
+            start,
+            end: i,
+            ws,
+        });
+        ws = false;
+    }
+    out.push(Token {
+        t: Tok::Eof,
+        start: src.len(),
+        end: src.len(),
+        ws,
+    });
+    Ok(out)
+}
+
+pub(crate) const ALL_ERRORS: [ErrorKind; 14] = [
+    ErrorKind::Null,
+    ErrorKind::Div0,
+    ErrorKind::Value,
+    ErrorKind::Ref,
+    ErrorKind::Name,
+    ErrorKind::Num,
+    ErrorKind::NA,
+    ErrorKind::GettingData,
+    ErrorKind::Spill,
+    ErrorKind::Calc,
+    ErrorKind::Field,
+    ErrorKind::Blocked,
+    ErrorKind::Unknown,
+    ErrorKind::Connect,
+];
+
+fn lex_number(src: &str, start: usize) -> Result<(f64, usize), ParseError> {
+    let b = src.as_bytes();
+    let mut i = start;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let ds = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > ds {
+            i = j;
+        }
+    }
+    let text = &src[start..i];
+    let n: f64 = text.parse().map_err(|_| err("invalid number", start))?;
+    if !n.is_finite() {
+        return Err(err("number out of range", start));
+    }
+    Ok((n, i))
+}

@@ -1,0 +1,1888 @@
+# Golden cases for the lookup & reference family (crates/vg-fn/src/lookup.rs).
+# "verified": Microsoft documentation examples or unambiguous documented rules.
+# "unverified": quirks (binary search on unsorted data, cross-type matching, omitted args).
+
+[[case]]
+formula = "VLOOKUP(1,A2:C10,2)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 2.17
+status = "verified"
+note = "Microsoft VLOOKUP doc example (density table)"
+
+[[case]]
+formula = "VLOOKUP(1,A2:C10,3,TRUE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 100
+status = "verified"
+note = "Microsoft VLOOKUP doc example (density table)"
+
+[[case]]
+formula = "VLOOKUP(0.7,A2:C10,3,FALSE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = "#N/A"
+status = "verified"
+note = "Microsoft VLOOKUP doc example (density table)"
+
+[[case]]
+formula = "VLOOKUP(0.1,A2:C10,2,TRUE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = "#N/A"
+status = "verified"
+note = "Microsoft VLOOKUP doc example (density table)"
+
+[[case]]
+formula = "VLOOKUP(2,A2:C10,2,TRUE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 1.71
+status = "verified"
+note = "Microsoft VLOOKUP doc example (density table)"
+
+[[case]]
+formula = "VLOOKUP(0.746,A2:C10,3,FALSE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 200
+status = "verified"
+note = "exact match on the density table"
+
+[[case]]
+formula = "VLOOKUP(0.457,A2:C10,3,FALSE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 500
+status = "verified"
+note = "exact match first row"
+
+[[case]]
+formula = "VLOOKUP(1.29,A2:C10,2,FALSE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 1.71
+status = "verified"
+note = "exact match last row"
+
+[[case]]
+formula = "VLOOKUP(0.5,A2:C10,3)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 500
+status = "verified"
+note = "approximate: largest value <= lookup"
+
+[[case]]
+formula = "VLOOKUP(0.9,A2:C10,3,TRUE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 150
+status = "verified"
+note = "approximate: largest value <= lookup"
+
+[[case]]
+formula = "VLOOKUP(1.29,A2:C10,3,TRUE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 0
+status = "verified"
+note = "approximate exact hit"
+
+[[case]]
+formula = "VLOOKUP(100,A2:C10,1,TRUE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 1.29
+status = "verified"
+note = "larger than all => last row"
+
+[[case]]
+formula = "VLOOKUP(1,A2:C10,0)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = "#VALUE!"
+status = "verified"
+note = "col_index_num < 1 => #VALUE! (doc)"
+
+[[case]]
+formula = "VLOOKUP(1,A2:C10,4)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = "#REF!"
+status = "verified"
+note = "col_index_num > columns => #REF! (doc)"
+
+[[case]]
+formula = "VLOOKUP(1,A2:C10,-1,FALSE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = "#VALUE!"
+status = "verified"
+note = "col_index_num < 1 => #VALUE! (doc)"
+
+[[case]]
+formula = "VLOOKUP(0.7,A2:C10,4,FALSE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = "#REF!"
+status = "unverified"
+note = "column index checked before the search"
+
+[[case]]
+formula = "VLOOKUP(0.746,A2:C10,3.9,FALSE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 200
+status = "unverified"
+note = "col_index_num truncated"
+
+[[case]]
+formula = "VLOOKUP(1,A:C,2)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 2.17
+status = "unverified"
+note = "whole-column table"
+
+[[case]]
+formula = "VLOOKUP(0.835,A:C,3,FALSE)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 150
+status = "unverified"
+note = "whole-column table, exact"
+
+[[case]]
+formula = "VLOOKUP(0.835,A2:C10,3,0)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 150
+status = "verified"
+note = "range_lookup 0 = FALSE"
+
+[[case]]
+formula = "VLOOKUP(1,A2:C10,2,1)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 2.17
+status = "verified"
+note = "range_lookup 1 = TRUE"
+
+[[case]]
+formula = "VLOOKUP(0.835,A2:C10,3,)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = 150
+status = "unverified"
+note = "omitted range_lookup after a comma behaves as FALSE"
+
+[[case]]
+formula = "VLOOKUP(1/0,A2:C10,2)"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = "#DIV/0!"
+status = "verified"
+note = "error in lookup value propagates"
+
+[[case]]
+formula = "VLOOKUP(1,A2:C10,2,\"x\")"
+inputs = { A2 = 0.457, B2 = 3.55, C2 = 500, A3 = 0.525, B3 = 3.25, C3 = 400, A4 = 0.606, B4 = 2.93, C4 = 300, A5 = 0.675, B5 = 2.75, C5 = 250, A6 = 0.746, B6 = 2.57, C6 = 200, A7 = 0.835, B7 = 2.38, C7 = 150, A8 = 0.946, B8 = 2.17, C8 = 100, A9 = 1.09, B9 = 1.95, C9 = 50, A10 = 1.29, B10 = 1.71, C10 = 0 }
+expected = "#VALUE!"
+status = "unverified"
+note = "non-boolean text range_lookup"
+
+[[case]]
+formula = "VLOOKUP(\"banana\",A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = 20
+status = "verified"
+note = "exact match is case-insensitive (doc)"
+
+[[case]]
+formula = "VLOOKUP(\"BANANA\",A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = 20
+status = "verified"
+note = "case-insensitive"
+
+[[case]]
+formula = "VLOOKUP(\"b*\",A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = 20
+status = "verified"
+note = "wildcard * (doc: wildcards with FALSE)"
+
+[[case]]
+formula = "VLOOKUP(\"?herry\",A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = 30
+status = "verified"
+note = "wildcard ?"
+
+[[case]]
+formula = "VLOOKUP(\"*e\",A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = 10
+status = "verified"
+note = "first match of wildcard"
+
+[[case]]
+formula = "VLOOKUP(\"*rr*\",A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = 30
+status = "verified"
+note = "wildcard contains"
+
+[[case]]
+formula = "VLOOKUP(\"z*\",A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = "#N/A"
+status = "verified"
+note = "no wildcard match"
+
+[[case]]
+formula = "VLOOKUP(1,A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = 40
+status = "unverified"
+note = "number 1 matches the number, not text \"1\""
+
+[[case]]
+formula = "VLOOKUP(\"1\",A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = 50
+status = "unverified"
+note = "text \"1\" matches the text, not the number"
+
+[[case]]
+formula = "VLOOKUP(\"grape\",A1:B5,2,FALSE)"
+inputs = { A1 = "apple", A2 = "Banana", A3 = "cherry", A4 = 1, A5 = "1", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50 }
+expected = "#N/A"
+status = "verified"
+note = "not found"
+
+[[case]]
+formula = "VLOOKUP(\"b\",{\"a\",1;\"b\",2;\"c\",3},2,FALSE)"
+expected = 2
+status = "verified"
+note = "array table"
+
+[[case]]
+formula = "VLOOKUP(\"bb\",{\"a\",1;\"b\",2;\"c\",3},2,TRUE)"
+expected = 2
+status = "verified"
+note = "approximate text"
+
+[[case]]
+formula = "VLOOKUP(\"A\",{\"a\",1;\"b\",2;\"c\",3},2,TRUE)"
+expected = 1
+status = "verified"
+note = "approximate text case-insensitive"
+
+[[case]]
+formula = "VLOOKUP(\"0\",{\"a\",1;\"b\",2;\"c\",3},2,TRUE)"
+expected = "#N/A"
+status = "verified"
+note = "smaller than every text"
+
+[[case]]
+formula = "VLOOKUP(\"a~*b\",A1:B2,2,FALSE)"
+inputs = { A1 = "a*b", A2 = "axb", B1 = 1, B2 = 2 }
+expected = 1
+status = "verified"
+note = "~* matches a literal asterisk"
+
+[[case]]
+formula = "VLOOKUP(\"a?b\",A1:B2,2,FALSE)"
+inputs = { A1 = "axb", A2 = "a?b", B1 = 1, B2 = 2 }
+expected = 1
+status = "verified"
+note = "? matches any character, first match wins"
+
+[[case]]
+formula = "VLOOKUP(\"a~?b\",A1:B2,2,FALSE)"
+inputs = { A1 = "axb", A2 = "a?b", B1 = 1, B2 = 2 }
+expected = 2
+status = "verified"
+note = "~? literal question mark"
+
+[[case]]
+formula = "VLOOKUP(TRUE,{FALSE,1;TRUE,2},2,FALSE)"
+expected = 2
+status = "verified"
+note = "boolean lookup value"
+
+[[case]]
+formula = "VLOOKUP(1,{TRUE,1;1,2},2,FALSE)"
+expected = 2
+status = "unverified"
+note = "number 1 does not match TRUE"
+
+[[case]]
+formula = "HLOOKUP(\"Axles\",A1:C4,2,TRUE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = 4
+status = "verified"
+note = "Microsoft HLOOKUP doc example"
+
+[[case]]
+formula = "HLOOKUP(\"Bearings\",A1:C4,3,FALSE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = 7
+status = "verified"
+note = "Microsoft HLOOKUP doc example"
+
+[[case]]
+formula = "HLOOKUP(\"B\",A1:C4,3,TRUE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = 5
+status = "verified"
+note = "Microsoft HLOOKUP doc example"
+
+[[case]]
+formula = "HLOOKUP(\"Bolts\",A1:C4,4)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = 11
+status = "verified"
+note = "Microsoft HLOOKUP doc example"
+
+[[case]]
+formula = "HLOOKUP(3,{1,2,3;\"a\",\"b\",\"c\";\"d\",\"e\",\"f\"},2,TRUE)"
+expected = "c"
+status = "verified"
+note = "Microsoft HLOOKUP doc example"
+
+[[case]]
+formula = "HLOOKUP(\"bolts\",A1:C4,2,FALSE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = 9
+status = "verified"
+note = "case-insensitive exact"
+
+[[case]]
+formula = "HLOOKUP(\"Be*\",A1:C4,4,FALSE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = 8
+status = "verified"
+note = "wildcard"
+
+[[case]]
+formula = "HLOOKUP(\"Nuts\",A1:C4,2,FALSE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = "#N/A"
+status = "verified"
+note = "not found"
+
+[[case]]
+formula = "HLOOKUP(\"Axles\",A1:C4,5,FALSE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = "#REF!"
+status = "verified"
+note = "row_index_num > rows => #REF!"
+
+[[case]]
+formula = "HLOOKUP(\"Axles\",A1:C4,0,FALSE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = "#VALUE!"
+status = "verified"
+note = "row_index_num < 1 => #VALUE!"
+
+[[case]]
+formula = "HLOOKUP(\"Zzz\",A1:C4,2,TRUE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = 9
+status = "verified"
+note = "approximate beyond last"
+
+[[case]]
+formula = "HLOOKUP(\"A\",A1:C4,2,TRUE)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = "#N/A"
+status = "verified"
+note = "smaller than first"
+
+[[case]]
+formula = "HLOOKUP(2.5,{1,2,3;10,20,30},2)"
+expected = 20
+status = "verified"
+note = "approximate default TRUE"
+
+[[case]]
+formula = "HLOOKUP(\"Bolts\",A1:C4,4,)"
+inputs = { A1 = "Axles", B1 = "Bearings", C1 = "Bolts", A2 = 4, B2 = 4, C2 = 9, A3 = 5, B3 = 7, C3 = 10, A4 = 6, B4 = 8, C4 = 11 }
+expected = 11
+status = "unverified"
+note = "omitted range_lookup after comma = FALSE"
+
+[[case]]
+formula = "MATCH(39,B2:B5,1)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 2
+status = "verified"
+note = "Microsoft MATCH doc example"
+
+[[case]]
+formula = "MATCH(41,B2:B5,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 4
+status = "verified"
+note = "Microsoft MATCH doc example"
+
+[[case]]
+formula = "MATCH(40,B2:B5,-1)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = "#N/A"
+status = "verified"
+note = "Microsoft MATCH doc example (not descending)"
+
+[[case]]
+formula = "MATCH(\"b\",{\"a\",\"b\",\"c\"},0)"
+expected = 2
+status = "verified"
+note = "MATCH doc syntax example"
+
+[[case]]
+formula = "MATCH(39,B2:B5)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 2
+status = "verified"
+note = "match_type defaults to 1"
+
+[[case]]
+formula = "MATCH(100,B2:B5)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 4
+status = "verified"
+note = "larger than all => last position"
+
+[[case]]
+formula = "MATCH(1,B2:B5)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = "#N/A"
+status = "verified"
+note = "smaller than all => #N/A"
+
+[[case]]
+formula = "MATCH(25,B2:B5,1)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 1
+status = "verified"
+note = "approximate exact hit"
+
+[[case]]
+formula = "MATCH(\"apples\",A2:A5,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 3
+status = "verified"
+note = "case-insensitive"
+
+[[case]]
+formula = "MATCH(\"P*\",A2:A5,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 4
+status = "verified"
+note = "wildcard *"
+
+[[case]]
+formula = "MATCH(\"?ranges\",A2:A5,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 2
+status = "verified"
+note = "wildcard ?"
+
+[[case]]
+formula = "MATCH(\"Kiwi\",A2:A5,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = "#N/A"
+status = "verified"
+note = "not found"
+
+[[case]]
+formula = "MATCH(40,B:B,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 4
+status = "unverified"
+note = "whole column B:B; 40 is in B4"
+
+[[case]]
+formula = "MATCH(\"Pears\",A:A,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 5
+status = "unverified"
+note = "whole column"
+
+[[case]]
+formula = "MATCH(\"Count\",A1:B1,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 2
+status = "verified"
+note = "horizontal range"
+
+[[case]]
+formula = "MATCH(41,B2:B5,0.5)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = 4
+status = "unverified"
+note = "positive non-integer match_type acts as 1"
+
+[[case]]
+formula = "MATCH(41,B2:B5,-0.5)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = "#N/A"
+status = "unverified"
+note = "negative match_type acts as -1"
+
+[[case]]
+formula = "MATCH(1,{1,2;3,4},0)"
+expected = "#N/A"
+status = "unverified"
+note = "2-D lookup_array => #N/A"
+
+[[case]]
+formula = "MATCH(35,{50,40,30,20},-1)"
+expected = 2
+status = "verified"
+note = "MATCH -1: smallest value >= lookup on descending data"
+
+[[case]]
+formula = "MATCH(40,{50,40,30,20},-1)"
+expected = 2
+status = "verified"
+note = "MATCH -1 exact"
+
+[[case]]
+formula = "MATCH(60,{50,40,30,20},-1)"
+expected = "#N/A"
+status = "verified"
+note = "MATCH -1 larger than first"
+
+[[case]]
+formula = "MATCH(10,{50,40,30,20},-1)"
+expected = 4
+status = "verified"
+note = "MATCH -1 smaller than all => last"
+
+[[case]]
+formula = "MATCH(\"c\",{\"d\",\"c\",\"b\",\"a\"},-1)"
+expected = 2
+status = "verified"
+note = "MATCH -1 text"
+
+[[case]]
+formula = "MATCH(2,{1,2,2,2,3},1)"
+expected = 4
+status = "unverified"
+note = "binary search returns the last duplicate"
+
+[[case]]
+formula = "MATCH(2,{1,2,2,2,3},0)"
+expected = 2
+status = "verified"
+note = "exact match returns the first duplicate"
+
+[[case]]
+formula = "MATCH(3,{1,7,5,3,9},1)"
+expected = 1
+status = "unverified"
+note = "unsorted data: binary-search quirk (mid=5>3, then 1<=3, 7>3)"
+
+[[case]]
+formula = "MATCH(6,{1,7,5,3,9},1)"
+expected = 4
+status = "unverified"
+note = "unsorted data: binary-search quirk"
+
+[[case]]
+formula = "MATCH(3,{1,7,5,3,9},0)"
+expected = 4
+status = "verified"
+note = "exact match is linear"
+
+[[case]]
+formula = "MATCH(4,{1,\"x\",\"y\",4,5},1)"
+expected = 4
+status = "unverified"
+note = "text skipped by the numeric binary search"
+
+[[case]]
+formula = "MATCH(\"z\",{1,\"x\",\"y\",4,5},1)"
+expected = 3
+status = "unverified"
+note = "numbers skipped by the text binary search"
+
+[[case]]
+formula = "MATCH(TRUE,{1,2},1)"
+expected = "#N/A"
+status = "unverified"
+note = "no element of the lookup value's type"
+
+[[case]]
+formula = "MATCH(1,{\"1\",1},0)"
+expected = 2
+status = "unverified"
+note = "number does not match numeric text"
+
+[[case]]
+formula = "MATCH(\"1\",{1,\"1\"},0)"
+expected = 2
+status = "unverified"
+note = "text does not match number"
+
+[[case]]
+formula = "MATCH(0.3,{0.1,0.30000000000000004},0)"
+expected = 2
+status = "unverified"
+note = "15-digit numeric equality"
+
+[[case]]
+formula = "MATCH(39,B2:B5,)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = "#N/A"
+status = "unverified"
+note = "omitted match_type after a comma = 0 (exact)"
+
+[[case]]
+formula = "MATCH(#N/A,B2:B5,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = "#N/A"
+status = "verified"
+note = "error lookup value propagates"
+
+[[case]]
+formula = "MATCH(1/0,B2:B5,0)"
+inputs = { A1 = "Product", B1 = "Count", A2 = "Bananas", B2 = 25, A3 = "Oranges", B3 = 38, A4 = "Apples", B4 = 40, A5 = "Pears", B5 = 41 }
+expected = "#DIV/0!"
+status = "verified"
+note = "error lookup value propagates"
+
+[[case]]
+formula = "MATCH(\"a~*\",{\"ab\",\"a*\"},0)"
+expected = 2
+status = "verified"
+note = "~ escapes *"
+
+[[case]]
+formula = "MATCH(\"*\",{1,\"\",\"x\"},0)"
+expected = 2
+status = "unverified"
+note = "* matches empty text but not numbers"
+
+[[case]]
+formula = "MATCH(FALSE,{TRUE,FALSE},0)"
+expected = 2
+status = "verified"
+note = "boolean exact"
+
+[[case]]
+formula = "LOOKUP(4.19,A2:A6,B2:B6)"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue" }
+expected = "orange"
+status = "verified"
+note = "Microsoft LOOKUP doc example (vector form)"
+
+[[case]]
+formula = "LOOKUP(5.75,A2:A6,B2:B6)"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue" }
+expected = "yellow"
+status = "verified"
+note = "Microsoft LOOKUP doc example (vector form)"
+
+[[case]]
+formula = "LOOKUP(7.66,A2:A6,B2:B6)"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue" }
+expected = "blue"
+status = "verified"
+note = "Microsoft LOOKUP doc example (vector form)"
+
+[[case]]
+formula = "LOOKUP(0,A2:A6,B2:B6)"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue" }
+expected = "#N/A"
+status = "verified"
+note = "Microsoft LOOKUP doc example (vector form)"
+
+[[case]]
+formula = "LOOKUP(\"C\",{\"a\",\"b\",\"c\",\"d\";1,2,3,4})"
+expected = 3
+status = "verified"
+note = "Microsoft LOOKUP doc example (array form)"
+
+[[case]]
+formula = "LOOKUP(\"bump\",{\"a\",1;\"b\",2;\"c\",3})"
+expected = 2
+status = "verified"
+note = "Microsoft LOOKUP doc example (array form)"
+
+[[case]]
+formula = "LOOKUP(4.14,A2:A6,B2:B6)"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue" }
+expected = "red"
+status = "verified"
+note = "exact hit first"
+
+[[case]]
+formula = "LOOKUP(6.39,A2:A6,B2:B6)"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue" }
+expected = "blue"
+status = "verified"
+note = "exact hit last"
+
+[[case]]
+formula = "LOOKUP(5,A2:B6)"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue" }
+expected = "orange"
+status = "verified"
+note = "array form taller than wide: first column, last column"
+
+[[case]]
+formula = "LOOKUP(5.2,A2:A6,{\"p\",\"q\",\"r\",\"s\",\"t\"})"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue" }
+expected = "r"
+status = "unverified"
+note = "result vector of another orientation"
+
+[[case]]
+formula = "LOOKUP(5.2,A2:A6)"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue" }
+expected = 5.17
+status = "verified"
+note = "vector form without result vector returns from the vector itself"
+
+[[case]]
+formula = "LOOKUP(6,A2:A6,D2:D3)"
+inputs = { A1 = "Frequency", B1 = "Color", A2 = 4.14, B2 = "red", A3 = 4.19, B3 = "orange", A4 = 5.17, B4 = "yellow", A5 = 5.77, B5 = "green", A6 = 6.39, B6 = "blue", D5 = "ext" }
+expected = "ext"
+status = "unverified"
+note = "shorter reference result vector is extended"
+
+[[case]]
+formula = "LOOKUP(2,{1,2,3},{\"a\",\"b\",\"c\"})"
+expected = "b"
+status = "verified"
+note = "arrays as vectors"
+
+[[case]]
+formula = "LOOKUP(2.5,{1,2,3},{\"a\",\"b\",\"c\"})"
+expected = "b"
+status = "verified"
+note = "approximate"
+
+[[case]]
+formula = "LOOKUP(\"b\",{\"a\",\"b\";1,2})"
+expected = "b"
+status = "unverified"
+note = "square array: docs say only wider-than-tall searches the first row, so the first column is searched"
+
+[[case]]
+formula = "LOOKUP(3,{1,10;2,20;3,30})"
+expected = 30
+status = "verified"
+note = "array form taller than wide searches first column"
+
+[[case]]
+formula = "LOOKUP(2,{1,10,100;2,20,200;3,30,300})"
+expected = 200
+status = "verified"
+note = "square array searches the first column, returns last column"
+
+[[case]]
+formula = "LOOKUP(9.99E+307,{1,5,3,\"x\"})"
+expected = 3
+status = "unverified"
+note = "big-number idiom returns the last number"
+
+[[case]]
+formula = "LOOKUP(\"zzzz\",{\"a\",1,\"b\",2})"
+expected = "b"
+status = "unverified"
+note = "\"zzzz\" idiom returns the last text"
+
+[[case]]
+formula = "LOOKUP(1/0,{1,2})"
+expected = "#DIV/0!"
+status = "verified"
+note = "error lookup value propagates"
+
+[[case]]
+formula = "INDEX(A2:B3,2,2)"
+inputs = { A1 = "Data", B1 = "Data", A2 = "Apples", B2 = "Lemons", A3 = "Bananas", B3 = "Pears" }
+expected = "Pears"
+status = "verified"
+note = "Microsoft INDEX doc example"
+
+[[case]]
+formula = "INDEX(A2:B3,2,1)"
+inputs = { A1 = "Data", B1 = "Data", A2 = "Apples", B2 = "Lemons", A3 = "Bananas", B3 = "Pears" }
+expected = "Bananas"
+status = "verified"
+note = "Microsoft INDEX doc example"
+
+[[case]]
+formula = "INDEX({1,2;3,4},0,2)"
+expected = 2
+status = "verified"
+note = "Microsoft INDEX doc example (array form, top-left of {2;4})"
+
+[[case]]
+formula = "INDEX({1,2;3,4},2,2)"
+expected = 4
+status = "verified"
+note = "array form"
+
+[[case]]
+formula = "INDEX({1,2;3,4},1,2)"
+expected = 2
+status = "verified"
+note = "array form"
+
+[[case]]
+formula = "INDEX(INDEX({1,2;3,4},0,2),2)"
+expected = 4
+status = "verified"
+note = "column slice {2;4}"
+
+[[case]]
+formula = "INDEX(INDEX({1,2;3,4},2,0),2)"
+expected = 4
+status = "verified"
+note = "row slice {3,4}"
+
+[[case]]
+formula = "INDEX({1,2;3,4},2)"
+expected = 3
+status = "unverified"
+note = "2-D array with column omitted returns the whole row (top-left 3)"
+
+[[case]]
+formula = "INDEX({1,2,3},2)"
+expected = 2
+status = "verified"
+note = "single row: one index selects the column (doc)"
+
+[[case]]
+formula = "INDEX({1;2;3},3)"
+expected = 3
+status = "verified"
+note = "single column"
+
+[[case]]
+formula = "INDEX({1,2,3},1,3)"
+expected = 3
+status = "verified"
+note = "single row with both indices"
+
+[[case]]
+formula = "INDEX({1,2,3},4)"
+expected = "#REF!"
+status = "verified"
+note = "out of range => #REF!"
+
+[[case]]
+formula = "INDEX({1,2;3,4},3,1)"
+expected = "#REF!"
+status = "verified"
+note = "row out of range => #REF!"
+
+[[case]]
+formula = "INDEX({1,2;3,4},1,3)"
+expected = "#REF!"
+status = "verified"
+note = "column out of range => #REF!"
+
+[[case]]
+formula = "INDEX({1,2;3,4},-1,1)"
+expected = "#VALUE!"
+status = "verified"
+note = "negative index => #VALUE!"
+
+[[case]]
+formula = "INDEX({1,2;3,4},1,1,2)"
+expected = "#REF!"
+status = "unverified"
+note = "area_num other than 1 => #REF!"
+
+[[case]]
+formula = "INDEX({1,2;3,4},1,1,1)"
+expected = 1
+status = "verified"
+note = "area_num 1"
+
+[[case]]
+formula = "INDEX({1,2;3,4},1.9,2.9)"
+expected = 2
+status = "verified"
+note = "indices truncated"
+
+[[case]]
+formula = "INDEX(A2:B3,\"x\",1)"
+inputs = { A1 = "Data", B1 = "Data", A2 = "Apples", B2 = "Lemons", A3 = "Bananas", B3 = "Pears" }
+expected = "#VALUE!"
+status = "verified"
+note = "non-numeric index"
+
+[[case]]
+formula = "INDEX(A:A,3)"
+inputs = { A1 = "Data", B1 = "Data", A2 = "Apples", B2 = "Lemons", A3 = "Bananas", B3 = "Pears" }
+expected = "Bananas"
+status = "verified"
+note = "whole column"
+
+[[case]]
+formula = "INDEX(A1:B3,1,2)"
+inputs = { A1 = "Data", B1 = "Data", A2 = "Apples", B2 = "Lemons", A3 = "Bananas", B3 = "Pears" }
+expected = "Data"
+status = "verified"
+note = "header"
+
+[[case]]
+formula = "ROWS(INDEX({1,2;3,4;5,6},0,1))"
+expected = 3
+status = "verified"
+note = "INDEX row 0 returns the whole column"
+
+[[case]]
+formula = "COLUMNS(INDEX({1,2;3,4;5,6},2,0))"
+expected = 2
+status = "verified"
+note = "INDEX column 0 returns the whole row"
+
+[[case]]
+formula = "INDEX(5,1,1)"
+expected = 5
+status = "unverified"
+note = "scalar as 1x1 array"
+
+[[case]]
+formula = "INDEX(TRANSPOSE({1,2,3}),2,1)"
+expected = 2
+status = "verified"
+note = "INDEX on a computed array"
+
+[[case]]
+formula = "ROW()"
+expected = 100
+status = "verified"
+note = "ROW() of the formula cell J100"
+cell = "J100"
+
+[[case]]
+formula = "ROW()"
+expected = 5
+status = "verified"
+note = "ROW() of the formula cell C5"
+cell = "C5"
+
+[[case]]
+formula = "ROW(C10)"
+expected = 10
+status = "verified"
+note = "Microsoft ROW doc example"
+
+[[case]]
+formula = "ROW(C4:D6)"
+expected = 4
+status = "verified"
+note = "ROW of a range: vertical array {4;5;6}, top-left 4"
+
+[[case]]
+formula = "INDEX(ROW(A2:A4),3)"
+expected = 4
+status = "verified"
+note = "ROW array elements"
+
+[[case]]
+formula = "ROWS(ROW(A2:A4))"
+expected = 3
+status = "verified"
+note = "ROW array is vertical"
+
+[[case]]
+formula = "ROW(B7:F7)"
+expected = 7
+status = "verified"
+note = "single row range"
+
+[[case]]
+formula = "ROW(A1048576)"
+expected = 1048576
+status = "verified"
+note = "last row"
+
+[[case]]
+formula = "COLUMN()"
+expected = 10
+status = "verified"
+note = "COLUMN() of the formula cell J100"
+cell = "J100"
+
+[[case]]
+formula = "COLUMN()"
+expected = 3
+status = "verified"
+note = "COLUMN() of the formula cell C5"
+cell = "C5"
+
+[[case]]
+formula = "COLUMN(D10)"
+expected = 4
+status = "verified"
+note = "Microsoft COLUMN doc example"
+
+[[case]]
+formula = "COLUMN(B1:D1)"
+expected = 2
+status = "verified"
+note = "COLUMN of a range: horizontal array {2,3,4}"
+
+[[case]]
+formula = "INDEX(COLUMN(B1:D1),3)"
+expected = 4
+status = "verified"
+note = "COLUMN array elements"
+
+[[case]]
+formula = "COLUMNS(COLUMN(B1:D1))"
+expected = 3
+status = "verified"
+note = "COLUMN array is horizontal"
+
+[[case]]
+formula = "COLUMN(XFD1)"
+expected = 16384
+status = "verified"
+note = "last column"
+
+[[case]]
+formula = "COLUMN(C:D)"
+expected = 3
+status = "verified"
+note = "whole column range"
+
+[[case]]
+formula = "ROW(3:5)"
+expected = 3
+status = "verified"
+note = "whole row range"
+
+[[case]]
+formula = "ROWS(C1:E4)"
+expected = 4
+status = "verified"
+note = "Microsoft ROWS doc example"
+
+[[case]]
+formula = "ROWS({1,2,3;4,5,6})"
+expected = 2
+status = "verified"
+note = "Microsoft ROWS doc example"
+
+[[case]]
+formula = "COLUMNS(C1:E4)"
+expected = 3
+status = "verified"
+note = "Microsoft COLUMNS doc example"
+
+[[case]]
+formula = "COLUMNS({1,2,3;4,5,6})"
+expected = 3
+status = "verified"
+note = "Microsoft COLUMNS doc example"
+
+[[case]]
+formula = "ROWS(A:A)"
+expected = 1048576
+status = "verified"
+note = "whole column has 1048576 rows"
+
+[[case]]
+formula = "COLUMNS(1:1)"
+expected = 16384
+status = "verified"
+note = "whole row has 16384 columns"
+
+[[case]]
+formula = "COLUMNS(A:C)"
+expected = 3
+status = "verified"
+note = "whole columns"
+
+[[case]]
+formula = "ROWS(A1)"
+expected = 1
+status = "verified"
+note = "single cell"
+
+[[case]]
+formula = "ROWS(5)"
+expected = 1
+status = "unverified"
+note = "scalar counts as one row"
+
+[[case]]
+formula = "ROWS(#N/A)"
+expected = "#N/A"
+status = "verified"
+note = "error propagates"
+
+[[case]]
+formula = "ROW(1)"
+expected = "#VALUE!"
+status = "unverified"
+note = "ROW of a non-reference => #VALUE! (Excel rejects the formula)"
+
+[[case]]
+formula = "AREAS(B2:D4)"
+expected = 1
+status = "verified"
+note = "Microsoft AREAS doc example"
+
+[[case]]
+formula = "AREAS(A1)"
+expected = 1
+status = "verified"
+note = "single cell is one area"
+
+[[case]]
+formula = "TRANSPOSE({1,2,3})"
+expected = 1
+status = "verified"
+note = "top-left of transposed array"
+
+[[case]]
+formula = "ROWS(TRANSPOSE({1,2,3}))"
+expected = 3
+status = "verified"
+note = "TRANSPOSE of a row is a column"
+
+[[case]]
+formula = "COLUMNS(TRANSPOSE({1;2;3;4}))"
+expected = 4
+status = "verified"
+note = "TRANSPOSE of a column is a row"
+
+[[case]]
+formula = "INDEX(TRANSPOSE({1,2,3;4,5,6}),3,2)"
+expected = 6
+status = "verified"
+note = "TRANSPOSE element (3,2) = original (2,3)"
+
+[[case]]
+formula = "INDEX(TRANSPOSE({1,2,3;4,5,6}),1,2)"
+expected = 4
+status = "verified"
+note = "TRANSPOSE element"
+
+[[case]]
+formula = "INDEX(TRANSPOSE(A1:C1),2,1)"
+inputs = { A1 = 7, B1 = 8, C1 = 9 }
+expected = 8
+status = "verified"
+note = "TRANSPOSE of a reference"
+
+[[case]]
+formula = "ROWS(TRANSPOSE(A1:C2))"
+inputs = { A1 = 1 }
+expected = 3
+status = "verified"
+note = "TRANSPOSE shape of a reference"
+
+[[case]]
+formula = "TRANSPOSE(5)"
+expected = 5
+status = "unverified"
+note = "scalar transposes to itself"
+
+[[case]]
+formula = "OFFSET(D3,3,-2,1,1)"
+inputs = { B6 = 4 }
+expected = 4
+status = "verified"
+note = "Microsoft OFFSET doc example (value in B6)"
+
+[[case]]
+formula = "OFFSET(D3,-3,-3)"
+expected = "#REF!"
+status = "verified"
+note = "Microsoft OFFSET doc example (off-grid)"
+
+[[case]]
+formula = "OFFSET(A1,2,1)"
+inputs = { B3 = 42 }
+expected = 42
+status = "verified"
+note = "shift down 2 right 1"
+
+[[case]]
+formula = "OFFSET(C3,-1,-1)"
+inputs = { B2 = "x" }
+expected = "x"
+status = "verified"
+note = "negative offsets"
+
+[[case]]
+formula = "OFFSET(A1,0,16384)"
+expected = "#REF!"
+status = "verified"
+note = "beyond the last column"
+
+[[case]]
+formula = "OFFSET(A1,1048576,0)"
+expected = 0
+status = "unverified"
+note = "deliberate divergence: Excel gives #REF! beyond row 1,048,576; vastgrid sheets hold up to 2^32-1 rows"
+
+[[case]]
+formula = "OFFSET(A1,0,0,0)"
+expected = "#REF!"
+status = "verified"
+note = "height 0 => #REF!"
+
+[[case]]
+formula = "OFFSET(A1,0,0,1,0)"
+expected = "#REF!"
+status = "verified"
+note = "width 0 => #REF!"
+
+[[case]]
+formula = "OFFSET(A1,0,0,3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 1
+status = "verified"
+note = "height 3 block; implicitly intersected with the formula cell B1 (was evaluated at J100 expecting the top-left)"
+cell = "B1"
+
+[[case]]
+formula = "ROWS(OFFSET(A1,0,0,3,2))"
+expected = 3
+status = "verified"
+note = "height of the result"
+
+[[case]]
+formula = "COLUMNS(OFFSET(A1,0,0,3,2))"
+expected = 2
+status = "verified"
+note = "width of the result"
+
+[[case]]
+formula = "INDEX(OFFSET(A1,0,0,3),3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 3
+status = "verified"
+note = "element of the result block"
+
+[[case]]
+formula = "OFFSET(A1:A2,2,2,1,1)"
+inputs = { C3 = 9 }
+expected = 9
+status = "verified"
+note = "explicit 1x1 size"
+
+[[case]]
+formula = "OFFSET(A1,\"x\",0)"
+expected = "#VALUE!"
+status = "verified"
+note = "non-numeric rows"
+
+[[case]]
+formula = "OFFSET(B2,1.9,0.9)"
+inputs = { B3 = 5 }
+expected = 5
+status = "unverified"
+note = "offsets truncated"
+
+[[case]]
+formula = "INDIRECT(A2)"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 1.333
+status = "verified"
+note = "Microsoft INDIRECT doc example"
+
+[[case]]
+formula = "INDIRECT(A3)"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 45
+status = "verified"
+note = "Microsoft INDIRECT doc example"
+
+[[case]]
+formula = "INDIRECT(\"B\"&A5)"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 62
+status = "verified"
+note = "Microsoft INDIRECT doc example"
+
+[[case]]
+formula = "INDIRECT(\"$B$3\")"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 45
+status = "verified"
+note = "absolute A1 text"
+
+[[case]]
+formula = "INDIRECT(\"b5\")"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 62
+status = "verified"
+note = "lower-case A1 text"
+
+[[case]]
+formula = "INDIRECT(\"R2C2\",FALSE)"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 1.333
+status = "verified"
+note = "R1C1 absolute"
+
+[[case]]
+formula = "INDIRECT(\"R[1]C[-1]\",FALSE)"
+inputs = { I101 = 7 }
+expected = 7
+status = "verified"
+note = "R1C1 relative to J100"
+cell = "J100"
+
+[[case]]
+formula = "INDIRECT(\"R[-1]C\",FALSE)"
+inputs = { J99 = 3 }
+expected = 3
+status = "verified"
+note = "R1C1 relative row, same column"
+cell = "J100"
+
+[[case]]
+formula = "INDIRECT(\"B2\",TRUE)"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 1.333
+status = "verified"
+note = "a1 TRUE"
+
+[[case]]
+formula = "INDIRECT(\"B2:B3\")"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 1.333
+status = "verified"
+note = "range text; implicitly intersected with the formula cell C2 (was evaluated at J100 expecting the top-left)"
+cell = "C2"
+
+[[case]]
+formula = "ROWS(INDIRECT(\"B2:B5\"))"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 4
+status = "verified"
+note = "range text size"
+
+[[case]]
+formula = "ROWS(INDIRECT(\"A:A\"))"
+expected = 1048576
+status = "verified"
+note = "whole-column text (needs the evaluator to treat INDIRECT as a reference; the value form truncates to the used range)"
+
+[[case]]
+formula = "COLUMNS(INDIRECT(\"1:1\"))"
+expected = 16384
+status = "verified"
+note = "whole-row text"
+
+[[case]]
+formula = "INDIRECT(\"XFE1\")"
+expected = "#REF!"
+status = "verified"
+note = "invalid column => #REF!"
+
+[[case]]
+formula = "INDIRECT(\"A0\")"
+expected = "#REF!"
+status = "verified"
+note = "invalid row => #REF!"
+
+[[case]]
+formula = "INDIRECT(\"hello world\")"
+expected = "#REF!"
+status = "verified"
+note = "invalid text => #REF! (doc)"
+
+[[case]]
+formula = "INDIRECT(\"\")"
+expected = "#REF!"
+status = "verified"
+note = "empty text => #REF!"
+
+[[case]]
+formula = "INDIRECT(\"A1\",FALSE)"
+expected = "#REF!"
+status = "verified"
+note = "A1 text in R1C1 mode"
+
+[[case]]
+formula = "INDIRECT(\"R1C1\")"
+expected = "#REF!"
+status = "unverified"
+note = "R1C1 text in A1 mode is not a reference"
+
+[[case]]
+formula = "ADDRESS(2,3)"
+expected = "$C$2"
+status = "verified"
+note = "Microsoft ADDRESS doc example"
+
+[[case]]
+formula = "ADDRESS(2,3,2)"
+expected = "C$2"
+status = "verified"
+note = "Microsoft ADDRESS doc example"
+
+[[case]]
+formula = "ADDRESS(2,3,2,FALSE)"
+expected = "R2C[3]"
+status = "verified"
+note = "Microsoft ADDRESS doc example"
+
+[[case]]
+formula = "ADDRESS(2,3,1,FALSE,\"[Book1]Sheet1\")"
+expected = "'[Book1]Sheet1'!R2C3"
+status = "verified"
+note = "Microsoft ADDRESS doc example"
+
+[[case]]
+formula = "ADDRESS(2,3,1,FALSE,\"EXCEL SHEET\")"
+expected = "'EXCEL SHEET'!R2C3"
+status = "verified"
+note = "Microsoft ADDRESS doc example"
+
+[[case]]
+formula = "ADDRESS(2,3,3)"
+expected = "$C2"
+status = "verified"
+note = "abs_num 3"
+
+[[case]]
+formula = "ADDRESS(2,3,4)"
+expected = "C2"
+status = "verified"
+note = "abs_num 4"
+
+[[case]]
+formula = "ADDRESS(2,3,1,FALSE)"
+expected = "R2C3"
+status = "verified"
+note = "R1C1 absolute"
+
+[[case]]
+formula = "ADDRESS(2,3,3,FALSE)"
+expected = "R[2]C3"
+status = "verified"
+note = "R1C1 relative row"
+
+[[case]]
+formula = "ADDRESS(2,3,4,FALSE)"
+expected = "R[2]C[3]"
+status = "verified"
+note = "R1C1 relative"
+
+[[case]]
+formula = "ADDRESS(1,1,1,TRUE,\"Sheet2\")"
+expected = "Sheet2!$A$1"
+status = "verified"
+note = "sheet name without quotes"
+
+[[case]]
+formula = "ADDRESS(1,1,1,TRUE,\"My Sheet\")"
+expected = "'My Sheet'!$A$1"
+status = "verified"
+note = "sheet name with a space is quoted"
+
+[[case]]
+formula = "ADDRESS(1,1,1,TRUE,\"O'Brien\")"
+expected = "'O''Brien'!$A$1"
+status = "unverified"
+note = "apostrophe doubled inside quotes"
+
+[[case]]
+formula = "ADDRESS(1,1,1,TRUE,\"2020\")"
+expected = "'2020'!$A$1"
+status = "unverified"
+note = "sheet name starting with a digit is quoted"
+
+[[case]]
+formula = "ADDRESS(1,16384)"
+expected = "$XFD$1"
+status = "verified"
+note = "last column"
+
+[[case]]
+formula = "ADDRESS(1048576,28,4)"
+expected = "AB1048576"
+status = "verified"
+note = "last row"
+
+[[case]]
+formula = "ADDRESS(1,27)"
+expected = "$AA$1"
+status = "verified"
+note = "two-letter column"
+
+[[case]]
+formula = "ADDRESS(0,1)"
+expected = "#VALUE!"
+status = "verified"
+note = "row < 1 => #VALUE!"
+
+[[case]]
+formula = "ADDRESS(1,16385)"
+expected = "#VALUE!"
+status = "verified"
+note = "column > 16384 => #VALUE!"
+
+[[case]]
+formula = "ADDRESS(1,1,5)"
+expected = "#VALUE!"
+status = "verified"
+note = "abs_num out of 1-4 => #VALUE!"
+
+[[case]]
+formula = "ADDRESS(2.9,3.9)"
+expected = "$C$2"
+status = "verified"
+note = "row/column truncated"
+
+[[case]]
+formula = "INDIRECT(ADDRESS(2,2))"
+inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
+expected = 1.333
+status = "verified"
+note = "ADDRESS round trip through INDIRECT"
+
+[[case]]
+formula = "XLOOKUP(\"cherry\",A1:A5,B1:B5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 30
+status = "verified"
+note = "XLOOKUP exact match (default)"
+
+[[case]]
+formula = "XLOOKUP(\"BANANA\",A1:A5,B1:B5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 20
+status = "verified"
+note = "case-insensitive, first match"
+
+[[case]]
+formula = "XLOOKUP(\"banana\",A1:A5,B1:B5,,0,-1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 50
+status = "verified"
+note = "search_mode -1 searches last-to-first"
+
+[[case]]
+formula = "XLOOKUP(\"fig\",A1:A5,B1:B5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#N/A"
+status = "verified"
+note = "not found => #N/A"
+
+[[case]]
+formula = "XLOOKUP(\"fig\",A1:A5,B1:B5,\"none\")"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "none"
+status = "verified"
+note = "if_not_found"
+
+[[case]]
+formula = "XLOOKUP(\"fig\",A1:A5,B1:B5,\"\")"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = ""
+status = "verified"
+note = "if_not_found empty text is returned"
+
+[[case]]
+formula = "XLOOKUP(\"fig\",A1:A5,B1:B5,0)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 0
+status = "verified"
+note = "if_not_found number"
+
+[[case]]
+formula = "XLOOKUP(\"ch*\",A1:A5,B1:B5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#N/A"
+status = "verified"
+note = "no wildcards in match_mode 0"
+
+[[case]]
+formula = "XLOOKUP(\"ch*\",A1:A5,B1:B5,,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 30
+status = "verified"
+note = "match_mode 2 wildcard"
+
+[[case]]
+formula = "XLOOKUP(\"b*\",A1:A5,B1:B5,,2,-1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 50
+status = "verified"
+note = "wildcard, last-to-first"
+
+[[case]]
+formula = "XLOOKUP(\"?ate\",A1:A5,B1:B5,,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 40
+status = "verified"
+note = "wildcard ?"
+
+[[case]]
+formula = "XLOOKUP(25,E1:E5,C1:C5,,-1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 2
+status = "verified"
+note = "match_mode -1 exact or next smaller"
+
+[[case]]
+formula = "XLOOKUP(25,E1:E5,C1:C5,,1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 3
+status = "verified"
+note = "match_mode 1 exact or next larger"
+
+[[case]]
+formula = "XLOOKUP(30,E1:E5,C1:C5,,1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 3
+status = "verified"
+note = "match_mode 1 exact hit"
+
+[[case]]
+formula = "XLOOKUP(5,E1:E5,C1:C5,,-1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#N/A"
+status = "verified"
+note = "nothing smaller"
+
+[[case]]
+formula = "XLOOKUP(55,E1:E5,C1:C5,,1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#N/A"
+status = "verified"
+note = "nothing larger"
+
+[[case]]
+formula = "XLOOKUP(55,E1:E5,C1:C5,,-1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 5
+status = "verified"
+note = "next smaller is the max"
+
+[[case]]
+formula = "XLOOKUP(25,{30,10,20,40},{\"a\",\"b\",\"c\",\"d\"},,-1)"
+expected = "c"
+status = "verified"
+note = "linear next smaller works on unsorted data"
+
+[[case]]
+formula = "XLOOKUP(25,{30,10,20,40},{\"a\",\"b\",\"c\",\"d\"},,1)"
+expected = "a"
+status = "verified"
+note = "linear next larger works on unsorted data"
+
+[[case]]
+formula = "XLOOKUP(30,E1:E5,C1:C5,,0,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 3
+status = "verified"
+note = "binary search ascending exact"
+
+[[case]]
+formula = "XLOOKUP(25,E1:E5,C1:C5,,0,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#N/A"
+status = "verified"
+note = "binary search exact not found"
+
+[[case]]
+formula = "XLOOKUP(25,E1:E5,C1:C5,,-1,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 2
+status = "verified"
+note = "binary ascending next smaller"
+
+[[case]]
+formula = "XLOOKUP(25,E1:E5,C1:C5,,1,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 3
+status = "verified"
+note = "binary ascending next larger"
+
+[[case]]
+formula = "XLOOKUP(40,{50;40;30;20},{\"a\";\"b\";\"c\";\"d\"},,0,-2)"
+expected = "b"
+status = "verified"
+note = "binary descending exact"
+
+[[case]]
+formula = "XLOOKUP(35,{50;40;30;20},{\"a\";\"b\";\"c\";\"d\"},,-1,-2)"
+expected = "c"
+status = "verified"
+note = "binary descending next smaller"
+
+[[case]]
+formula = "XLOOKUP(35,{50;40;30;20},{\"a\";\"b\";\"c\";\"d\"},,1,-2)"
+expected = "b"
+status = "verified"
+note = "binary descending next larger"
+
+[[case]]
+formula = "XLOOKUP(1,E1:E5,C1:C5,,3)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#VALUE!"
+status = "verified"
+note = "invalid match_mode => #VALUE!"
+
+[[case]]
+formula = "XLOOKUP(1,E1:E5,C1:C5,,0,0)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#VALUE!"
+status = "verified"
+note = "invalid search_mode => #VALUE!"
+
+[[case]]
+formula = "XLOOKUP(10,E1:E5,C1:C4)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#VALUE!"
+status = "verified"
+note = "lookup/return length mismatch => #VALUE!"
+
+[[case]]
+formula = "XLOOKUP(10,B1:C5,C1:C5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#VALUE!"
+status = "unverified"
+note = "2-D lookup_array => #VALUE!"
+
+[[case]]
+formula = "XLOOKUP(\"cherry\",A1:A5,B1:C5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 30
+status = "verified"
+note = "2-D return array returns the whole row (top-left)"
+
+[[case]]
+formula = "INDEX(XLOOKUP(\"cherry\",A1:A5,B1:C5),1,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 3
+status = "verified"
+note = "second element of the returned row"
+
+[[case]]
+formula = "COLUMNS(XLOOKUP(\"cherry\",A1:A5,B1:C5))"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 2
+status = "verified"
+note = "returned row width"
+
+[[case]]
+formula = "XLOOKUP(\"y\",{\"x\",\"y\",\"z\"},{1,2,3;4,5,6})"
+expected = 2
+status = "verified"
+note = "horizontal lookup returns a column (top-left)"
+
+[[case]]
+formula = "INDEX(XLOOKUP(\"y\",{\"x\",\"y\",\"z\"},{1,2,3;4,5,6}),2,1)"
+expected = 5
+status = "verified"
+note = "second element of the returned column"
+
+[[case]]
+formula = "XLOOKUP(\"date\",A:A,B:B)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 40
+status = "unverified"
+note = "whole columns"
+
+[[case]]
+formula = "XLOOKUP(\"banana\",A:A,B:B,,0,-1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 50
+status = "unverified"
+note = "whole columns, last-to-first"
+
+[[case]]
+formula = "XLOOKUP(1,{\"1\",1},{\"text\",\"num\"})"
+expected = "num"
+status = "unverified"
+note = "no cross-type match"
+
+[[case]]
+formula = "XLOOKUP(\"x\",{\"a\",\"b\"},{1,2},#N/A)"
+expected = "#N/A"
+status = "verified"
+note = "if_not_found error value"
+
+[[case]]
+formula = "XLOOKUP(1/0,E1:E5,C1:C5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#DIV/0!"
+status = "verified"
+note = "error lookup value propagates"
+
+[[case]]
+formula = "XMATCH(4,{5,4,3,2,1})"
+expected = 2
+status = "verified"
+note = "Microsoft XMATCH doc example"
+
+[[case]]
+formula = "XMATCH(4.5,{5,4,3,2,1},1)"
+expected = 1
+status = "verified"
+note = "Microsoft XMATCH doc example (exact or next larger)"
+
+[[case]]
+formula = "XMATCH(4.5,{5,4,3,2,1},-1)"
+expected = 2
+status = "verified"
+note = "exact or next smaller"
+
+[[case]]
+formula = "XMATCH(3,{5,4,3,2,1},0,-2)"
+expected = 3
+status = "verified"
+note = "binary descending"
+
+[[case]]
+formula = "XMATCH(3,{1,2,3,4,5},0,2)"
+expected = 3
+status = "verified"
+note = "binary ascending"
+
+[[case]]
+formula = "XMATCH(9,{5,4,3,2,1})"
+expected = "#N/A"
+status = "verified"
+note = "not found"
+
+[[case]]
+formula = "XMATCH(\"Grap?\",{\"Apple\",\"Grape\",\"Pear\",\"Banana\"},2)"
+expected = 2
+status = "verified"
+note = "wildcard ?"
+
+[[case]]
+formula = "XMATCH(\"*a*\",{\"Apple\",\"Grape\",\"Pear\",\"Banana\"},2,-1)"
+expected = 4
+status = "verified"
+note = "wildcard, last-to-first"
+
+[[case]]
+formula = "XMATCH(\"Grap?\",{\"Apple\",\"Grape\",\"Pear\",\"Banana\"})"
+expected = "#N/A"
+status = "verified"
+note = "no wildcards in mode 0"
+
+[[case]]
+formula = "XMATCH(\"pear\",{\"Apple\",\"Grape\",\"Pear\",\"Banana\"})"
+expected = 3
+status = "verified"
+note = "case-insensitive"
+
+[[case]]
+formula = "XMATCH(2,{2,1,2},0,-1)"
+expected = 3
+status = "verified"
+note = "last-to-first returns the last occurrence"
+
+[[case]]
+formula = "XMATCH(1,{1,2},5)"
+expected = "#VALUE!"
+status = "verified"
+note = "invalid match_mode"
+
+[[case]]
+formula = "XMATCH(\"banana\",A1:A5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 2
+status = "verified"
+note = "reference lookup array"
+
+[[case]]
+formula = "XMATCH(\"banana\",A:A,0,-1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = 5
+status = "unverified"
+note = "whole column, last-to-first"
