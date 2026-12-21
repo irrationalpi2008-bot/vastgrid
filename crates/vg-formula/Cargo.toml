@@ -13,3 +13,16 @@ workspace = true
 vg-core.workspace = true
 vg-datetime.workspace = true
 vg-numfmt.workspace = true
+libm.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+vg-fn.workspace = true
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "formula"
+harness = false

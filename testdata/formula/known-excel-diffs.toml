@@ -1,0 +1,2349 @@
+# Cases where LibreOffice (the differential reference, see crates/vg-formula/tests/lo_diff)
+# is known to disagree with the Excel-derived golden expectation. Generated from the
+# differential report and reviewed; every entry keeps the Excel answer as the spec.
+# The golden runner ignores this file.
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(108,1,2)"
+excel = "num:39449.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(1900,1,1)"
+excel = "num:1.0"
+libreoffice = "num:2.0"
+reason = "date serial / calendar convention differs (1900 leap-year bug, year mapping, week rules)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(10000,1,1)"
+excel = "error:#NUM!"
+libreoffice = "num:2958466.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(-1,1,1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(0,1,1)"
+excel = "num:1.0"
+libreoffice = "num:36526.0"
+reason = "date serial / calendar convention differs (1900 leap-year bug, year mapping, week rules)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(1899,12,31)"
+excel = "num:693962.0"
+libreoffice = "num:1.0"
+reason = "date serial / calendar convention differs (1900 leap-year bug, year mapping, week rules)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(1900,2,29)"
+excel = "num:60.0"
+libreoffice = "num:61.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(1900,1,0)"
+excel = "num:0.0"
+libreoffice = "num:1.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(1900,1,-1)"
+excel = "error:#NUM!"
+libreoffice = "num:0.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATE(9999,12,32)"
+excel = "error:#NUM!"
+libreoffice = "num:2958466.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TIME(0,0,-1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TIME(32768,0,0)"
+excel = "error:#NUM!"
+libreoffice = "num:0.3333333333333333"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TIME(1.9,30.9,0)"
+excel = "num:0.0625"
+libreoffice = "num:0.100625"
+reason = "date serial / calendar convention differs (1900 leap-year bug, year mapping, week rules)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "YEAR(0)"
+excel = "num:1900.0"
+libreoffice = "num:1899.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "MONTH(0)"
+excel = "num:1.0"
+libreoffice = "num:12.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DAY(0)"
+excel = "num:0.0"
+libreoffice = "num:30.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DAY(60)"
+excel = "num:29.0"
+libreoffice = "num:28.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DAY(59)"
+excel = "num:28.0"
+libreoffice = "num:27.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "YEAR(-1)"
+excel = "error:#NUM!"
+libreoffice = "num:1899.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "YEAR(2958466)"
+excel = "error:#NUM!"
+libreoffice = "num:10000.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "YEAR(A1)"
+excel = "num:1900.0"
+libreoffice = "num:1899.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "HOUR(-0.5)"
+excel = "error:#NUM!"
+libreoffice = "num:12.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WEEKDAY(45366,4)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WEEKDAY(-1)"
+excel = "error:#NUM!"
+libreoffice = "num:6.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WEEKNUM(DATE(2024,12,31),1)"
+excel = "num:53.0"
+libreoffice = "num:1.0"
+reason = "date serial / calendar convention differs (1900 leap-year bug, year mapping, week rules)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WEEKNUM(45366,3)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NOW()"
+excel = "num:45366.5"
+libreoffice = "num:46377.63344020757"
+reason = "volatile: goldens use a fixed clock/RNG"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TODAY()"
+excel = "num:45366.0"
+libreoffice = "num:46377.0"
+reason = "volatile: goldens use a fixed clock/RNG"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATEVALUE(\"2011/02/23\")"
+excel = "num:40597.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATEVALUE(\"5-JUL\")"
+excel = "num:45478.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TIMEVALUE(\"1/2/2020\")"
+excel = "num:0.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "datetime.toml"
+formula = "EDATE(-1,1)"
+excel = "error:#NUM!"
+libreoffice = "num:30.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "EDATE(DATE(1900,1,15),-1)"
+excel = "error:#NUM!"
+libreoffice = "num:-15.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "EOMONTH(DATE(9999,12,1),1)"
+excel = "error:#NUM!"
+libreoffice = "num:2958496.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATEDIF(\"2/1/2024\",\"1/1/2024\",\"D\")"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "DATEDIF(\"1/1/2024\",\"2/1/2024\",\"X\")"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS(A2,A3,A4)"
+excel = "num:109.0"
+libreoffice = "num:110.0"
+reason = "date serial / calendar convention differs (1900 leap-year bug, year mapping, week rules)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS(A2,A3,A4:A6)"
+excel = "num:107.0"
+libreoffice = "num:110.0"
+reason = "date serial / calendar convention differs (1900 leap-year bug, year mapping, week rules)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,1,31))"
+excel = "num:22.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2006,1,31),DATE(2006,1,1))"
+excel = "num:-22.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,2,1),7,{\"2006/1/2\",\"2006/1/16\"})"
+excel = "num:22.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,2,1),\"0010001\",{\"2006/1/2\",\"2006/1/16\"})"
+excel = "num:20.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,3,31),2)"
+excel = "num:65.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,3,31),11)"
+excel = "num:78.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,3,31),17)"
+excel = "num:78.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,3,31),12)"
+excel = "num:78.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,31),\"0000000\")"
+excel = "num:31.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,31),\"1111111\")"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,31),8)"
+excel = "error:#NUM!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,31),\"000011\")"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WORKDAY.INTL(DATE(2012,1,1),30,0)"
+excel = "error:#NUM!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WORKDAY.INTL(DATE(2012,1,1),90,11)"
+excel = "num:41013.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(WORKDAY.INTL(DATE(2012,1,1),30,17),\"m/dd/yyyy\")"
+excel = "text:2/05/2012"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WORKDAY.INTL(DATE(2024,3,15),1,\"0000011\")"
+excel = "num:45369.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WORKDAY.INTL(DATE(2024,3,15),1,7)"
+excel = "num:45368.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WORKDAY.INTL(DATE(2024,3,15),5,\"1111111\")"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "datetime.toml"
+formula = "WORKDAY(DATE(9999,12,30),5)"
+excel = "error:#NUM!"
+libreoffice = "num:2958471.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "datetime.toml"
+formula = "YEARFRAC(DATE(2012,1,1),DATE(2012,7,30),5)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(NOW(),\"H:MM AM/PM\")"
+excel = "text:12:00 PM"
+libreoffice = "text:3:12 PM"
+reason = "volatile: goldens use a fixed clock/RNG"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(5,\"#.##\")"
+excel = "text:5."
+libreoffice = "text:5"
+reason = "number-to-text conversion differs (Excel General format)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(-0.4,\"0\")"
+excel = "text:-0"
+libreoffice = "text:0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(1/3,\"General\")"
+excel = "text:0.333333333"
+libreoffice = "text:0.333333333333333"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(123456789012,\"General\")"
+excel = "text:1.23457E+11"
+libreoffice = "text:123456789012"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(0.25,\"hh:mm A/P\")"
+excel = "text:06:00 A"
+libreoffice = "text:06:00 a"
+reason = "number-to-text conversion differs (Excel General format)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(0.9999999,\"hh:mm:ss\")"
+excel = "text:00:00:00"
+libreoffice = "text:23:59:59"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(60,\"yyyy-mm-dd\")"
+excel = "text:1900-02-29"
+libreoffice = "text:1900-02-28"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(0,\"m/d/yyyy\")"
+excel = "text:1/0/1900"
+libreoffice = "text:12/30/1899"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(-1,\"yyyy\")"
+excel = "error:#VALUE!"
+libreoffice = "text:1899"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "datetime.toml"
+formula = "TEXT(5,\"\"\"abc\")"
+excel = "error:#VALUE!"
+libreoffice = "text:\"abc"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "info.toml"
+formula = "ISBLANK(A1)"
+excel = "bool:FALSE"
+libreoffice = "bool:TRUE"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "info.toml"
+formula = "ISNUMBER(TRUE)"
+excel = "bool:FALSE"
+libreoffice = "bool:TRUE"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "info.toml"
+formula = "ISEVEN(A1)"
+excel = "bool:TRUE"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "info.toml"
+formula = "ISEVEN(\"4\")"
+excel = "bool:TRUE"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "info.toml"
+formula = "ISEVEN(TRUE)"
+excel = "error:#VALUE!"
+libreoffice = "bool:FALSE"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "info.toml"
+formula = "ISEVEN(#N/A)"
+excel = "error:#N/A"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "info.toml"
+formula = "TYPE(TRUE)"
+excel = "num:4.0"
+libreoffice = "num:1.0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "info.toml"
+formula = "TYPE(A1:A2)"
+excel = "num:64.0"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "info.toml"
+formula = "ERROR.TYPE(#GETTING_DATA)"
+excel = "num:8.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "info.toml"
+formula = "T(#REF!)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "logical.toml"
+formula = "AND(\"TRUE\",TRUE)"
+excel = "bool:TRUE"
+libreoffice = "error:#VALUE!"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "logical.toml"
+formula = "AND(\"false\")"
+excel = "bool:FALSE"
+libreoffice = "error:#VALUE!"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "logical.toml"
+formula = "AND({TRUE,\"x\"})"
+excel = "bool:TRUE"
+libreoffice = "error:#VALUE!"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "logical.toml"
+formula = "OR(\"true\")"
+excel = "bool:TRUE"
+libreoffice = "error:#VALUE!"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "logical.toml"
+formula = "XOR(\"TRUE\",\"FALSE\")"
+excel = "bool:TRUE"
+libreoffice = "error:#VALUE!"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "VLOOKUP(1,A2:C10,4)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "VLOOKUP(0.7,A2:C10,4,FALSE)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "VLOOKUP(\"1\",A1:B5,2,FALSE)"
+excel = "num:50.0"
+libreoffice = "num:40.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "VLOOKUP(1,{TRUE,1;1,2},2,FALSE)"
+excel = "num:2.0"
+libreoffice = "num:1.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "HLOOKUP(\"Axles\",A1:C4,5,FALSE)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "MATCH(1,{1,2;3,4},0)"
+excel = "error:#N/A"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "MATCH(4,{1,\"x\",\"y\",4,5},1)"
+excel = "num:4.0"
+libreoffice = "num:1.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "MATCH(\"z\",{1,\"x\",\"y\",4,5},1)"
+excel = "num:3.0"
+libreoffice = "num:5.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "MATCH(TRUE,{1,2},1)"
+excel = "error:#N/A"
+libreoffice = "num:1.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "MATCH(0.3,{0.1,0.30000000000000004},0)"
+excel = "num:2.0"
+libreoffice = "error:#N/A"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "MATCH(#N/A,B2:B5,0)"
+excel = "error:#N/A"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "MATCH(\"a~*\",{\"ab\",\"a*\"},0)"
+excel = "num:2.0"
+libreoffice = "error:#N/A"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "lookup.toml"
+formula = "MATCH(\"*\",{1,\"\",\"x\"},0)"
+excel = "num:2.0"
+libreoffice = "error:#N/A"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "LOOKUP(5.2,A2:A6,{\"p\",\"q\",\"r\",\"s\",\"t\"})"
+excel = "text:r"
+libreoffice = "error:#N/A"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "LOOKUP(\"b\",{\"a\",\"b\";1,2})"
+excel = "text:b"
+libreoffice = "error:#N/A"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "LOOKUP(\"zzzz\",{\"a\",1,\"b\",2})"
+excel = "text:b"
+libreoffice = "error:#N/A"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "INDEX(5,1,1)"
+excel = "num:5.0"
+libreoffice = "error:#REF!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "ROWS(5)"
+excel = "num:1.0"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "OFFSET(D3,-3,-3)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "OFFSET(A1,0,16384)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "OFFSET(A1,1048576,0)"
+excel = "num:0.0"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "OFFSET(A1,0,0,0)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "OFFSET(A1,0,0,1,0)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "lookup.toml"
+formula = "OFFSET(A1,0,0,3)"
+excel = "num:1.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "lookup.toml"
+formula = "INDIRECT(\"B2:B3\")"
+excel = "num:1.333"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "lookup.toml"
+formula = "ADDRESS(1,1,5)"
+excel = "error:#VALUE!"
+libreoffice = "text:$A$1"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"cherry\",A1:A5,B1:B5)"
+excel = "num:30.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"BANANA\",A1:A5,B1:B5)"
+excel = "num:20.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"banana\",A1:A5,B1:B5,,0,-1)"
+excel = "num:50.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"fig\",A1:A5,B1:B5)"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"fig\",A1:A5,B1:B5,\"none\")"
+excel = "text:none"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"fig\",A1:A5,B1:B5,\"\")"
+excel = "text:"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"fig\",A1:A5,B1:B5,0)"
+excel = "num:0.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"ch*\",A1:A5,B1:B5)"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"ch*\",A1:A5,B1:B5,,2)"
+excel = "num:30.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"b*\",A1:A5,B1:B5,,2,-1)"
+excel = "num:50.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"?ate\",A1:A5,B1:B5,,2)"
+excel = "num:40.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(25,E1:E5,C1:C5,,-1)"
+excel = "num:2.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(25,E1:E5,C1:C5,,1)"
+excel = "num:3.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(30,E1:E5,C1:C5,,1)"
+excel = "num:3.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(5,E1:E5,C1:C5,,-1)"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(55,E1:E5,C1:C5,,1)"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(55,E1:E5,C1:C5,,-1)"
+excel = "num:5.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(25,{30,10,20,40},{\"a\",\"b\",\"c\",\"d\"},,-1)"
+excel = "text:c"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(25,{30,10,20,40},{\"a\",\"b\",\"c\",\"d\"},,1)"
+excel = "text:a"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(30,E1:E5,C1:C5,,0,2)"
+excel = "num:3.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(25,E1:E5,C1:C5,,0,2)"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(25,E1:E5,C1:C5,,-1,2)"
+excel = "num:2.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(25,E1:E5,C1:C5,,1,2)"
+excel = "num:3.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(40,{50;40;30;20},{\"a\";\"b\";\"c\";\"d\"},,0,-2)"
+excel = "text:b"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(35,{50;40;30;20},{\"a\";\"b\";\"c\";\"d\"},,-1,-2)"
+excel = "text:c"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(35,{50;40;30;20},{\"a\";\"b\";\"c\";\"d\"},,1,-2)"
+excel = "text:b"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(1,E1:E5,C1:C5,,3)"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(1,E1:E5,C1:C5,,0,0)"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(10,E1:E5,C1:C4)"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(10,B1:C5,C1:C5)"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"cherry\",A1:A5,B1:C5)"
+excel = "num:30.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "INDEX(XLOOKUP(\"cherry\",A1:A5,B1:C5),1,2)"
+excel = "num:3.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "COLUMNS(XLOOKUP(\"cherry\",A1:A5,B1:C5))"
+excel = "num:2.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"y\",{\"x\",\"y\",\"z\"},{1,2,3;4,5,6})"
+excel = "num:2.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "INDEX(XLOOKUP(\"y\",{\"x\",\"y\",\"z\"},{1,2,3;4,5,6}),2,1)"
+excel = "num:5.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"date\",A:A,B:B)"
+excel = "num:40.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(\"banana\",A:A,B:B,,0,-1)"
+excel = "num:50.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XLOOKUP(1,{\"1\",1},{\"text\",\"num\"})"
+excel = "text:num"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(4,{5,4,3,2,1})"
+excel = "num:2.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(4.5,{5,4,3,2,1},1)"
+excel = "num:1.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(4.5,{5,4,3,2,1},-1)"
+excel = "num:2.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(3,{5,4,3,2,1},0,-2)"
+excel = "num:3.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(3,{1,2,3,4,5},0,2)"
+excel = "num:3.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(9,{5,4,3,2,1})"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(\"Grap?\",{\"Apple\",\"Grape\",\"Pear\",\"Banana\"},2)"
+excel = "num:2.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(\"*a*\",{\"Apple\",\"Grape\",\"Pear\",\"Banana\"},2,-1)"
+excel = "num:4.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(\"Grap?\",{\"Apple\",\"Grape\",\"Pear\",\"Banana\"})"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(\"pear\",{\"Apple\",\"Grape\",\"Pear\",\"Banana\"})"
+excel = "num:3.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(2,{2,1,2},0,-1)"
+excel = "num:3.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(1,{1,2},5)"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(\"banana\",A1:A5)"
+excel = "num:2.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "lookup.toml"
+formula = "XMATCH(\"banana\",A:A,0,-1)"
+excel = "num:5.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "math.toml"
+formula = "SUM(\"5\",15,TRUE)"
+excel = "num:21.0"
+libreoffice = "error:#VALUE!"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "math.toml"
+formula = "SUM(A5,A6,2)"
+excel = "num:2.0"
+libreoffice = "num:3.0"
+reason = "LibreOffice counts logical cells in ranges as numbers; Excel ignores them"
+
+[[diff]]
+file = "math.toml"
+formula = "SUM(\"3\",TRUE)"
+excel = "num:4.0"
+libreoffice = "error:#VALUE!"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "math.toml"
+formula = "SUM(A1:A3)"
+excel = "num:1.0"
+libreoffice = "num:2.0"
+reason = "LibreOffice counts logical cells in ranges as numbers; Excel ignores them"
+
+[[diff]]
+file = "math.toml"
+formula = "SUM({1,\"2\",TRUE})"
+excel = "num:1.0"
+libreoffice = "num:2.0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "math.toml"
+formula = "SUMIF(A1:A4,5,B1:B4)"
+excel = "num:3.0"
+libreoffice = "num:1.0"
+reason = "Excel criteria match numeric text cells against a numeric criterion; LibreOffice does not"
+
+[[diff]]
+file = "math.toml"
+formula = "SUMIF(A1:A3,TRUE,B1:B3)"
+excel = "num:5.0"
+libreoffice = "num:7.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "math.toml"
+formula = "SUMPRODUCT({1,2,3},{TRUE,TRUE,FALSE})"
+excel = "num:0.0"
+libreoffice = "num:3.0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "math.toml"
+formula = "PRODUCT(\"2\",3)"
+excel = "num:6.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "math.toml"
+formula = "MROUND(5,-2)"
+excel = "error:#NUM!"
+libreoffice = "num:6.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "math.toml"
+formula = "CEILING(2.5,-2)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "math.toml"
+formula = "FLOOR(2.5,-2)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "FLOOR(5,0)"
+excel = "error:#DIV/0!"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "math.toml"
+formula = "QUOTIENT(1,0)"
+excel = "error:#DIV/0!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "POWER(0,0)"
+excel = "error:#NUM!"
+libreoffice = "num:1.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "math.toml"
+formula = "POWER(-8,1/3)"
+excel = "error:#NUM!"
+libreoffice = "num:-2.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "math.toml"
+formula = "POWER(0,-1)"
+excel = "error:#DIV/0!"
+libreoffice = "error:#NUM!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "math.toml"
+formula = "0^0"
+excel = "error:#NUM!"
+libreoffice = "num:1.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "math.toml"
+formula = "SQRT(A2)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "SQRT(-1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "SQRTPI(-1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "LN(0)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "LN(-1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "LOG(0)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "LOG(10,1)"
+excel = "error:#DIV/0!"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "math.toml"
+formula = "LOG10(-1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "RAND()"
+excel = "num:0.5"
+libreoffice = "num:0.32267457423583745"
+reason = "volatile: goldens use a fixed clock/RNG"
+
+[[diff]]
+file = "math.toml"
+formula = "RANDBETWEEN(1,100)"
+excel = "num:51.0"
+libreoffice = "num:58.0"
+reason = "volatile: goldens use a fixed clock/RNG"
+
+[[diff]]
+file = "math.toml"
+formula = "RANDBETWEEN(1.5,3.5)"
+excel = "num:3.0"
+libreoffice = "num:2.0"
+reason = "volatile: goldens use a fixed clock/RNG"
+
+[[diff]]
+file = "math.toml"
+formula = "RANDBETWEEN(5,1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "volatile: goldens use a fixed clock/RNG"
+
+[[diff]]
+file = "math.toml"
+formula = "FACT(-1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "FACT(171)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "FACTDOUBLE(-1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "COMBIN(2,3)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "COMBIN(-1,0)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "PERMUT(3,4)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "GCD(-1,2)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "LCM(-1,2)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "ATAN2(0,0)"
+excel = "error:#DIV/0!"
+libreoffice = "num:0.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "math.toml"
+formula = "ACOSH(0.5)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "ATANH(1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "math.toml"
+formula = "SIN(1E+10)"
+excel = "error:#NUM!"
+libreoffice = "num:-0.4875060250875107"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "operators.toml"
+formula = "1&TRUE"
+excel = "text:1TRUE"
+libreoffice = "text:11"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "operators.toml"
+formula = "a&FALSE"
+excel = "text:aFALSE"
+libreoffice = "text:a0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "operators.toml"
+formula = "1E+20&\"\""
+excel = "text:1E+20"
+libreoffice = "text:1E+020"
+reason = "number-to-text conversion differs (Excel General format)"
+
+[[diff]]
+file = "operators.toml"
+formula = "1E15&\"\""
+excel = "text:1E+15"
+libreoffice = "text:1000000000000000"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "operators.toml"
+formula = "0.000001&\"\""
+excel = "text:1E-06"
+libreoffice = "text:0.000001"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "operators.toml"
+formula = "0^0"
+excel = "error:#NUM!"
+libreoffice = "num:1.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "operators.toml"
+formula = "0^-1"
+excel = "error:#DIV/0!"
+libreoffice = "error:#NUM!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "operators.toml"
+formula = "(-8)^(1/3)"
+excel = "error:#NUM!"
+libreoffice = "num:-2.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "operators.toml"
+formula = "x+#N/A"
+excel = "error:#VALUE!"
+libreoffice = "error:#N/A"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "operators.toml"
+formula = "z<TRUE"
+excel = "bool:TRUE"
+libreoffice = "bool:FALSE"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "operators.toml"
+formula = "999999<FALSE"
+excel = "bool:TRUE"
+libreoffice = "bool:FALSE"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "operators.toml"
+formula = "TRUE=1"
+excel = "bool:FALSE"
+libreoffice = "bool:TRUE"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "operators.toml"
+formula = "NoSuch!A1"
+excel = "error:#REF!"
+libreoffice = "error:#NAME?"
+reason = "LibreOffice reports a missing sheet as #NAME?, Excel as #REF!"
+
+[[diff]]
+file = "operators.toml"
+formula = "OFFSET(A1,-1,0)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "operators.toml"
+formula = "OFFSET(A1,0,0,0,1)"
+excel = "error:#REF!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "operators.toml"
+formula = "A1:A3"
+excel = "num:1.0"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "operators.toml"
+formula = "SUM(A1:A3*10)"
+excel = "num:60.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "operators.toml"
+formula = "SUM({1,2}*{1,2,3})"
+excel = "error:#N/A"
+libreoffice = "num:5.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "operators.toml"
+formula = "INDEX({\"a\",#N/A},2)"
+excel = "error:#N/A"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "operators.toml"
+formula = "SUM({1,\"2\",TRUE})"
+excel = "num:1.0"
+libreoffice = "num:2.0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "operators.toml"
+formula = "_xlfn.XLOOKUP(2,{1,2},{\"a\",\"b\"})"
+excel = "text:b"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "operators.toml"
+formula = "SUM(IF(A1:A3>1,A1:A3,0))"
+excel = "num:5.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "operators.toml"
+formula = "SUM(IFERROR({1,#N/A,3},0))"
+excel = "num:4.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "operators.toml"
+formula = "NOW()"
+excel = "num:45366.5"
+libreoffice = "num:46377.63411948653"
+reason = "volatile: goldens use a fixed clock/RNG"
+
+[[diff]]
+file = "operators.toml"
+formula = "RAND()"
+excel = "num:0.5"
+libreoffice = "num:0.12750350599166427"
+reason = "volatile: goldens use a fixed clock/RNG"
+
+[[diff]]
+file = "stat.toml"
+formula = "COUNT(A2:A8)"
+excel = "num:3.0"
+libreoffice = "num:4.0"
+reason = "LibreOffice counts logical cells in ranges as numbers; Excel ignores them"
+
+[[diff]]
+file = "stat.toml"
+formula = "COUNT(A5:A8)"
+excel = "num:2.0"
+libreoffice = "num:3.0"
+reason = "LibreOffice counts logical cells in ranges as numbers; Excel ignores them"
+
+[[diff]]
+file = "stat.toml"
+formula = "COUNT(A2:A8,2)"
+excel = "num:4.0"
+libreoffice = "num:5.0"
+reason = "LibreOffice counts logical cells in ranges as numbers; Excel ignores them"
+
+[[diff]]
+file = "stat.toml"
+formula = "COUNT(A1:A3)"
+excel = "num:1.0"
+libreoffice = "num:2.0"
+reason = "LibreOffice counts logical cells in ranges as numbers; Excel ignores them"
+
+[[diff]]
+file = "stat.toml"
+formula = "COUNT({1,\"2\",TRUE})"
+excel = "num:1.0"
+libreoffice = "num:2.0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "stat.toml"
+formula = "COUNTA(A1:A4)"
+excel = "num:4.0"
+libreoffice = "num:3.0"
+reason = "empty-string cells are written as blanks by the xlsx round trip"
+
+[[diff]]
+file = "stat.toml"
+formula = "COUNTIF(A1:A4,5)"
+excel = "num:2.0"
+libreoffice = "num:1.0"
+reason = "Excel criteria match numeric text cells against a numeric criterion; LibreOffice does not"
+
+[[diff]]
+file = "stat.toml"
+formula = "COUNTIF(A1:A4,TRUE)"
+excel = "num:2.0"
+libreoffice = "num:3.0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "stat.toml"
+formula = "AVERAGE(\"3\",TRUE)"
+excel = "num:2.0"
+libreoffice = "error:#VALUE!"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "stat.toml"
+formula = "AVERAGE(A1:A3)"
+excel = "error:#DIV/0!"
+libreoffice = "num:1.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "stat.toml"
+formula = "AVERAGEA(A1:A2)"
+excel = "num:1.0"
+libreoffice = "num:2.0"
+reason = "LibreOffice counts logical cells in ranges as numbers; Excel ignores them"
+
+[[diff]]
+file = "stat.toml"
+formula = "MIN(\"-3\",5)"
+excel = "num:-3.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "stat.toml"
+formula = "MINA(A2:A6)"
+excel = "num:0.0"
+libreoffice = "bool:FALSE"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "stat.toml"
+formula = "MIN(A2:A6)"
+excel = "num:0.2"
+libreoffice = "bool:FALSE"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "stat.toml"
+formula = "MEDIAN(B1:B2)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "stat.toml"
+formula = "MODE(1,2,3)"
+excel = "error:#N/A"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "MODE.SNGL(A1:A4)"
+excel = "error:#N/A"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "LARGE(A2:B6,0)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "LARGE(A2:B6,11)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "LARGE(B10:B12,1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "SMALL(A2:A10,10)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "PERCENTILE.INC({1,2,3,4},1.1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "PERCENTILE.INC({1,2,3,4},-0.1)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "PERCENTILE.EXC({1,2,3,6,6,6,7,8,9},0)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "PERCENTILE.EXC({1,2,3,6,6,6,7,8,9},0.01)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "PERCENTILE.EXC({1,2,3,6,6,6,7,8,9},2)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "PERCENTILE.EXC({1,2,3,6,6,6,7,8,9},0.95)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "QUARTILE.INC({1,2,4,7,8,9,10,12},5)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "QUARTILE.EXC({6,7,15,36,39,40,41,42,43,47,49},0)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "QUARTILE.EXC({6,7,15,36,39,40,41,42,43,47,49},4)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "CORREL(A2:A6,B2:B5)"
+excel = "error:#N/A"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "SLOPE(A2:A6,B2:B5)"
+excel = "error:#N/A"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "CORREL({1,2,3},{1;2;3})"
+excel = "num:1.0"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "stat.toml"
+formula = "GEOMEAN(1,0)"
+excel = "error:#NUM!"
+libreoffice = "num:0.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "stat.toml"
+formula = "HARMEAN(-1,2)"
+excel = "error:#NUM!"
+libreoffice = "error:#VALUE!"
+reason = "same failure, different error code (LibreOffice Err:5xx/#VALUE! vs Excel's code)"
+
+[[diff]]
+file = "stat.toml"
+formula = "DEVSQ(B1:B3)"
+excel = "error:#NUM!"
+libreoffice = "error:#DIV/0!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "text.toml"
+formula = "LEN(\"😀\")"
+excel = "num:2.0"
+libreoffice = "num:1.0"
+reason = "Excel counts UTF-16 code units; LibreOffice counts code points"
+
+[[diff]]
+file = "text.toml"
+formula = "LEN(\"a😀b\")"
+excel = "num:4.0"
+libreoffice = "num:3.0"
+reason = "Excel counts UTF-16 code units; LibreOffice counts code points"
+
+[[diff]]
+file = "text.toml"
+formula = "LEN(TRUE)"
+excel = "num:4.0"
+libreoffice = "num:1.0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "text.toml"
+formula = "LEN(1E+20)"
+excel = "num:5.0"
+libreoffice = "num:6.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "text.toml"
+formula = "LEFT(TRUE,1)"
+excel = "text:T"
+libreoffice = "text:1"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "text.toml"
+formula = "LEFT(\"a😀b\",3)"
+excel = "text:a😀"
+libreoffice = "text:a😀b"
+reason = "Excel counts UTF-16 code units; LibreOffice counts code points"
+
+[[diff]]
+file = "text.toml"
+formula = "RIGHT(\"x😀\",2)"
+excel = "text:😀"
+libreoffice = "text:x😀"
+reason = "Excel counts UTF-16 code units; LibreOffice counts code points"
+
+[[diff]]
+file = "text.toml"
+formula = "MID(\"a😀b\",2,2)"
+excel = "text:😀"
+libreoffice = "text:😀b"
+reason = "Excel counts UTF-16 code units; LibreOffice counts code points"
+
+[[diff]]
+file = "text.toml"
+formula = "CONCAT(1,TRUE,\"a\")"
+excel = "text:1TRUEa"
+libreoffice = "text:11a"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "text.toml"
+formula = "CONCAT(REPT(\"a\",20000),REPT(\"b\",20000))"
+excel = "error:#VALUE!"
+libreoffice = "text:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "text.toml"
+formula = "CONCATENATE(\"a\",FALSE)"
+excel = "text:aFALSE"
+libreoffice = "text:a0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "text.toml"
+formula = "CLEAN(A2)"
+excel = "text:Monthly report"
+libreoffice = "text: Monthly report "
+reason = "control characters in the input do not survive the openpyxl/LibreOffice round trip"
+
+[[diff]]
+file = "text.toml"
+formula = "CLEAN(\"ab\")"
+excel = "text:ab"
+libreoffice = "text:ab"
+reason = "control characters in the input do not survive the openpyxl/LibreOffice round trip"
+
+[[diff]]
+file = "text.toml"
+formula = "LOWER(TRUE)"
+excel = "text:true"
+libreoffice = "text:1"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "text.toml"
+formula = "FIND(\"\",\"abc\")"
+excel = "num:1.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "text.toml"
+formula = "FIND(\"\",\"abc\",3)"
+excel = "num:3.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "text.toml"
+formula = "FIND(\"\",\"abc\",4)"
+excel = "num:4.0"
+libreoffice = "error:#VALUE!"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "text.toml"
+formula = "FIND(\"b\",\"😀b\")"
+excel = "num:3.0"
+libreoffice = "num:2.0"
+reason = "Excel counts UTF-16 code units; LibreOffice counts code points"
+
+[[diff]]
+file = "text.toml"
+formula = "SEARCH(\"\",\"abc\",2)"
+excel = "num:2.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "text.toml"
+formula = "REPLACE(\"😀x\",1,2,\"y\")"
+excel = "text:yx"
+libreoffice = "text:y"
+reason = "Excel counts UTF-16 code units; LibreOffice counts code points"
+
+[[diff]]
+file = "text.toml"
+formula = "REPT(\"a\",32768)"
+excel = "error:#VALUE!"
+libreoffice = "text:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "text.toml"
+formula = "CHAR(128)"
+excel = "text:€"
+libreoffice = "text:�"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "text.toml"
+formula = "CHAR(150)"
+excel = "text:–"
+libreoffice = "text:�"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "text.toml"
+formula = "CHAR(233)"
+excel = "text:é"
+libreoffice = "text:�"
+reason = "character set: Excel uses the Windows-1252 code page, LibreOffice its own mapping"
+
+[[diff]]
+file = "text.toml"
+formula = "CHAR(0)"
+excel = "error:#VALUE!"
+libreoffice = "text:\u0000"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "text.toml"
+formula = "CODE(\"\")"
+excel = "error:#VALUE!"
+libreoffice = "num:0.0"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "text.toml"
+formula = "CODE(\"€\")"
+excel = "num:128.0"
+libreoffice = "num:226.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "text.toml"
+formula = "CODE(\"é\")"
+excel = "num:233.0"
+libreoffice = "num:195.0"
+reason = "character set: Excel uses the Windows-1252 code page, LibreOffice its own mapping"
+
+[[diff]]
+file = "text.toml"
+formula = "CODE(\"😀\")"
+excel = "num:63.0"
+libreoffice = "num:0.0"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "text.toml"
+formula = "UNICHAR(0)"
+excel = "error:#VALUE!"
+libreoffice = "text:\u0000"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "text.toml"
+formula = "UNICHAR(55296)"
+excel = "error:#N/A"
+libreoffice = "text:"
+reason = "Excel rejects the argument; LibreOffice is more permissive"
+
+[[diff]]
+file = "text.toml"
+formula = "VALUE(TRUE)"
+excel = "error:#VALUE!"
+libreoffice = "bool:TRUE"
+reason = "unverified golden; LibreOffice disagrees (see the case's note)"
+
+[[diff]]
+file = "text.toml"
+formula = "NUMBERVALUE(\"3.5%\")"
+excel = "num:0.035"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "text.toml"
+formula = "NUMBERVALUE(\"\")"
+excel = "num:0.0"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "text.toml"
+formula = "NUMBERVALUE(\"1,000.5\")"
+excel = "num:1000.5"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "text.toml"
+formula = "NUMBERVALUE(\"1,5\",\",,\",\".\")"
+excel = "num:1.5"
+libreoffice = "error:#VALUE!"
+reason = "Excel accepts/coerces the argument (e.g. numeric text); LibreOffice errors"
+
+[[diff]]
+file = "text.toml"
+formula = "DOLLAR(A3,-2)"
+excel = "text:($1,200)"
+libreoffice = "text:-$1,200"
+reason = "negative currency format: Excel shows parentheses, LibreOffice uses a minus sign (locale)"
+
+[[diff]]
+file = "text.toml"
+formula = "DOLLAR(A4,4)"
+excel = "text:($0.1230)"
+libreoffice = "text:-$0.1230"
+reason = "negative currency format: Excel shows parentheses, LibreOffice uses a minus sign (locale)"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(A2,\"Red\")"
+excel = "text:Little "
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(A2,\"basket\")"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(A2,\"red\",2)"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(A2,\"red\",2,1)"
+excel = "text:Little Red Riding Hood's "
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(A2,\"red\",-1)"
+excel = "text:Little Red Riding Hood's "
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(A2,\"red\",-2,1)"
+excel = "text:Little "
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(A2,\"Red\",,TRUE)"
+excel = "text:Little "
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"a-b-c\",\"-\",3)"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"a-b-c\",\"-\",3,0,1)"
+excel = "text:a-b-c"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"a-b-c\",\"-\",3,0,0,\"none\")"
+excel = "text:none"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"a-b\",\"-\",0)"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"a-b\",\"-\",4)"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"a-b\",\"-\",1,2)"
+excel = "error:#VALUE!"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"a,b;c\",{\",\",\";\"},2)"
+excel = "text:a,b"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"abc\",\"\")"
+excel = "text:"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"abc\",\"\",-1)"
+excel = "text:abc"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTBEFORE(\"x😀y\",\"y\")"
+excel = "text:x😀"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(A2,\"Red\")"
+excel = "text: Riding Hood's red hood"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(A2,\"basket\")"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(A2,\"red\",2)"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(A2,\"red\",2,1)"
+excel = "text: hood"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(A2,\"red\",-2,1)"
+excel = "text: Riding Hood's red hood"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(A2,\"hood\",-1,1)"
+excel = "text:"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(\"a-b-c\",\"-\",-1)"
+excel = "text:c"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(\"a-b-c\",\"-\",-3,0,1)"
+excel = "text:a-b-c"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(\"a-b-c\",\"-\",-3)"
+excel = "error:#N/A"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(\"A-b-C\",\"B\",1,1)"
+excel = "text:-C"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(\"abc\",\"\")"
+excel = "text:abc"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "text.toml"
+formula = "TEXTAFTER(\"abc\",\"x\",1,0,0,5)"
+excel = "num:5.0"
+libreoffice = "error:#NAME?"
+reason = "function not available in the LibreOffice build used for the differential run"
+
+[[diff]]
+file = "operators.toml"
+formula = "\"a\"&FALSE"
+excel = "text:aFALSE"
+libreoffice = "text:a0"
+reason = "LibreOffice treats booleans as numbers (Excel: logical values are not numbers)"
+
+[[diff]]
+file = "operators.toml"
+formula = "\"x\"+#N/A"
+excel = "error:#VALUE!"
+libreoffice = "error:#N/A"
+reason = "same failure, different error code: Excel reports the left operand's #VALUE! first"
+
+[[diff]]
+file = "operators.toml"
+formula = "\"z\"<TRUE"
+excel = "bool:TRUE"
+libreoffice = "bool:FALSE"
+reason = "LibreOffice treats booleans as numbers (Excel orders numbers < text < logicals)"

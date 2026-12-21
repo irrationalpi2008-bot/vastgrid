@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<dimension ref="A1:H6"/>
+<sheetData>
+<row r="1" spans="1:8"><c r="A1" t="s" s="3"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c><c r="E1" t="s"><v>4</v></c><c r="F1" t="s"><v>0</v></c></row>
+<row r="2" spans="1:8"><c r="A2"><v>42</v></c><c r="B2"><v>-1.25E-2</v></c><c r="C2" t="b"><v>1</v></c><c r="D2" t="e"><v>#REF!</v></c><c r="E2" t="inlineStr"><is><t>inline</t></is></c><c r="F2" t="d"><v>2024-02-29T06:00:00</v></c><c r="G2" s="1"><v>45351.25</v></c><c r="H2" s="2"><v>1234.5</v></c></row>
+<row r="4" spans="1:8"><c r="A4"><f>SUM(A2,10)</f><v>52</v></c><c r="B4"><f t="shared" ref="B4:B6" si="0">A2+$A$2</f><v>84</v></c><c r="C4" t="str"><f>_xlfn.CONCAT("x",A2)</f><v>x42</v></c><c r="D4"><f t="array" ref="D4:D5">_xlfn._xlws.SORT(A2:A3)</f><v>42</v></c></row>
+<row r="5"><c r="B5"><f t="shared" si="0"/><v>42</v></c><c r="D5"><v>0</v></c></row>
+<row r="6"><c r="H6" s="4"><v>45000</v></c><c r="B6"><f t="shared" si="0"/><v>42</v></c></row>
+</sheetData>
+<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>
+</worksheet>
