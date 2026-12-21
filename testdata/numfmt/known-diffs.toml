@@ -1,0 +1,4 @@
+# Unverified golden cases whose current output is knowingly different from the corpus.
+# Entries are "<file>:<case index>" (0-based position in the file's `case` array).
+# Verified cases may never appear here: they must pass.
+allow = []
