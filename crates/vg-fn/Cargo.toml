@@ -13,3 +13,7 @@ workspace = true
 vg-core.workspace = true
 vg-datetime.workspace = true
 vg-numfmt.workspace = true
+libm.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

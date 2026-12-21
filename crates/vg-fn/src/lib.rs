@@ -4,13 +4,19 @@
 //! vg-core's Registry docs (IF, IFS, IFERROR, IFNA, CHOOSE, SWITCH): vg-formula evaluates those.
 use vg_core::Registry;
 
+pub mod util;
+
 pub mod datetime;
+pub mod fmt;
 pub mod info;
 pub mod logical;
 pub mod lookup;
 pub mod math;
 pub mod stat;
 pub mod text;
+
+#[cfg(test)]
+pub(crate) mod testutil;
 
 pub fn default_registry() -> Registry {
     let mut r = Registry::default();
