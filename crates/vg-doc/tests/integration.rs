@@ -95,7 +95,7 @@ fn csv_open_query_edit_save_reopen() {
     doc.clear_view(S0);
 
     doc.set_cell(S0, 0, 1, "edited").unwrap();
-    doc.set_cell(S0, 0, 3, "7").unwrap();
+    doc.set_cell(S0, 0, 3, "=C2*2").unwrap();
     let out = dir.path().join("out.csv");
     let id = doc.save(
         &out,
@@ -108,7 +108,7 @@ fn csv_open_query_edit_save_reopen() {
     assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
     let saved = std::fs::read_to_string(&out).unwrap();
     let line1 = saved.lines().nth(1).unwrap();
-    assert!(line1.starts_with("0,edited,0,7"), "{line1}");
+    assert!(line1.starts_with("0,edited,0,1838"), "{line1}");
     assert!(!doc.is_dirty());
 
     // Overwrite the open file in place.
@@ -128,7 +128,6 @@ fn csv_open_query_edit_save_reopen() {
 }
 
 #[test]
-#[ignore = "needs wp1 (vg-csv), wp2 (vg-xlsx), wp3 (vg-numfmt) and wp4 (vg-formula/vg-fn)"]
 fn xlsx_save_and_reopen_keeps_formulas() {
     let dir = tempfile::tempdir().unwrap();
     let mut doc = Document::new_empty(noop());
@@ -148,7 +147,6 @@ fn xlsx_save_and_reopen_keeps_formulas() {
 }
 
 #[test]
-#[ignore = "needs wp3 (vg-numfmt) and wp4 (vg-formula/vg-fn)"]
 fn fill_down_formula_block_over_a_million_rows() {
     let mut doc = Document::new_empty(noop());
     let n = 1_000_000u64;
