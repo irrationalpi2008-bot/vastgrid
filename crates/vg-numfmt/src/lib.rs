@@ -389,6 +389,67 @@ pub fn format_value(f: &Format, v: &Value, sys: DateSystem, loc: &Locale) -> For
     }
 }
 
+/// Excel's number-to-text conversion, as used by `&`, text functions and other places that
+/// coerce a number to text (not the General *display*, which [`format_general`] implements).
+///
+/// Up to 15 significant digits, rounded half away from zero, trailing zeros trimmed, and the
+/// locale's decimal separator. Scientific `d.dddE+XX` (at least two exponent digits) is used
+/// from 1E+15 upwards and below 1E-5. Those two thresholds are unverified: `=1/3&""` gives
+/// `0.333333333333333` and `=1234567890123456&""` gives `1.23456789012346E+15` in Excel, but
+/// the small-magnitude switch has not been confirmed. Zero, NaN and infinities give `0`.
+pub fn number_to_text(x: f64, loc: &Locale) -> String {
+    let mut out = String::new();
+    number_to_text_into(x, loc, &mut out);
+    out
+}
+
+/// [`number_to_text`] writing into `out` (cleared first), so callers can reuse a buffer.
+pub fn number_to_text_into(x: f64, loc: &Locale, out: &mut String) {
+    out.clear();
+    let d = dec::Dec::from_f64(x);
+    if d.is_zero() || !x.is_finite() {
+        out.push('0');
+        return;
+    }
+    if x < 0.0 {
+        out.push('-');
+    }
+    let digits = &d.d[..d.n];
+    let push = |out: &mut String, ds: &[u8]| out.extend(ds.iter().map(|&v| char::from(b'0' + v)));
+    // Decimal exponent of the leading digit.
+    let e = d.exp - 1;
+    if !(-5..15).contains(&e) {
+        push(out, &digits[..1]);
+        if digits.len() > 1 {
+            out.push(loc.decimal);
+            push(out, &digits[1..]);
+        }
+        out.push('E');
+        out.push(if e < 0 { '-' } else { '+' });
+        let a = e.unsigned_abs();
+        if a >= 100 {
+            out.push(char::from(b'0' + (a / 100) as u8));
+        }
+        out.push(char::from(b'0' + (a / 10 % 10) as u8));
+        out.push(char::from(b'0' + (a % 10) as u8));
+    } else if e >= 0 {
+        let int_len = d.exp as usize;
+        if digits.len() <= int_len {
+            push(out, digits);
+            out.extend(std::iter::repeat_n('0', int_len - digits.len()));
+        } else {
+            push(out, &digits[..int_len]);
+            out.push(loc.decimal);
+            push(out, &digits[int_len..]);
+        }
+    } else {
+        out.push('0');
+        out.push(loc.decimal);
+        out.extend(std::iter::repeat_n('0', (-d.exp) as usize));
+        push(out, digits);
+    }
+}
+
 /// Excel "General": 15 significant digits, switches to scientific per the 11-character rule.
 ///
 /// `max_chars` excludes the minus sign; Excel's cells use 11 (narrower columns pass less).

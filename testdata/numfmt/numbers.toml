@@ -215,4 +215,8 @@ case = [
   { code = "0", value = 1234567890123455.0, expected = "1234567890123460", status = "unverified", note = "exact tie at the 16th digit rounds half away from zero" },
   { code = "0.0", value = 12345678901234.25, expected = "12345678901234.3", status = "unverified", note = "exact tie at the 16th digit rounds half away from zero" },
   { code = "0", value = -100000000000000.5, expected = "-100000000000001", status = "unverified", note = "exact tie, negative" },
+  { code = "0!", value = 5.0, expected = "5!", status = "verified", note = "Microsoft: ! is displayed without quotation marks" },
+  { code = "!0", value = 5.0, expected = "!5", status = "verified", note = "Microsoft: ! is displayed without quotation marks" },
+  { code = "0\\!", value = 5.0, expected = "5!", status = "verified", note = "backslash escape" },
+  { code = "*!0", value = 5.0, expected = "5", status = "unverified", note = "* repeats the ! as fill; no width gives no fill" },
 ]
