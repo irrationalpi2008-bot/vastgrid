@@ -235,6 +235,7 @@ pub(crate) fn lex(sec: &str) -> Result<Section, FmtError> {
     let mut toks = Vec::new();
     let mut color = None;
     let mut cond = None;
+    let mut system: Option<&str> = None;
     let mut i = 0;
     let run = |i: usize, c: char| {
         s[i..]
@@ -293,19 +294,19 @@ pub(crate) fn lex(sec: &str) -> Result<Section, FmtError> {
                 } else if inner.starts_with(['<', '>', '=']) {
                     cond = Some(parse_cond(&inner)?);
                 } else if let Some(rest) = inner.strip_prefix('$') {
-                    let (sym, lcid) = match rest.rfind('-') {
-                        Some(p) => (&rest[..p], &rest[p + 1..]),
-                        None => (rest, ""),
-                    };
+                    // [$sym-locale]: the symbol ends at the FIRST '-' (locales such as
+                    // "x-sysdate" or "en-US" contain more dashes).
+                    let (sym, lcid) = rest.split_once('-').unwrap_or((rest, ""));
                     for ch in sym.chars() {
                         toks.push(Tok::Char(ch));
                     }
                     let lcid = lcid.to_ascii_uppercase();
-                    // System long date / system time placeholders.
-                    if lcid.ends_with("F800") {
-                        toks.extend(lex("dddd, mmmm d, yyyy")?.toks);
-                    } else if lcid.ends_with("F400") {
-                        toks.extend(lex("h:mm:ss AM/PM")?.toks);
+                    // System long date / system time placeholders, expanded below only
+                    // when the section has no date/time tokens of its own.
+                    if lcid.ends_with("F800") || lcid == "X-SYSDATE" {
+                        system = Some("dddd, mmmm d, yyyy");
+                    } else if lcid.ends_with("F400") || lcid == "X-SYSTIME" {
+                        system = Some("h:mm:ss AM/PM");
                     }
                 } else if lower.starts_with(['h', 'm', 's'])
                     && lower.bytes().all(|b| b == lower.as_bytes()[0])
@@ -358,9 +359,8 @@ pub(crate) fn lex(sec: &str) -> Result<Section, FmtError> {
                 i += 7;
             }
             'A' | 'a' if starts_ci(&s, i, "am/pm") => {
-                let am: String = s[i..i + 2].iter().collect();
-                let pm: String = s[i + 3..i + 5].iter().collect();
-                toks.push(Tok::AmPm(am.into(), pm.into()));
+                // Excel shows AM/PM in upper case whatever the code's case (A/P keeps it).
+                toks.push(Tok::AmPm("AM".into(), "PM".into()));
                 i += 5;
             }
             'A' | 'a' if starts_ci(&s, i, "a/p") => {
@@ -408,6 +408,11 @@ pub(crate) fn lex(sec: &str) -> Result<Section, FmtError> {
                 toks.push(Tok::Char(c));
                 i += 1;
             }
+        }
+    }
+    if let Some(pattern) = system {
+        if !toks.iter().any(is_dt) {
+            toks.extend(lex(pattern)?.toks);
         }
     }
     Ok(Section {

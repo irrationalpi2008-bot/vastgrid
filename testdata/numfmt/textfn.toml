@@ -29,4 +29,6 @@ case = [
   { code = "0.0", value = "12:00", expected = "0.5", fn = "text", status = "verified", note = "time text is converted" },
   { code = "[h]:mm", value = 36, expected = "864:00", fn = "text", status = "verified" },
   { code = "", value = "5", expected = "", fn = "text", status = "unverified", note = "empty code" },
+  { code = "[$-F400]h:mm:ss AM/PM", value = 0.75, expected = "6:00:00 PM", fn = "text", status = "verified", note = "system time tag must not repeat the time" },
+  { code = "[$-F800]dddd, mmmm dd, yyyy", value = 44927, expected = "Sunday, January 01, 2023", fn = "text", status = "verified", note = "system date tag must not repeat the date" },
 ]

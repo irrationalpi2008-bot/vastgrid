@@ -232,7 +232,8 @@ fn hashes(out: &mut Formatted, width: Option<u32>) {
     out.overflow_hashes = true;
 }
 
-/// Renders the number with the chosen section; false when it cannot be shown (####).
+/// Renders the number with the chosen section. None when it cannot be shown (####);
+/// otherwise the number of characters written by General slots (sign excluded).
 fn render_into(
     inner: &Inner,
     x: f64,
@@ -240,37 +241,44 @@ fn render_into(
     loc: &Locale,
     gen_chars: usize,
     out: &mut Formatted,
-) -> bool {
+) -> Option<usize> {
     let p = inner.pick(x);
     let xa = x.abs();
     let sec = match p.idx {
         None => {
+            let before = out.text.len();
             render::write_general(&mut out.text, x, gen_chars);
-            return true;
+            return Some(out.text.len() - before - usize::from(x < 0.0));
         }
-        Some(i) => match inner.sections.get(i) {
-            Some(s) => s,
-            None => return false,
-        },
+        Some(i) => inner.sections.get(i)?,
     };
     out.color = sec.color;
     if sec.kind == Kind::Date {
         if x < 0.0 {
-            return false;
+            return None;
         }
-        return render::render_date(sec, x, sys, loc, &mut out.text);
+        return render::render_date(sec, x, sys, loc, &mut out.text).then_some(0);
     }
     if p.minus {
         out.text.push('-');
     }
-    match sec.kind {
-        Kind::Number => render::render_number(sec, xa, &mut out.text),
-        Kind::Fraction => render::render_fraction(sec, xa, &mut out.text),
+    let g = match sec.kind {
+        Kind::Number => {
+            render::render_number(sec, xa, &mut out.text);
+            0
+        }
+        Kind::Fraction => {
+            render::render_fraction(sec, xa, &mut out.text);
+            0
+        }
         Kind::General | Kind::Text => render::render_general(sec, xa, gen_chars, &mut out.text),
-        Kind::Literal => render::render_literal(sec, &mut out.text),
-        Kind::Date => {}
-    }
-    true
+        Kind::Literal => {
+            render::render_literal(sec, &mut out.text);
+            0
+        }
+        Kind::Date => 0,
+    };
+    Some(g)
 }
 
 /// Like [`format_number`] but writes into `out`, reusing its `text` buffer (no allocation once
@@ -293,10 +301,10 @@ pub fn format_number_into(
     }
     let x = if x == 0.0 { 0.0 } else { x };
     let inner = &*f.inner;
-    if !render_into(inner, x, sys, loc, GENERAL_CHARS, out) {
+    let Some(general_len) = render_into(inner, x, sys, loc, GENERAL_CHARS, out) else {
         hashes(out, col_width_chars);
         return;
-    }
+    };
     let Some(w) = col_width_chars else {
         return;
     };
@@ -305,17 +313,20 @@ pub fn format_number_into(
     if len <= w {
         return;
     }
-    let p = inner.pick(x);
-    let general_like = match p.idx {
-        None => true,
-        Some(i) => inner
-            .sections
-            .get(i)
-            .is_some_and(|s| s.kind == Kind::General),
-    };
-    if general_like {
-        // General shrinks its digits to the column before giving up.
-        for budget in (1..=GENERAL_CHARS.min(w)).rev() {
+    if general_len > 0 {
+        // General shrinks its digits to the column before giving up: the budget follows from
+        // the other characters once, without re-rendering per step.
+        let slots = match inner.pick(x).idx {
+            None => 1,
+            Some(i) => inner
+                .sections
+                .get(i)
+                .map_or(1, render::general_slots)
+                .max(1),
+        };
+        let other = len - general_len;
+        let budget = (w.saturating_sub(other) / slots).min(GENERAL_CHARS);
+        if budget > 0 {
             out.text.clear();
             render_into(inner, x, sys, loc, budget, out);
             if out.text.chars().count() <= w {
