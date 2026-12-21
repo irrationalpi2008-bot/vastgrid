@@ -28,6 +28,10 @@ directories.workspace = true
 [dev-dependencies]
 egui_kittest.workspace = true
 
+[lib]
+name = "vg_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "vastgrid"
 path = "src/main.rs"

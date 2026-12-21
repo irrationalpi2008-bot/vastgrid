@@ -4,7 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vg_core::{GridModel, NoopNotifier};
+use vg_core::NoopNotifier;
 use vg_grid::{DemoModel, GridMetrics, Viewport, ViewportService};
 
 struct CountingAlloc;

@@ -260,8 +260,8 @@ impl DemoModel {
         matches!(self.value(view_row, col), Value::Empty)
     }
 
-    /// Writes typed text at a VIEW row (empty text clears the edit back to blank) and bumps the
-    /// epoch. Returns the previous edit text for undo.
+    /// Writes typed text at a VIEW row (empty text makes the cell blank) and bumps the epoch.
+    /// Returns the previously displayed edit text.
     pub fn set(&self, view_row: u64, col: Col, text: &str) -> String {
         let src = self.source_row(view_row);
         let old = self.edit_text(view_row, col);
@@ -274,6 +274,86 @@ impl DemoModel {
         );
         self.bump();
         old
+    }
+
+    /// The overlay entry at a SOURCE row: `Some(text)` if the cell was edited, `None` if it
+    /// still shows the synthetic value. Pair with [`DemoModel::restore_at_source`] for undo.
+    pub fn edit_at_source(&self, src_row: u64, col: Col) -> Option<String> {
+        self.edits
+            .read()
+            .get(&(src_row, col))
+            .map(|e| e.text.clone())
+    }
+
+    /// Sets (`Some(text)`) or removes (`None`) the overlay entry at a SOURCE row and bumps the
+    /// epoch.
+    pub fn restore_at_source(&self, src_row: u64, col: Col, edit: Option<&str>) {
+        {
+            let mut edits = self.edits.write();
+            match edit {
+                Some(text) => {
+                    edits.insert(
+                        (src_row, col),
+                        Edit {
+                            text: text.to_string(),
+                            value: parse_input(text),
+                        },
+                    );
+                }
+                None => {
+                    edits.remove(&(src_row, col));
+                }
+            }
+        }
+        self.bump();
+    }
+
+    /// Writes the current view (edits applied, displayed text) as CSV with RFC 4180 quoting and
+    /// `\r\n` line ends, header first. Checks `ctl` for cancellation every 4096 rows.
+    pub fn write_csv(&self, w: &mut dyn std::io::Write, ctl: &JobCtl) -> vg_core::Result<()> {
+        let shape = self.shape();
+        ctl.set_total(shape.rows);
+        let mut line = String::new();
+        let push = |line: &mut String, field: &str| {
+            if field.contains([',', '"', '\n', '\r']) {
+                line.push('"');
+                line.push_str(&field.replace('"', "\"\""));
+                line.push('"');
+            } else {
+                line.push_str(field);
+            }
+        };
+        for c in 0..shape.cols {
+            if c > 0 {
+                line.push(',');
+            }
+            push(&mut line, &self.col_header(c));
+        }
+        line.push_str("\r\n");
+        w.write_all(line.as_bytes())?;
+        let mut win = CellWindow::default();
+        let mut r = 0;
+        while r < shape.rows {
+            ctl.check()?;
+            let end = (r + 4096).min(shape.rows);
+            self.fetch(r..end, 0..shape.cols, &mut win);
+            line.clear();
+            for row in r..end {
+                for c in 0..shape.cols {
+                    if c > 0 {
+                        line.push(',');
+                    }
+                    if let Some((t, _)) = win.get(row, c) {
+                        push(&mut line, t);
+                    }
+                }
+                line.push_str("\r\n");
+            }
+            w.write_all(line.as_bytes())?;
+            ctl.add(end - r);
+            r = end;
+        }
+        Ok(())
     }
 
     /// Number of edited cells.
@@ -1062,6 +1142,27 @@ mod tests {
         let cancelled = JobCtl::new(0);
         cancelled.cancel();
         assert!(m.column_stats(0, &cancelled).is_err());
+    }
+
+    #[test]
+    fn source_edits_and_csv() {
+        let m = DemoModel::new(3, 4);
+        assert_eq!(m.edit_at_source(1, 1), None);
+        m.restore_at_source(1, 1, Some("a,\"b\""));
+        assert_eq!(m.edit_at_source(1, 1).as_deref(), Some("a,\"b\""));
+        let mut out = Vec::new();
+        m.write_csv(&mut out, &ctl()).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(lines[0], "Col1,Col2,Col3,Col4");
+        assert_eq!(lines[2], "1,\"a,\"\"b\"\"\",1.5,row 1 col 3");
+        assert_eq!(lines.len(), 5);
+        m.restore_at_source(1, 1, None);
+        assert_eq!(m.edit_at_source(1, 1), None);
+        assert_eq!(m.value(1, 1), Value::Number(1.25));
+        let cancelled = JobCtl::new(0);
+        cancelled.cancel();
+        assert!(m.write_csv(&mut Vec::new(), &cancelled).is_err());
     }
 
     #[test]

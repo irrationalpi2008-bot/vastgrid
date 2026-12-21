@@ -1,0 +1,35 @@
+//! vastgrid desktop application (egui/eframe): presentation and wiring only, no data logic.
+//!
+//! - [`app::VastgridApp`]: menu bar, formula bar, find bar, grid, stats panel, status bar,
+//!   dialogs and toasts.
+//! - [`grid_view::GridView`]: the custom painted, virtualized grid widget.
+//! - [`host::DocumentHost`]: the only door to data, with a demo implementation over
+//!   `vg_grid::DemoModel` and (feature `doc`) one over `vg_doc::Document`.
+//!
+//! # Running
+//!
+//! `vastgrid [FILE] [--demo [ROWS] [COLS]]`, for example `vastgrid --demo 100000000 30`.
+//! Opening files needs the `doc` cargo feature (the vg-doc document layer from WP5); until it
+//! lands, the demo table is the data source.
+//!
+//! # Known gaps
+//!
+//! - CJK and emoji glyphs are not in egui's default fonts and render as boxes (fallback fonts
+//!   via `fontdb` are planned for v1.1); right-to-left shaping is not supported.
+//! - No IME composition in the cell editor beyond what egui's `TextEdit` offers.
+//! - No native macOS menu bar: the menu is drawn inside the window on every platform.
+//! - Partial accessibility: the grid is exposed as one widget, not as individual cells.
+//! - The egui frame itself allocates (shape lists, labels); the grid's own per-frame path
+//!   (scroll math, `ViewportService::request/latest`, layout) is allocation-free and covered by
+//!   `vg-grid`'s `frame_budget` test.
+pub mod app;
+pub mod args;
+pub mod filter;
+pub mod fmt;
+pub mod grid_view;
+pub mod host;
+pub mod notifier;
+pub mod settings;
+pub mod stats_panel;
+
+pub use app::{AppOptions, VastgridApp};

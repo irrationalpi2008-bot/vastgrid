@@ -2,7 +2,7 @@
 //! 100M-row DemoModel. Target < 4 ms p99 (the #[test] in tests/frame_budget.rs asserts it).
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use std::sync::Arc;
-use vg_core::{GridModel, NoopNotifier};
+use vg_core::NoopNotifier;
 use vg_grid::{DemoModel, GridMetrics, Viewport, ViewportService};
 
 fn frame_budget(c: &mut Criterion) {
