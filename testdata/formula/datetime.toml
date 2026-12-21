@@ -1,0 +1,1925 @@
+# Golden cases for date/time functions (crates/vg-fn/src/datetime.rs) and TEXT() number
+# formatting (crates/vg-fn/src/fmt.rs). Expected values: Microsoft function-reference examples
+# (status verified) or results that follow from documented rules; serials < 61, DATEDIF "MD",
+# YEARFRAC basis 1 and other unclear corners are marked unverified.
+
+[[case]]
+formula = "DATE(2011,1,1)"
+expected = 40544
+status = "verified"
+note = "DATE doc example (A2:C2 = 2011,1,1)"
+
+[[case]]
+formula = "DATE(2008,1,2)"
+expected = 39449
+status = "verified"
+note = "DATE doc: January 2, 2008"
+
+[[case]]
+formula = "DATE(108,1,2)"
+expected = 39449
+status = "verified"
+note = "DATE doc: years 0-1899 are added to 1900"
+
+[[case]]
+formula = "DATE(2008,14,2)"
+expected = 39846
+status = "verified"
+note = "DATE doc: month 14 rolls into the next year"
+
+[[case]]
+formula = "DATE(2008,-3,2)"
+expected = 39327
+status = "verified"
+note = "DATE doc: negative month"
+
+[[case]]
+formula = "DATE(2008,1,35)"
+expected = 39482
+status = "verified"
+note = "DATE doc: day 35 rolls into February"
+
+[[case]]
+formula = "DATE(2008,1,-15)"
+expected = 39432
+status = "verified"
+note = "DATE doc: negative day"
+
+[[case]]
+formula = "DATE(1900,1,1)"
+expected = 1
+status = "verified"
+note = "serial 1"
+
+[[case]]
+formula = "DATE(9999,12,31)"
+expected = 2958465
+status = "verified"
+note = "last valid date"
+
+[[case]]
+formula = "DATE(10000,1,1)"
+expected = "#NUM!"
+status = "verified"
+note = "DATE doc: year >= 10000 is #NUM!"
+
+[[case]]
+formula = "DATE(-1,1,1)"
+expected = "#NUM!"
+status = "verified"
+note = "DATE doc: negative year is #NUM!"
+
+[[case]]
+formula = "DATE(0,1,1)"
+expected = 1
+status = "verified"
+note = "year 0 => 1900"
+
+[[case]]
+formula = "DATE(1899,12,31)"
+expected = 693962
+status = "verified"
+note = "1899 is below 1900, so 1900 is added"
+
+[[case]]
+formula = "DATE(2020,2,29)"
+expected = 43890
+status = "verified"
+note = "leap day"
+
+[[case]]
+formula = "DATE(2019,2,29)"
+expected = 43525
+status = "verified"
+note = "day rolls over"
+
+[[case]]
+formula = "DATE(2020,0,1)"
+expected = 43800
+status = "verified"
+note = "month 0 is December of the previous year"
+
+[[case]]
+formula = "DATE(2020,12,32)"
+expected = 44197
+status = "unverified"
+
+[[case]]
+formula = "DATE(2020.9,1.9,1.9)"
+expected = 43831
+status = "verified"
+note = "arguments are truncated"
+
+[[case]]
+formula = "DATE(1900,2,29)"
+expected = 60
+status = "unverified"
+note = "fake 1900 leap day"
+
+[[case]]
+formula = "DATE(1900,3,1)"
+expected = 61
+status = "verified"
+
+[[case]]
+formula = "DATE(1900,1,0)"
+expected = 0
+status = "unverified"
+note = "serial 0 (1900-01-00)"
+
+[[case]]
+formula = "DATE(1900,1,-1)"
+expected = "#NUM!"
+status = "unverified"
+note = "before serial 0"
+
+[[case]]
+formula = "DATE(9999,12,32)"
+expected = "#NUM!"
+status = "verified"
+note = "past 9999-12-31"
+
+[[case]]
+formula = "DATE(2024,3,15)"
+expected = 45366
+status = "verified"
+
+[[case]]
+formula = "DATE(\"2024\",\"3\",\"15\")"
+expected = 45366
+status = "verified"
+note = "numeric text is coerced"
+
+[[case]]
+formula = "DATE(A1,A2,A3)"
+inputs = { A1 = 2024, A2 = 3, A3 = 15 }
+expected = 45366
+status = "verified"
+
+[[case]]
+formula = "DATE(2024,3,\"x\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "DATE(2024,A1,1)"
+inputs = { A1 = "#DIV/0!" }
+expected = "#DIV/0!"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "DATE(2000,600,1)"
+expected = 54758
+status = "unverified"
+
+[[case]]
+formula = "TIME(12,0,0)"
+expected = 0.5
+status = "verified"
+note = "TIME doc example"
+
+[[case]]
+formula = "TIME(16,48,10)"
+expected = 0.7001157407407408
+status = "verified"
+note = "TIME doc example 0.7001157"
+
+[[case]]
+formula = "TIME(27,0,0)"
+expected = 0.125
+status = "verified"
+note = "TIME doc: hours > 23 wrap"
+
+[[case]]
+formula = "TIME(0,750,0)"
+expected = 0.5208333333333334
+status = "verified"
+note = "TIME doc: TIME(0,750,0) = TIME(12,30,0)"
+
+[[case]]
+formula = "TIME(0,0,2000)"
+expected = 0.023148148148148147
+status = "verified"
+note = "TIME doc: TIME(0,0,2000) = TIME(0,33,22)"
+
+[[case]]
+formula = "TIME(1,-1,0)"
+expected = 0.04097222222222222
+status = "unverified"
+note = "negative minutes borrow from hours"
+
+[[case]]
+formula = "TIME(0,0,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative result is #NUM!"
+
+[[case]]
+formula = "TIME(24,0,0)"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "TIME(32768,0,0)"
+expected = "#NUM!"
+status = "unverified"
+note = "argument above 32767"
+
+[[case]]
+formula = "TIME(1.9,30.9,0)"
+expected = 0.0625
+status = "verified"
+note = "arguments truncated"
+
+[[case]]
+formula = "YEAR(\"7/5/2008\")"
+expected = 2008
+status = "verified"
+note = "YEAR doc example"
+
+[[case]]
+formula = "YEAR(\"7/5/2010\")"
+expected = 2010
+status = "verified"
+note = "YEAR doc example"
+
+[[case]]
+formula = "MONTH(\"15-Apr-11\")"
+expected = 4
+status = "verified"
+note = "MONTH doc example"
+
+[[case]]
+formula = "DAY(\"15-Apr-11\")"
+expected = 15
+status = "verified"
+note = "DAY doc example"
+
+[[case]]
+formula = "YEAR(45366.75)"
+expected = 2024
+status = "verified"
+
+[[case]]
+formula = "MONTH(45366)"
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "DAY(45366)"
+expected = 15
+status = "verified"
+
+[[case]]
+formula = "YEAR(0)"
+expected = 1900
+status = "unverified"
+note = "serial 0 is 1900-01-00"
+
+[[case]]
+formula = "MONTH(0)"
+expected = 1
+status = "unverified"
+
+[[case]]
+formula = "DAY(0)"
+expected = 0
+status = "unverified"
+
+[[case]]
+formula = "MONTH(60)"
+expected = 2
+status = "unverified"
+note = "fake 1900-02-29"
+
+[[case]]
+formula = "DAY(60)"
+expected = 29
+status = "unverified"
+note = "fake 1900-02-29"
+
+[[case]]
+formula = "DAY(59)"
+expected = 28
+status = "unverified"
+
+[[case]]
+formula = "DAY(61)"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "YEAR(-1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative serial"
+
+[[case]]
+formula = "YEAR(2958465)"
+expected = 9999
+status = "verified"
+
+[[case]]
+formula = "YEAR(2958466)"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "YEAR(\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "MONTH(A1)"
+inputs = { A1 = "2024-03-15" }
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "YEAR(A1)"
+inputs = { B1 = 1 }
+expected = 1900
+status = "unverified"
+note = "empty cell is serial 0"
+
+[[case]]
+formula = "DAY(DATE(2024,2,29))"
+expected = 29
+status = "verified"
+
+[[case]]
+formula = "MONTH(DATE(2024,13,1))"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "HOUR(0.75)"
+expected = 18
+status = "verified"
+note = "HOUR doc example"
+
+[[case]]
+formula = "HOUR(\"7/18/2011 7:45\")"
+expected = 7
+status = "verified"
+note = "HOUR doc example"
+
+[[case]]
+formula = "HOUR(\"4/21/2012\")"
+expected = 0
+status = "verified"
+note = "HOUR doc example"
+
+[[case]]
+formula = "MINUTE(\"12:45:00 PM\")"
+expected = 45
+status = "verified"
+note = "MINUTE doc example"
+
+[[case]]
+formula = "SECOND(\"4:48:18 PM\")"
+expected = 18
+status = "verified"
+note = "SECOND doc example"
+
+[[case]]
+formula = "SECOND(\"4:48 PM\")"
+expected = 0
+status = "verified"
+note = "SECOND doc example"
+
+[[case]]
+formula = "HOUR(45366.5)"
+expected = 12
+status = "verified"
+
+[[case]]
+formula = "MINUTE(TIME(10,59,30))"
+expected = 59
+status = "verified"
+
+[[case]]
+formula = "SECOND(TIME(10,59,30))"
+expected = 30
+status = "verified"
+
+[[case]]
+formula = "HOUR(-0.5)"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "SECOND(0.6/86400)"
+expected = 1
+status = "unverified"
+note = "sub-second values round to the nearest second"
+
+[[case]]
+formula = "HOUR(\"25:00\")"
+expected = 1
+status = "unverified"
+note = "25:00 parses as 1 day + 1 hour"
+
+[[case]]
+formula = "MINUTE(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "WEEKDAY(\"2/14/2008\")"
+expected = 5
+status = "verified"
+note = "WEEKDAY doc example"
+
+[[case]]
+formula = "WEEKDAY(\"2/14/2008\",2)"
+expected = 4
+status = "verified"
+note = "WEEKDAY doc example"
+
+[[case]]
+formula = "WEEKDAY(\"2/14/2008\",3)"
+expected = 3
+status = "verified"
+note = "WEEKDAY doc example"
+
+[[case]]
+formula = "WEEKDAY(45366,1)"
+expected = 6
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,2)"
+expected = 5
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,3)"
+expected = 4
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,11)"
+expected = 5
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,12)"
+expected = 4
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,13)"
+expected = 3
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,14)"
+expected = 2
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,15)"
+expected = 1
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,16)"
+expected = 7
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,17)"
+expected = 6
+status = "verified"
+note = "2024-03-15 is a Friday; documented return-type table"
+
+[[case]]
+formula = "WEEKDAY(45366,4)"
+expected = "#NUM!"
+status = "verified"
+note = "invalid return type"
+
+[[case]]
+formula = "WEEKDAY(1)"
+expected = 1
+status = "unverified"
+note = "Excel treats 1900-01-01 as a Sunday"
+
+[[case]]
+formula = "WEEKDAY(0)"
+expected = 7
+status = "unverified"
+note = "serial 0 is a Saturday"
+
+[[case]]
+formula = "WEEKDAY(61)"
+expected = 5
+status = "verified"
+note = "1900-03-01 is a Thursday"
+
+[[case]]
+formula = "WEEKDAY(-1)"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "WEEKNUM(\"3/9/2012\")"
+expected = 10
+status = "verified"
+note = "WEEKNUM doc example"
+
+[[case]]
+formula = "WEEKNUM(\"3/9/2012\",2)"
+expected = 11
+status = "verified"
+note = "WEEKNUM doc example"
+
+[[case]]
+formula = "ISOWEEKNUM(\"3/9/2012\")"
+expected = 10
+status = "verified"
+note = "ISOWEEKNUM doc example"
+
+[[case]]
+formula = "WEEKNUM(DATE(2024,1,1),1)"
+expected = 1
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2024,1,6),1)"
+expected = 1
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2024,1,7),1)"
+expected = 2
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2024,1,7),2)"
+expected = 1
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2024,1,8),2)"
+expected = 2
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2024,12,31),1)"
+expected = 53
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2023,1,1),2)"
+expected = 1
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2023,1,1),11)"
+expected = 1
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2023,1,3),12)"
+expected = 2
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2023,1,4),13)"
+expected = 2
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2021,1,1),14)"
+expected = 1
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2021,1,2),16)"
+expected = 2
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "WEEKNUM(DATE(2021,1,3),17)"
+expected = 2
+status = "verified"
+note = "week containing January 1 is week 1"
+
+[[case]]
+formula = "ISOWEEKNUM(DATE(2021,1,1))"
+expected = 53
+status = "verified"
+note = "ISO 8601 week"
+
+[[case]]
+formula = "WEEKNUM(DATE(2021,1,1),21)"
+expected = 53
+status = "verified"
+note = "return type 21 is ISO 8601"
+
+[[case]]
+formula = "ISOWEEKNUM(DATE(2021,1,4))"
+expected = 1
+status = "verified"
+note = "ISO 8601 week"
+
+[[case]]
+formula = "WEEKNUM(DATE(2021,1,4),21)"
+expected = 1
+status = "verified"
+note = "return type 21 is ISO 8601"
+
+[[case]]
+formula = "ISOWEEKNUM(DATE(2020,12,31))"
+expected = 53
+status = "verified"
+note = "ISO 8601 week"
+
+[[case]]
+formula = "WEEKNUM(DATE(2020,12,31),21)"
+expected = 53
+status = "verified"
+note = "return type 21 is ISO 8601"
+
+[[case]]
+formula = "ISOWEEKNUM(DATE(2024,12,30))"
+expected = 1
+status = "verified"
+note = "ISO 8601 week"
+
+[[case]]
+formula = "WEEKNUM(DATE(2024,12,30),21)"
+expected = 1
+status = "verified"
+note = "return type 21 is ISO 8601"
+
+[[case]]
+formula = "ISOWEEKNUM(DATE(2026,1,1))"
+expected = 1
+status = "verified"
+note = "ISO 8601 week"
+
+[[case]]
+formula = "WEEKNUM(DATE(2026,1,1),21)"
+expected = 1
+status = "verified"
+note = "return type 21 is ISO 8601"
+
+[[case]]
+formula = "ISOWEEKNUM(DATE(2015,12,31))"
+expected = 53
+status = "verified"
+note = "ISO 8601 week"
+
+[[case]]
+formula = "WEEKNUM(DATE(2015,12,31),21)"
+expected = 53
+status = "verified"
+note = "return type 21 is ISO 8601"
+
+[[case]]
+formula = "WEEKNUM(45366,3)"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "NOW()"
+expected = 45366.5
+status = "verified"
+note = "golden runner fixes NOW at 2024-03-15 12:00"
+
+[[case]]
+formula = "TODAY()"
+expected = 45366
+status = "verified"
+note = "integer part of NOW"
+
+[[case]]
+formula = "DATEVALUE(\"8/22/2011\")"
+expected = 40777
+status = "verified"
+note = "DATEVALUE doc example"
+
+[[case]]
+formula = "DATEVALUE(\"22-MAY-2011\")"
+expected = 40685
+status = "verified"
+note = "DATEVALUE doc example"
+
+[[case]]
+formula = "DATEVALUE(\"2011/02/23\")"
+expected = 40597
+status = "verified"
+note = "DATEVALUE doc example"
+
+[[case]]
+formula = "DATEVALUE(\"5-JUL\")"
+expected = 45478
+status = "verified"
+note = "DATEVALUE doc: year-less text uses the current year (NOW is 2024)"
+
+[[case]]
+formula = "DATEVALUE(\"January 2, 2020\")"
+expected = 43832
+status = "verified"
+
+[[case]]
+formula = "DATEVALUE(\"1/2/2020 13:45\")"
+expected = 43832
+status = "verified"
+note = "time part ignored"
+
+[[case]]
+formula = "DATEVALUE(\"2020-01-02\")"
+expected = 43832
+status = "verified"
+
+[[case]]
+formula = "DATEVALUE(\"1/2/29\")"
+expected = 47120
+status = "verified"
+note = "two-digit years 00-29 are 2000s"
+
+[[case]]
+formula = "DATEVALUE(\"1/2/30\")"
+expected = 10960
+status = "verified"
+note = "two-digit years 30-99 are 1900s"
+
+[[case]]
+formula = "DATEVALUE(\"13/1/2020\")"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US month first"
+
+[[case]]
+formula = "DATEVALUE(\"hello\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "DATEVALUE(45366)"
+expected = "#VALUE!"
+status = "unverified"
+note = "non-text argument"
+
+[[case]]
+formula = "DATEVALUE(\"2/29/2021\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "TIMEVALUE(\"2:24 AM\")"
+expected = 0.1
+status = "verified"
+note = "TIMEVALUE doc example"
+
+[[case]]
+formula = "TIMEVALUE(\"22-Aug-2011 6:35 AM\")"
+expected = 0.2743055555555556
+status = "verified"
+note = "TIMEVALUE doc example 0.2743056"
+
+[[case]]
+formula = "TIMEVALUE(\"12:30:45\")"
+expected = 0.5213541666666667
+status = "verified"
+
+[[case]]
+formula = "TIMEVALUE(\"12 AM\")"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "TIMEVALUE(\"12:00 PM\")"
+expected = 0.5
+status = "verified"
+
+[[case]]
+formula = "TIMEVALUE(\"13:00 PM\")"
+expected = "#VALUE!"
+status = "unverified"
+
+[[case]]
+formula = "TIMEVALUE(\"1/2/2020\")"
+expected = 0
+status = "verified"
+note = "date-only text has time 0"
+
+[[case]]
+formula = "TIMEVALUE(\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "EDATE(DATE(2011,1,15),1)"
+expected = 40589
+status = "verified"
+note = "EDATE doc example"
+
+[[case]]
+formula = "EDATE(DATE(2011,1,15),-1)"
+expected = 40527
+status = "verified"
+note = "EDATE doc example"
+
+[[case]]
+formula = "EDATE(DATE(2011,1,15),2)"
+expected = 40617
+status = "verified"
+note = "EDATE doc example"
+
+[[case]]
+formula = "EDATE(DATE(2011,1,31),1)"
+expected = 40602
+status = "verified"
+note = "day clamped to month end"
+
+[[case]]
+formula = "EDATE(DATE(2012,1,31),1)"
+expected = 40968
+status = "verified"
+note = "day clamped to month end (leap)"
+
+[[case]]
+formula = "EDATE(DATE(2011,3,31),-1.9)"
+expected = 40602
+status = "verified"
+note = "months truncated"
+
+[[case]]
+formula = "EDATE(DATE(2011,1,15),\"x\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "EDATE(-1,1)"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "EDATE(DATE(1900,1,15),-1)"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "EOMONTH(DATE(2011,1,1),1)"
+expected = 40602
+status = "verified"
+note = "EOMONTH doc example"
+
+[[case]]
+formula = "EOMONTH(DATE(2011,1,1),-3)"
+expected = 40482
+status = "verified"
+note = "EOMONTH doc example"
+
+[[case]]
+formula = "EOMONTH(DATE(2024,2,10),0)"
+expected = 45351
+status = "verified"
+
+[[case]]
+formula = "EOMONTH(DATE(2024,12,31),1)"
+expected = 45688
+status = "verified"
+
+[[case]]
+formula = "EOMONTH(DATE(2024,5,15),-14)"
+expected = 45016
+status = "verified"
+
+[[case]]
+formula = "EOMONTH(DATE(9999,12,1),1)"
+expected = "#NUM!"
+status = "verified"
+
+[[case]]
+formula = "EOMONTH(\"1/15/2020\",0)"
+expected = 43861
+status = "verified"
+
+[[case]]
+formula = "DATEDIF(\"1/1/2001\",\"1/1/2003\",\"Y\")"
+expected = 2
+status = "verified"
+note = "DATEDIF doc example"
+
+[[case]]
+formula = "DATEDIF(\"6/1/2001\",\"8/15/2002\",\"D\")"
+expected = 440
+status = "verified"
+note = "DATEDIF doc example"
+
+[[case]]
+formula = "DATEDIF(\"6/1/2001\",\"8/15/2002\",\"YD\")"
+expected = 75
+status = "verified"
+note = "DATEDIF doc example"
+
+[[case]]
+formula = "DATEDIF(\"6/1/2001\",\"8/15/2002\",\"MD\")"
+expected = 14
+status = "unverified"
+note = "MD quirk"
+
+[[case]]
+formula = "DATEDIF(\"6/1/2001\",\"8/15/2002\",\"M\")"
+expected = 14
+status = "verified"
+
+[[case]]
+formula = "DATEDIF(\"6/1/2001\",\"8/15/2002\",\"YM\")"
+expected = 2
+status = "verified"
+
+[[case]]
+formula = "DATEDIF(\"1/31/2015\",\"3/1/2015\",\"MD\")"
+expected = -2
+status = "unverified"
+note = "documented MD quirk; known Excel result"
+
+[[case]]
+formula = "DATEDIF(\"1/31/2024\",\"3/1/2024\",\"MD\")"
+expected = -1
+status = "unverified"
+note = "MD quirk"
+
+[[case]]
+formula = "DATEDIF(\"1/31/2024\",\"2/29/2024\",\"M\")"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "DATEDIF(\"1/31/2024\",\"3/31/2024\",\"m\")"
+expected = 2
+status = "verified"
+note = "unit is case-insensitive"
+
+[[case]]
+formula = "DATEDIF(\"3/15/2020\",\"3/14/2024\",\"Y\")"
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "DATEDIF(\"3/15/2020\",\"3/15/2024\",\"Y\")"
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "DATEDIF(\"2/1/2024\",\"1/1/2024\",\"D\")"
+expected = "#NUM!"
+status = "verified"
+note = "start after end"
+
+[[case]]
+formula = "DATEDIF(\"1/1/2024\",\"2/1/2024\",\"X\")"
+expected = "#NUM!"
+status = "verified"
+note = "bad unit"
+
+[[case]]
+formula = "DATEDIF(\"12/25/2023\",\"1/5/2024\",\"YD\")"
+expected = 11
+status = "unverified"
+
+[[case]]
+formula = "DATEDIF(\"5/20/2020\",\"3/10/2024\",\"YM\")"
+expected = 9
+status = "verified"
+
+[[case]]
+formula = "DAYS(\"15-MAR-2021\",\"1-FEB-2021\")"
+expected = 42
+status = "verified"
+note = "DAYS doc example"
+
+[[case]]
+formula = "DAYS(A1,A2)"
+inputs = { A1 = "31-DEC-2021", A2 = "1-JAN-2021" }
+expected = 364
+status = "verified"
+note = "DAYS doc example"
+
+[[case]]
+formula = "DAYS(DATE(2024,1,1),DATE(2024,3,1))"
+expected = -60
+status = "verified"
+
+[[case]]
+formula = "DAYS(\"x\",1)"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "DAYS360(DATE(2011,1,30),DATE(2011,2,1))"
+expected = 1
+status = "verified"
+note = "DAYS360 doc example"
+
+[[case]]
+formula = "DAYS360(DATE(2011,1,1),DATE(2011,12,31))"
+expected = 360
+status = "verified"
+note = "DAYS360 doc example"
+
+[[case]]
+formula = "DAYS360(DATE(2011,1,1),DATE(2011,2,1))"
+expected = 30
+status = "verified"
+note = "DAYS360 doc example"
+
+[[case]]
+formula = "DAYS360(DATE(2011,1,1),DATE(2011,12,31),TRUE)"
+expected = 359
+status = "verified"
+note = "European method"
+
+[[case]]
+formula = "DAYS360(DATE(2011,1,31),DATE(2011,3,31))"
+expected = 60
+status = "verified"
+note = "US: both 31 -> 30"
+
+[[case]]
+formula = "DAYS360(DATE(2011,2,28),DATE(2011,3,31))"
+expected = 30
+status = "unverified"
+note = "US: start last day of Feb -> 30, then end 31 -> 30"
+
+[[case]]
+formula = "DAYS360(DATE(2011,2,28),DATE(2011,3,31),TRUE)"
+expected = 32
+status = "verified"
+note = "European"
+
+[[case]]
+formula = "DAYS360(DATE(2011,3,31),DATE(2011,1,1))"
+expected = -89
+status = "unverified"
+note = "start after end: computed directly, no swap"
+
+[[case]]
+formula = "NETWORKDAYS(A2,A3)"
+inputs = { A2 = "10/1/2012", A3 = "3/1/2013", A4 = "11/22/2012", A5 = "12/4/2012", A6 = "1/21/2013" }
+expected = 110
+status = "verified"
+note = "NETWORKDAYS doc example"
+
+[[case]]
+formula = "NETWORKDAYS(A2,A3,A4)"
+inputs = { A2 = "10/1/2012", A3 = "3/1/2013", A4 = "11/22/2012", A5 = "12/4/2012", A6 = "1/21/2013" }
+expected = 109
+status = "verified"
+note = "NETWORKDAYS doc example"
+
+[[case]]
+formula = "NETWORKDAYS(A2,A3,A4:A6)"
+inputs = { A2 = "10/1/2012", A3 = "3/1/2013", A4 = "11/22/2012", A5 = "12/4/2012", A6 = "1/21/2013" }
+expected = 107
+status = "verified"
+note = "NETWORKDAYS doc example"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,1,31))"
+expected = 22
+status = "verified"
+note = "NETWORKDAYS.INTL doc example"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2006,1,31),DATE(2006,1,1))"
+expected = -22
+status = "unverified"
+note = "doc text says -21; the symmetric count is -22"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,2,1),7,{\"2006/1/2\",\"2006/1/16\"})"
+expected = 22
+status = "verified"
+note = "NETWORKDAYS.INTL doc example"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,2,1),\"0010001\",{\"2006/1/2\",\"2006/1/16\"})"
+expected = 20
+status = "verified"
+note = "NETWORKDAYS.INTL doc example"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,3,31),2)"
+expected = 65
+status = "verified"
+note = "weekend code table"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,3,31),11)"
+expected = 78
+status = "verified"
+note = "weekend code table"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,3,31),17)"
+expected = 78
+status = "verified"
+note = "weekend code table"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,3,31),12)"
+expected = 78
+status = "verified"
+note = "weekend code table"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,31),\"0000000\")"
+expected = 31
+status = "verified"
+note = "no weekend days"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,31),\"1111111\")"
+expected = "#VALUE!"
+status = "unverified"
+note = "all-weekend string"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,31),8)"
+expected = "#NUM!"
+status = "verified"
+note = "invalid weekend code"
+
+[[case]]
+formula = "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,31),\"000011\")"
+expected = "#VALUE!"
+status = "verified"
+note = "weekend string must have 7 characters"
+
+[[case]]
+formula = "NETWORKDAYS(DATE(2024,3,16),DATE(2024,3,17))"
+expected = 0
+status = "verified"
+note = "weekend only"
+
+[[case]]
+formula = "NETWORKDAYS(DATE(2024,1,1),DATE(2024,12,31))"
+expected = 262
+status = "verified"
+
+[[case]]
+formula = "NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,10),{45293,45293,45294})"
+expected = 6
+status = "unverified"
+note = "duplicate holidays counted once"
+
+[[case]]
+formula = "NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,10),A1)"
+inputs = { A1 = "#N/A" }
+expected = "#N/A"
+status = "verified"
+note = "error in holidays propagates"
+
+[[case]]
+formula = "WORKDAY(A2,A3)"
+inputs = { A2 = "10/1/2008", A3 = 151, A4 = "11/26/2008", A5 = "12/4/2008", A6 = "1/21/2009" }
+expected = 39933
+status = "verified"
+note = "WORKDAY doc example (4/30/2009)"
+
+[[case]]
+formula = "WORKDAY(A2,A3,A4:A6)"
+inputs = { A2 = "10/1/2008", A3 = 151, A4 = "11/26/2008", A5 = "12/4/2008", A6 = "1/21/2009" }
+expected = 39938
+status = "verified"
+note = "WORKDAY doc example (5/5/2009)"
+
+[[case]]
+formula = "WORKDAY.INTL(DATE(2012,1,1),30,0)"
+expected = "#NUM!"
+status = "verified"
+note = "WORKDAY.INTL doc example"
+
+[[case]]
+formula = "WORKDAY.INTL(DATE(2012,1,1),90,11)"
+expected = 41013
+status = "verified"
+note = "WORKDAY.INTL doc example"
+
+[[case]]
+formula = "TEXT(WORKDAY.INTL(DATE(2012,1,1),30,17),\"m/dd/yyyy\")"
+expected = "2/05/2012"
+status = "verified"
+note = "WORKDAY.INTL doc example"
+
+[[case]]
+formula = "WORKDAY(DATE(2024,3,15),1)"
+expected = 45369
+status = "verified"
+
+[[case]]
+formula = "WORKDAY(DATE(2024,3,15),-1)"
+expected = 45365
+status = "verified"
+
+[[case]]
+formula = "WORKDAY(DATE(2024,3,16),0)"
+expected = 45367
+status = "verified"
+
+[[case]]
+formula = "WORKDAY(DATE(2024,3,16),1)"
+expected = 45369
+status = "verified"
+
+[[case]]
+formula = "WORKDAY(DATE(2024,1,1),260)"
+expected = 45656
+status = "verified"
+
+[[case]]
+formula = "WORKDAY(DATE(2024,1,1),-10)"
+expected = 45278
+status = "verified"
+
+[[case]]
+formula = "WORKDAY.INTL(DATE(2024,3,15),1,\"0000011\")"
+expected = 45369
+status = "verified"
+
+[[case]]
+formula = "WORKDAY.INTL(DATE(2024,3,15),1,7)"
+expected = 45368
+status = "verified"
+note = "Fri+Sat weekend"
+
+[[case]]
+formula = "WORKDAY.INTL(DATE(2024,3,15),5,\"1111111\")"
+expected = "#VALUE!"
+status = "verified"
+note = "WORKDAY.INTL doc: all-ones string is invalid"
+
+[[case]]
+formula = "WORKDAY(DATE(2024,3,15),2,DATE(2024,3,18))"
+expected = 45371
+status = "verified"
+note = "holiday skipped"
+
+[[case]]
+formula = "WORKDAY(DATE(9999,12,30),5)"
+expected = "#NUM!"
+status = "verified"
+note = "result past 9999-12-31"
+
+[[case]]
+formula = "YEARFRAC(DATE(2012,1,1),DATE(2012,7,30))"
+expected = 0.5805555555555556
+status = "verified"
+note = "YEARFRAC doc example"
+tol = 1e-08
+
+[[case]]
+formula = "YEARFRAC(DATE(2012,1,1),DATE(2012,7,30),1)"
+expected = 0.5765027322404371
+status = "verified"
+note = "YEARFRAC doc example 0.57650273"
+tol = 1e-08
+
+[[case]]
+formula = "YEARFRAC(DATE(2012,1,1),DATE(2012,7,30),3)"
+expected = 0.5780821917808219
+status = "verified"
+note = "YEARFRAC doc example 0.57808219"
+tol = 1e-08
+
+[[case]]
+formula = "YEARFRAC(DATE(2012,1,1),DATE(2012,7,30),2)"
+expected = 0.5861111111111111
+status = "verified"
+
+[[case]]
+formula = "YEARFRAC(DATE(2012,1,1),DATE(2012,7,30),4)"
+expected = 0.5805555555555556
+status = "verified"
+
+[[case]]
+formula = "YEARFRAC(DATE(2012,7,30),DATE(2012,1,1))"
+expected = 0.5805555555555556
+status = "verified"
+note = "order does not matter"
+tol = 1e-12
+
+[[case]]
+formula = "YEARFRAC(DATE(2012,1,1),DATE(2012,7,30),5)"
+expected = "#NUM!"
+status = "verified"
+note = "invalid basis"
+
+[[case]]
+formula = "YEARFRAC(DATE(2011,1,31),DATE(2011,3,31))"
+expected = 0.16666666666666666
+status = "verified"
+note = "30/360 with both 31sts"
+
+[[case]]
+formula = "YEARFRAC(DATE(2011,2,28),DATE(2011,3,31))"
+expected = 0.08611111111111111
+status = "unverified"
+note = "US 30/360 February rule"
+
+[[case]]
+formula = "YEARFRAC(DATE(2011,2,28),DATE(2012,2,29))"
+expected = 1
+status = "unverified"
+note = "both last day of February"
+
+[[case]]
+formula = "YEARFRAC(DATE(2010,6,1),DATE(2012,6,1),1)"
+expected = 2.0009124087591244
+status = "unverified"
+note = "actual/actual over several years uses the average year length"
+
+[[case]]
+formula = "YEARFRAC(DATE(2011,6,1),DATE(2012,5,31),1)"
+expected = 0.9972677595628415
+status = "unverified"
+note = "spans Feb 29"
+
+[[case]]
+formula = "YEARFRAC(DATE(2011,1,1),DATE(2011,12,31),1)"
+expected = 0.9972602739726028
+status = "verified"
+
+[[case]]
+formula = "YEARFRAC(DATE(2024,1,1),DATE(2024,1,1))"
+expected = 0
+status = "verified"
+
+[[case]]
+formula = "YEARFRAC(DATE(2011,1,1),DATE(2011,12,31),4)"
+expected = 0.9972222222222222
+status = "verified"
+
+[[case]]
+formula = "TEXT(1234.567,\"$#,##0.00\")"
+expected = "$1,234.57"
+status = "verified"
+note = "TEXT doc example"
+
+[[case]]
+formula = "TEXT(0.285,\"0.0%\")"
+expected = "28.5%"
+status = "verified"
+note = "TEXT doc example"
+
+[[case]]
+formula = "TEXT(4.34,\"# ?/?\")"
+expected = "4 1/3"
+status = "verified"
+note = "TEXT doc example"
+
+[[case]]
+formula = "TEXT(12200000,\"0.00E+00\")"
+expected = "1.22E+07"
+status = "verified"
+note = "TEXT doc example"
+
+[[case]]
+formula = "TEXT(1234567898,\"[<=9999999]###-####;(###) ###-####\")"
+expected = "(123) 456-7898"
+status = "verified"
+note = "TEXT doc example"
+
+[[case]]
+formula = "TEXT(1234,\"0000000\")"
+expected = "0001234"
+status = "verified"
+note = "TEXT doc example"
+
+[[case]]
+formula = "TEXT(123456,\"##0° 00' 00''\")"
+expected = "12° 34' 56''"
+status = "verified"
+note = "TEXT doc example"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,15),\"MM/DD/YY\")"
+expected = "03/15/24"
+status = "verified"
+note = "TEXT doc format code"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,15),\"DDDD\")"
+expected = "Friday"
+status = "verified"
+note = "TEXT doc format code"
+
+[[case]]
+formula = "TEXT(NOW(),\"H:MM AM/PM\")"
+expected = "12:00 PM"
+status = "verified"
+note = "TEXT doc format code"
+
+[[case]]
+formula = "TEXT(2.675,\"0.00\")"
+expected = "2.68"
+status = "unverified"
+note = "half away from zero on the 15-digit decimal"
+
+[[case]]
+formula = "TEXT(1.005,\"0.00\")"
+expected = "1.01"
+status = "unverified"
+note = "15-digit decimal rounding"
+
+[[case]]
+formula = "TEXT(99.995,\"0.00\")"
+expected = "100.00"
+status = "unverified"
+note = "15-digit decimal rounding"
+
+[[case]]
+formula = "TEXT(1234.5,\"#,##0\")"
+expected = "1,235"
+status = "verified"
+note = "thousands separator; half away from zero"
+
+[[case]]
+formula = "TEXT(-1234.5,\"#,##0.00\")"
+expected = "-1,234.50"
+status = "verified"
+
+[[case]]
+formula = "TEXT(1234567,\"#,##0,\")"
+expected = "1,235"
+status = "verified"
+note = "trailing comma scales by 1000"
+
+[[case]]
+formula = "TEXT(1234567,\"0.0,,\")"
+expected = "1.2"
+status = "verified"
+note = "two trailing commas scale by 1,000,000"
+
+[[case]]
+formula = "TEXT(1234567.891,\"#,##0.00\")"
+expected = "1,234,567.89"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0.5,\"#.##\")"
+expected = ".5"
+status = "verified"
+note = "# shows no insignificant zeros"
+
+[[case]]
+formula = "TEXT(5,\"#.##\")"
+expected = "5."
+status = "verified"
+note = "decimal point is always shown"
+
+[[case]]
+formula = "TEXT(-5,\"0;(0)\")"
+expected = "(5)"
+status = "verified"
+note = "negative section drops the minus sign"
+
+[[case]]
+formula = "TEXT(0,\"0;-0;\"\"zero\"\"\")"
+expected = "zero"
+status = "verified"
+note = "zero section"
+
+[[case]]
+formula = "TEXT(-5,\"0;;\")"
+expected = ""
+status = "verified"
+note = "empty negative section"
+
+[[case]]
+formula = "TEXT(-0.4,\"0\")"
+expected = "-0"
+status = "unverified"
+note = "sign kept when the rounded value is zero"
+
+[[case]]
+formula = "TEXT(1.5,\"0.00%\")"
+expected = "150.00%"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0.07,\"0%\")"
+expected = "7%"
+status = "verified"
+
+[[case]]
+formula = "TEXT(123.456,\"0.0E+00\")"
+expected = "1.2E+02"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0.000123,\"0.00E+00\")"
+expected = "1.23E-04"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0.000123,\"0.00E-00\")"
+expected = "1.23E-04"
+status = "verified"
+
+[[case]]
+formula = "TEXT(12300,\"0.00E-00\")"
+expected = "1.23E04"
+status = "verified"
+note = "E- shows only negative exponent signs"
+
+[[case]]
+formula = "TEXT(12345,\"##0.0E+0\")"
+expected = "12.3E+3"
+status = "unverified"
+note = "engineering notation"
+
+[[case]]
+formula = "TEXT(0,\"0.00E+00\")"
+expected = "0.00E+00"
+status = "verified"
+
+[[case]]
+formula = "TEXT(1.5,\"# ??/??\")"
+expected = "1  1/2 "
+status = "unverified"
+note = "? pads with spaces"
+
+[[case]]
+formula = "TEXT(0.75,\"?/?\")"
+expected = "3/4"
+status = "verified"
+
+[[case]]
+formula = "TEXT(2.5,\"# ?/4\")"
+expected = "2 2/4"
+status = "verified"
+note = "fixed denominator"
+
+[[case]]
+formula = "TEXT(3.125,\"# ???/???\")"
+expected = "3   1/8  "
+status = "unverified"
+note = "numerator right-aligned, denominator left-aligned"
+
+[[case]]
+formula = "TEXT(5,\"# ?/?\")"
+expected = "5    "
+status = "unverified"
+note = "integer value blanks the fraction"
+
+[[case]]
+formula = "TEXT(1234,\"General\")"
+expected = "1234"
+status = "verified"
+
+[[case]]
+formula = "TEXT(1/3,\"General\")"
+expected = "0.333333333"
+status = "unverified"
+note = "General in TEXT uses 11 characters"
+
+[[case]]
+formula = "TEXT(123456789012,\"General\")"
+expected = "1.23457E+11"
+status = "unverified"
+note = "General switches to scientific beyond 11 digits"
+
+[[case]]
+formula = "TEXT(-2.5,\"General\")"
+expected = "-2.5"
+status = "verified"
+
+[[case]]
+formula = "TEXT(1234.5,\"\"\"$\"\"#,##0.00\")"
+expected = "$1,234.50"
+status = "verified"
+note = "quoted literal"
+
+[[case]]
+formula = "TEXT(5,\"0 \"\"units\"\"\")"
+expected = "5 units"
+status = "verified"
+
+[[case]]
+formula = "TEXT(5,\"0\\%\")"
+expected = "5%"
+status = "verified"
+note = "backslash escape"
+
+[[case]]
+formula = "TEXT(5,\"[Red]0.00\")"
+expected = "5.00"
+status = "verified"
+note = "colour tag ignored"
+
+[[case]]
+formula = "TEXT(-5,\"0.00;[Red]-0.00\")"
+expected = "-5.00"
+status = "verified"
+
+[[case]]
+formula = "TEXT(1234.5,\"[$€-407]#,##0.00\")"
+expected = "€1,234.50"
+status = "unverified"
+note = "currency tag"
+
+[[case]]
+formula = "TEXT(1234.5,\"[$-409]#,##0.0\")"
+expected = "1,234.5"
+status = "verified"
+note = "locale tag ignored"
+
+[[case]]
+formula = "TEXT(5,\"_(0_)\")"
+expected = " 5 "
+status = "unverified"
+note = "_x is a space the width of x"
+
+[[case]]
+formula = "TEXT(5,\"*-0\")"
+expected = "5"
+status = "unverified"
+note = "fill character ignored by TEXT"
+
+[[case]]
+formula = "TEXT(123456789,\"000-00-0000\")"
+expected = "123-45-6789"
+status = "verified"
+note = "literals inside the integer part"
+
+[[case]]
+formula = "TEXT(5551234,\"###-####\")"
+expected = "555-1234"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0,\"#,##0\")"
+expected = "0"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0,\"#\")"
+expected = ""
+status = "unverified"
+note = "# shows nothing for zero"
+
+[[case]]
+formula = "TEXT(0.123,\"0.0?\")"
+expected = "0.12"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0.1,\"0.0?\")"
+expected = "0.1 "
+status = "verified"
+note = "? pads with a space"
+
+[[case]]
+formula = "TEXT(1E+15,\"0\")"
+expected = "1000000000000000"
+status = "verified"
+
+[[case]]
+formula = "TEXT(12.3456,\"00.00\")"
+expected = "12.35"
+status = "verified"
+
+[[case]]
+formula = "TEXT(3,\"00\")"
+expected = "03"
+status = "verified"
+
+[[case]]
+formula = "TEXT(-3,\"00\")"
+expected = "-03"
+status = "verified"
+
+[[case]]
+formula = "TEXT(12.5,\".00\")"
+expected = "12.50"
+status = "unverified"
+note = "no integer placeholder"
+
+[[case]]
+formula = "TEXT(5,\"\")"
+expected = ""
+status = "verified"
+note = "empty format"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,15),\"yyyy-mm-dd\")"
+expected = "2024-03-15"
+status = "verified"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,15),\"ddd, mmm d, yyyy\")"
+expected = "Fri, Mar 15, 2024"
+status = "verified"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,15),\"mmmm\")"
+expected = "March"
+status = "verified"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,15),\"mmmmm\")"
+expected = "M"
+status = "verified"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,15),\"d-mmm-yy\")"
+expected = "15-Mar-24"
+status = "verified"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,5),\"m/d/yyyy\")"
+expected = "3/5/2024"
+status = "verified"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,5),\"d/m\")"
+expected = "5/3"
+status = "verified"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,5),\"mm\")"
+expected = "03"
+status = "verified"
+note = "mm without h/s is the month"
+
+[[case]]
+formula = "TEXT(0.75,\"h:mm:ss\")"
+expected = "18:00:00"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0.75,\"h:mm AM/PM\")"
+expected = "6:00 PM"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0.25,\"hh:mm A/P\")"
+expected = "06:00 A"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0,\"h AM/PM\")"
+expected = "12 AM"
+status = "verified"
+
+[[case]]
+formula = "TEXT(1.5,\"[h]:mm\")"
+expected = "36:00"
+status = "verified"
+note = "elapsed hours"
+
+[[case]]
+formula = "TEXT(0.5,\"[mm]:ss\")"
+expected = "720:00"
+status = "verified"
+note = "elapsed minutes"
+
+[[case]]
+formula = "TEXT(TIME(0,1,1),\"[ss]\")"
+expected = "61"
+status = "verified"
+note = "elapsed seconds"
+
+[[case]]
+formula = "TEXT(TIME(12,30,45),\"hh:mm:ss\")"
+expected = "12:30:45"
+status = "verified"
+
+[[case]]
+formula = "TEXT(TIME(9,5,0),\"h:m\")"
+expected = "9:5"
+status = "verified"
+note = "m after h is minutes"
+
+[[case]]
+formula = "TEXT(TIME(9,5,7),\"m:ss\")"
+expected = "5:07"
+status = "verified"
+note = "m before s is minutes"
+
+[[case]]
+formula = "TEXT(TIME(12,0,0)+0.25/86400,\"h:mm:ss.00\")"
+expected = "12:00:00.25"
+status = "verified"
+note = "fractional seconds"
+
+[[case]]
+formula = "TEXT(DATE(2024,3,15)+TIME(13,5,9),\"yyyy-mm-dd hh:mm:ss\")"
+expected = "2024-03-15 13:05:09"
+status = "verified"
+
+[[case]]
+formula = "TEXT(TIME(23,59,59.6),\"hh:mm:ss\")"
+expected = "23:59:59"
+status = "verified"
+note = "TIME truncates seconds"
+
+[[case]]
+formula = "TEXT(0.9999999,\"hh:mm:ss\")"
+expected = "00:00:00"
+status = "unverified"
+note = "rounds to the nearest second"
+
+[[case]]
+formula = "TEXT(60,\"yyyy-mm-dd\")"
+expected = "1900-02-29"
+status = "unverified"
+note = "fake 1900 leap day"
+
+[[case]]
+formula = "TEXT(0,\"m/d/yyyy\")"
+expected = "1/0/1900"
+status = "unverified"
+note = "serial 0"
+
+[[case]]
+formula = "TEXT(-1,\"yyyy\")"
+expected = "#VALUE!"
+status = "unverified"
+note = "negative date"
+
+[[case]]
+formula = "TEXT(5,\"[Bogus]0\")"
+expected = "#VALUE!"
+status = "unverified"
+note = "unknown bracket tag"
+
+[[case]]
+formula = "TEXT(5,\"\"\"abc\")"
+expected = "#VALUE!"
+status = "unverified"
+note = "unterminated quoted literal"
+
+[[case]]
+formula = "TEXT(1234.5678,\"0.000\")"
+expected = "1234.568"
+status = "verified"
+
+[[case]]
+formula = "TEXT(0.0001,\"0.00%\")"
+expected = "0.01%"
+status = "verified"
+
+[[case]]
+formula = "TEXT(1000000,\"#,###\")"
+expected = "1,000,000"
+status = "verified"
+
+[[case]]
+formula = "TEXT(999.5,\"#,##0\")"
+expected = "1,000"
+status = "verified"
+
+[[case]]
+formula = "TEXT(-0.5,\"0\")"
+expected = "-1"
+status = "verified"
+note = "half away from zero"
+
+[[case]]
+formula = "TEXT(1.25,\"0.0\")"
+expected = "1.3"
+status = "verified"
+note = "half away from zero"
+
+[[case]]
+formula = "TEXT(-1.25,\"0.0\")"
+expected = "-1.3"
+status = "verified"
+note = "half away from zero"
+
+[[case]]
+formula = "TEXT(DATE(2024,12,25),\"dddd, mmmm dd, yyyy\")"
+expected = "Wednesday, December 25, 2024"
+status = "verified"
