@@ -693,6 +693,9 @@ dependencies = [
 [[package]]
 name = "vg-datetime"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "vg-doc"
@@ -744,6 +747,8 @@ dependencies = [
 name = "vg-numfmt"
 version = "0.1.0"
 dependencies = [
+ "criterion",
+ "proptest",
  "vg-core",
  "vg-datetime",
 ]
