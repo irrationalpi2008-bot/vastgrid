@@ -8,10 +8,12 @@
 //! works on the 15-significant-digit decimal representation of the input, like Excel, so
 //! `ROUND(2.675,2) = 2.68` even though the binary double is slightly below 2.675.
 //!
-//! SUBTOTAL/AGGREGATE limitation: hidden rows and nested SUBTOTAL/AGGREGATE results cannot be
-//! detected through `EvalCtx`, so function numbers 101-111 behave like 1-11 and the "ignore
-//! hidden rows" / "ignore nested subtotals" option bits of AGGREGATE have no effect. The
-//! "ignore error values" bit (options 2, 3, 6, 7) is honoured.
+//! SUBTOTAL/AGGREGATE: cells holding nested SUBTOTAL/AGGREGATE formulas are skipped by the
+//! evaluator (vg-formula), which hands these functions an `EvalCtx` that hides such cells
+//! (always for SUBTOTAL, for AGGREGATE options 0-3). Hidden rows cannot be detected through
+//! `EvalCtx`, so function numbers 101-111 behave like 1-11 and the "ignore hidden rows" option
+//! bits of AGGREGATE have no effect. The "ignore error values" bit (options 2, 3, 6, 7) is
+//! honoured.
 use crate::stat;
 use crate::try_v;
 use crate::util::{fold_numbers, lift, num, num_r, opt_num, spec, to_int, to_num, Area, R};

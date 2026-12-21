@@ -1227,7 +1227,8 @@ formula = "OFFSET(A1,0,0,3)"
 inputs = { A1 = 1, A2 = 2, A3 = 3 }
 expected = 1
 status = "verified"
-note = "height 3 block, top-left"
+note = "height 3 block; implicitly intersected with the formula cell B1 (was evaluated at J100 expecting the top-left)"
+cell = "B1"
 
 [[case]]
 formula = "ROWS(OFFSET(A1,0,0,3,2))"
@@ -1338,7 +1339,8 @@ formula = "INDIRECT(\"B2:B3\")"
 inputs = { A2 = "B2", A3 = "B3", A4 = "George", A5 = 5, B2 = 1.333, B3 = 45, B4 = 10, B5 = 62 }
 expected = 1.333
 status = "verified"
-note = "range text, top-left"
+note = "range text; implicitly intersected with the formula cell C2 (was evaluated at J100 expecting the top-left)"
+cell = "C2"
 
 [[case]]
 formula = "ROWS(INDIRECT(\"B2:B5\"))"

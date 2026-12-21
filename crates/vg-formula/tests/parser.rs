@@ -229,3 +229,45 @@ fn precedents_and_volatility() {
     assert!(is_volatile(&p("RANDBETWEEN(1,2)"), &Default::default()));
     assert!(!is_volatile(&p("SUM(A1)"), &reg));
 }
+
+#[test]
+fn space_before_paren_after_cell_is_intersection() {
+    assert_eq!(
+        p("A1 (B1)"),
+        Expr::Binary(BinOp::Intersect, Box::new(p("A1")), Box::new(p("B1")))
+    );
+    assert_eq!(
+        p("A1:B2 (B1:C3)"),
+        Expr::Binary(BinOp::Intersect, Box::new(p("A1:B2")), Box::new(p("B1:C3")))
+    );
+    assert_eq!(rt("A1 (B1)"), "A1 B1");
+    // Without whitespace, or for a non-reference word, '(' still opens a call.
+    assert!(matches!(p("LOG10(100)"), Expr::Call { .. }));
+    assert!(matches!(p("SUM (1,2)"), Expr::Call { .. }));
+}
+
+#[test]
+fn xlfn_prefix_kept_for_unknown_functions() {
+    for s in [
+        "_xlfn._xlws.FILTER(A1:A9,B1:B9)",
+        "_xlfn._xlws.SORT(A1:A9)",
+        "_xlfn.LET(_xlpm.x,1,_xlpm.x)",
+        "_xlfn.LAMBDA(1)",
+    ] {
+        assert_eq!(rt(s), s);
+    }
+    assert_eq!(rt("_XLFN.filter(A1)"), "_xlfn.FILTER(A1)");
+    assert_eq!(rt("_xlfn.XLOOKUP(1,A:A,B:B)"), "XLOOKUP(1,A:A,B:B)");
+    assert_eq!(rt("_xlfn.IFS(TRUE,1)"), "IFS(TRUE,1)");
+    assert_eq!(rt("_xlfn.SINGLE(A1:A3)"), "SINGLE(A1:A3)");
+    assert!(parse("_xlfn.()", &ctx()).is_err());
+}
+
+#[test]
+fn xlfn_prefix_stripped_for_every_registered_file_name() {
+    let reg = vg_fn::default_registry();
+    for s in reg.iter() {
+        let Some(f) = s.file_name else { continue };
+        assert_eq!(rt(&format!("{f}(1)")), format!("{}(1)", s.name), "{f}");
+    }
+}

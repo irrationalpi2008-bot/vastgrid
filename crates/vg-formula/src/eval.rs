@@ -26,6 +26,12 @@ pub(crate) trait Host {
     }
     /// Stores a memoised range aggregate.
     fn memo_put(&self, _key: String, _v: Value) {}
+    /// True when the cell holds a formula whose outermost call is SUBTOTAL or AGGREGATE.
+    /// SUBTOTAL (and AGGREGATE with options 0-3) skip such cells in their references so that
+    /// nested subtotals are not counted twice. Hosts that do not track formulas return false.
+    fn is_subtotal_cell(&self, _s: SheetId, _at: CellRef) -> bool {
+        false
+    }
 }
 
 /// Host over a bare `CellProvider`.
@@ -393,23 +399,9 @@ impl<'a> Ev<'a> {
         let r = self.eval(e, true, true);
         let v = match r {
             R::V(v) => first_of(v),
-            R::Ref(sr) => {
-                let r = sr.range;
-                let hit = (r.c0 == r.c1 && (r.r0..=r.r1).contains(&self.at.row))
-                    || (r.r0 == r.r1 && (r.c0..=r.c1).contains(&self.at.col));
-                if hit {
-                    self.intersect_value(&sr)
-                } else {
-                    // No intersection: Excel 365 would spill; show the top-left cell.
-                    self.cell_value(
-                        sr.sheet,
-                        CellRef {
-                            row: r.r0,
-                            col: r.c0,
-                        },
-                    )
-                }
-            }
+            // A multi-cell result is implicitly intersected with the formula's cell (#VALUE!
+            // when they share no row/column), as in Excel's file (non-spilling) semantics.
+            R::Ref(sr) => self.intersect_value(&sr),
             R::Union(_) => verr(ErrorKind::Value),
         };
         match v {
@@ -487,37 +479,36 @@ impl<'a> Ev<'a> {
         Ok(sr)
     }
 
-    /// Implicit intersection of a multi-cell reference with the formula's cell.
-    fn intersect_value(&self, sr: &SheetRange) -> Value {
+    /// The cell a reference implicitly intersects to: itself when single-cell, else the cell
+    /// of a one-column (one-row) range on the formula's row (column); None when there is none.
+    fn intersect_cell(&self, sr: &SheetRange) -> Option<CellRef> {
         let r = sr.range;
         if r.r0 == r.r1 && r.c0 == r.c1 {
-            return self.cell_value(
-                sr.sheet,
-                CellRef {
-                    row: r.r0,
-                    col: r.c0,
-                },
-            );
+            Some(CellRef {
+                row: r.r0,
+                col: r.c0,
+            })
+        } else if r.c0 == r.c1 && (r.r0..=r.r1).contains(&self.at.row) {
+            Some(CellRef {
+                row: self.at.row,
+                col: r.c0,
+            })
+        } else if r.r0 == r.r1 && (r.c0..=r.c1).contains(&self.at.col) {
+            Some(CellRef {
+                row: r.r0,
+                col: self.at.col,
+            })
+        } else {
+            None
         }
-        if r.c0 == r.c1 && (r.r0..=r.r1).contains(&self.at.row) {
-            return self.cell_value(
-                sr.sheet,
-                CellRef {
-                    row: self.at.row,
-                    col: r.c0,
-                },
-            );
+    }
+
+    /// Implicit intersection of a multi-cell reference with the formula's cell.
+    fn intersect_value(&self, sr: &SheetRange) -> Value {
+        match self.intersect_cell(sr) {
+            Some(at) => self.cell_value(sr.sheet, at),
+            None => verr(ErrorKind::Value),
         }
-        if r.r0 == r.r1 && (r.c0..=r.c1).contains(&self.at.col) {
-            return self.cell_value(
-                sr.sheet,
-                CellRef {
-                    row: r.r0,
-                    col: self.at.col,
-                },
-            );
-        }
-        verr(ErrorKind::Value)
     }
 
     fn cell_value(&self, s: SheetId, at: CellRef) -> Value {
@@ -663,57 +654,81 @@ impl<'a> Ev<'a> {
         }
     }
 
+    /// Applies one reference operator to two lists of areas (a single area unless a union).
+    fn ref_op(
+        &self,
+        op: BinOp,
+        x: Vec<SheetRange>,
+        y: Vec<SheetRange>,
+    ) -> Result<Vec<SheetRange>, ErrorKind> {
+        match op {
+            BinOp::Union => {
+                let mut v = x;
+                v.extend(y);
+                Ok(v)
+            }
+            BinOp::Range => {
+                let first = x.first().or(y.first()).ok_or(ErrorKind::Value)?;
+                let sheet = first.sheet;
+                if x.iter().chain(&y).any(|s| s.sheet != sheet) {
+                    return Err(ErrorKind::Value);
+                }
+                let mut bb = first.range;
+                for s in x.iter().chain(&y) {
+                    bb.r0 = bb.r0.min(s.range.r0);
+                    bb.c0 = bb.c0.min(s.range.c0);
+                    bb.r1 = bb.r1.max(s.range.r1);
+                    bb.c1 = bb.c1.max(s.range.c1);
+                }
+                let sr = SheetRange { sheet, range: bb };
+                self.dep(sr);
+                Ok(vec![sr])
+            }
+            _ => {
+                let (p, q) = match (x.as_slice(), y.as_slice()) {
+                    ([p], [q]) if p.sheet == q.sheet => (p, q),
+                    _ => return Err(ErrorKind::Value),
+                };
+                let range = crate::util_intersect(p.range, q.range).ok_or(ErrorKind::Null)?;
+                Ok(vec![SheetRange {
+                    sheet: p.sheet,
+                    range,
+                }])
+            }
+        }
+    }
+
     fn binary(&self, op: BinOp, a: &Expr, b: &Expr, sc: bool, top: bool) -> R {
         match op {
             BinOp::Range | BinOp::Intersect | BinOp::Union => {
-                let x = match self.as_areas(self.eval(a, false, false)) {
+                // Iterate down the left spine of reference operators so long chains such as
+                // `A1 A1 A1 ...` or `A1:A2:A3:...` do not recurse.
+                let mut spine: Vec<(BinOp, &Expr)> = vec![(op, b)];
+                let mut left = a;
+                while let Expr::Binary(op2, l2, r2) = left {
+                    if !matches!(op2, BinOp::Range | BinOp::Intersect | BinOp::Union) {
+                        break;
+                    }
+                    spine.push((*op2, r2));
+                    left = l2;
+                }
+                let mut acc = match self.as_areas(self.eval(left, false, false)) {
                     Ok(x) => x,
                     Err(e) => return R::V(verr(e)),
                 };
-                let y = match self.as_areas(self.eval(b, false, false)) {
-                    Ok(y) => y,
-                    Err(e) => return R::V(verr(e)),
-                };
-                match op {
-                    BinOp::Union => {
-                        let mut v = x;
-                        v.extend(y);
-                        R::Union(v)
-                    }
-                    BinOp::Range => {
-                        let sheet = x[0].sheet;
-                        if x.iter().chain(&y).any(|s| s.sheet != sheet) {
-                            return R::V(verr(ErrorKind::Value));
-                        }
-                        let mut bb = x[0].range;
-                        for s in x.iter().chain(&y) {
-                            bb.r0 = bb.r0.min(s.range.r0);
-                            bb.c0 = bb.c0.min(s.range.c0);
-                            bb.r1 = bb.r1.max(s.range.r1);
-                            bb.c1 = bb.c1.max(s.range.c1);
-                        }
-                        let sr = SheetRange { sheet, range: bb };
-                        self.dep(sr);
-                        R::Ref(sr)
-                    }
-                    _ => {
-                        if x.len() != 1 || y.len() != 1 || x[0].sheet != y[0].sheet {
-                            return R::V(verr(ErrorKind::Value));
-                        }
-                        let (p, q) = (x[0].range, y[0].range);
-                        let r0 = p.r0.max(q.r0);
-                        let r1 = p.r1.min(q.r1);
-                        let c0 = p.c0.max(q.c0);
-                        let c1 = p.c1.min(q.c1);
-                        if r0 > r1 || c0 > c1 {
-                            R::V(verr(ErrorKind::Null))
-                        } else {
-                            R::Ref(SheetRange {
-                                sheet: x[0].sheet,
-                                range: CellRange { r0, c0, r1, c1 },
-                            })
-                        }
-                    }
+                for (op, rhs) in spine.into_iter().rev() {
+                    let y = match self.as_areas(self.eval(rhs, false, false)) {
+                        Ok(y) => y,
+                        Err(e) => return R::V(verr(e)),
+                    };
+                    acc = match self.ref_op(op, acc, y) {
+                        Ok(v) => v,
+                        Err(e) => return R::V(verr(e)),
+                    };
+                }
+                match <[SheetRange; 1]>::try_from(acc) {
+                    Ok([sr]) => R::Ref(sr),
+                    Err(v) => R::Union(v),
                 }
             }
             _ => {
@@ -740,18 +755,66 @@ impl<'a> Ev<'a> {
         }
     }
 
-    fn arg_of(&self, e: &Expr) -> Vec<Arg> {
-        if let Expr::Missing = e {
-            return vec![Arg::Missing];
+    /// Values of the non-empty cells of a union, row-major per area, as a 1-row array (a
+    /// lone Empty when every cell is blank). Used to pass a union as ONE positional argument.
+    fn union_array(&self, areas: &[SheetRange]) -> Value {
+        let mut data = Vec::new();
+        let mut too_big = false;
+        for sr in areas {
+            let used = self.host.used_range(sr.sheet);
+            let Some(range) = crate::util_intersect(sr.range, used) else {
+                continue;
+            };
+            let clamped = SheetRange {
+                sheet: sr.sheet,
+                range,
+            };
+            self.host.scan(self, &clamped, &mut |_, v| {
+                if data.len() >= 50_000_000 {
+                    too_big = true;
+                    return false;
+                }
+                data.push(v.clone());
+                true
+            });
+            if too_big {
+                return verr(ErrorKind::Num);
+            }
         }
-        match self.eval(e, false, false) {
-            R::V(v) => vec![Arg::Val(v)],
-            R::Ref(sr) => vec![Arg::Ref(sr)],
-            R::Union(v) => v.into_iter().map(Arg::Ref).collect(),
+        if data.is_empty() {
+            data.push(Value::Empty);
         }
+        Value::Array(Arc::new(ArrayVal {
+            rows: 1,
+            cols: data.len() as u32,
+            data,
+        }))
+    }
+
+    /// Evaluates the arguments of a registered function. A union keeps its areas as separate
+    /// reference arguments only when it is the last argument of a variadic function (so no
+    /// positional argument moves); anywhere else it is passed as one combined array argument.
+    fn eval_args(&self, args: &[Expr], variadic: bool) -> Vec<Arg> {
+        let mut av: Vec<Arg> = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            if let Expr::Missing = a {
+                av.push(Arg::Missing);
+                continue;
+            }
+            match self.eval(a, false, false) {
+                R::V(v) => av.push(Arg::Val(v)),
+                R::Ref(sr) => av.push(Arg::Ref(sr)),
+                R::Union(v) if variadic && i + 1 == args.len() => {
+                    av.extend(v.into_iter().map(Arg::Ref));
+                }
+                R::Union(v) => av.push(Arg::Val(self.union_array(&v))),
+            }
+        }
+        av
     }
 
     fn call(&self, name: &str, args: &[Expr], sc: bool) -> R {
+        let name = strip_fn_prefix(name);
         match name {
             "IF" => return self.f_if(args, sc),
             "IFS" => return self.f_ifs(args, sc),
@@ -785,17 +848,58 @@ impl<'a> Ev<'a> {
         if spec.flags.contains(FnFlags::VOLATILE) {
             self.volatile.set(true);
         }
-        let mut av: Vec<Arg> = Vec::with_capacity(args.len());
-        for a in args {
-            av.extend(self.arg_of(a));
-        }
-        if name == "INDEX" {
-            if let Some(r) = self.index_ref(&av) {
-                return r;
+        let mut first = None;
+        match (name, args.first()) {
+            ("INDEX", Some(a0)) if !matches!(a0, Expr::Missing) => {
+                // Reference form: the areas come from the first argument only.
+                match self.eval(a0, false, false) {
+                    R::Ref(sr) => return self.index_ref(&[sr], &args[1..]),
+                    R::Union(v) => return self.index_ref(&v, &args[1..]),
+                    R::V(v) => first = Some(Arg::Val(v)),
+                }
             }
+            ("AREAS", Some(a0)) if args.len() == 1 => {
+                return R::V(match self.eval(a0, false, false) {
+                    R::Ref(_) => Value::Number(1.0),
+                    R::Union(v) => Value::Number(v.len() as f64),
+                    R::V(Value::Error(e)) => verr(e),
+                    R::V(_) => verr(ErrorKind::Value),
+                });
+            }
+            _ => {}
         }
+        let variadic = spec.max_args == 255;
+        let mut av = match first {
+            Some(a) => {
+                let mut av = vec![a];
+                av.extend(self.eval_args(&args[1..], variadic));
+                av
+            }
+            None => self.eval_args(args, variadic),
+        };
         if self.aborted.get() {
             return R::V(verr(ErrorKind::Calc));
+        }
+        if sc && !spec.flags.contains(FnFlags::ARRAY_NATIVE) {
+            // Scalar context: multi-cell references passed to scalar parameters are implicitly
+            // intersected with the formula's cell instead of being lifted to an array.
+            let mask = scalar_params(name);
+            for (i, a) in av.iter_mut().enumerate() {
+                if i >= 64 || mask & (1 << i) == 0 {
+                    continue;
+                }
+                if let Arg::Ref(sr) = a {
+                    if sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1 {
+                        *a = match self.intersect_cell(sr) {
+                            Some(at) => Arg::Ref(SheetRange {
+                                sheet: sr.sheet,
+                                range: CellRange::new(at, at),
+                            }),
+                            None => Arg::Val(verr(ErrorKind::Value)),
+                        };
+                    }
+                }
+            }
         }
         let key = memo_key(name, &av);
         if let Some(k) = &key {
@@ -803,7 +907,13 @@ impl<'a> Ev<'a> {
                 return R::V(v);
             }
         }
-        let v = (spec.imp)(&CallCtx { ctx: self }, &av);
+        let v = match self.subtotal_areas(name, &av) {
+            Some(areas) if !areas.is_empty() => {
+                let ctx = SkipSubtotals { ev: self, areas };
+                (spec.imp)(&CallCtx { ctx: &ctx }, &av)
+            }
+            _ => (spec.imp)(&CallCtx { ctx: self }, &av),
+        };
         let v = match v {
             Value::Number(n) => norm_num(n),
             v => v,
@@ -814,6 +924,47 @@ impl<'a> Ev<'a> {
             }
         }
         R::V(v)
+    }
+
+    /// Scalar value of an evaluated argument (implicit intersection for references).
+    fn arg_scalar(&self, a: Option<&Arg>) -> Value {
+        match a {
+            None | Some(Arg::Missing) => Value::Empty,
+            Some(Arg::Val(v)) => first_of(v.clone()),
+            Some(Arg::Ref(sr)) => self.intersect_value(sr),
+        }
+    }
+
+    /// For SUBTOTAL, and AGGREGATE with options 0-3, the reference arguments whose cells holding
+    /// SUBTOTAL/AGGREGATE formulas must be skipped; None for every other call.
+    fn subtotal_areas(&self, name: &str, av: &[Arg]) -> Option<Vec<SheetRange>> {
+        let refs: &[Arg] = match name {
+            "SUBTOTAL" => av.get(1..)?,
+            "AGGREGATE" => {
+                let code = num_of(&self.arg_scalar(av.first())).ok()?.trunc();
+                let opt = match av.get(1) {
+                    None | Some(Arg::Missing) => 0.0,
+                    a => num_of(&self.arg_scalar(a)).ok()?.trunc(),
+                };
+                if !(0.0..=3.0).contains(&opt) {
+                    return None;
+                }
+                if code <= 13.0 {
+                    av.get(2..)?
+                } else {
+                    av.get(2..3)?
+                }
+            }
+            _ => return None,
+        };
+        Some(
+            refs.iter()
+                .filter_map(|a| match a {
+                    Arg::Ref(sr) => Some(*sr),
+                    _ => None,
+                })
+                .collect(),
+        )
     }
 
     fn cond(&self, e: &Expr, sc: bool) -> Result<Value, ErrorKind> {
@@ -1061,35 +1212,18 @@ impl<'a> Ev<'a> {
         }
     }
 
-    /// INDEX(reference, row, [col], [area]) returning a reference.
-    fn index_ref(&self, av: &[Arg]) -> Option<R> {
-        let Arg::Ref(sr) = av.first()? else {
-            return None;
-        };
-        // Union arguments were spliced into several refs; the trailing args are numbers.
-        let nref = av.iter().take_while(|a| matches!(a, Arg::Ref(_))).count();
-        let rest = &av[nref..];
-        let num = |a: Option<&Arg>| -> Result<Option<f64>, ErrorKind> {
-            match a {
-                None | Some(Arg::Missing) => Ok(None),
-                Some(Arg::Val(v)) => num_of(&first_of(v.clone())).map(|n| Some(n.trunc())),
-                Some(Arg::Ref(r)) => {
-                    let v = self.intersect_value(r);
-                    num_of(&v).map(|n| Some(n.trunc()))
-                }
-            }
-        };
+    /// INDEX(reference, row, [col], [area]) returning a reference. `areas` are the areas of
+    /// the first argument (several for a union); `rest` are the row/col/area expressions,
+    /// which are scalars (references are implicitly intersected).
+    fn index_ref(&self, areas: &[SheetRange], rest: &[Expr]) -> R {
         let res = (|| -> Result<R, ErrorKind> {
-            let row = num(rest.first())?;
-            let col = num(rest.get(1))?;
-            let area = num(rest.get(2))?.unwrap_or(1.0);
-            if area < 1.0 || area as usize > nref {
+            let row = self.num_arg(rest.first())?;
+            let col = self.num_arg(rest.get(1))?;
+            let area = self.num_arg(rest.get(2))?.unwrap_or(1.0);
+            if area < 1.0 || area as usize > areas.len() {
                 return Err(ErrorKind::Ref);
             }
-            let sr = match &av[area as usize - 1] {
-                Arg::Ref(s) => *s,
-                _ => *sr,
-            };
+            let sr = areas[area as usize - 1];
             let g = sr.range;
             let (mut row, mut col) = (row.unwrap_or(0.0), col.unwrap_or(0.0));
             if row < 0.0 || col < 0.0 {
@@ -1123,10 +1257,105 @@ impl<'a> Ev<'a> {
                 range: CellRange { r0, c0, r1, c1 },
             }))
         })();
-        Some(match res {
+        if self.aborted.get() {
+            return R::V(verr(ErrorKind::Calc));
+        }
+        match res {
             Ok(r) => r,
             Err(e) => R::V(verr(e)),
-        })
+        }
+    }
+}
+
+/// `EvalCtx` for SUBTOTAL/AGGREGATE: cells inside `areas` that the host reports as holding
+/// SUBTOTAL/AGGREGATE formulas read as empty and are skipped by scans.
+struct SkipSubtotals<'e, 'a> {
+    ev: &'e Ev<'a>,
+    areas: Vec<SheetRange>,
+}
+
+impl SkipSubtotals<'_, '_> {
+    fn skip(&self, sheet: SheetId, at: CellRef) -> bool {
+        self.areas.iter().any(|a| {
+            a.sheet == sheet
+                && (a.range.r0..=a.range.r1).contains(&at.row)
+                && (a.range.c0..=a.range.c1).contains(&at.col)
+        }) && self.ev.host.is_subtotal_cell(sheet, at)
+    }
+}
+
+impl EvalCtx for SkipSubtotals<'_, '_> {
+    fn now_serial(&self) -> f64 {
+        self.ev.now_serial()
+    }
+    fn date_system(&self) -> DateSystem {
+        self.ev.date_system()
+    }
+    fn locale(&self) -> &Locale {
+        self.ev.locale()
+    }
+    fn current(&self) -> (SheetId, CellRef) {
+        self.ev.current()
+    }
+    fn value(&self, sheet: SheetId, at: CellRef) -> Value {
+        if self.skip(sheet, at) {
+            Value::Empty
+        } else {
+            self.ev.value(sheet, at)
+        }
+    }
+    fn scan(&self, range: &SheetRange, f: &mut dyn FnMut(CellRef, &Value) -> bool) {
+        let sheet = range.sheet;
+        self.ev
+            .scan(range, &mut |at, v| self.skip(sheet, at) || f(at, v));
+    }
+    fn used_range(&self, sheet: SheetId) -> CellRange {
+        self.ev.used_range(sheet)
+    }
+    fn rand(&self) -> f64 {
+        self.ev.rand()
+    }
+    fn cancelled(&self) -> bool {
+        self.ev.cancelled()
+    }
+}
+
+/// Strips the `_xlfn.` / `_xlws.` file prefixes kept on names the parser does not know, so a
+/// function registered later still evaluates.
+fn strip_fn_prefix(name: &str) -> &str {
+    let mut n = name;
+    for p in ["_xlfn.", "_xlws."] {
+        if n.len() > p.len() && n.is_char_boundary(p.len()) && n[..p.len()].eq_ignore_ascii_case(p)
+        {
+            n = &n[p.len()..];
+        }
+    }
+    n
+}
+
+/// Bit mask of the parameters of a vg-fn function that take a single value and are lifted
+/// over arrays (bit i = argument i; mirrors the masks the functions pass to
+/// `vg_fn::util::lift`). In a scalar context a multi-cell reference passed there is implicitly
+/// intersected with the formula's cell. 0 = the function has no such parameter (aggregates,
+/// lookups, reference functions such as ISREF). Checked against vg-fn by a unit test.
+fn scalar_params(name: &str) -> u64 {
+    match name {
+        "NETWORKDAYS" | "NETWORKDAYS.INTL" | "WORKDAY" | "WORKDAY.INTL" => 0b11,
+        "TEXTAFTER" | "TEXTBEFORE" => 0b11101,
+        "ABS" | "ACOS" | "ACOSH" | "ASIN" | "ASINH" | "ATAN" | "ATAN2" | "ATANH" | "CEILING"
+        | "CEILING.MATH" | "CHAR" | "CLEAN" | "CODE" | "COMBIN" | "COS" | "COSH" | "DATE"
+        | "DATEDIF" | "DATEVALUE" | "DAY" | "DAYS" | "DAYS360" | "DEGREES" | "DOLLAR" | "EDATE"
+        | "EOMONTH" | "ERROR.TYPE" | "EVEN" | "EXACT" | "EXP" | "FACT" | "FACTDOUBLE" | "FIND"
+        | "FIXED" | "FLOOR" | "FLOOR.MATH" | "HOUR" | "INT" | "ISBLANK" | "ISERR" | "ISERROR"
+        | "ISEVEN" | "ISLOGICAL" | "ISNA" | "ISNONTEXT" | "ISNUMBER" | "ISODD" | "ISOWEEKNUM"
+        | "ISTEXT" | "LEFT" | "LEN" | "LN" | "LOG" | "LOG10" | "LOWER" | "MID" | "MINUTE"
+        | "MOD" | "MONTH" | "MROUND" | "NOT" | "NUMBERVALUE" | "ODD" | "PERMUT" | "POWER"
+        | "PROPER" | "QUOTIENT" | "RADIANS" | "RANDBETWEEN" | "REPLACE" | "REPT" | "RIGHT"
+        | "ROUND" | "ROUNDDOWN" | "ROUNDUP" | "SEARCH" | "SECOND" | "SIGN" | "SIN" | "SINH"
+        | "SQRT" | "SQRTPI" | "SUBSTITUTE" | "TAN" | "TANH" | "TEXT" | "TIME" | "TIMEVALUE"
+        | "TRIM" | "TRUNC" | "UNICHAR" | "UNICODE" | "UPPER" | "VALUE" | "WEEKDAY" | "WEEKNUM"
+        | "YEAR" | "YEARFRAC" => u64::MAX,
+        _ => 0,
     }
 }
 
@@ -1336,4 +1565,263 @@ pub(crate) fn seed() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9E37_79B9_7F4A_7C15);
     n | 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// Sheet 0 only, cells keyed by (row, col).
+    #[derive(Default)]
+    struct Cells(BTreeMap<(u64, u32), Value>);
+
+    impl Cells {
+        fn set(&mut self, a1: &str, v: Value) {
+            let at = vg_core::parse_a1(a1).expect("A1");
+            self.0.insert((at.row, at.col), v);
+        }
+    }
+
+    impl CellProvider for Cells {
+        fn value(&self, _s: SheetId, at: CellRef) -> Value {
+            self.0
+                .get(&(at.row, at.col))
+                .cloned()
+                .unwrap_or(Value::Empty)
+        }
+        fn scan(
+            &self,
+            _s: SheetId,
+            r: CellRange,
+            _c: &Cancel,
+            f: &mut dyn FnMut(CellRef, &Value) -> bool,
+        ) -> vg_core::Result<()> {
+            for (&(row, col), v) in &self.0 {
+                if (r.r0..=r.r1).contains(&row)
+                    && (r.c0..=r.c1).contains(&col)
+                    && !f(CellRef { row, col }, v)
+                {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        fn used_range(&self, _s: SheetId) -> CellRange {
+            let r1 = self.0.keys().map(|k| k.0).max().unwrap_or(0);
+            let c1 = self.0.keys().map(|k| k.1).max().unwrap_or(0);
+            CellRange {
+                r0: 0,
+                c0: 0,
+                r1,
+                c1,
+            }
+        }
+        fn sheet_id(&self, name: &str) -> Option<SheetId> {
+            name.eq_ignore_ascii_case("Sheet1").then_some(SheetId(0))
+        }
+        fn date_system(&self) -> DateSystem {
+            DateSystem::Y1900
+        }
+    }
+
+    /// Host that reports some cells as holding SUBTOTAL/AGGREGATE formulas.
+    struct SubtotalHost<'a> {
+        p: &'a Cells,
+        subtotals: BTreeSet<(u64, u32)>,
+    }
+
+    impl Host for SubtotalHost<'_> {
+        fn cell(&self, _ev: &Ev<'_>, s: SheetId, at: CellRef) -> Value {
+            self.p.value(s, at)
+        }
+        fn scan(&self, _ev: &Ev<'_>, sr: &SheetRange, f: &mut dyn FnMut(CellRef, &Value) -> bool) {
+            let _ = self.p.scan(sr.sheet, sr.range, &Cancel::default(), f);
+        }
+        fn used_range(&self, s: SheetId) -> CellRange {
+            self.p.used_range(s)
+        }
+        fn is_subtotal_cell(&self, _s: SheetId, at: CellRef) -> bool {
+            self.subtotals.contains(&(at.row, at.col))
+        }
+    }
+
+    fn eval_at(host: &dyn Host, p: &Cells, reg: &Registry, src: &str, at: &str) -> Value {
+        let e = crate::parse::parse(
+            src,
+            &ParseCtx {
+                sheet: SheetId(0),
+                sheet_names: Vec::new(),
+            },
+        )
+        .expect("parse");
+        let at = vg_core::parse_a1(at).expect("A1");
+        Ev::new(p, host, reg, SheetId(0), at, 45000.0, Rand::Fixed(0.5)).eval_formula(&e)
+    }
+
+    #[test]
+    fn subtotal_skips_nested_subtotal_cells() {
+        let reg = vg_fn::default_registry();
+        let mut p = Cells::default();
+        // A2 = SUBTOTAL(9,A1) (its cached value 10), A4 = SUBTOTAL(9,A1:A3).
+        p.set("A1", Value::Number(10.0));
+        p.set("A2", Value::Number(10.0));
+        p.set("A3", Value::Number(5.0));
+        let host = SubtotalHost {
+            p: &p,
+            subtotals: [(1, 0)].into_iter().collect(),
+        };
+        let n = |x: f64| Value::Number(x);
+        assert_eq!(eval_at(&host, &p, &reg, "SUBTOTAL(9,A1:A3)", "A4"), n(15.0));
+        assert_eq!(
+            eval_at(&host, &p, &reg, "SUBTOTAL(109,A1:A3)", "A4"),
+            n(15.0)
+        );
+        assert_eq!(eval_at(&host, &p, &reg, "SUBTOTAL(2,A1:A3)", "A4"), n(2.0));
+        assert_eq!(eval_at(&host, &p, &reg, "SUBTOTAL(9,A2)", "A4"), n(0.0));
+        assert_eq!(
+            eval_at(&host, &p, &reg, "SUBTOTAL(9,(A1,A2))", "A4"),
+            n(10.0)
+        );
+        assert_eq!(
+            eval_at(&host, &p, &reg, "AGGREGATE(9,0,A1:A3)", "A4"),
+            n(15.0)
+        );
+        assert_eq!(
+            eval_at(&host, &p, &reg, "AGGREGATE(9,3,A1:A3)", "A4"),
+            n(15.0)
+        );
+        assert_eq!(
+            eval_at(&host, &p, &reg, "AGGREGATE(9,4,A1:A3)", "A4"),
+            n(25.0)
+        );
+        assert_eq!(
+            eval_at(&host, &p, &reg, "AGGREGATE(14,2,A1:A3,1)", "A4"),
+            n(10.0)
+        );
+        assert_eq!(
+            eval_at(&host, &p, &reg, "AGGREGATE(14,6,A1:A3,1)", "A4"),
+            n(10.0)
+        );
+        assert_eq!(eval_at(&host, &p, &reg, "SUM(A1:A3)", "A4"), n(25.0));
+        // The default host knows no formulas: nothing is skipped.
+        let plain = ProviderHost(&p);
+        assert_eq!(
+            eval_at(&plain, &p, &reg, "SUBTOTAL(9,A1:A3)", "A4"),
+            n(25.0)
+        );
+    }
+
+    #[test]
+    fn intersection_chain_is_iterative() {
+        let src = vec!["A1"; 1000].join(" ");
+        let range_chain = vec!["A1"; 1000].join(":");
+        let h = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let reg = vg_fn::default_registry();
+                let mut p = Cells::default();
+                p.set("A1", Value::Number(4.0));
+                (
+                    crate::eval_standalone(&src, &p, &reg),
+                    crate::eval_standalone(&range_chain, &p, &reg),
+                )
+            })
+            .expect("spawn");
+        let (a, b) = h.join().expect("no stack overflow");
+        assert_eq!(a, Value::Number(4.0));
+        assert_eq!(b, Value::Number(4.0));
+    }
+
+    #[test]
+    fn fn_prefix_stripping() {
+        assert_eq!(strip_fn_prefix("_xlfn._xlws.FILTER"), "FILTER");
+        assert_eq!(strip_fn_prefix("_XLFN.XLOOKUP"), "XLOOKUP");
+        assert_eq!(strip_fn_prefix("SUM"), "SUM");
+        assert_eq!(strip_fn_prefix("_xlfn."), "_xlfn.");
+    }
+
+    /// Every cell reads 1; used for probing which parameters vg-fn functions lift.
+    struct Ones;
+
+    impl EvalCtx for Ones {
+        fn now_serial(&self) -> f64 {
+            45000.0
+        }
+        fn date_system(&self) -> DateSystem {
+            DateSystem::Y1900
+        }
+        fn locale(&self) -> &Locale {
+            Locale::en_us()
+        }
+        fn current(&self) -> (SheetId, CellRef) {
+            (SheetId(0), CellRef { row: 99, col: 9 })
+        }
+        fn value(&self, _s: SheetId, _at: CellRef) -> Value {
+            Value::Number(1.0)
+        }
+        fn scan(&self, r: &SheetRange, f: &mut dyn FnMut(CellRef, &Value) -> bool) {
+            for row in r.range.r0..=r.range.r1 {
+                for col in r.range.c0..=r.range.c1 {
+                    if !f(CellRef { row, col }, &Value::Number(1.0)) {
+                        return;
+                    }
+                }
+            }
+        }
+        fn used_range(&self, _s: SheetId) -> CellRange {
+            CellRange {
+                r0: 0,
+                c0: 0,
+                r1: 9,
+                c1: 9,
+            }
+        }
+        fn rand(&self) -> f64 {
+            0.5
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    /// `scalar_params` must match the parameters vg-fn actually lifts over arrays: a
+    /// non-array-native function given one multi-cell reference returns an array exactly when
+    /// that parameter is lifted.
+    #[test]
+    fn scalar_params_match_vg_fn() {
+        let reg = vg_fn::default_registry();
+        let multi = Arg::Ref(SheetRange {
+            sheet: SheetId(0),
+            range: CellRange {
+                r0: 0,
+                c0: 0,
+                r1: 1,
+                c1: 0,
+            },
+        });
+        let mut bad = Vec::new();
+        for s in reg.iter() {
+            if s.flags.contains(FnFlags::ARRAY_NATIVE) {
+                continue;
+            }
+            let max = s.max_args.min(8);
+            for n in s.min_args.max(1)..=max.max(s.min_args) {
+                for i in 0..n as usize {
+                    let mut a = vec![Arg::Val(Value::Number(1.0)); n as usize];
+                    a[i] = multi.clone();
+                    let lifted = matches!((s.imp)(&CallCtx { ctx: &Ones }, &a), Value::Array(_));
+                    let listed = scalar_params(s.name) & (1 << i) != 0;
+                    if lifted != listed {
+                        bad.push(format!("{} arg {i} of {n}: lifted={lifted}", s.name));
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "scalar_params out of date:\n{}",
+            bad.join("\n")
+        );
+    }
 }

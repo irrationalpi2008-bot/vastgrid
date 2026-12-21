@@ -252,7 +252,7 @@ impl P<'_> {
             }
             Tok::Word(w) => {
                 let w = w.clone();
-                if self.tok_at(1) == &Tok::Op('(') {
+                if self.call_at(0) {
                     return self.call(&w);
                 }
                 if let Some(e) = self.ref_atom(None)? {
@@ -291,6 +291,23 @@ impl P<'_> {
         }
     }
 
+    /// True when the word at cursor+k starts a function call: it is followed by '('. A word
+    /// that reads as a cell reference must be followed by '(' immediately; with whitespace in
+    /// between (`A1 (B1)`) the space is the intersection operator.
+    fn call_at(&self, k: usize) -> bool {
+        let j = self.i + k + 1;
+        if j >= self.toks.len() || self.toks[j].t != Tok::Op('(') {
+            return false;
+        }
+        if !self.toks[j].ws {
+            return true;
+        }
+        match self.tok_at(k) {
+            Tok::Word(w) => parse_cell_word(w).is_none(),
+            _ => true,
+        }
+    }
+
     fn row_tok_at(&self, k: usize) -> Option<Axis> {
         let idx = (self.i + k).min(self.toks.len() - 1);
         let t = &self.toks[idx];
@@ -320,13 +337,13 @@ impl P<'_> {
             }
             _ => return Ok(None),
         };
-        if self.tok_at(1) == &Tok::Op('(') {
+        if self.call_at(0) {
             return Ok(None);
         }
         if let Some((row, col)) = parse_cell_word(&w) {
             if colon_next {
                 if let Tok::Word(w2) = self.tok_at(2) {
-                    if self.tok_at(3) != &Tok::Op('(') && !self.toks[self.i + 2].ws {
+                    if !self.call_at(2) && !self.toks[self.i + 2].ws {
                         if let Some((r1, c1)) = parse_cell_word(w2) {
                             self.i += 3;
                             return Ok(mk(RefKind::Range {
@@ -364,14 +381,11 @@ impl P<'_> {
         self.bump(); // name
         self.bump(); // '('
         self.enter()?;
-        let mut name = w.to_ascii_uppercase();
-        for p in ["_XLFN._XLWS.", "_XLFN.", "_XLWS."] {
-            if let Some(r) = name.strip_prefix(p) {
-                name = r.to_string();
-                break;
-            }
-        }
-        if name.is_empty() {
+        let name = canonical_fn_name(w);
+        let bare = name
+            .trim_start_matches("_xlfn.")
+            .trim_start_matches("_xlws.");
+        if bare.is_empty() {
             return perr("empty function name", start);
         }
         let mut args = Vec::new();
@@ -444,6 +458,70 @@ impl P<'_> {
             return perr("array constant rows differ in length", start);
         }
         Ok(Expr::Array(rows))
+    }
+}
+
+/// Functions stored in files with an `_xlfn.` / `_xlws.` prefix that vastgrid implements
+/// (vg-fn registry entries with a prefixed `file_name`, plus the evaluator's special forms).
+/// Only these lose the prefix when parsed; any other prefixed name (FILTER, LET, LAMBDA, ...)
+/// keeps it so the formula prints back unchanged.
+const KNOWN_PREFIXED: [&str; 34] = [
+    "AGGREGATE",
+    "CEILING.MATH",
+    "CONCAT",
+    "DAYS",
+    "FLOOR.MATH",
+    "IFNA",
+    "IFS",
+    "ISOWEEKNUM",
+    "MAXIFS",
+    "MINIFS",
+    "MODE.SNGL",
+    "NETWORKDAYS.INTL",
+    "NUMBERVALUE",
+    "PERCENTILE.EXC",
+    "PERCENTILE.INC",
+    "QUARTILE.EXC",
+    "QUARTILE.INC",
+    "RANK.AVG",
+    "RANK.EQ",
+    "SINGLE",
+    "STDEV.P",
+    "STDEV.S",
+    "SWITCH",
+    "TEXTAFTER",
+    "TEXTBEFORE",
+    "TEXTJOIN",
+    "UNICHAR",
+    "UNICODE",
+    "VAR.P",
+    "VAR.S",
+    "WORKDAY.INTL",
+    "XLOOKUP",
+    "XMATCH",
+    "XOR",
+];
+
+/// Canonical function name: upper-case; a `_xlfn.` / `_xlws.` prefix is dropped for known
+/// functions and otherwise kept in lower case (`_xlfn._xlws.FILTER`).
+pub(crate) fn canonical_fn_name(w: &str) -> String {
+    let mut rest = w;
+    let mut prefix = String::new();
+    loop {
+        let lower = rest.get(..6).map(str::to_ascii_lowercase);
+        match lower.as_deref() {
+            Some(p @ ("_xlfn." | "_xlws.")) => {
+                prefix.push_str(p);
+                rest = &rest[6..];
+            }
+            _ => break,
+        }
+    }
+    let upper = rest.to_ascii_uppercase();
+    if prefix.is_empty() || KNOWN_PREFIXED.contains(&upper.as_str()) {
+        upper
+    } else {
+        prefix + &upper
     }
 }
 
