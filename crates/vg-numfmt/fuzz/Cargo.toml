@@ -1,0 +1,32 @@
+# cargo-fuzz targets for vg-numfmt. Standalone crate (not a workspace member);
+# run with `cargo +nightly fuzz run numfmt` from crates/vg-numfmt.
+[package]
+name = "vg-numfmt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vg-core = { path = "../../vg-core" }
+vg-numfmt = { path = ".." }
+
+[[bin]]
+name = "numfmt"
+path = "fuzz_targets/numfmt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "entry"
+path = "fuzz_targets/entry.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
