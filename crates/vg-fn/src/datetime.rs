@@ -2,102 +2,39 @@
 //! ISOWEEKNUM TODAY NOW DATEVALUE TIMEVALUE EDATE EOMONTH DATEDIF DAYS DAYS360 NETWORKDAYS
 //! NETWORKDAYS.INTL WORKDAY WORKDAY.INTL YEARFRAC.
 //!
-//! Serial arithmetic is done privately in [`cal`] (WP3's `vg-datetime` is still `todo!()`); it
-//! follows the same rules so it can be swapped for `vg_datetime` later. Internally every date is
-//! handled as a 1900-system day number (1904-system serials are shifted by 1462 on the way in and
-//! out), so the fake 1900-02-29 (serial 60) and Excel's shifted weekdays below serial 61 behave
-//! exactly as in Excel.
-use crate::fmt::parse_datetime_text_in_year;
+//! Calendar arithmetic comes from WP3's `vg-datetime` and date/time text parsing from
+//! `vg-numfmt` (through the adapters in [`crate::fmt`]). Internally every date is handled as a
+//! 1900-system day number (1904-system serials are shifted by 1462 on the way in and out), so
+//! the fake 1900-02-29 (serial 60) and Excel's shifted weekdays below serial 61 behave exactly
+//! as in Excel. The Excel-specific argument checks and error codes live here.
 use crate::try_v;
 use crate::util::{lift, scalar, spec, to_num, to_text, visit_one, Item, R};
 use vg_core::{Arg, CallCtx, DateSystem, ErrorKind, FnFlags, FnSpec, Registry, Value};
+use vg_datetime::{civil_to_day, day_to_civil, days_in_month, Civil, MAX_DAY};
 
-/// Civil-calendar <-> 1900-system serial conversion (proleptic Gregorian plus Excel's fake
-/// 1900-02-29). Pure integer arithmetic.
-pub(crate) mod cal {
-    /// Days since 1970-01-01 of a proleptic Gregorian date; `d` may be out of the month's range
-    /// (the result is linear in `d`).
-    pub const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-        let y = if m <= 2 { y - 1 } else { y };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let mp = (m + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + d - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
-    }
+/// 1900 serial - 1904 serial, as a day count.
+const OFFSET_1904: i64 = vg_datetime::OFFSET_1904 as i64;
 
-    /// Proleptic Gregorian date of a day count since 1970-01-01.
-    pub const fn civil_from_days(z: i64) -> (i64, u32, u32) {
-        let z = z + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
-    }
-
-    /// Day count of 1899-12-30, the base of serials >= 61.
-    pub const EPOCH: i64 = days_from_civil(1899, 12, 30);
-    /// Largest valid 1900-system serial (9999-12-31).
-    pub const MAX_SERIAL: i64 = 2_958_465;
-    /// 1900 serial - 1904 serial.
-    pub const OFFSET_1904: i64 = 1462;
-
-    /// True for Gregorian leap years.
-    pub const fn is_leap(y: i64) -> bool {
-        (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-    }
-
-    /// Month length as Excel's 1900 system sees it (February 1900 has 29 days).
-    pub const fn dim(y: i64, m: u32) -> u32 {
-        match m {
-            2 if y == 1900 || is_leap(y) => 29,
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
-        }
-    }
-
-    /// 1900-system serial of a date (day may be 0 or past the month end; it rolls linearly).
-    /// 1900-02-29 maps to 60; dates before 1900-03-01 are one less than the true day count.
-    pub const fn serial(y: i64, m: u32, d: i64) -> i64 {
-        if y == 1900 && m == 2 && d == 29 {
-            return 60;
-        }
-        let n = days_from_civil(y, m as i64, d) - EPOCH;
-        if n < 61 {
-            n - 1
-        } else {
-            n
-        }
-    }
-
-    /// Date of a 1900-system serial day (`n >= 0`). Serial 0 is 1900-01-00, 60 is 1900-02-29.
-    pub const fn ymd(n: i64) -> (i64, u32, u32) {
-        if n == 0 {
-            (1900, 1, 0)
-        } else if n == 60 {
-            (1900, 2, 29)
-        } else if n < 60 {
-            civil_from_days(EPOCH + n + 1)
-        } else {
-            civil_from_days(EPOCH + n)
-        }
-    }
-
-    /// Excel weekday of a 1900-system serial day: 1 = Sunday .. 7 = Saturday. Serial 1 is a
-    /// Sunday (Excel's shifted weekdays below serial 61).
-    pub const fn weekday(n: i64) -> i64 {
-        (n + 6).rem_euclid(7) + 1
-    }
+/// Date of a 1900-system day number (0 = 1900-01-00, 60 = 1900-02-29). Out of range => #NUM!.
+fn ymd(n: i64) -> R<Civil> {
+    day_to_civil(n).ok_or(ErrorKind::Num)
 }
 
-use cal::{dim, ymd, MAX_SERIAL, OFFSET_1904};
+/// 1900-system day number of day `d` of month `m` in year `y`; `d` may be 0, negative or past
+/// the month end (it rolls linearly from the first of the month, like DATE()).
+fn day_num(y: i32, m: u8, d: i64) -> i64 {
+    civil_to_day(Civil { y, m, d: 1 }) + d - 1
+}
+
+/// Excel weekday of a 1900-system day number: 1 = Sunday .. 7 = Saturday.
+fn weekday(n: i64) -> i64 {
+    i64::from(vg_datetime::weekday(n as f64, DateSystem::Y1900))
+}
+
+/// Splits a month count since year 0 into (year, month 1..=12).
+fn split_months(tm: i64) -> (i32, u8) {
+    (tm.div_euclid(12) as i32, (tm.rem_euclid(12) + 1) as u8)
+}
 
 fn offset(c: &CallCtx<'_>) -> i64 {
     if c.ctx.date_system() == DateSystem::Y1904 {
@@ -110,7 +47,7 @@ fn offset(c: &CallCtx<'_>) -> i64 {
 /// Workbook serial -> 1900-system day number (integer part). Out of range => #NUM!.
 fn day_of(c: &CallCtx<'_>, x: f64) -> R<i64> {
     let off = offset(c);
-    let max = (MAX_SERIAL - off) as f64;
+    let max = (MAX_DAY - off) as f64;
     if !(x >= 0.0 && x < max + 1.0) {
         return Err(ErrorKind::Num);
     }
@@ -121,7 +58,7 @@ fn day_of(c: &CallCtx<'_>, x: f64) -> R<i64> {
 fn serial_out(c: &CallCtx<'_>, n: i64) -> R<f64> {
     let off = offset(c);
     let s = n - off;
-    if s < 0 || s > MAX_SERIAL - off {
+    if s < 0 || s > MAX_DAY - off {
         return Err(ErrorKind::Num);
     }
     Ok(s as f64)
@@ -150,7 +87,7 @@ fn ok(x: R<f64>) -> Value {
 
 /// Seconds since midnight (0..86400) of a serial, rounded to the nearest second.
 fn secs_of_day(x: f64) -> R<i64> {
-    if !(x >= 0.0 && x < (MAX_SERIAL + 1) as f64) {
+    if !(x >= 0.0 && x < (MAX_DAY + 1) as f64) {
         return Err(ErrorKind::Num);
     }
     let frac = x - x.floor();
@@ -176,18 +113,20 @@ fn date_parts(c: &CallCtx<'_>, y: &Value, m: &Value, d: &Value) -> R<f64> {
     if y < 1900 {
         y += 1900;
     }
-    let tm = y * 12 + m as i64 - 1;
-    let (yy, mm) = (tm.div_euclid(12), (tm.rem_euclid(12) + 1) as u32);
+    let (yy, mm) = split_months(y * 12 + m as i64 - 1);
     let d = d as i64;
     if offset(c) != 0 {
-        let s = cal::days_from_civil(yy, mm as i64, 1) - cal::days_from_civil(1904, 1, 1) + d - 1;
-        if !(0..=MAX_SERIAL - OFFSET_1904).contains(&s) {
+        // Proleptic day count from 1904-01-01 (no fake 1900-02-29 on this side).
+        let s = vg_datetime::days_from_civil(yy, mm, 1) - vg_datetime::days_from_civil(1904, 1, 1)
+            + d
+            - 1;
+        if !(0..=MAX_DAY - OFFSET_1904).contains(&s) {
             return Err(ErrorKind::Num);
         }
         return Ok(s as f64);
     }
-    let s = cal::serial(yy, mm, 1) + d - 1;
-    if !(0..=MAX_SERIAL).contains(&s) {
+    let s = day_num(yy, mm, d);
+    if !(0..=MAX_DAY).contains(&s) {
         return Err(ErrorKind::Num);
     }
     Ok(s as f64)
@@ -209,11 +148,11 @@ fn f_time(c: &CallCtx<'_>, args: &[Arg]) -> Value {
 fn component(c: &CallCtx<'_>, args: &[Arg], which: u8) -> Value {
     lift(c, args, 1, &|v| {
         let n = try_v!(date_val(c, &v[0]));
-        let (y, m, d) = ymd(n);
+        let c = try_v!(ymd(n));
         Value::Number(match which {
-            0 => y as f64,
-            1 => m as f64,
-            _ => d as f64,
+            0 => f64::from(c.y),
+            1 => f64::from(c.m),
+            _ => f64::from(c.d),
         })
     })
 }
@@ -231,7 +170,7 @@ fn f_day(c: &CallCtx<'_>, args: &[Arg]) -> Value {
 fn time_component(c: &CallCtx<'_>, args: &[Arg], which: u8) -> Value {
     lift(c, args, 1, &|v| {
         let x = try_v!(to_num(&v[0]));
-        let mut max = (MAX_SERIAL + 1) as f64;
+        let mut max = (MAX_DAY + 1) as f64;
         if offset(c) != 0 {
             max -= OFFSET_1904 as f64;
         }
@@ -270,7 +209,7 @@ fn f_today(c: &CallCtx<'_>, _args: &[Arg]) -> Value {
 
 /// WEEKDAY of a 1900 day number for a return type, or #NUM!.
 fn weekday_typed(n: i64, ty: i64) -> R<i64> {
-    let sun1 = cal::weekday(n);
+    let sun1 = weekday(n);
     match ty {
         1 => Ok(sun1),
         2 => Ok((sun1 + 5) % 7 + 1),
@@ -300,16 +239,12 @@ fn f_weekday(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     })
 }
 
-/// ISO 8601 week number of a 1900 day number.
-fn iso_week(n: i64) -> i64 {
-    let wd = (cal::weekday(n) + 5) % 7 + 1; // Monday = 1 .. Sunday = 7
-    let thu = n - wd + 4;
-    if thu < 1 {
-        // Thursday falls in 1899 (only for the first days of 1900): 1899 has 52 ISO weeks.
-        return 52;
-    }
-    let (y, _, _) = ymd(thu);
-    (thu - cal::serial(y, 1, 1)).div_euclid(7) + 1
+/// Week number of a 1900 day number for a WEEKNUM return type, or #NUM! for an invalid type.
+fn week_num(n: i64, ty: i64) -> R<f64> {
+    let ty = u8::try_from(ty).map_err(|_| ErrorKind::Num)?;
+    vg_datetime::week_num(n as f64, ty, DateSystem::Y1900)
+        .map(f64::from)
+        .ok_or(ErrorKind::Num)
 }
 
 fn f_weeknum(c: &CallCtx<'_>, args: &[Arg]) -> Value {
@@ -321,24 +256,14 @@ fn f_weeknum(c: &CallCtx<'_>, args: &[Arg]) -> Value {
         } else {
             1
         };
-        let start = match ty {
-            1 | 17 => 1,
-            2 | 11 => 2,
-            12..=16 => ty - 9,
-            21 => return Value::Number(iso_week(n) as f64),
-            _ => return Value::Error(ErrorKind::Num),
-        };
-        let (y, _, _) = ymd(n);
-        let jan1 = cal::serial(y, 1, 1);
-        let off = (cal::weekday(jan1) - start).rem_euclid(7);
-        Value::Number(((n - jan1 + off).div_euclid(7) + 1) as f64)
+        ok(week_num(n, ty))
     })
 }
 
 fn f_isoweeknum(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     lift(c, args, 1, &|v| {
         let n = try_v!(date_val(c, &v[0]));
-        Value::Number(iso_week(n) as f64)
+        ok(week_num(n, 21))
     })
 }
 
@@ -352,9 +277,7 @@ fn parse_text_arg(c: &CallCtx<'_>, v: &Value) -> R<f64> {
             _ => Err(ErrorKind::Value),
         };
     };
-    let now = c.ctx.now_serial();
-    let year = day_of(c, now).ok().map(|n| ymd(n).0 as i32);
-    parse_datetime_text_in_year(s, year).ok_or(ErrorKind::Value)
+    crate::fmt::parse_datetime_in_ctx(c, s).ok_or(ErrorKind::Value)
 }
 
 fn f_datevalue(c: &CallCtx<'_>, args: &[Arg]) -> Value {
@@ -380,24 +303,46 @@ fn f_timevalue(c: &CallCtx<'_>, args: &[Arg]) -> Value {
 // ---------------------------------------------------------------------------------------------
 // Month arithmetic and differences
 
-fn add_months(n: i64, months: i64, end_of_month: bool) -> R<i64> {
-    let (y, m, d) = ymd(n);
-    let tm = y * 12 + m as i64 - 1 + months;
-    let (yy, mm) = (tm.div_euclid(12), (tm.rem_euclid(12) + 1) as u32);
-    if !(1900..=9999).contains(&yy) {
+/// EDATE on 1900 day numbers (day clamped to the target month's length).
+///
+/// Day 0 (1900-01-00) stays "day 0 of the month" (EDATE(0,0) = 0, EDATE(0,1) = 31), matching
+/// [`eomonth`]; `vg_datetime::add_months` treats it as 1899-12-31, which makes EDATE(0,0)
+/// #NUM!. Unverified against Excel either way.
+fn edate(n: i64, months: i64) -> R<i64> {
+    if n == 0 {
+        let (y, m) = split_months(1900 * 12 + months);
+        if !(1900..=9999).contains(&y) {
+            return Err(ErrorKind::Num);
+        }
+        return Ok(day_num(y, m, 0));
+    }
+    let months = i32::try_from(months).map_err(|_| ErrorKind::Num)?;
+    vg_datetime::add_months(n as f64, months, DateSystem::Y1900)
+        .map(|s| s as i64)
+        .ok_or(ErrorKind::Num)
+}
+
+/// EOMONTH on 1900 day numbers. Day 0 (1900-01-00) counts as January 1900 here, so
+/// EOMONTH(0,0) is 1900-01-31 (`vg_datetime::add_months` treats day 0 as 1899-12-31).
+fn eomonth(n: i64, months: i64) -> R<i64> {
+    let c = ymd(n)?;
+    let (y, m) = split_months(i64::from(c.y) * 12 + i64::from(c.m) - 1 + months);
+    if !(1900..=9999).contains(&y) {
         return Err(ErrorKind::Num);
     }
-    let last = dim(yy, mm);
-    let dd = if end_of_month { last } else { d.min(last) };
-    Ok(cal::serial(yy, mm, dd as i64))
+    Ok(day_num(y, m, i64::from(days_in_month(y, m))))
 }
 
 fn month_shift(c: &CallCtx<'_>, args: &[Arg], eom: bool) -> Value {
     lift(c, args, 0b11, &|v| {
         let n = try_v!(date_val(c, &v[0]));
         let months = try_v!(int_val(&v[1], 1e7));
-        let r = add_months(n, months, eom).and_then(|s| serial_out(c, s));
-        ok(r)
+        let r = if eom {
+            eomonth(n, months)
+        } else {
+            edate(n, months)
+        };
+        ok(r.and_then(|s| serial_out(c, s)))
     })
 }
 
@@ -410,9 +355,11 @@ fn f_eomonth(c: &CallCtx<'_>, args: &[Arg]) -> Value {
 
 /// DATEDIF on 1900 day numbers (start <= end checked by the caller).
 fn datedif(s: i64, e: i64, unit: &str) -> R<i64> {
-    let (y1, m1, d1) = ymd(s);
-    let (y2, m2, d2) = ymd(e);
-    let months = || (y2 - y1) * 12 + m2 as i64 - m1 as i64 - i64::from(d2 < d1);
+    let a = ymd(s)?;
+    let b = ymd(e)?;
+    let (y1, m1, d1) = (i64::from(a.y), i64::from(a.m), i64::from(a.d));
+    let (y2, m2, d2) = (i64::from(b.y), i64::from(b.m), i64::from(b.d));
+    let months = || (y2 - y1) * 12 + m2 - m1 - i64::from(d2 < d1);
     match unit.to_ascii_uppercase().as_str() {
         "D" => Ok(e - s),
         "M" => Ok(months()),
@@ -420,17 +367,17 @@ fn datedif(s: i64, e: i64, unit: &str) -> R<i64> {
         "YM" => Ok(months().rem_euclid(12)),
         "MD" => {
             if d2 >= d1 {
-                Ok(d2 as i64 - d1 as i64)
+                Ok(d2 - d1)
             } else {
                 // Days in the month before the end month, minus the start day, plus the end day.
-                let (py, pm) = if m2 == 1 { (y2 - 1, 12) } else { (y2, m2 - 1) };
-                Ok(dim(py, pm) as i64 - d1 as i64 + d2 as i64)
+                let (py, pm) = split_months(y2 * 12 + m2 - 2);
+                Ok(i64::from(days_in_month(py, pm)) - d1 + d2)
             }
         }
         "YD" => {
-            let mut anchor = cal::serial(y2, m1, 1) + d1 as i64 - 1;
+            let mut anchor = day_num(b.y, a.m, d1);
             if anchor > e {
-                anchor = cal::serial(y2 - 1, m1, 1) + d1 as i64 - 1;
+                anchor = day_num(b.y - 1, a.m, d1);
             }
             Ok(e - anchor)
         }
@@ -461,23 +408,6 @@ fn f_days(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     })
 }
 
-fn days360(s: i64, e: i64, european: bool) -> i64 {
-    let (y1, m1, mut d1) = ymd(s);
-    let (y2, m2, mut d2) = ymd(e);
-    if european {
-        d1 = d1.min(30);
-        d2 = d2.min(30);
-    } else {
-        if d1 == 31 || (m1 == 2 && d1 == dim(y1, 2)) {
-            d1 = 30;
-        }
-        if d2 == 31 && d1 == 30 {
-            d2 = 30;
-        }
-    }
-    (y2 - y1) * 360 + (m2 as i64 - m1 as i64) * 30 + d2 as i64 - d1 as i64
-}
-
 fn f_days360(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     let has_m = args.len() > 2;
     lift(c, args, 0b111, &|v| {
@@ -488,63 +418,8 @@ fn f_days360(c: &CallCtx<'_>, args: &[Arg]) -> Value {
         } else {
             false
         };
-        Value::Number(days360(s, e, eu) as f64)
-    })
-}
-
-fn yearfrac(s: i64, e: i64, basis: i64) -> R<f64> {
-    let (s, e) = if s <= e { (s, e) } else { (e, s) };
-    let (y1, m1, d1) = ymd(s);
-    let (y2, m2, d2) = ymd(e);
-    let diff = (e - s) as f64;
-    let leap = |y: i64| y == 1900 || cal::is_leap(y);
-    Ok(match basis {
-        0 => {
-            let (mut a, mut b) = (d1, d2);
-            let last1 = m1 == 2 && d1 == dim(y1, 2);
-            let last2 = m2 == 2 && d2 == dim(y2, 2);
-            if a == 31 && b == 31 {
-                a = 30;
-                b = 30;
-            } else if a == 31 {
-                a = 30;
-            } else if a == 30 && b == 31 {
-                b = 30;
-            } else if last1 && last2 {
-                a = 30;
-                b = 30;
-            } else if last1 {
-                a = 30;
-            }
-            let d = (y2 - y1) * 360 + (m2 as i64 - m1 as i64) * 30 + b as i64 - a as i64;
-            d as f64 / 360.0
-        }
-        1 => {
-            let within_year = y1 == y2 || (y2 == y1 + 1 && (m1 > m2 || (m1 == m2 && d1 >= d2)));
-            if within_year {
-                let feb29_between = (leap(y1) && s < cal::serial(y1, 3, 1))
-                    || (leap(y2) && e >= cal::serial(y2, 3, 1));
-                let len = if (y1 == y2 && leap(y1)) || feb29_between || (m2 == 2 && d2 == 29) {
-                    366.0
-                } else {
-                    365.0
-                };
-                diff / len
-            } else {
-                let years = (y2 - y1 + 1) as f64;
-                let days = (cal::serial(y2 + 1, 1, 1) - cal::serial(y1, 1, 1)) as f64;
-                diff / (days / years)
-            }
-        }
-        2 => diff / 360.0,
-        3 => diff / 365.0,
-        4 => {
-            let a = d1.min(30) as i64;
-            let b = d2.min(30) as i64;
-            let d = (y2 - y1) * 360 + (m2 as i64 - m1 as i64) * 30 + b - a;
-            d as f64 / 360.0
-        }
-        _ => return Err(ErrorKind::Num),
+        // NaN (out of range) cannot occur for validated day numbers; `num` maps it to #NUM!.
+        crate::util::num(vg_datetime::days360(s as f64, e as f64, !eu))
     })
 }
 
@@ -558,7 +433,11 @@ fn f_yearfrac(c: &CallCtx<'_>, args: &[Arg]) -> Value {
         } else {
             0
         };
-        ok(yearfrac(s, e, basis))
+        let r = u8::try_from(basis)
+            .ok()
+            .and_then(|b| vg_datetime::yearfrac(s as f64, e as f64, b))
+            .ok_or(ErrorKind::Num);
+        ok(r)
     })
 }
 
@@ -648,7 +527,7 @@ fn holidays(c: &CallCtx<'_>, a: Option<&Arg>) -> R<Vec<i64>> {
 }
 
 fn is_workday(n: i64, w: &Weekend) -> bool {
-    !w[(cal::weekday(n) - 1) as usize]
+    !w[(weekday(n) - 1) as usize]
 }
 
 /// Working days in [a, b] (a <= b).
@@ -702,7 +581,7 @@ fn workday(s: i64, days: i64, w: &Weekend, hol: &[i64]) -> R<i64> {
     let mut d = s;
     while left > 0 {
         d += step;
-        if !(0..=MAX_SERIAL).contains(&d) {
+        if !(0..=MAX_DAY).contains(&d) {
             return Err(ErrorKind::Num);
         }
         if is_workday(d, w) && hol.binary_search(&d).is_err() {
@@ -811,30 +690,38 @@ mod tests {
     use super::*;
     use crate::testutil::*;
 
-    fn d(y: i64, m: u32, dd: i64) -> f64 {
-        cal::serial(y, m, dd) as f64
+    fn d(y: i32, m: u8, dd: i64) -> f64 {
+        day_num(y, m, dd) as f64
     }
 
     #[test]
-    fn cal_roundtrip() {
-        assert_eq!(cal::serial(1900, 1, 1), 1);
-        assert_eq!(cal::serial(1900, 2, 28), 59);
-        assert_eq!(cal::serial(1900, 2, 29), 60);
-        assert_eq!(cal::serial(1900, 3, 1), 61);
-        assert_eq!(cal::serial(2024, 3, 15), 45366);
-        assert_eq!(cal::serial(9999, 12, 31), 2_958_465);
-        for n in 0..70_000 {
-            let (y, m, dd) = cal::ymd(n);
-            if n != 0 {
-                assert_eq!(cal::serial(y, m, dd as i64), n, "serial {n}");
-            }
-        }
-        assert_eq!(cal::ymd(0), (1900, 1, 0));
-        assert_eq!(cal::ymd(60), (1900, 2, 29));
-        assert_eq!(cal::ymd(2_958_465), (9999, 12, 31));
-        assert_eq!(cal::weekday(1), 1);
-        assert_eq!(cal::weekday(61), 5);
-        assert_eq!(cal::weekday(45366), 6);
+    fn calendar_helpers() {
+        assert_eq!(day_num(1900, 1, 1), 1);
+        assert_eq!(day_num(1900, 1, 0), 0);
+        assert_eq!(day_num(1900, 2, 28), 59);
+        assert_eq!(day_num(1900, 2, 29), 60);
+        assert_eq!(day_num(1900, 3, 0), 60);
+        assert_eq!(day_num(1900, 3, 1), 61);
+        assert_eq!(day_num(2024, 3, 15), 45366);
+        assert_eq!(day_num(2024, 1, 75), 45366);
+        assert_eq!(day_num(9999, 12, 31), 2_958_465);
+        assert_eq!(weekday(1), 1);
+        assert_eq!(weekday(61), 5);
+        assert_eq!(weekday(45366), 6);
+        assert_eq!(split_months(2024 * 12), (2024, 1));
+        assert_eq!(split_months(-1), (-1, 12));
+        assert_eq!(eomonth(0, 0), Ok(31));
+        assert_eq!(edate(0, 0), Ok(0));
+        assert_eq!(edate(0, 1), Ok(31));
+        assert_eq!(edate(0, 2), Ok(60));
+        assert_eq!(edate(0, -1), Err(ErrorKind::Num));
+        assert_eq!(edate(31, 1), Ok(60));
+        assert_eq!(eomonth(31, 1), Ok(60));
+        assert_eq!(eomonth(45366, -1), Ok(45351));
+        assert_eq!(eomonth(45366, 100_000), Err(ErrorKind::Num));
+        assert_eq!(edate(45366, i64::from(i32::MAX) + 1), Err(ErrorKind::Num));
+        assert_eq!(week_num(45366, 300), Err(ErrorKind::Num));
+        assert_eq!(ymd(-1), Err(ErrorKind::Num));
     }
 
     #[test]
@@ -1081,8 +968,7 @@ mod tests {
 
     // -----------------------------------------------------------------------------------------
     // Golden corpus: a tiny evaluator for the formulas in testdata/formula/datetime.toml
-    // (function calls, literals, references, arrays and + - * /). TEXT() is routed to
-    // fmt::format_number since text.rs is owned by another family.
+    // (function calls, literals, references, arrays and + - * /).
 
     use std::sync::Arc;
     use vg_core::{parse_a1, ArrayVal, CellRange, SheetId, SheetRange};
@@ -1273,25 +1159,7 @@ mod tests {
             }
         }
         fn call(&self, name: &str, args: &[Arg]) -> Value {
-            let c = CallCtx { ctx: self.m };
-            match name.to_ascii_uppercase().as_str() {
-                "TEXT" => {
-                    let v = scalar(&c, &args[0]);
-                    let f = match to_text(&scalar(&c, &args[1])) {
-                        Ok(f) => f,
-                        Err(e) => return Value::Error(e),
-                    };
-                    match v {
-                        Value::Error(e) => Value::Error(e),
-                        Value::Number(x) => match crate::fmt::format_number(x, &f) {
-                            Ok(s) => Value::Text(Arc::from(s.as_str())),
-                            Err(e) => Value::Error(e),
-                        },
-                        other => panic!("TEXT of {other:?}"),
-                    }
-                }
-                up => self.m.call(up, args),
-            }
+            self.m.call(&name.to_ascii_uppercase(), args)
         }
     }
 
