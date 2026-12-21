@@ -179,21 +179,41 @@ fn env() -> EvalEnv {
     }
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+/// Runs `f` under a 512-case proptest runner on a thread with a large stack: generating values
+/// from the deeply combined recursive `expr()` strategy needs more than the 2 MiB default
+/// test-thread stack in debug builds (the overflow is in proptest's generation, not in eval).
+fn run_expr_prop(f: fn(Expr) -> Result<(), TestCaseError>) {
+    let h = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let mut runner =
+                proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(512));
+            runner.run(&expr(), f)
+        })
+        .expect("spawn test thread");
+    match h.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => panic!("{e}"),
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
 
-    #[test]
-    fn parse_print_round_trip(e in expr()) {
+#[test]
+fn parse_print_round_trip() {
+    run_expr_prop(|e| {
         let s = print(&e);
         let back = parse(&s, &ctx());
         prop_assert!(back.is_ok(), "{s}: {:?}", back);
         let back = back.unwrap();
         prop_assert_eq!(&back, &e, "text {}", s);
         prop_assert_eq!(print(&back), s);
-    }
+        Ok(())
+    });
+}
 
-    #[test]
-    fn eval_never_panics_or_leaks_nan(e in expr()) {
+#[test]
+fn eval_never_panics_or_leaks_nan() {
+    run_expr_prop(|e| {
         let reg = vg_fn::default_registry();
         let b = book();
         let v = eval_with(&print(&e), &b, &reg, &env());
@@ -202,7 +222,12 @@ proptest! {
             prop_assert!(!(n == 0.0 && n.is_sign_negative()));
         }
         prop_assert!(!matches!(v, Value::Array(_)));
-    }
+        Ok(())
+    });
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
 
     #[test]
     fn parser_never_panics(s in "\\PC{0,64}") {
