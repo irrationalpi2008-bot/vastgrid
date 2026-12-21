@@ -463,3 +463,337 @@ fn clear_and_cross_sheet() {
     assert_eq!(e.value(S, at("A2")), Some(n(1.0)));
     assert!(e.set_formula(S, at("A3"), "1+").is_err());
 }
+
+fn iter_eng() -> Engine {
+    Engine::new(
+        Arc::new(vg_fn::default_registry()),
+        CalcOptions {
+            iterate: true,
+            max_iter: 100,
+            max_delta: 1e-9,
+            ..CalcOptions::default()
+        },
+    )
+}
+
+fn assert_near(v: Option<Value>, want: f64) {
+    match v {
+        Some(Value::Number(x)) => assert!((x - want).abs() < 1e-6, "{x} != {want}"),
+        v => panic!("{v:?} != {want}"),
+    }
+}
+
+#[test]
+fn address_only_references_are_not_cycles() {
+    // ROW(B1) only looks at B1's address: no circular reference.
+    for root in ["A1", "B1"] {
+        let p = Prov::default();
+        let mut e = eng();
+        e.set_formula(S, at("A1"), "ROW(B1)*2").unwrap();
+        e.set_formula(S, at("B1"), "A1+1").unwrap();
+        e.ensure(&p, S, at(root));
+        e.recalc(&p, Duration::from_secs(5), &Cancel::new());
+        assert_eq!(e.value(S, at("A1")), Some(n(2.0)));
+        assert_eq!(e.value(S, at("B1")), Some(n(3.0)));
+        assert!(e.circular_cells().is_empty(), "{:?}", e.circular_cells());
+    }
+    // OFFSET(B1,1,0) reads B2, not B1.
+    for root in ["A1", "B1"] {
+        let p = Prov::default();
+        p.set("B2", n(7.0));
+        let mut e = eng();
+        e.set_formula(S, at("A1"), "OFFSET(B1,1,0)").unwrap();
+        e.set_formula(S, at("B1"), "A1+1").unwrap();
+        e.ensure(&p, S, at(root));
+        e.recalc(&p, Duration::from_secs(5), &Cancel::new());
+        assert_eq!(e.value(S, at("A1")), Some(n(7.0)));
+        assert_eq!(e.value(S, at("B1")), Some(n(8.0)));
+        assert!(e.circular_cells().is_empty(), "{:?}", e.circular_cells());
+    }
+    // A real cycle through a value read is still reported.
+    let p = Prov::default();
+    let mut e = eng();
+    e.set_formula(S, at("A1"), "ROW(B1)+B1").unwrap();
+    e.set_formula(S, at("B1"), "A1+1").unwrap();
+    e.recalc(&p, Duration::from_secs(5), &Cancel::new());
+    assert_eq!(e.circular_cells(), vec![(S, at("A1")), (S, at("B1"))]);
+}
+
+#[test]
+fn iterate_updates_dependents_of_a_cycle() {
+    for via_ensure in [true, false] {
+        let p = Prov::default();
+        let mut e = iter_eng();
+        e.set_formula(S, at("A1"), "1+B1/2").unwrap();
+        e.set_formula(S, at("B1"), "A1").unwrap();
+        e.set_formula(S, at("C1"), "A1*10").unwrap();
+        if via_ensure {
+            match e.ensure(&p, S, at("C1")) {
+                Value::Number(x) => assert!((x - 20.0).abs() < 1e-6, "{x}"),
+                v => panic!("{v:?}"),
+            }
+        }
+        assert_eq!(
+            e.recalc(&p, Duration::from_secs(5), &Cancel::new()),
+            RecalcStatus::Done
+        );
+        assert_near(e.value(S, at("A1")), 2.0);
+        assert_near(e.value(S, at("B1")), 2.0);
+        assert_near(e.value(S, at("C1")), 20.0);
+        let circ = e.circular_cells();
+        assert!(circ.contains(&(S, at("A1"))) && circ.contains(&(S, at("B1"))));
+        assert!(!circ.contains(&(S, at("C1"))));
+    }
+    // Deadline in the middle of a slice: the cycle still converges and dependents follow.
+    let p = Prov::default();
+    let mut e = iter_eng();
+    for r in 2..=200u64 {
+        e.set_formula(S, CellRef { row: r - 1, col: 2 }, &format!("C{}+A1", r - 1))
+            .unwrap();
+    }
+    e.set_formula(S, at("A1"), "1+B1/2").unwrap();
+    e.set_formula(S, at("B1"), "A1").unwrap();
+    e.set_formula(S, at("C1"), "A1*10").unwrap();
+    let mut rounds = 0;
+    while e.recalc(&p, Duration::from_nanos(1), &Cancel::new()) != RecalcStatus::Done {
+        rounds += 1;
+        assert!(rounds < 1_000_000);
+    }
+    assert_near(e.value(S, at("C1")), 20.0);
+    assert_near(e.value(S, at("C200")), 20.0 + 199.0 * 2.0);
+}
+
+/// Column A = row index; B1 = A1, B2:B{rows} = running total B(n-1) + A(n).
+fn running_total(rows: u64, cap: Option<usize>, probe: u64) {
+    let p = Prov {
+        virtual_rows: rows,
+        ..Default::default()
+    };
+    let mut e = eng();
+    if let Some(cap) = cap {
+        e.set_block_cache_cap(cap);
+    }
+    e.set_formula(S, at("B1"), "A1").unwrap();
+    e.set_formula_block(
+        S,
+        CellRange {
+            r0: 1,
+            c0: 1,
+            r1: rows - 1,
+            c1: 1,
+        },
+        "B1+A2",
+    )
+    .unwrap();
+    let want = |r: u64| (r * (r + 1) / 2) as f64;
+    let t = std::time::Instant::now();
+    assert_eq!(
+        e.ensure(&p, S, CellRef { row: probe, col: 1 }),
+        n(want(probe))
+    );
+    assert_eq!(
+        e.ensure(
+            &p,
+            S,
+            CellRef {
+                row: probe + 1,
+                col: 1
+            }
+        ),
+        n(want(probe + 1))
+    );
+    assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
+}
+
+#[test]
+fn block_beyond_cache_cap_terminates() {
+    running_total(5000, Some(1000), 4000);
+    running_total(5000, Some(0), 2500);
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn block_beyond_default_cache_cap_terminates() {
+    running_total(2_000_000, None, 1_048_999);
+}
+
+#[test]
+fn reevaluation_does_not_grow_the_range_index() {
+    let p = Prov::default();
+    for r in 1..=10 {
+        p.set(&format!("A{r}"), n(1.0));
+    }
+    let mut e = eng();
+    e.set_formula(S, at("B1"), "SUM(A1:A10)").unwrap();
+    e.recalc(&p, Duration::from_secs(5), &Cancel::new());
+    for i in 0..5000 {
+        p.set("A1", n(i as f64));
+        e.mark_changed(S, at("A1"));
+        e.recalc(&p, Duration::from_secs(5), &Cancel::new());
+    }
+    assert_eq!(e.value(S, at("B1")), Some(n(4999.0 + 9.0)));
+    assert_eq!(e.range_index_entries(S), 1);
+    // Dependencies that move (OFFSET) leave tombstones, which compaction bounds.
+    e.set_formula(S, at("C1"), "SUM(OFFSET(A1,0,0,D1,1))")
+        .unwrap();
+    for i in 0..5000u64 {
+        p.set("D1", n((i % 7 + 2) as f64));
+        e.mark_changed(S, at("D1"));
+        e.recalc(&p, Duration::from_secs(5), &Cancel::new());
+    }
+    assert!(
+        e.range_index_entries(S) < 3000,
+        "{}",
+        e.range_index_entries(S)
+    );
+    p.set("A2", n(100.0));
+    e.mark_changed(S, at("A2"));
+    e.recalc(&p, Duration::from_secs(5), &Cancel::new());
+    assert_eq!(e.value(S, at("B1")), Some(n(4999.0 + 108.0)));
+}
+
+/// Column A only, O(1) `used_range` (the BTreeMap mock's is O(n)).
+struct ColA(RwLock<Vec<f64>>);
+
+impl CellProvider for ColA {
+    fn value(&self, _s: SheetId, at: CellRef) -> Value {
+        match (at.col, self.0.read().unwrap().get(at.row as usize)) {
+            (0, Some(v)) => n(*v),
+            _ => Value::Empty,
+        }
+    }
+    fn scan(
+        &self,
+        _s: SheetId,
+        r: CellRange,
+        _c: &Cancel,
+        f: &mut dyn FnMut(CellRef, &Value) -> bool,
+    ) -> vg_core::Result<()> {
+        if r.c0 > 0 {
+            return Ok(());
+        }
+        let v = self.0.read().unwrap();
+        let end = (r.r1.saturating_add(1)).min(v.len() as u64);
+        for row in r.r0..end {
+            if !f(CellRef { row, col: 0 }, &n(v[row as usize])) {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn used_range(&self, _s: SheetId) -> CellRange {
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1: (self.0.read().unwrap().len() as u64).saturating_sub(1),
+            c1: 0,
+        }
+    }
+    fn sheet_id(&self, _n: &str) -> Option<SheetId> {
+        None
+    }
+    fn date_system(&self) -> DateSystem {
+        DateSystem::Y1900
+    }
+}
+
+#[test]
+fn hundred_thousand_range_formulas_dirty_only_their_dependents() {
+    const N: u64 = 100_000;
+    let p = ColA(RwLock::new(vec![1.0; N as usize + 1]));
+    let mut e = eng();
+    for i in 1..=N {
+        e.set_formula(
+            S,
+            CellRef { row: i - 1, col: 2 },
+            &format!("SUM(A{i}:A{})", i + 1),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        e.recalc(&p, Duration::from_secs(600), &Cancel::new()),
+        RecalcStatus::Done
+    );
+    e.drain_changed();
+    for (row, cells) in [(0u64, vec![0u64]), (500, vec![499, 500]), (N, vec![N - 1])] {
+        p.0.write().unwrap()[row as usize] = 10.0;
+        e.mark_changed(S, CellRef { row, col: 0 });
+        let t = std::time::Instant::now();
+        assert_eq!(
+            e.recalc(&p, Duration::from_secs(60), &Cancel::new()),
+            RecalcStatus::Done
+        );
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        let ch: Vec<u64> = e.drain_changed().iter().map(|(_, r)| r.r0).collect();
+        assert_eq!(ch, cells);
+        for r in &cells {
+            assert_eq!(e.value(S, CellRef { row: *r, col: 2 }), Some(n(11.0)));
+        }
+        p.0.write().unwrap()[row as usize] = 1.0;
+        e.mark_changed(S, CellRef { row, col: 0 });
+        e.recalc(&p, Duration::from_secs(60), &Cancel::new());
+        e.drain_changed();
+    }
+    assert_eq!(e.value(S, CellRef { row: 777, col: 2 }), Some(n(2.0)));
+    assert_eq!(e.range_index_entries(S), N as usize);
+}
+
+#[test]
+fn scans_over_large_blocks() {
+    const R: u64 = 300_000;
+    let p = Prov {
+        virtual_rows: R,
+        ..Default::default()
+    };
+    let mut e = eng();
+    // Independent cells (parallel chunks): A*2 and A*$D$1 with D1 a formula cell.
+    e.set_formula_block(
+        S,
+        CellRange {
+            r0: 0,
+            c0: 1,
+            r1: R - 1,
+            c1: 1,
+        },
+        "A1*2",
+    )
+    .unwrap();
+    e.set_formula(S, at("D1"), "1+2").unwrap();
+    e.set_formula_block(
+        S,
+        CellRange {
+            r0: 0,
+            c0: 4,
+            r1: R - 1,
+            c1: 4,
+        },
+        "A1*$D$1",
+    )
+    .unwrap();
+    e.set_formula(S, at("F1"), &format!("SUM(B1:B{R})"))
+        .unwrap();
+    e.set_formula(S, at("F2"), &format!("SUM(E1:E{R})"))
+        .unwrap();
+    let s = (R * (R - 1) / 2) as f64;
+    assert_eq!(e.ensure(&p, S, at("F1")), n(2.0 * s));
+    assert_eq!(e.ensure(&p, S, at("F2")), n(3.0 * s));
+    e.set_formula(S, at("D1"), "4").unwrap();
+    e.recalc(&p, Duration::from_secs(60), &Cancel::new());
+    assert_eq!(e.value(S, at("F2")), Some(n(4.0 * s)));
+    // A block referencing its own cells (running total) stays sequential and exact.
+    e.set_formula(S, at("G1"), "A1").unwrap();
+    e.set_formula_block(
+        S,
+        CellRange {
+            r0: 1,
+            c0: 6,
+            r1: 99_999,
+            c1: 6,
+        },
+        "G1+A2",
+    )
+    .unwrap();
+    e.set_formula(S, at("H1"), "SUM(G1:G100000)").unwrap();
+    let want: f64 = (0..100_000u64).map(|r| (r * (r + 1) / 2) as f64).sum();
+    assert_eq!(e.ensure(&p, S, at("H1")), n(want));
+}

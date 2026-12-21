@@ -1,5 +1,6 @@
 //! Criterion benches (not run by `cargo test`): parse+eval throughput, SUM over 10M rows via
-//! `CellProvider::scan`, recalc of a 1M-cell dependency chain.
+//! `CellProvider::scan`, recalc of a 1M-cell dependency chain, edit latency with 100k range
+//! formulas, and SUM over a 10M-row formula block (parallel block chunks).
 //! Budgets (ARCHITECTURE.md): parse >= 1M formulas/s, SUM of 10M cells < 100 ms with a
 //! parallel provider.
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
@@ -122,6 +123,56 @@ fn benches(c: &mut Criterion) {
             }
             let _ = e.set_formula(SheetId(0), CellRef { row: 0, col: 1 }, "1");
             std::hint::black_box(e.recalc(&small, Duration::from_secs(600), &Cancel::new()))
+        })
+    });
+    g.finish();
+
+    // Edit latency: 100k formulas C{i} = SUM(A{i}:A{i+1}); one input edit dirties two of them.
+    let mid = Col {
+        vals: (0..100_001).map(|x| x as f64).collect(),
+    };
+    let mut e = Engine::new(reg.clone(), CalcOptions::default());
+    for i in 1..=100_000u64 {
+        let _ = e.set_formula(
+            SheetId(0),
+            CellRef { row: i - 1, col: 2 },
+            &format!("SUM(A{i}:A{})", i + 1),
+        );
+    }
+    e.recalc(&mid, Duration::from_secs(600), &Cancel::new());
+    let mut g = c.benchmark_group("edit");
+    let mut k = 0u64;
+    g.bench_function("edit_100k_range_formulas", |b| {
+        b.iter(|| {
+            k = (k + 7919) % 100_000;
+            e.mark_changed(SheetId(0), CellRef { row: k, col: 0 });
+            std::hint::black_box(e.recalc(&mid, Duration::from_secs(60), &Cancel::new()))
+        })
+    });
+    g.finish();
+
+    // SUM over a 10M-row virtual block B = A*2 (re-evaluated after each input edit).
+    let mut e = Engine::new(reg.clone(), CalcOptions::default());
+    let _ = e.set_formula_block(
+        SheetId(0),
+        CellRange {
+            r0: 0,
+            c0: 1,
+            r1: 9_999_999,
+            c1: 1,
+        },
+        "A1*2",
+    );
+    let _ = e.set_formula(SheetId(0), CellRef { row: 0, col: 2 }, "SUM(B1:B10000000)");
+    let mut g = c.benchmark_group("block");
+    g.sample_size(10);
+    g.measurement_time(Duration::from_secs(30));
+    g.throughput(Throughput::Elements(10_000_000));
+    g.bench_function("sum_10m_block", |b| {
+        b.iter(|| {
+            e.mark_changed(SheetId(0), CellRef { row: 5, col: 0 });
+            e.recalc(&big, Duration::from_secs(600), &Cancel::new());
+            std::hint::black_box(e.value(SheetId(0), CellRef { row: 0, col: 2 }))
         })
     });
     g.finish();
