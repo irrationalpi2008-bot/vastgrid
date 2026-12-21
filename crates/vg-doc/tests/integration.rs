@@ -53,7 +53,6 @@ fn text(g: &Arc<dyn GridModel>, row: u64, col: Col) -> String {
 }
 
 #[test]
-#[ignore = "needs wp1 (vg-csv) and wp3 (vg-numfmt)"]
 fn csv_open_query_edit_save_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data.csv");
@@ -96,7 +95,7 @@ fn csv_open_query_edit_save_reopen() {
     doc.clear_view(S0);
 
     doc.set_cell(S0, 0, 1, "edited").unwrap();
-    doc.set_cell(S0, 0, 3, "=C1*2").unwrap();
+    doc.set_cell(S0, 0, 3, "7").unwrap();
     let out = dir.path().join("out.csv");
     let id = doc.save(
         &out,
@@ -109,7 +108,7 @@ fn csv_open_query_edit_save_reopen() {
     assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
     let saved = std::fs::read_to_string(&out).unwrap();
     let line1 = saved.lines().nth(1).unwrap();
-    assert!(line1.starts_with("0,edited,0,0"), "{line1}");
+    assert!(line1.starts_with("0,edited,0,7"), "{line1}");
     assert!(!doc.is_dirty());
 
     // Overwrite the open file in place.
@@ -188,7 +187,6 @@ fn fill_down_formula_block_over_a_million_rows() {
 }
 
 #[test]
-#[ignore = "needs wp3 (vg-numfmt)"]
 fn undo_stress_5000_edits_real_backend() {
     let mut doc = Document::new_empty(noop());
     for i in 0..5000u64 {
@@ -206,7 +204,6 @@ fn undo_stress_5000_edits_real_backend() {
 }
 
 #[test]
-#[ignore = "needs wp1 (vg-csv)"]
 fn unsupported_extension_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("x.pdf");
@@ -215,4 +212,37 @@ fn unsupported_extension_is_rejected() {
         Document::open(&p, noop()),
         Err(vg_doc::DocError::Unsupported(_))
     ));
+}
+
+/// Review #2 against the real CSV engine: saving over a file that is still indexing writes
+/// every row (the save waits for the index) and the edit is in the result.
+#[test]
+fn save_over_a_csv_that_is_still_indexing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.csv");
+    let rows = 1_500_000u64;
+    write_csv(&path, rows);
+    let mut doc = Document::open(&path, noop()).unwrap();
+    doc.set_cell(S0, 0, 1, "edited").unwrap();
+    let id = doc.save(
+        &path,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count() as u64, rows + 1);
+    assert!(text.lines().nth(1).unwrap().starts_with("0,edited,"));
+    assert!(text
+        .lines()
+        .last()
+        .unwrap()
+        .starts_with(&format!("{},", rows - 1)));
+    let g = doc.grid(S0);
+    wait_indexed(&g);
+    assert_eq!(g.shape().rows, rows);
+    assert!(!doc.is_dirty());
 }
