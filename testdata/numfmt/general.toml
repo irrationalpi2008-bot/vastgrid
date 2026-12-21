@@ -69,4 +69,7 @@ case = [
   { code = "general", value = 0.3333333333333333, expected = "0.333333333", status = "verified" },
   { code = "GENERAL", value = 12, expected = "12", status = "verified" },
   { code = "0;General", value = -5, expected = "5", status = "unverified" },
+  { code = "General", value = 123.456789, expected = "123.4568", width = 8, status = "unverified", note = "column width 8, single-pass budget" },
+  { code = "General\" kg\"", value = 123.456789, expected = "123.46 kg", width = 9, status = "unverified", note = "literal text reduces the General budget" },
+  { code = "General", value = -0.123456789, expected = "-0.1235", width = 7, status = "unverified", note = "sign counts against the width" },
 ]

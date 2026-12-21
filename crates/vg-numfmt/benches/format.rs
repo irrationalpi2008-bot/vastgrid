@@ -40,6 +40,17 @@ fn bench_format(c: &mut Criterion) {
             })
         });
     }
+    // General in a narrow column exercises the width-fitting path.
+    let f = Format::parse("General").unwrap();
+    let mut out = Formatted::default();
+    g.bench_function("General width 8", |b| {
+        b.iter(|| {
+            for &x in &vals {
+                format_number_into(&f, black_box(x), DateSystem::Y1900, loc, Some(8), &mut out);
+                black_box(&out.text);
+            }
+        })
+    });
     g.finish();
 }
 
