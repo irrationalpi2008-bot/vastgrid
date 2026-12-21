@@ -59,13 +59,6 @@ impl SheetState {
         }
     }
 
-    pub fn view_row(&self, logical: Row) -> Option<u64> {
-        match &self.view {
-            None => (logical < self.data.rows()).then_some(logical),
-            Some(m) => m.position(logical),
-        }
-    }
-
     pub fn block_at(&self, r: Row, c: u32) -> Option<&Block> {
         self.blocks
             .iter()

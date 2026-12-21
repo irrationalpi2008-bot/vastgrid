@@ -93,6 +93,15 @@ pub trait Backend: Send + Sync {
         cancel: &Cancel,
         progress: &dyn Fn(f32),
     ) -> Result<()>;
+    /// Moves a staged save over its destination.
+    fn replace_file(&self, staged: &Path, target: &Path) -> std::io::Result<()> {
+        std::fs::rename(staged, target)
+    }
+    /// Whether the open source must be released (unmapped) before its file can be replaced.
+    /// Windows refuses to replace a mapped file; elsewhere the old mapping stays valid.
+    fn release_before_replace(&self) -> bool {
+        cfg!(windows)
+    }
 }
 
 /// Production backend.

@@ -21,11 +21,16 @@ use vg_numfmt::{Entry, Formatted};
 
 /// Mock implementation of every external dependency of vg-doc.
 #[derive(Default)]
-pub struct MockBackend;
+pub struct MockBackend {
+    /// Make every replace of a staged save fail (a locked file).
+    pub replace_fails: std::sync::atomic::AtomicBool,
+    /// Release the source before replacing its file, as on Windows.
+    pub release_first: std::sync::atomic::AtomicBool,
+}
 
 /// Document over the mock backend with one empty sheet.
 pub fn mock_document(notify: Arc<dyn Notifier>) -> Document {
-    Document::new_empty_with(Arc::new(MockBackend), notify)
+    Document::new_empty_with(Arc::new(MockBackend::default()), notify)
 }
 
 /// Opens a file with the mock backend (CSV with a header row, or the mock XLSX format).
@@ -33,7 +38,16 @@ pub fn mock_open(
     path: &Path,
     notify: Arc<dyn Notifier>,
 ) -> std::result::Result<Document, DocError> {
-    Document::open_with(Arc::new(MockBackend), path, notify)
+    Document::open_with(Arc::new(MockBackend::default()), path, notify)
+}
+
+/// Opens a file with a given mock backend (to script save failures).
+pub fn mock_open_with(
+    backend: Arc<MockBackend>,
+    path: &Path,
+    notify: Arc<dyn Notifier>,
+) -> std::result::Result<Document, DocError> {
+    Document::open_with(backend, path, notify)
 }
 
 /// Document over an arbitrary source (e.g. `MemTable::synthetic`) with the mock backend.
@@ -54,7 +68,7 @@ pub fn mock_from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>) -> 
         kind: SourceKind::New,
         keep: None,
     };
-    Document::build(Arc::new(MockBackend), notify, opened, (0, 0))
+    Document::build(Arc::new(MockBackend::default()), notify, opened, (0, 0))
 }
 
 fn general(n: f64) -> String {
@@ -257,6 +271,24 @@ impl Backend for MockBackend {
             })?;
         }
         atomic_write(out, s.as_bytes())
+    }
+    fn replace_file(&self, staged: &Path, target: &Path) -> std::io::Result<()> {
+        if self
+            .replace_fails
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "file is locked",
+            ));
+        }
+        std::fs::rename(staged, target)
+    }
+    fn release_before_replace(&self) -> bool {
+        cfg!(windows)
+            || self
+                .release_first
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

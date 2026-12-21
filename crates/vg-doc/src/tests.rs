@@ -785,3 +785,336 @@ proptest! {
         }
     }
 }
+
+// ---------------------------------------------------------------- review regressions
+
+/// A source still being indexed: only `visible` rows are known until `finish()`.
+struct Loading {
+    inner: MemTable,
+    visible: std::sync::atomic::AtomicU64,
+    exact: std::sync::atomic::AtomicBool,
+    scan_delay: Duration,
+}
+
+impl Loading {
+    fn new(rows: Vec<Vec<Value>>, visible: u64, scan_delay: Duration) -> Arc<Loading> {
+        Arc::new(Loading {
+            inner: MemTable::from_rows(None, rows),
+            visible: visible.into(),
+            exact: false.into(),
+            scan_delay,
+        })
+    }
+    fn finish(&self) {
+        self.visible
+            .store(self.inner.info().rows, std::sync::atomic::Ordering::SeqCst);
+        self.exact.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn rows(&self) -> u64 {
+        self.visible.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl TableSource for Loading {
+    fn info(&self) -> TableInfo {
+        let mut i = self.inner.info();
+        i.rows = self.rows();
+        i.rows_exact = self.exact.load(std::sync::atomic::Ordering::SeqCst);
+        i
+    }
+    fn header(&self, col: Col) -> Cow<'_, str> {
+        self.inner.header(col)
+    }
+    fn read(
+        &self,
+        rows: Range<Row>,
+        cols: Range<Col>,
+        f: &mut dyn FnMut(Row, &[Raw<'_>]),
+    ) -> vg_core::Result<()> {
+        let n = self.rows();
+        self.inner.read(rows.start.min(n)..rows.end.min(n), cols, f)
+    }
+    fn scan_col(
+        &self,
+        col: Col,
+        rows: Range<Row>,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(Row, &Raw<'_>),
+    ) -> vg_core::Result<()> {
+        std::thread::sleep(self.scan_delay);
+        let n = self.rows();
+        self.inner
+            .scan_col(col, rows.start.min(n)..rows.end.min(n), cancel, f)
+    }
+}
+
+fn csv() -> SaveFormat {
+    SaveFormat::Csv {
+        delimiter: b',',
+        bom: false,
+    }
+}
+
+fn num_rows(n: u64) -> Vec<Vec<Value>> {
+    (0..n).map(|i| vec![Value::Number(i as f64)]).collect()
+}
+
+/// Review #2: a whole-sheet save of a file that is still indexing waits for all its rows
+/// instead of writing only the rows indexed so far.
+#[test]
+fn save_waits_for_indexing_to_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = Loading::new(num_rows(1000), 10, Duration::ZERO);
+    let mut doc = mock_from_table(src.clone(), noop());
+    doc.set_cell(S0, 0, 0, "edited").unwrap();
+    let out = dir.path().join("out.csv");
+    let id = doc.save(&out, csv(), SaveScope::WholeSheet);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(doc
+        .poll()
+        .iter()
+        .all(|e| !matches!(e, DocEvent::JobDone { .. })));
+    src.finish();
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let text = std::fs::read_to_string(&out).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    // Header row, then every row.
+    assert_eq!(lines.len(), 1001);
+    assert_eq!(lines[1], "edited");
+    assert_eq!(lines[1000], "999");
+    // A current-view export while loading is refused rather than truncated.
+    let src = Loading::new(num_rows(100), 10, Duration::ZERO);
+    let mut doc = mock_from_table(src, noop());
+    let id = doc.save(&dir.path().join("v.csv"), csv(), SaveScope::CurrentView);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Failed(m) if m.contains("loading")));
+}
+
+/// Review #1: edits made while a save runs are kept (and the document stays dirty) instead
+/// of being dropped when the saved file is re-opened.
+#[test]
+fn edits_during_a_save_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = Loading::new(num_rows(3), 3, Duration::ZERO);
+    let mut doc = mock_from_table(src.clone(), noop());
+    doc.set_cell(S0, 0, 0, "100").unwrap();
+    let out = dir.path().join("out.csv");
+    let id = doc.save(&out, csv(), SaveScope::WholeSheet);
+    // The save waits for indexing, so this edit lands after its snapshot is taken... or
+    // before; either way it must survive.
+    doc.set_cell(S0, 1, 0, "200").unwrap();
+    src.finish();
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert_eq!(column(&doc, 0), vec!["100", "200", "2"]);
+    assert!(doc.is_dirty());
+    assert!(doc.undo());
+    assert_eq!(column(&doc, 0), vec!["100", "1", "2"]);
+    // Saving again with no concurrent edits re-targets the document and cleans it.
+    assert!(doc.redo());
+    let id = doc.save(&out, csv(), SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "A\n100\n200\n2\n");
+    assert!(!doc.is_dirty());
+    assert_eq!(doc.path(), Some(out.as_path()));
+}
+
+/// Review #3: exporting the current view does not replace the document with the subset.
+#[test]
+fn view_export_keeps_the_whole_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in.csv");
+    std::fs::write(&src, "a\n1\n2\n3\n4\n5\n").unwrap();
+    let mut doc = mock_open(&src, noop()).unwrap();
+    doc.set_cell(S0, 4, 0, "50").unwrap();
+    let id = doc.filter(S0, Pred::Cmp(0, CmpOp::Le, Value::Number(2.0)));
+    wait_job(&mut doc, id);
+    let view = dir.path().join("view.csv");
+    let id = doc.save(&view, csv(), SaveScope::CurrentView);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert_eq!(std::fs::read_to_string(&view).unwrap(), "a\n1\n2\n");
+    assert_eq!(doc.path(), Some(src.as_path()));
+    assert!(doc.is_dirty());
+    doc.clear_view(S0);
+    assert_eq!(column(&doc, 0), vec!["1", "2", "3", "4", "50"]);
+    // Exporting a view over the open file itself is refused.
+    let id = doc.filter(S0, Pred::Cmp(0, CmpOp::Le, Value::Number(2.0)));
+    wait_job(&mut doc, id);
+    let id = doc.save(&src, csv(), SaveScope::CurrentView);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Failed(_)));
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "a\n1\n2\n3\n4\n5\n");
+}
+
+/// Review #4: when the open file cannot be replaced, the document keeps its data and edits.
+#[test]
+fn failed_replace_keeps_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("data.csv");
+    std::fs::write(&src, "h\n1\n2\n").unwrap();
+    let backend = Arc::new(crate::testkit::MockBackend::default());
+    backend
+        .release_first
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    backend
+        .replace_fails
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut doc = crate::testkit::mock_open_with(backend.clone(), &src, noop()).unwrap();
+    doc.set_cell(S0, 0, 0, "9").unwrap();
+    let id = doc.sort(
+        S0,
+        vec![SortKey {
+            col: 0,
+            descending: true,
+            kind: SortKind::Number,
+        }],
+    );
+    wait_job(&mut doc, id);
+    let id = doc.save(&src, csv(), SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Failed(_)));
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "h\n1\n2\n");
+    assert!(!src.with_extension("csv.vgsave").exists());
+    assert_eq!(column(&doc, 0), vec!["9", "2"]);
+    assert!(doc.is_dirty());
+    doc.clear_view(S0);
+    assert_eq!(column(&doc, 0), vec!["9", "2"]);
+    assert!(doc.undo());
+    assert_eq!(column(&doc, 0), vec!["1", "2"]);
+    // Once the file is free again the save goes through.
+    assert!(doc.redo());
+    backend
+        .replace_fails
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let id = doc.save(&src, csv(), SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "h\n9\n2\n");
+    assert!(!doc.is_dirty());
+}
+
+/// Review #6: filling constants down is limited like every other per-cell operation.
+#[test]
+fn fill_down_of_constants_is_capped() {
+    let mut doc = mock_document(noop());
+    doc.set_cell(S0, 0, 0, "5").unwrap();
+    let r = doc.fill_down(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1: MAX_CELL_OP + 1,
+            c1: 0,
+        },
+    );
+    assert!(matches!(r, Err(DocError::Unsupported(_))));
+    assert_eq!(text_at(&doc, 1, 0).0, "");
+    // A formula column of the same size is a calculated block, not per-cell edits.
+    doc.set_cell(S0, 0, 1, "=A1*2").unwrap();
+    let r = doc.fill_down(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 1,
+            r1: MAX_CELL_OP + 1,
+            c1: 1,
+        },
+    );
+    assert!(r.is_ok());
+}
+
+/// Review #7: jobs interrupted by a save that re-opens the file still report JobDone, and
+/// a view job carries on over the new source under its id.
+#[test]
+fn jobs_interrupted_by_a_save_report_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = Loading::new(num_rows(200_000), 200_000, Duration::from_millis(30));
+    src.finish();
+    let mut doc = mock_from_table(src, noop());
+    doc.set_cell(S0, 0, 0, "-1").unwrap();
+    let out = dir.path().join("out.csv");
+    let save = doc.save(&out, csv(), SaveScope::WholeSheet);
+    let stats = doc.column_stats(S0, 0);
+    let view = doc.sort(
+        S0,
+        vec![SortKey {
+            col: 0,
+            descending: true,
+            kind: SortKind::Number,
+        }],
+    );
+    let mut results: HashMap<JobId, JobResult> = HashMap::new();
+    pump(&mut doc, |e| {
+        if let DocEvent::JobDone { id, result } = e {
+            results.insert(*id, result.clone());
+        }
+        results.len() == 3
+    });
+    assert!(matches!(results[&save], JobResult::Saved(_)));
+    assert!(matches!(
+        results[&stats],
+        JobResult::Stats(_) | JobResult::Cancelled
+    ));
+    assert!(matches!(results[&view], JobResult::ViewChanged));
+    let top: f64 = text_at(&doc, 0, 0).0.parse().unwrap();
+    assert_eq!(top, 199_999.0);
+}
+
+/// Review #9: a sort started while the file is loading is redone once all rows are known.
+#[test]
+fn views_started_while_loading_are_redone() {
+    let src = Loading::new(num_rows(5000), 100, Duration::ZERO);
+    let mut doc = mock_from_table(src.clone(), noop());
+    let id = doc.sort(
+        S0,
+        vec![SortKey {
+            col: 0,
+            descending: true,
+            kind: SortKind::Number,
+        }],
+    );
+    wait_job(&mut doc, id);
+    assert_eq!(text_at(&doc, 0, 0).0, "99");
+    src.finish();
+    pump(&mut doc, |e| matches!(e, DocEvent::JobDone { .. }));
+    assert_eq!(doc.grid(S0).shape().rows, 5000);
+    assert_eq!(text_at(&doc, 0, 0).0, "4999");
+    assert_eq!(text_at(&doc, 4999, 0).0, "0");
+}
+
+/// Review #10: search hits on a sorted view arrive in view coordinates (the view's inverse
+/// is built on a worker, not in poll()).
+#[test]
+fn search_hits_on_a_sorted_view() {
+    let rows: Vec<Vec<Value>> = (0..50_000u64)
+        .map(|i| vec![Value::Text(format!("v{}", i % 1000).into())])
+        .collect();
+    let mut doc = mock_from_table(table(rows), noop());
+    let id = doc.sort(
+        S0,
+        vec![SortKey {
+            col: 0,
+            descending: false,
+            kind: SortKind::Text,
+        }],
+    );
+    wait_job(&mut doc, id);
+    let id = doc.search(
+        S0,
+        SearchQuery {
+            needle: "v999".into(),
+            case_sensitive: true,
+            whole_cell: true,
+            col: None,
+        },
+    );
+    let mut hits = Vec::new();
+    let evs = pump(
+        &mut doc,
+        |e| matches!(e, DocEvent::JobDone { id: i, .. } if *i == id),
+    );
+    for e in evs {
+        if let DocEvent::SearchHits { hits: h, .. } = e {
+            hits.extend(h);
+        }
+    }
+    assert_eq!(hits.len(), 50);
+    for h in hits {
+        assert_eq!(text_at(&doc, h.row, 0).0, "v999");
+    }
+}

@@ -121,6 +121,14 @@ struct ViewSpec {
     sort: Vec<SortKey>,
     /// Result of `filter` (over the identity view) once computed.
     filter_map: Option<RowMap>,
+    /// The pipeline last ran while the source was still loading (re-run once it is done).
+    partial: bool,
+}
+
+impl ViewSpec {
+    fn is_empty(&self) -> bool {
+        self.filter.is_none() && self.sort.is_empty()
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -138,6 +146,8 @@ struct SaveDone {
     /// Where the bytes were written when the destination is the open source (renamed in poll).
     staged: Option<PathBuf>,
     reopen: bool,
+    /// `Document::edit_gen` when the save took its snapshot.
+    gen: u64,
 }
 
 enum Work {
@@ -150,9 +160,12 @@ enum Work {
         handle: JobHandle<RowMap>,
     },
     Search {
-        sheet: SheetId,
         job: vg_query::SearchJob,
         sent: usize,
+        /// The view hits are reported in (as it was when the search started).
+        view: RowMap,
+        /// Builds the view's row -> position index off the UI thread before hits are mapped.
+        warm: Option<JobHandle<()>>,
     },
     Stats(JobHandle<ColumnStats>),
     Summary(JobHandle<RangeSummary>),
@@ -172,7 +185,12 @@ impl Job {
     fn cancel(&self) {
         match &self.work {
             Work::Filter { handle, .. } | Work::Sort { handle, .. } => handle.cancel(),
-            Work::Search { job, .. } => job.job.cancel(),
+            Work::Search { job, warm, .. } => {
+                job.job.cancel();
+                if let Some(w) = warm {
+                    w.cancel();
+                }
+            }
             Work::Stats(h) => h.cancel(),
             Work::Summary(h) => h.cancel(),
             Work::Save(h) => h.cancel(),
@@ -237,6 +255,8 @@ pub struct Document {
     redo: Vec<Command>,
     /// Undo depth at the last save/open; None = the clean state is unreachable.
     clean: Option<usize>,
+    /// Bumped by every edit, undo and redo (a save compares it with its snapshot's).
+    edit_gen: u64,
     views: Vec<ViewSpec>,
     jobs: Vec<Job>,
     next_job: u64,
@@ -340,6 +360,7 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             clean: Some(0),
+            edit_gen: 0,
             views: vec![ViewSpec::default(); n],
             jobs: Vec::new(),
             next_job: 1,
@@ -451,6 +472,7 @@ impl Document {
         }
         self.undo.push(cmd);
         self.redo.clear();
+        self.edit_gen += 1;
     }
 
     /// `input` follows Excel entry rules (vg_numfmt::parse_entry): '=' starts a formula.
@@ -683,21 +705,36 @@ impl Document {
         } else {
             rows.iter().copied().max().unwrap_or(top)
         };
+        let tops: Vec<(Col, Option<String>, String)> = (range.c0..=range.c1)
+            .map(|c| {
+                let formula = match data.edit(top, c) {
+                    Some(e) if e.formula => Some(e.input[1..].to_string()),
+                    Some(_) => None,
+                    None => data.formula(top, c).map(|f| f.into_owned()),
+                };
+                let input = match data.edit(top, c) {
+                    Some(e) => e.input.to_string(),
+                    None => grid::plain_text(&data.value(top, c)),
+                };
+                (c, formula, input)
+            })
+            .collect();
+        // Only formula columns of an unsorted view become calculated blocks; everything else
+        // is one overlay edit per cell, so it must stay under the per-operation limit.
+        let as_block = |f: &Option<String>| f.is_some() && identity && rows.is_empty();
+        let per_cell = tops.iter().filter(|(_, f, _)| !as_block(f)).count() as u64;
+        if n.saturating_mul(per_cell) > MAX_CELL_OP {
+            return Err(DocError::Unsupported(format!(
+                "filling more than {MAX_CELL_OP} cells (only formulas fill down as a \
+                 calculated column)"
+            )));
+        }
         let appended = self.appended_for(&data, last_needed)?;
         let backend = self.shared.backend.clone();
         let mut cmds = Vec::new();
         let mut changes = Vec::new();
-        for c in range.c0..=range.c1 {
-            let formula = match data.edit(top, c) {
-                Some(e) if e.formula => Some(e.input[1..].to_string()),
-                Some(_) => None,
-                None => data.formula(top, c).map(|f| f.into_owned()),
-            };
-            let input = match data.edit(top, c) {
-                Some(e) => e.input.to_string(),
-                None => grid::plain_text(&data.value(top, c)),
-            };
-            if let (Some(f), true, true) = (&formula, identity, rows.is_empty()) {
+        for (c, formula, input) in tops {
+            if let (Some(f), true) = (&formula, as_block(&formula)) {
                 let anchor = backend.shift_formula(f, 1, 0).map_err(DocError::Parse)?;
                 let br = CellRange {
                     r0: top + 1,
@@ -848,6 +885,7 @@ impl Document {
             Some(cmd) => {
                 self.apply(&cmd, false);
                 self.redo.push(cmd);
+                self.edit_gen += 1;
                 true
             }
             None => false,
@@ -859,6 +897,7 @@ impl Document {
             Some(cmd) => {
                 self.apply(&cmd, true);
                 self.undo.push(cmd);
+                self.edit_gen += 1;
                 true
             }
             None => false,
@@ -917,6 +956,32 @@ impl Document {
     fn start_view_job(&mut self, sheet: SheetId) -> JobId {
         self.supersede(Kind::View(sheet));
         let id = self.new_id();
+        self.launch_view(sheet, id)
+    }
+
+    /// Re-runs a sheet's view pipeline from scratch, under the id of its running view job
+    /// when there is one (so the caller still gets exactly one JobDone for it).
+    fn relaunch_view(&mut self, sheet: SheetId) {
+        if let Some(v) = self.views.get_mut(sheet.0 as usize) {
+            v.filter_map = None;
+        }
+        let running = self
+            .jobs
+            .iter()
+            .position(|j| j.kind == Kind::View(sheet) && !matches!(j.work, Work::Ready(_)));
+        match running {
+            Some(i) => {
+                let j = self.jobs.remove(i);
+                j.cancel();
+                self.launch_view(sheet, j.id);
+            }
+            None => {
+                self.start_view_job(sheet);
+            }
+        }
+    }
+
+    fn launch_view(&mut self, sheet: SheetId, id: JobId) -> JobId {
         let Some(sh) = self.shared.sheet(sheet) else {
             return self.push_job(
                 id,
@@ -926,6 +991,8 @@ impl Document {
         };
         let data = sh.data();
         let src: Arc<dyn TableSource> = data.clone();
+        let partial = !data.src.info().rows_exact;
+        self.views[sheet.0 as usize].partial = partial;
         let spec = self.views[sheet.0 as usize].clone();
         let notify = self.shared.notify.clone();
         let identity = RowMap::Identity(data.rows());
@@ -1011,15 +1078,33 @@ impl Document {
                 Work::Ready(JobResult::Failed("no such sheet".into())),
             );
         };
-        let src: Arc<dyn TableSource> = sh.data();
+        let (data, view) = self.view_of(&sh);
+        let src: Arc<dyn TableSource> = data;
         let job = vg_query::search(src, q, self.shared.notify.clone());
+        // Mapping a hit to a sorted view needs the permutation's inverse: build it on a
+        // worker, never inside poll() on the UI thread.
+        let warm = match &view {
+            RowMap::Mapped(m) => {
+                let m = m.clone();
+                Some(JobHandle::spawn(
+                    "vg-search-map",
+                    self.shared.notify.clone(),
+                    move |_| {
+                        let _ = m.position(0);
+                        Ok(())
+                    },
+                ))
+            }
+            RowMap::Identity(_) => None,
+        };
         self.push_job(
             id,
             Kind::Search,
             Work::Search {
-                sheet,
                 job,
                 sent: 0,
+                view,
+                warm,
             },
         )
     }
@@ -1071,6 +1156,21 @@ impl Document {
     ) -> Result<Work, String> {
         let sheets = self.shared.sheet_list();
         let same_path = self.path.as_deref().is_some_and(|p| same_file(p, path));
+        if scope == SaveScope::CurrentView {
+            if same_path {
+                return Err(
+                    "exporting the current view over the open file would drop the rows \
+                            it hides; choose another file name"
+                        .into(),
+                );
+            }
+            if sheets.iter().any(|s| !s.data().src.info().rows_exact) {
+                return Err(
+                    "the file is still loading; export the view when it has finished".into(),
+                );
+            }
+        }
+        let gen = self.edit_gen;
         let views_identity = sheets
             .iter()
             .all(|s| s.state.read().map(|st| st.view.is_none()).unwrap_or(true));
@@ -1106,6 +1206,7 @@ impl Document {
                         target,
                         staged: None,
                         reopen: true,
+                        gen,
                     })
                 });
                 return Ok(Work::Save(h));
@@ -1134,13 +1235,10 @@ impl Document {
         }
         // Writing over the open file: stage next to it, swap in poll() after the source is dropped.
         let staged = same_path.then(|| tmp_path(path));
-        let reopen = same_path || csv_sheet.is_none() || sheets.len() == 1;
-        // Other jobs read the source we may replace.
-        for j in &self.jobs {
-            if j.kind != Kind::Save {
-                j.cancel();
-            }
-        }
+        // Only a save that holds the whole document becomes its new source; an exported view
+        // (or one sheet of several as CSV) leaves the document as it is.
+        let reopen = scope == SaveScope::WholeSheet
+            && (same_path || csv_sheet.is_none() || sheets.len() == 1);
         let shared = self.shared.clone();
         let target = path.to_path_buf();
         let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
@@ -1155,6 +1253,7 @@ impl Document {
                 target,
                 staged,
                 reopen,
+                gen,
             })
         });
         Ok(Work::Save(h))
@@ -1165,29 +1264,22 @@ impl Document {
     }
 
     /// Completes a save on the UI thread: swap the staged file in and re-open it.
+    ///
+    /// The document is only re-targeted (and marked clean) when nothing was edited since the
+    /// save took its snapshot; otherwise it keeps its overlay and stays dirty. A failed
+    /// replace never loses the open data.
     fn finish_save(&mut self, done: SaveDone) -> JobResult {
+        let changed = self.edit_gen != done.gen;
+        let backend = self.shared.backend.clone();
         if let Some(staged) = &done.staged {
-            // Drop every reference to the old source (Windows cannot replace a mapped file).
-            for j in &self.jobs {
-                j.cancel();
-            }
-            self.jobs.retain(|j| j.kind == Kind::Save);
-            for s in self.shared.sheet_list() {
-                if let Ok(mut st) = s.state.write() {
-                    st.data = Arc::new(overlay::LogicalTable::new(
-                        empty_source(),
-                        Arc::default(),
-                        None,
-                    ));
-                    st.view = None;
-                    st.blocks.clear();
-                }
-                s.bump();
-            }
-            self.keep = None;
+            // Windows cannot replace a mapped file: release the source first, but keep the
+            // edits so they can be put back if the replace fails. With edits made during the
+            // save the source cannot be released (they would be lost), so only try once.
+            let parked = (!changed && backend.release_before_replace()).then(|| self.park());
+            let attempts = if parked.is_some() { 40 } else { 3 };
             let mut last = None;
-            for _ in 0..40 {
-                match std::fs::rename(staged, &done.target) {
+            for _ in 0..attempts {
+                match backend.replace_file(staged, &done.target) {
                     Ok(()) => {
                         last = None;
                         break;
@@ -1199,35 +1291,140 @@ impl Document {
                 }
             }
             if let Some(e) = last {
+                let _ = std::fs::remove_file(staged);
+                if let Some(p) = parked {
+                    if let Err(msg) = self.unpark(p, &done.target) {
+                        return JobResult::Failed(msg);
+                    }
+                }
                 return JobResult::Failed(format!(
-                    "saved to {} but could not replace {}: {e}",
-                    staged.display(),
+                    "could not replace {}: {e}. Your edits are kept; save again or choose \
+                     another name",
                     done.target.display()
                 ));
             }
+            if let Some(p) = parked {
+                return self.reopen_after_save(&done.target, Some(p.views));
+            }
+        }
+        if changed {
+            // Edits arrived while saving: the file holds the snapshot, the document holds
+            // more. Keep the overlay; the document stays dirty.
+            self.clean = None;
+            if done.reopen {
+                self.path = Some(done.target.clone());
+            }
+            return JobResult::Saved(done.target);
         }
         if done.reopen {
-            match self
-                .shared
-                .backend
-                .open(&done.target, self.shared.notify.clone())
-            {
-                Ok(opened) => self.replace_source(opened),
-                Err(e) => return JobResult::Failed(format!("saved, but re-opening failed: {e}")),
-            }
-            self.path = Some(done.target.clone());
+            return self.reopen_after_save(&done.target, None);
         }
         JobResult::Saved(done.target)
     }
 
-    /// Re-targets the document at a freshly opened file (after save): clean, no overlay.
-    fn replace_source(&mut self, opened: Opened) {
-        for j in &self.jobs {
-            if j.kind != Kind::Save {
-                j.cancel();
+    fn reopen_after_save(
+        &mut self,
+        target: &Path,
+        views: Option<Vec<Option<RowMap>>>,
+    ) -> JobResult {
+        match self.shared.backend.open(target, self.shared.notify.clone()) {
+            Ok(opened) => {
+                self.replace_source(opened, views);
+                self.path = Some(target.to_path_buf());
+                JobResult::Saved(target.to_path_buf())
             }
+            Err(e) => JobResult::Failed(format!("saved, but re-opening failed: {e}")),
         }
-        self.jobs.retain(|j| j.kind == Kind::Save);
+    }
+
+    /// Stops every job that reads the sources before they are replaced. View jobs are
+    /// returned so they can be restarted on the new source under the same id; the others
+    /// report `Cancelled` at the next poll.
+    fn interrupt_jobs(&mut self) -> Vec<(JobId, SheetId)> {
+        let mut views = Vec::new();
+        for j in &mut self.jobs {
+            if j.kind == Kind::Save || matches!(j.work, Work::Ready(_)) {
+                continue;
+            }
+            j.cancel();
+            if let Kind::View(s) = j.kind {
+                views.push((j.id, s));
+            }
+            j.work = Work::Ready(JobResult::Cancelled);
+        }
+        self.jobs
+            .retain(|j| !views.iter().any(|(id, _)| *id == j.id));
+        self.shared.notify.wake();
+        views
+    }
+
+    /// Releases every reference to the open sources (keeping overlays, blocks and views).
+    fn park(&mut self) -> Parked {
+        let jobs = self.interrupt_jobs();
+        let mut sheets = Vec::new();
+        let mut views = Vec::new();
+        for s in self.shared.sheet_list() {
+            if let Ok(mut st) = s.state.write() {
+                let old = std::mem::replace(
+                    &mut st.data,
+                    Arc::new(overlay::LogicalTable::new(
+                        empty_source(),
+                        Arc::default(),
+                        None,
+                    )),
+                );
+                sheets.push((
+                    old.overlay.clone(),
+                    old.append_base,
+                    std::mem::take(&mut st.blocks),
+                ));
+                views.push(st.view.take());
+            }
+            s.bump();
+        }
+        Parked {
+            sheets,
+            views,
+            jobs,
+            keep: self.keep.take(),
+        }
+    }
+
+    /// Puts parked state back on the original file after a failed replace.
+    fn unpark(&mut self, p: Parked, path: &Path) -> Result<(), String> {
+        let opened = self
+            .shared
+            .backend
+            .open(path, self.shared.notify.clone())
+            .map_err(|e| format!("could not replace or re-open {}: {e}", path.display()))?;
+        for (i, (s, (overlay, base, blocks))) in
+            self.shared.sheet_list().iter().zip(p.sheets).enumerate()
+        {
+            let Some((_, src)) = opened.sheets.get(i) else {
+                continue;
+            };
+            if let Ok(mut st) = s.state.write() {
+                st.data = Arc::new(overlay::LogicalTable::new(src.clone(), overlay, base));
+                st.blocks = blocks;
+                st.view = p.views.get(i).cloned().flatten();
+            }
+            s.bump();
+        }
+        self.keep = opened.keep.or(p.keep);
+        for (id, sheet) in p.jobs {
+            self.launch_view(sheet, id);
+        }
+        for i in 0..self.shared.sheet_list().len() {
+            self.shared.invalidate(SheetId(i as u32));
+        }
+        Ok(())
+    }
+
+    /// Re-targets the document at a freshly opened file (after save): clean, no overlay.
+    /// Views carry over when the new source has exactly the rows the document had (a
+    /// whole-document save keeps every row in place); otherwise they are recomputed.
+    fn replace_source(&mut self, opened: Opened, parked_views: Option<Vec<Option<RowMap>>>) {
+        let interrupted = self.interrupt_jobs();
         if let Ok(mut calc) = self.shared.calc.lock() {
             *calc = Calc {
                 f: self.shared.backend.new_formulas(&opened.props),
@@ -1236,18 +1433,31 @@ impl Document {
         }
         let weak = Arc::downgrade(&self.shared);
         let old = self.shared.sheet_list();
+        let n = opened.sheets.len();
+        self.views.resize(n, ViewSpec::default());
+        let mut rerun = Vec::new();
         let mut sheets = Vec::new();
         for (i, (_, src)) in opened.sheets.iter().enumerate() {
             match old.get(i) {
                 Some(s) => {
                     if let Ok(mut st) = s.state.write() {
+                        let rows = st.data.rows();
+                        let view = match &parked_views {
+                            Some(v) => v.get(i).cloned().flatten(),
+                            None => st.view.take(),
+                        };
+                        let info = src.info();
+                        let same_rows = info.rows_exact && info.rows == rows;
                         st.data = Arc::new(overlay::LogicalTable::new(
                             src.clone(),
                             Arc::default(),
                             None,
                         ));
-                        st.view = None;
                         st.blocks.clear();
+                        st.view = if same_rows { view } else { None };
+                        if !same_rows && !self.views[i].is_empty() {
+                            rerun.push(SheetId(i as u32));
+                        }
                     }
                     s.bump();
                     sheets.push(s.clone());
@@ -1272,7 +1482,6 @@ impl Document {
         if let Ok(mut s) = self.shared.sys.write() {
             *s = opened.props.date_system;
         }
-        let n = opened.sheets.len();
         self.meta = opened.sheets.into_iter().map(|(m, _)| m).collect();
         self.kind = opened.kind;
         self.props = opened.props;
@@ -1282,10 +1491,22 @@ impl Document {
         self.undo.clear();
         self.redo.clear();
         self.clean = Some(0);
-        self.views = vec![ViewSpec::default(); n];
         self.seen_rows = vec![(u64::MAX, false, -1.0); n];
         if (self.active.0 as usize) >= n {
             self.active = SheetId(0);
+        }
+        for (id, sheet) in interrupted {
+            if (sheet.0 as usize) < n {
+                if let Some(v) = self.views.get_mut(sheet.0 as usize) {
+                    v.filter_map = None;
+                }
+                self.launch_view(sheet, id);
+            }
+        }
+        for sheet in rerun {
+            if !self.jobs.iter().any(|j| j.kind == Kind::View(sheet)) {
+                self.relaunch_view(sheet);
+            }
         }
         for i in 0..n {
             self.shared.invalidate(SheetId(i as u32));
@@ -1307,6 +1528,7 @@ impl Document {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         // Index progress / row growth.
+        let mut finished_loading = Vec::new();
         for (i, sh) in self.shared.sheet_list().iter().enumerate() {
             let info = sh.data().src.info();
             let Some(seen) = self.seen_rows.get_mut(i) else {
@@ -1333,6 +1555,18 @@ impl Document {
             }
             seen.0 = info.rows;
             seen.1 = info.rows_exact;
+            if info.rows_exact
+                && self
+                    .views
+                    .get(i)
+                    .is_some_and(|v| v.partial && !v.is_empty())
+            {
+                finished_loading.push(id);
+            }
+        }
+        // Views computed while the file was still loading miss the later rows: redo them.
+        for sheet in finished_loading {
+            self.relaunch_view(sheet);
         }
         // Jobs.
         let mut jobs = std::mem::take(&mut self.jobs);
@@ -1362,40 +1596,39 @@ impl Document {
                         }));
                     }
                 }
-                Work::Search { sheet, job, sent } => {
-                    let fresh = job.hits.snapshot(*sent);
-                    *sent += fresh.len();
-                    if !fresh.is_empty() {
-                        if let Some(sh) = self.shared.sheet(*sheet) {
-                            let st = sh.state.read().unwrap_or_else(|e| e.into_inner());
-                            let hits: Vec<CellRef> = fresh
-                                .iter()
-                                .filter_map(|h| {
-                                    st.view_row(h.row).map(|row| CellRef { row, col: h.col })
-                                })
-                                .collect();
-                            if !hits.is_empty() {
-                                out.push(DocEvent::SearchHits { id: j.id, hits });
+                Work::Search {
+                    job,
+                    sent,
+                    view,
+                    warm,
+                } => {
+                    let ready = match warm {
+                        Some(w) => {
+                            let done = w.try_take().is_some();
+                            if done {
+                                *warm = None;
                             }
+                            done
                         }
-                    }
-                    if let Some(r) = job.job.try_take() {
-                        // Hits found between the snapshot above and completion.
-                        let rest = job.hits.snapshot(*sent);
-                        *sent += rest.len();
-                        if let Some(sh) = self.shared.sheet(*sheet) {
-                            let st = sh.state.read().unwrap_or_else(|e| e.into_inner());
-                            let hits: Vec<CellRef> = rest
-                                .iter()
-                                .filter_map(|h| {
-                                    st.view_row(h.row).map(|row| CellRef { row, col: h.col })
-                                })
-                                .collect();
-                            if !hits.is_empty() {
-                                out.push(DocEvent::SearchHits { id: j.id, hits });
-                            }
+                        None => true,
+                    };
+                    if ready {
+                        // Taken before the hits so none found after the snapshot are lost.
+                        let finished = job.job.try_take();
+                        let fresh = job.hits.snapshot(*sent);
+                        *sent += fresh.len();
+                        let hits: Vec<CellRef> = fresh
+                            .iter()
+                            .filter_map(|h| {
+                                view_position(view, h.row).map(|row| CellRef { row, col: h.col })
+                            })
+                            .collect();
+                        if !hits.is_empty() {
+                            out.push(DocEvent::SearchHits { id: j.id, hits });
                         }
-                        done = Some(job_result(r, |_| JobResult::ViewChanged));
+                        if let Some(r) = finished {
+                            done = Some(job_result(r, |_| JobResult::ViewChanged));
+                        }
                     }
                 }
                 Work::Stats(h) => {
@@ -1472,6 +1705,22 @@ impl Document {
         }
         self.ticker.active.store(self.jobs.len(), Ordering::Relaxed);
         out
+    }
+}
+
+/// Document state set aside while the open file is replaced (see `Document::park`).
+struct Parked {
+    sheets: Vec<(Arc<overlay::Overlay>, Option<Row>, Vec<Block>)>,
+    views: Vec<Option<RowMap>>,
+    jobs: Vec<(JobId, SheetId)>,
+    keep: Option<Arc<dyn WorkbookSource>>,
+}
+
+/// Position of a source row in a view (identity views accept every row).
+fn view_position(view: &RowMap, row: Row) -> Option<u64> {
+    match view {
+        RowMap::Identity(_) => Some(row),
+        RowMap::Mapped(m) => m.position(row),
     }
 }
 
@@ -1554,6 +1803,22 @@ fn save_job(
     defined: &[DefinedName],
     split: bool,
 ) -> vg_core::Result<()> {
+    // A whole-sheet save of a file that is still indexing waits for the rest of its rows
+    // (the feeds read the row count once; writing early would truncate the file).
+    if scope == SaveScope::WholeSheet {
+        loop {
+            ctl.check()?;
+            let loading = shared
+                .sheet_list()
+                .iter()
+                .filter(|s| csv_sheet.is_none_or(|c| c == s.id))
+                .any(|s| !s.data().src.info().rows_exact);
+            if !loading {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     // Bring every formula value up to date first (slices, so the UI keeps the engine).
     loop {
         ctl.check()?;
