@@ -18,7 +18,8 @@ use crate::try_v;
 use crate::util::{
     lift, loc, scalar, spec, text, to_num, to_text, utf16_len, visit, Area, Item, R,
 };
-use vg_core::{Arg, CallCtx, ErrorKind, FnSpec, Registry, Value, MAX_CELL_CHARS};
+use vg_core::{Arg, CallCtx, DateSystem, ErrorKind, FnSpec, Registry, Value, MAX_CELL_CHARS};
+use vg_numfmt::Format;
 
 const V: ErrorKind = ErrorKind::Value;
 
@@ -643,7 +644,7 @@ fn value(c: &CallCtx<'_>, a: &[Arg]) -> Value {
         Value::Number(n) => crate::util::num(*n),
         Value::Empty => Value::Number(0.0),
         Value::Error(e) => Value::Error(*e),
-        Value::Text(s) => rn(to_num(&Value::Text(s.clone()))),
+        Value::Text(s) => rn(crate::fmt::text_to_number(c, s).ok_or(V)),
         Value::Bool(_) | Value::Array(_) => Value::Error(V),
     })
 }
@@ -715,115 +716,29 @@ fn numbervalue(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     })
 }
 
-/// Splits a format code into `;`-separated sections, honouring quotes and backslash escapes.
-fn format_sections(code: &str) -> Vec<String> {
-    let mut out = vec![String::new()];
-    let mut in_q = false;
-    let mut esc = false;
-    for ch in code.chars() {
-        let cur = out.last_mut();
-        let Some(cur) = cur else { break };
-        if esc {
-            esc = false;
-            cur.push(ch);
-        } else if ch == '\\' && !in_q {
-            esc = true;
-            cur.push(ch);
-        } else if ch == '"' {
-            in_q = !in_q;
-            cur.push(ch);
-        } else if ch == ';' && !in_q {
-            out.push(String::new());
-        } else {
-            cur.push(ch);
-        }
-    }
-    out
-}
-
-/// Renders a text section: `@` is replaced by the text, quoted literals and `\x` escapes are
-/// emitted literally, `_x` leaves a space, `*x` is dropped (fill), other characters are copied.
-fn render_text_section(sec: &str, s: &str) -> String {
-    let mut out = String::new();
-    let mut it = sec.chars();
-    while let Some(ch) = it.next() {
-        match ch {
-            '@' => out.push_str(s),
-            '"' => {
-                for q in it.by_ref() {
-                    if q == '"' {
-                        break;
-                    }
-                    out.push(q);
-                }
+/// TEXT(value, format_text) via `vg_numfmt::text_fn`. Text arguments are converted here (with
+/// the workbook clock's year for year-less dates and the workbook's date system) so that
+/// `text_fn` never falls back to the system clock.
+fn text_core(c: &CallCtx<'_>, v: &Value, code: &str) -> R<String> {
+    let num;
+    let v = match v {
+        Value::Text(s) => match crate::fmt::text_to_number(c, s) {
+            Some(x) => {
+                num = Value::Number(x);
+                &num
             }
-            '\\' => {
-                if let Some(n) = it.next() {
-                    out.push(n);
-                }
-            }
-            '_' => {
-                it.next();
-                out.push(' ');
-            }
-            '*' => {
-                it.next();
-            }
-            '[' => {
-                // Colour / condition brackets are not rendered.
-                for q in it.by_ref() {
-                    if q == ']' {
-                        break;
-                    }
-                }
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn has_unquoted_at(sec: &str) -> bool {
-    let mut in_q = false;
-    let mut esc = false;
-    for ch in sec.chars() {
-        if esc {
-            esc = false;
-        } else if ch == '\\' && !in_q {
-            esc = true;
-        } else if ch == '"' {
-            in_q = !in_q;
-        } else if ch == '@' && !in_q {
-            return true;
-        }
-    }
-    false
-}
-
-fn text_core(v: &Value, code: &str) -> R<String> {
-    let x = match v {
-        Value::Error(e) => return Err(*e),
-        Value::Number(n) => *n,
-        Value::Empty => 0.0,
-        Value::Bool(b) => return Ok(if *b { "TRUE" } else { "FALSE" }.into()),
-        Value::Array(_) => return Err(V),
-        Value::Text(s) => match to_num(v) {
-            Ok(n) => n,
-            Err(_) => {
-                let secs = format_sections(code);
-                let sec = if secs.len() >= 4 {
-                    Some(&secs[3])
-                } else {
-                    secs.iter().find(|s| has_unquoted_at(s))
-                };
-                return Ok(match sec {
-                    Some(sec) => render_text_section(sec, s),
-                    None => s.to_string(),
-                });
+            None => {
+                let f = Format::parse(code).map_err(|_| V)?;
+                return Ok(vg_numfmt::format_text(&f, s, loc()).text);
             }
         },
+        other => other,
     };
-    crate::fmt::format_number(x, code)
+    match vg_numfmt::text_fn(v, code, c.ctx.date_system(), loc()) {
+        Value::Text(t) => Ok(t.to_string()),
+        Value::Error(e) => Err(e),
+        _ => Err(V),
+    }
 }
 
 fn text_fn(c: &CallCtx<'_>, a: &[Arg]) -> Value {
@@ -832,97 +747,12 @@ fn text_fn(c: &CallCtx<'_>, a: &[Arg]) -> Value {
             Ok(s) => s,
             Err(e) => return Value::Error(e),
         };
-        rv(text_core(&v[0], &code))
+        rv(text_core(c, &v[0], &code))
     })
 }
 
 // ---------------------------------------------------------------------------------------------
 // FIXED DOLLAR
-
-/// Rounds |x| half away from zero at 10^-decimals using its 15-significant-digit decimal
-/// representation. Returns (integer digits, fraction digits padded to `decimals`) and whether
-/// the rounded value is non-zero.
-fn round_digits(x: f64, decimals: i32) -> (String, String, bool) {
-    let x = x.abs();
-    let d = decimals.max(0) as usize;
-    if x == 0.0 {
-        return ("0".into(), "0".repeat(d), false);
-    }
-    let s = format!("{:.14e}", x);
-    let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let mut digits: Vec<u8> = mant
-        .bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|b| b - b'0')
-        .collect();
-    // digits[0] has place value 10^exp. Keep `k` digits (places down to 10^-decimals).
-    let k = exp + 1 + decimals;
-    let mut int_exp = exp; // place value of digits[0]
-    if k < 0 {
-        digits.clear();
-    } else {
-        let k = k as usize;
-        if k < digits.len() {
-            let up = digits[k] >= 5;
-            digits.truncate(k);
-            if up {
-                let mut i = digits.len();
-                loop {
-                    if i == 0 {
-                        digits.insert(0, 1);
-                        int_exp += 1;
-                        break;
-                    }
-                    i -= 1;
-                    if digits[i] == 9 {
-                        digits[i] = 0;
-                    } else {
-                        digits[i] += 1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    let nonzero = digits.iter().any(|&d| d != 0);
-    // Expand to integer and fraction digit strings.
-    let digit_at = |place: i32| -> u8 {
-        let idx = int_exp - place;
-        if idx >= 0 && (idx as usize) < digits.len() {
-            digits[idx as usize]
-        } else {
-            0
-        }
-    };
-    let mut int = String::new();
-    if int_exp >= 0 {
-        for place in (0..=int_exp).rev() {
-            int.push((b'0' + digit_at(place)) as char);
-        }
-        let t = int.trim_start_matches('0');
-        int = if t.is_empty() { "0".into() } else { t.into() };
-    } else {
-        int.push('0');
-    }
-    let mut frac = String::with_capacity(d);
-    for i in 1..=d as i32 {
-        frac.push((b'0' + digit_at(-i)) as char);
-    }
-    (int, frac, nonzero)
-}
-
-fn group3(int: &str) -> String {
-    let n = int.len();
-    let mut out = String::with_capacity(n + n / 3);
-    for (i, ch) in int.chars().enumerate() {
-        if i > 0 && (n - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
 
 fn decimals_arg(x: f64) -> R<i32> {
     let d = x.trunc();
@@ -933,15 +763,31 @@ fn decimals_arg(x: f64) -> R<i32> {
     }
 }
 
-fn fixed_text(x: f64, decimals: i32, commas: bool) -> (String, bool) {
-    let (int, frac, nonzero) = round_digits(x, decimals);
-    let int = if commas { group3(&int) } else { int };
-    let body = if decimals > 0 {
-        format!("{int}.{frac}")
+/// FIXED/DOLLAR body: |x| rounded like ROUND (half away from zero on the 15-significant-digit
+/// value; tens, hundreds, ... for negative `decimals`) and rendered by `vg_numfmt` with a
+/// "#,##0.00" / "0.00" style code. Returns the text and whether a minus sign is due (the
+/// rounded value is non-zero and x is negative).
+fn fixed_text(x: f64, decimals: i32, commas: bool) -> R<(String, bool)> {
+    let int = if commas { "#,##0" } else { "0" };
+    let code = if decimals > 0 {
+        format!("{int}.{}", "0".repeat(decimals as usize))
     } else {
-        int
+        int.to_string()
     };
-    (body, nonzero && x < 0.0)
+    let f = Format::parse(&code).map_err(|_| V)?;
+    let mut y = x.abs();
+    if decimals < 0 {
+        y = crate::math::round_digits(y, i64::from(decimals), crate::math::RoundMode::HalfAway);
+    }
+    if !y.is_finite() {
+        return Err(ErrorKind::Num);
+    }
+    let r = vg_numfmt::format_number(&f, y, DateSystem::Y1900, loc(), None);
+    if r.overflow_hashes {
+        return Err(V);
+    }
+    let nonzero = r.text.bytes().any(|b| (b'1'..=b'9').contains(&b));
+    Ok((r.text, nonzero && x < 0.0))
 }
 
 fn fixed(c: &CallCtx<'_>, a: &[Arg]) -> Value {
@@ -953,7 +799,7 @@ fn fixed(c: &CallCtx<'_>, a: &[Arg]) -> Value {
                 None => false,
                 Some(b) => crate::util::to_bool(b)?,
             };
-            let (body, neg) = fixed_text(x, d, !no_commas);
+            let (body, neg) = fixed_text(x, d, !no_commas)?;
             Ok(if neg { format!("-{body}") } else { body })
         })())
     })
@@ -964,7 +810,7 @@ fn dollar(c: &CallCtx<'_>, a: &[Arg]) -> Value {
         rv((|| {
             let x = to_num(&v[0])?;
             let d = decimals_arg(nx(v, 1, 2.0)?)?;
-            let (body, neg) = fixed_text(x, d, true);
+            let (body, neg) = fixed_text(x, d, true)?;
             Ok(if neg {
                 format!("(${body})")
             } else {
@@ -1744,6 +1590,11 @@ mod tests {
         assert_eq!(m.call("VALUE", &[n(5.0)]), vn(5.0));
         assert_eq!(m.call("VALUE", &[t("abc")]), ve(EV));
         assert_eq!(m.call("VALUE", &[b(true)]), ve(EV));
+        // Date/time and fraction text via vg-numfmt; year-less dates use the workbook clock.
+        assert_eq!(m.call("VALUE", &[t("1/2/2024")]), vn(45293.0));
+        assert_eq!(m.call("VALUE", &[t("1/2")]), vn(45293.0));
+        assert_eq!(m.call("VALUE", &[t("12:00")]), vn(0.5));
+        assert_eq!(m.call("VALUE", &[t("1 1/2")]), vn(1.5));
         assert_eq!(
             m.call("NUMBERVALUE", &[t("2.500,27"), t(","), t(".")]),
             vn(2500.27)
@@ -1780,6 +1631,13 @@ mod tests {
         assert_eq!(s(m.call("DOLLAR", &[n(99.888)])), "$99.89");
         assert_eq!(m.call("FIXED", &[t("x")]), ve(EV));
         assert_eq!(m.call("FIXED", &[n(1.0), n(128.0)]), ve(EV));
+        assert_eq!(s(m.call("FIXED", &[n(14.5), n(-1.0)])), "10");
+        assert_eq!(s(m.call("FIXED", &[n(-4.0), n(-1.0)])), "0");
+        assert_eq!(
+            s(m.call("FIXED", &[n(-4.843499999999995e18), n(-3.0)])),
+            "-4,843,499,999,999,990,000"
+        );
+        assert_eq!(s(m.call("FIXED", &[n(1.5), n(127.0)])).len(), 129);
     }
 
     #[test]
@@ -1790,6 +1648,14 @@ mod tests {
         assert_eq!(s(m.call("TEXT", &[t("abc"), t("0;0;0;\"x\"@")])), "xabc");
         assert_eq!(s(m.call("TEXT", &[b(true), t("0")])), "TRUE");
         assert_eq!(m.call("TEXT", &[e(NA), t("0")]), ve(NA));
+        assert_eq!(
+            s(m.call("TEXT", &[t("1/2"), t("yyyy-mm-dd")])),
+            "2024-01-02"
+        );
+        assert_eq!(s(m.call("TEXT", &[t("1 1/2"), t("0.00")])), "1.50");
+        assert_eq!(s(m.call("TEXT", &[n(-1.0), t("0;0;0;@")])), "1");
+        assert_eq!(m.call("TEXT", &[n(-1.0), t("yyyy")]), ve(EV));
+        assert_eq!(m.call("TEXT", &[t("abc"), t("[Bogus]@")]), ve(EV));
     }
 
     #[test]
