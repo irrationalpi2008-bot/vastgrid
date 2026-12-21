@@ -1,0 +1,1633 @@
+[[case]]
+formula = "LEN(A2)"
+inputs = { A2 = "Phoenix, AZ" }
+expected = 11
+status = "verified"
+note = "LEN doc example"
+
+[[case]]
+formula = "LEN(A3)"
+inputs = { A3 = "" }
+expected = 0
+status = "verified"
+note = "LEN doc example (empty text)"
+
+[[case]]
+formula = "LEN(A4)"
+inputs = { A4 = "     One   " }
+expected = 11
+status = "verified"
+note = "LEN doc example"
+
+[[case]]
+formula = "LEN(A1)"
+expected = 0
+status = "verified"
+note = "empty cell is empty text"
+
+[[case]]
+formula = "LEN(\"😀\")"
+expected = 2
+status = "verified"
+note = "UTF-16 code units: surrogate pair counts 2"
+
+[[case]]
+formula = "LEN(\"a😀b\")"
+expected = 4
+status = "verified"
+note = "UTF-16 code units"
+
+[[case]]
+formula = "LEN(0.3333333333333333)"
+expected = 17
+status = "verified"
+note = "number to text via General: 0.333333333333333"
+
+[[case]]
+formula = "LEN(TRUE)"
+expected = 4
+status = "verified"
+note = "TRUE converts to \"TRUE\""
+
+[[case]]
+formula = "LEN(12345)"
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "LEN(-1.5)"
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "LEN(#N/A)"
+expected = "#N/A"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "LEN({\"a\",\"bb\",\"ccc\"})"
+expected = 1
+status = "verified"
+note = "broadcast over array; top-left"
+
+[[case]]
+formula = "LEN(\"é\")"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "LEN(1E+20)"
+expected = 5
+status = "unverified"
+note = "General renders 1E+20"
+
+[[case]]
+formula = "LEFT(A2,4)"
+inputs = { A2 = "Sale Price" }
+expected = "Sale"
+status = "verified"
+note = "LEFT doc example"
+
+[[case]]
+formula = "LEFT(A3)"
+inputs = { A3 = "Sweden" }
+expected = "S"
+status = "verified"
+note = "LEFT doc example: num_chars defaults to 1"
+
+[[case]]
+formula = "LEFT(\"abc\",10)"
+expected = "abc"
+status = "verified"
+note = "num_chars > length returns all"
+
+[[case]]
+formula = "LEFT(\"abc\",0)"
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "LEFT(\"abc\",-1)"
+expected = "#VALUE!"
+status = "verified"
+note = "negative num_chars"
+
+[[case]]
+formula = "LEFT(\"abc\",2.9)"
+expected = "ab"
+status = "verified"
+note = "num_chars truncated"
+
+[[case]]
+formula = "LEFT(12345,3)"
+expected = "123"
+status = "verified"
+note = "number coerced to text"
+
+[[case]]
+formula = "LEFT(TRUE,1)"
+expected = "T"
+status = "verified"
+
+[[case]]
+formula = "LEFT(\"a😀b\",3)"
+expected = "a😀"
+status = "verified"
+note = "UTF-16 units"
+
+[[case]]
+formula = "LEFT(\"abc\",\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "non-numeric num_chars"
+
+[[case]]
+formula = "LEFT(#DIV/0!,1)"
+expected = "#DIV/0!"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "LEFT(\"abc\",)"
+expected = ""
+status = "unverified"
+note = "omitted num_chars with comma treated as 0"
+
+[[case]]
+formula = "RIGHT(A2,5)"
+inputs = { A2 = "Sale Price" }
+expected = "Price"
+status = "verified"
+note = "RIGHT doc example"
+
+[[case]]
+formula = "RIGHT(A3)"
+inputs = { A3 = "Stock Number" }
+expected = "r"
+status = "verified"
+note = "RIGHT doc example"
+
+[[case]]
+formula = "RIGHT(\"abc\",5)"
+expected = "abc"
+status = "verified"
+
+[[case]]
+formula = "RIGHT(\"abc\",0)"
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "RIGHT(\"abc\",-1)"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "RIGHT(2024,2)"
+expected = "24"
+status = "verified"
+
+[[case]]
+formula = "RIGHT(\"x😀\",2)"
+expected = "😀"
+status = "verified"
+note = "UTF-16 units"
+
+[[case]]
+formula = "MID(A2,1,5)"
+inputs = { A2 = "Fluid Flow" }
+expected = "Fluid"
+status = "verified"
+note = "MID doc example"
+
+[[case]]
+formula = "MID(A2,7,20)"
+inputs = { A2 = "Fluid Flow" }
+expected = "Flow"
+status = "verified"
+note = "MID doc example"
+
+[[case]]
+formula = "MID(A2,20,5)"
+inputs = { A2 = "Fluid Flow" }
+expected = ""
+status = "verified"
+note = "MID doc example: start beyond length"
+
+[[case]]
+formula = "MID(\"abc\",0,1)"
+expected = "#VALUE!"
+status = "verified"
+note = "start_num < 1"
+
+[[case]]
+formula = "MID(\"abc\",1,-1)"
+expected = "#VALUE!"
+status = "verified"
+note = "negative num_chars"
+
+[[case]]
+formula = "MID(\"abcdef\",2.7,2.9)"
+expected = "bc"
+status = "verified"
+note = "arguments truncated"
+
+[[case]]
+formula = "MID(123456,3,2)"
+expected = "34"
+status = "verified"
+
+[[case]]
+formula = "MID(\"a😀b\",2,2)"
+expected = "😀"
+status = "verified"
+note = "UTF-16 units"
+
+[[case]]
+formula = "MID(\"abc\",4,1)"
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "MID(\"abc\",1,0)"
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "CONCAT(\"The\",\" \",\"sun\",\" \",\"will\",\" \",\"come\",\" \",\"up\",\" \",\"tomorrow.\")"
+expected = "The sun will come up tomorrow."
+status = "verified"
+note = "CONCAT doc example"
+
+[[case]]
+formula = "CONCAT(A1:B2)"
+inputs = { A1 = "a1", B1 = "b1", A2 = "a2", B2 = "b2" }
+expected = "a1b1a2b2"
+status = "verified"
+note = "CONCAT doc: range joined row-major"
+
+[[case]]
+formula = "CONCAT(A1:A3,\"!\")"
+inputs = { A1 = "x", A3 = "z" }
+expected = "xz!"
+status = "verified"
+note = "empty cells contribute nothing"
+
+[[case]]
+formula = "CONCAT(1,TRUE,\"a\")"
+expected = "1TRUEa"
+status = "verified"
+
+[[case]]
+formula = "CONCAT({\"a\",\"b\";\"c\",\"d\"})"
+expected = "abcd"
+status = "verified"
+note = "arrays flattened"
+
+[[case]]
+formula = "CONCAT(A1:A2)"
+inputs = { A1 = "x", A2 = "#N/A" }
+expected = "#N/A"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "CONCAT(A1,1.5)"
+inputs = { A1 = 2 }
+expected = "21.5"
+status = "verified"
+
+[[case]]
+formula = "CONCAT(\"\")"
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "CONCAT(REPT(\"a\",20000),REPT(\"b\",20000))"
+expected = "#VALUE!"
+status = "verified"
+note = "result over 32,767 characters"
+
+[[case]]
+formula = "CONCATENATE(\"Stream population for \",A2,\" \",A3,\" is \",A4,\"/mile.\")"
+inputs = { A2 = "brook trout", A3 = "species", A4 = 32 }
+expected = "Stream population for brook trout species is 32/mile."
+status = "verified"
+note = "CONCATENATE doc example"
+
+[[case]]
+formula = "CONCATENATE(B2,\" \",C2)"
+inputs = { B2 = "Andreas", C2 = "Hauser" }
+expected = "Andreas Hauser"
+status = "verified"
+note = "CONCATENATE doc example"
+
+[[case]]
+formula = "CONCATENATE(C2,\", \",B2)"
+inputs = { B2 = "Andreas", C2 = "Hauser" }
+expected = "Hauser, Andreas"
+status = "verified"
+note = "CONCATENATE doc example"
+
+[[case]]
+formula = "CONCATENATE(B3,\" & \",C3)"
+inputs = { B3 = "Fourth", C3 = "Pine" }
+expected = "Fourth & Pine"
+status = "verified"
+note = "CONCATENATE doc example"
+
+[[case]]
+formula = "CONCATENATE(1,2,3)"
+expected = "123"
+status = "verified"
+
+[[case]]
+formula = "CONCATENATE(\"a\",FALSE)"
+expected = "aFALSE"
+status = "verified"
+
+[[case]]
+formula = "CONCATENATE(\"a\",#REF!)"
+expected = "#REF!"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "CONCATENATE(A99:A101)"
+inputs = { A100 = "mid" }
+expected = "mid"
+status = "unverified"
+note = "multi-cell range uses implicit intersection with J100"
+
+[[case]]
+formula = "CONCATENATE(A1:A3)"
+inputs = { A1 = "a" }
+expected = "#VALUE!"
+status = "unverified"
+note = "no intersection with J100 => #VALUE!"
+
+[[case]]
+formula = "TEXTJOIN(\" \",TRUE,\"The\",\"sun\",\"will\",\"come\",\"up\",\"tomorrow.\")"
+expected = "The sun will come up tomorrow."
+status = "verified"
+note = "TEXTJOIN doc example"
+
+[[case]]
+formula = "TEXTJOIN(\", \",TRUE,A2:A8)"
+inputs = { A2 = "US Dollar", A3 = "Australian Dollar", A4 = "Chinese Yuan", A5 = "Hong Kong Dollar", A6 = "Israeli Shekel", A7 = "South Korean Won", A8 = "Russian Ruble" }
+expected = "US Dollar, Australian Dollar, Chinese Yuan, Hong Kong Dollar, Israeli Shekel, South Korean Won, Russian Ruble"
+status = "verified"
+note = "TEXTJOIN doc example"
+
+[[case]]
+formula = "TEXTJOIN(\",\",TRUE,A1:A4)"
+inputs = { A1 = "a", A3 = "", A4 = "b" }
+expected = "a,b"
+status = "verified"
+note = "ignore_empty skips empty cells and \"\""
+
+[[case]]
+formula = "TEXTJOIN(\",\",FALSE,A1:A4)"
+inputs = { A1 = "a", A3 = "", A4 = "b" }
+expected = "a,,,b"
+status = "verified"
+note = "ignore_empty FALSE keeps empties"
+
+[[case]]
+formula = "TEXTJOIN(\",\",FALSE,A1:A3)"
+inputs = { A1 = "a" }
+expected = "a,,"
+status = "verified"
+note = "trailing empty cells keep their delimiters"
+
+[[case]]
+formula = "TEXTJOIN({\"-\",\"+\"},TRUE,1,2,3,4)"
+expected = "1-2+3-4"
+status = "verified"
+note = "delimiter array cycles"
+
+[[case]]
+formula = "TEXTJOIN(\"\",TRUE,\"a\",\"b\")"
+expected = "ab"
+status = "verified"
+
+[[case]]
+formula = "TEXTJOIN(\",\",TRUE,{1,2;3,4})"
+expected = "1,2,3,4"
+status = "verified"
+note = "arrays flattened row-major"
+
+[[case]]
+formula = "TEXTJOIN(\",\",TRUE,\"a\",#N/A)"
+expected = "#N/A"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "TEXTJOIN(\",\",TRUE,\"\",A1)"
+expected = ""
+status = "verified"
+note = "everything empty"
+
+[[case]]
+formula = "TEXTJOIN(\", \",FALSE,\"a\",\"\",\"b\")"
+expected = "a, , b"
+status = "verified"
+
+[[case]]
+formula = "TEXTJOIN(A1:B1,TRUE,\"x\",\"y\",\"z\")"
+inputs = { A1 = "1", B1 = "2" }
+expected = "x1y2z"
+status = "verified"
+note = "delimiters from a range"
+
+[[case]]
+formula = "TRIM(\" First Quarter Earnings \")"
+expected = "First Quarter Earnings"
+status = "verified"
+note = "TRIM doc example"
+
+[[case]]
+formula = "TRIM(\"  a   b  \")"
+expected = "a b"
+status = "verified"
+note = "internal runs collapse"
+
+[[case]]
+formula = "TRIM(\"a b\")"
+expected = "a b"
+status = "verified"
+note = "TRIM removes only ASCII space (char 32)"
+
+[[case]]
+formula = "TRIM(\"   \")"
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "TRIM(\" x\ty \")"
+expected = "x\ty"
+status = "verified"
+note = "tabs are kept"
+
+[[case]]
+formula = "TRIM(12)"
+expected = "12"
+status = "verified"
+
+[[case]]
+formula = "CLEAN(A2)"
+inputs = { A2 = "\tMonthly report\n" }
+expected = "Monthly report"
+status = "verified"
+note = "CLEAN doc example: CHAR(9)&\"Monthly report\"&CHAR(10)"
+
+[[case]]
+formula = "CLEAN(CHAR(7))"
+expected = ""
+status = "verified"
+note = "CHAR(7) removed"
+
+[[case]]
+formula = "CLEAN(\"ab\")"
+expected = "ab"
+status = "verified"
+note = "char 127 is not removed (only 0-31)"
+
+[[case]]
+formula = "CLEAN(CONCAT(CHAR(1),\"ab\",CHAR(31),CHAR(32)))"
+expected = "ab "
+status = "verified"
+
+[[case]]
+formula = "CLEAN(#N/A)"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "UPPER(A2)"
+inputs = { A2 = "total" }
+expected = "TOTAL"
+status = "verified"
+note = "UPPER doc example"
+
+[[case]]
+formula = "UPPER(A3)"
+inputs = { A3 = "Yield" }
+expected = "YIELD"
+status = "verified"
+note = "UPPER doc example"
+
+[[case]]
+formula = "UPPER(\"élan\")"
+expected = "ÉLAN"
+status = "verified"
+
+[[case]]
+formula = "UPPER(1.5)"
+expected = "1.5"
+status = "verified"
+
+[[case]]
+formula = "LOWER(A2)"
+inputs = { A2 = "E. E. Cummings" }
+expected = "e. e. cummings"
+status = "verified"
+note = "LOWER doc example"
+
+[[case]]
+formula = "LOWER(A3)"
+inputs = { A3 = "Apt. 2B" }
+expected = "apt. 2b"
+status = "verified"
+note = "LOWER doc example"
+
+[[case]]
+formula = "LOWER(TRUE)"
+expected = "true"
+status = "verified"
+
+[[case]]
+formula = "PROPER(A2)"
+inputs = { A2 = "this is a TITLE" }
+expected = "This Is A Title"
+status = "verified"
+note = "PROPER doc example"
+
+[[case]]
+formula = "PROPER(A3)"
+inputs = { A3 = "2-way street" }
+expected = "2-Way Street"
+status = "verified"
+note = "PROPER doc example"
+
+[[case]]
+formula = "PROPER(A4)"
+inputs = { A4 = "76BudGet" }
+expected = "76Budget"
+status = "verified"
+note = "PROPER doc example"
+
+[[case]]
+formula = "PROPER(\"don't\")"
+expected = "Don'T"
+status = "verified"
+note = "letter after apostrophe is capitalised"
+
+[[case]]
+formula = "PROPER(\"hELLO wORLD\")"
+expected = "Hello World"
+status = "verified"
+
+[[case]]
+formula = "PROPER(\"a1b2c\")"
+expected = "A1B2C"
+status = "verified"
+note = "letters after digits capitalised"
+
+[[case]]
+formula = "PROPER(\"\")"
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "FIND(\"M\",A2)"
+inputs = { A2 = "Miriam McGovern" }
+expected = 1
+status = "verified"
+note = "FIND doc example"
+
+[[case]]
+formula = "FIND(\"m\",A2)"
+inputs = { A2 = "Miriam McGovern" }
+expected = 6
+status = "verified"
+note = "FIND doc example"
+
+[[case]]
+formula = "FIND(\"M\",A2,3)"
+inputs = { A2 = "Miriam McGovern" }
+expected = 8
+status = "verified"
+note = "FIND doc example"
+
+[[case]]
+formula = "FIND(\" #\",A2,1)"
+inputs = { A2 = "Ceramic Insulators #124-TD45-87" }
+expected = 19
+status = "verified"
+note = "FIND doc example 2 (inner FIND)"
+
+[[case]]
+formula = "FIND(\" #\",A3,1)"
+inputs = { A3 = "Copper Coils #12-671-6772" }
+expected = 13
+status = "verified"
+note = "FIND doc example 2 (inner FIND)"
+
+[[case]]
+formula = "FIND(\"x\",\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+note = "not found"
+
+[[case]]
+formula = "FIND(\"a\",\"abc\",0)"
+expected = "#VALUE!"
+status = "verified"
+note = "start_num < 1"
+
+[[case]]
+formula = "FIND(\"a\",\"abc\",4)"
+expected = "#VALUE!"
+status = "verified"
+note = "start beyond length"
+
+[[case]]
+formula = "FIND(\"\",\"abc\")"
+expected = 1
+status = "verified"
+note = "empty find_text matches at start_num"
+
+[[case]]
+formula = "FIND(\"\",\"abc\",3)"
+expected = 3
+status = "verified"
+note = "empty find_text matches at start_num"
+
+[[case]]
+formula = "FIND(\"\",\"abc\",4)"
+expected = 4
+status = "unverified"
+note = "empty find_text at length+1"
+
+[[case]]
+formula = "FIND(\"?\",\"a?b\")"
+expected = 2
+status = "verified"
+note = "FIND has no wildcards"
+
+[[case]]
+formula = "FIND(\"B\",\"abcB\")"
+expected = 4
+status = "verified"
+note = "case-sensitive"
+
+[[case]]
+formula = "FIND(\"b\",\"😀b\")"
+expected = 3
+status = "verified"
+note = "UTF-16 positions"
+
+[[case]]
+formula = "FIND(1,12341)"
+expected = 1
+status = "verified"
+note = "numbers coerced"
+
+[[case]]
+formula = "FIND(\"1\",12341,2)"
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "SEARCH(\"e\",A2,6)"
+inputs = { A2 = "Statements" }
+expected = 7
+status = "verified"
+note = "SEARCH doc example"
+
+[[case]]
+formula = "SEARCH(A4,A3)"
+inputs = { A3 = "Profit Margin", A4 = "margin" }
+expected = 8
+status = "verified"
+note = "SEARCH doc example"
+
+[[case]]
+formula = "SEARCH(\"\"\"\",A5)"
+inputs = { A5 = "The \"boss\" is here." }
+expected = 5
+status = "verified"
+note = "SEARCH doc example"
+
+[[case]]
+formula = "REPLACE(A3,SEARCH(A4,A3),6,\"Amount\")"
+inputs = { A3 = "Profit Margin", A4 = "margin" }
+expected = "Profit Amount"
+status = "verified"
+note = "SEARCH doc example"
+
+[[case]]
+formula = "SEARCH(\"n\",\"printer\")"
+expected = 4
+status = "verified"
+note = "SEARCH doc remark"
+
+[[case]]
+formula = "SEARCH(\"base\",\"database\")"
+expected = 5
+status = "verified"
+note = "SEARCH doc remark"
+
+[[case]]
+formula = "SEARCH(\"m?r\",\"Profit Margin\")"
+expected = 8
+status = "verified"
+note = "? wildcard"
+
+[[case]]
+formula = "SEARCH(\"f*m\",\"Profit Margin\")"
+expected = 4
+status = "verified"
+note = "* wildcard"
+
+[[case]]
+formula = "SEARCH(\"*gin\",\"Profit Margin\")"
+expected = 1
+status = "verified"
+note = "leading * matches from start_num"
+
+[[case]]
+formula = "SEARCH(\"~*\",\"a*b\")"
+expected = 2
+status = "verified"
+note = "~ escapes *"
+
+[[case]]
+formula = "SEARCH(\"~?\",\"ab?\")"
+expected = 3
+status = "verified"
+note = "~ escapes ?"
+
+[[case]]
+formula = "SEARCH(\"x?\",\"abx\")"
+expected = "#VALUE!"
+status = "verified"
+note = "? needs one character"
+
+[[case]]
+formula = "SEARCH(\"x*\",\"abx\")"
+expected = 3
+status = "verified"
+note = "* matches empty"
+
+[[case]]
+formula = "SEARCH(\"B\",\"abcB\")"
+expected = 2
+status = "verified"
+note = "case-insensitive"
+
+[[case]]
+formula = "SEARCH(\"z\",\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+note = "not found"
+
+[[case]]
+formula = "SEARCH(\"a\",\"abc\",0)"
+expected = "#VALUE!"
+status = "verified"
+note = "start_num < 1"
+
+[[case]]
+formula = "SEARCH(\"\",\"abc\",2)"
+expected = 2
+status = "verified"
+note = "empty find_text"
+
+[[case]]
+formula = "SEARCH(\"a\",\"abc\",4)"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "SEARCH(\"a\",\"banana\",3)"
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "SUBSTITUTE(A2,\"Sales\",\"Cost\")"
+inputs = { A2 = "Sales Data" }
+expected = "Cost Data"
+status = "verified"
+note = "SUBSTITUTE doc example"
+
+[[case]]
+formula = "SUBSTITUTE(A3,\"1\",\"2\",1)"
+inputs = { A3 = "Quarter 1, 2008" }
+expected = "Quarter 2, 2008"
+status = "verified"
+note = "SUBSTITUTE doc example"
+
+[[case]]
+formula = "SUBSTITUTE(A4,\"1\",\"2\",3)"
+inputs = { A4 = "Quarter 1, 2011" }
+expected = "Quarter 1, 2012"
+status = "verified"
+note = "SUBSTITUTE doc example"
+
+[[case]]
+formula = "SUBSTITUTE(\"aaa\",\"a\",\"b\")"
+expected = "bbb"
+status = "verified"
+
+[[case]]
+formula = "SUBSTITUTE(\"aaa\",\"a\",\"b\",4)"
+expected = "aaa"
+status = "verified"
+note = "instance beyond count"
+
+[[case]]
+formula = "SUBSTITUTE(\"aaa\",\"a\",\"b\",0)"
+expected = "#VALUE!"
+status = "verified"
+note = "instance < 1"
+
+[[case]]
+formula = "SUBSTITUTE(\"abc\",\"\",\"x\")"
+expected = "abc"
+status = "verified"
+note = "empty old_text"
+
+[[case]]
+formula = "SUBSTITUTE(\"abc\",\"B\",\"x\")"
+expected = "abc"
+status = "verified"
+note = "case-sensitive"
+
+[[case]]
+formula = "SUBSTITUTE(12321,2,\"\")"
+expected = "131"
+status = "verified"
+
+[[case]]
+formula = "SUBSTITUTE(\"a-b-c\",\"-\",\"\")"
+expected = "abc"
+status = "verified"
+
+[[case]]
+formula = "REPLACE(A2,6,5,\"*\")"
+inputs = { A2 = "abcdefghijk" }
+expected = "abcde*k"
+status = "verified"
+note = "REPLACE doc example"
+
+[[case]]
+formula = "REPLACE(A3,3,2,\"10\")"
+inputs = { A3 = "2009" }
+expected = "2010"
+status = "verified"
+note = "REPLACE doc example"
+
+[[case]]
+formula = "REPLACE(A4,1,3,\"@\")"
+inputs = { A4 = "123456" }
+expected = "@456"
+status = "verified"
+note = "REPLACE doc example"
+
+[[case]]
+formula = "REPLACE(\"abc\",10,1,\"Z\")"
+expected = "abcZ"
+status = "verified"
+note = "start beyond length appends"
+
+[[case]]
+formula = "REPLACE(\"abc\",0,1,\"Z\")"
+expected = "#VALUE!"
+status = "verified"
+note = "start_num < 1"
+
+[[case]]
+formula = "REPLACE(\"abc\",1,-1,\"Z\")"
+expected = "#VALUE!"
+status = "verified"
+note = "negative num_chars"
+
+[[case]]
+formula = "REPLACE(\"abc\",2,0,\"Z\")"
+expected = "aZbc"
+status = "verified"
+note = "insert"
+
+[[case]]
+formula = "REPLACE(\"😀x\",1,2,\"y\")"
+expected = "yx"
+status = "verified"
+note = "UTF-16 units"
+
+[[case]]
+formula = "REPT(\"*-\",3)"
+expected = "*-*-*-"
+status = "verified"
+note = "REPT doc example"
+
+[[case]]
+formula = "REPT(\"-\",10)"
+expected = "----------"
+status = "verified"
+note = "REPT doc example"
+
+[[case]]
+formula = "REPT(\"ab\",2.9)"
+expected = "abab"
+status = "verified"
+note = "count truncated"
+
+[[case]]
+formula = "REPT(\"a\",0)"
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "REPT(\"a\",-1)"
+expected = "#VALUE!"
+status = "verified"
+note = "negative count"
+
+[[case]]
+formula = "LEN(REPT(\"a\",32767))"
+expected = 32767
+status = "verified"
+note = "limit"
+
+[[case]]
+formula = "REPT(\"a\",32768)"
+expected = "#VALUE!"
+status = "verified"
+note = "result over 32,767"
+
+[[case]]
+formula = "REPT(\"\",100000)"
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "EXACT(\"word\",\"word\")"
+expected = true
+status = "verified"
+note = "EXACT doc example"
+
+[[case]]
+formula = "EXACT(\"Word\",\"word\")"
+expected = false
+status = "verified"
+note = "EXACT doc example"
+
+[[case]]
+formula = "EXACT(\"w ord\",\"word\")"
+expected = false
+status = "verified"
+note = "EXACT doc example"
+
+[[case]]
+formula = "EXACT(1,\"1\")"
+expected = true
+status = "verified"
+note = "numbers coerced to text"
+
+[[case]]
+formula = "EXACT(A1,\"\")"
+expected = true
+status = "verified"
+note = "empty cell equals \"\""
+
+[[case]]
+formula = "EXACT(#N/A,\"a\")"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "CHAR(65)"
+expected = "A"
+status = "verified"
+note = "CHAR doc example"
+
+[[case]]
+formula = "CHAR(33)"
+expected = "!"
+status = "verified"
+note = "CHAR doc example"
+
+[[case]]
+formula = "CHAR(128)"
+expected = "€"
+status = "unverified"
+note = "Windows-1252 mapping"
+
+[[case]]
+formula = "CHAR(150)"
+expected = "–"
+status = "unverified"
+note = "Windows-1252 en dash"
+
+[[case]]
+formula = "CHAR(233)"
+expected = "é"
+status = "verified"
+
+[[case]]
+formula = "CHAR(65.9)"
+expected = "A"
+status = "verified"
+note = "truncated"
+
+[[case]]
+formula = "CHAR(0)"
+expected = "#VALUE!"
+status = "verified"
+note = "outside 1..255"
+
+[[case]]
+formula = "CHAR(256)"
+expected = "#VALUE!"
+status = "verified"
+note = "outside 1..255"
+
+[[case]]
+formula = "CODE(\"A\")"
+expected = 65
+status = "verified"
+note = "CODE doc example"
+
+[[case]]
+formula = "CODE(\"!\")"
+expected = 33
+status = "verified"
+note = "CODE doc example"
+
+[[case]]
+formula = "CODE(\"Alphabet\")"
+expected = 65
+status = "verified"
+note = "first character"
+
+[[case]]
+formula = "CODE(\"\")"
+expected = "#VALUE!"
+status = "verified"
+note = "empty text"
+
+[[case]]
+formula = "CODE(\"€\")"
+expected = 128
+status = "unverified"
+note = "Windows-1252 inverse"
+
+[[case]]
+formula = "CODE(\"é\")"
+expected = 233
+status = "verified"
+
+[[case]]
+formula = "CODE(\"😀\")"
+expected = 63
+status = "unverified"
+note = "unmappable character reported as ?"
+
+[[case]]
+formula = "CODE(1)"
+expected = 49
+status = "verified"
+
+[[case]]
+formula = "UNICHAR(66)"
+expected = "B"
+status = "verified"
+note = "UNICHAR doc example"
+
+[[case]]
+formula = "UNICHAR(32)"
+expected = " "
+status = "verified"
+note = "UNICHAR doc example"
+
+[[case]]
+formula = "UNICHAR(0)"
+expected = "#VALUE!"
+status = "verified"
+note = "UNICHAR doc example"
+
+[[case]]
+formula = "UNICHAR(128512)"
+expected = "😀"
+status = "verified"
+
+[[case]]
+formula = "UNICHAR(55296)"
+expected = "#N/A"
+status = "verified"
+note = "partial surrogate => #N/A (doc remark)"
+
+[[case]]
+formula = "UNICHAR(1114112)"
+expected = "#VALUE!"
+status = "verified"
+note = "out of range"
+
+[[case]]
+formula = "UNICODE(\" \")"
+expected = 32
+status = "verified"
+note = "UNICODE doc example"
+
+[[case]]
+formula = "UNICODE(\"B\")"
+expected = 66
+status = "verified"
+note = "UNICODE doc example"
+
+[[case]]
+formula = "UNICODE(\"😀\")"
+expected = 128512
+status = "verified"
+note = "code point, not code unit"
+
+[[case]]
+formula = "UNICODE(\"\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "VALUE(\"$1,000\")"
+expected = 1000
+status = "verified"
+note = "VALUE doc example"
+
+[[case]]
+formula = "VALUE(\"10%\")"
+expected = 0.1
+status = "verified"
+
+[[case]]
+formula = "VALUE(\" 12 \")"
+expected = 12
+status = "verified"
+
+[[case]]
+formula = "VALUE(\"1E3\")"
+expected = 1000
+status = "verified"
+
+[[case]]
+formula = "VALUE(5)"
+expected = 5
+status = "verified"
+note = "number passes through"
+
+[[case]]
+formula = "VALUE(\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "VALUE(\"\")"
+expected = "#VALUE!"
+status = "unverified"
+note = "empty text"
+
+[[case]]
+formula = "VALUE(A1)"
+expected = 0
+status = "unverified"
+note = "empty cell"
+
+[[case]]
+formula = "VALUE(TRUE)"
+expected = "#VALUE!"
+status = "unverified"
+note = "logical is not text"
+
+[[case]]
+formula = "VALUE(\"-1.5\")"
+expected = -1.5
+status = "verified"
+
+[[case]]
+formula = "VALUE(\"16:48:00\")"
+expected = 0.7
+status = "unverified"
+note = "time text; depends on the date parser (pending WP3)"
+
+[[case]]
+formula = "NUMBERVALUE(\"2.500,27\",\",\",\".\")"
+expected = 2500.27
+status = "verified"
+note = "NUMBERVALUE doc example"
+
+[[case]]
+formula = "NUMBERVALUE(\"3.5%\")"
+expected = 0.035
+status = "verified"
+note = "NUMBERVALUE doc example"
+
+[[case]]
+formula = "NUMBERVALUE(\"\")"
+expected = 0
+status = "verified"
+note = "doc: empty string returns 0"
+
+[[case]]
+formula = "NUMBERVALUE(\" 1 2 3 \")"
+expected = 123
+status = "verified"
+note = "doc: spaces ignored"
+
+[[case]]
+formula = "NUMBERVALUE(\"9%%\")"
+expected = 0.0009
+status = "verified"
+note = "doc: multiple percent signs are additive"
+
+[[case]]
+formula = "NUMBERVALUE(\"1.2.3\")"
+expected = "#VALUE!"
+status = "verified"
+note = "doc: decimal separator used more than once"
+
+[[case]]
+formula = "NUMBERVALUE(\"1,000.5\")"
+expected = 1000.5
+status = "verified"
+
+[[case]]
+formula = "NUMBERVALUE(\"1.000,5\",\".\",\",\")"
+expected = "#VALUE!"
+status = "verified"
+note = "doc: group separator after decimal separator"
+
+[[case]]
+formula = "NUMBERVALUE(\"1x\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "NUMBERVALUE(\"1,5\",\",,\",\".\")"
+expected = 1.5
+status = "verified"
+note = "doc: only the first character of a separator is used"
+
+[[case]]
+formula = "FIXED(A2,1)"
+inputs = { A2 = 1234.567 }
+expected = "1,234.6"
+status = "verified"
+note = "FIXED doc example"
+
+[[case]]
+formula = "FIXED(A2,-1)"
+inputs = { A2 = 1234.567 }
+expected = "1,230"
+status = "verified"
+note = "FIXED doc example"
+
+[[case]]
+formula = "FIXED(A3,-1,TRUE)"
+inputs = { A3 = -1234.567 }
+expected = "-1230"
+status = "verified"
+note = "FIXED doc example"
+
+[[case]]
+formula = "FIXED(A4)"
+inputs = { A4 = 44.332 }
+expected = "44.33"
+status = "verified"
+note = "FIXED doc example"
+
+[[case]]
+formula = "FIXED(2.675,2)"
+expected = "2.68"
+status = "verified"
+note = "half away from zero on 15-digit decimal representation"
+
+[[case]]
+formula = "FIXED(-2.5,0)"
+expected = "-3"
+status = "verified"
+
+[[case]]
+formula = "FIXED(999.996,2)"
+expected = "1,000.00"
+status = "verified"
+
+[[case]]
+formula = "FIXED(1234567.891,2,TRUE)"
+expected = "1234567.89"
+status = "verified"
+
+[[case]]
+formula = "FIXED(0.5,0)"
+expected = "1"
+status = "verified"
+
+[[case]]
+formula = "FIXED(4,-1)"
+expected = "0"
+status = "verified"
+
+[[case]]
+formula = "FIXED(1,128)"
+expected = "#VALUE!"
+status = "verified"
+note = "decimals max 127"
+
+[[case]]
+formula = "FIXED(\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "FIXED(-0.001,2)"
+expected = "0.00"
+status = "unverified"
+note = "negative value rounding to zero shows no sign"
+
+[[case]]
+formula = "DOLLAR(A2,2)"
+inputs = { A2 = 1234.567 }
+expected = "$1,234.57"
+status = "verified"
+note = "DOLLAR doc example"
+
+[[case]]
+formula = "DOLLAR(A2,-2)"
+inputs = { A2 = 1234.567 }
+expected = "$1,200"
+status = "verified"
+note = "DOLLAR doc example"
+
+[[case]]
+formula = "DOLLAR(A3,-2)"
+inputs = { A3 = -1234.567 }
+expected = "($1,200)"
+status = "verified"
+note = "DOLLAR doc example"
+
+[[case]]
+formula = "DOLLAR(A4,4)"
+inputs = { A4 = -0.123 }
+expected = "($0.1230)"
+status = "verified"
+note = "DOLLAR doc example"
+
+[[case]]
+formula = "DOLLAR(A5)"
+inputs = { A5 = 99.888 }
+expected = "$99.89"
+status = "verified"
+note = "DOLLAR doc example"
+
+[[case]]
+formula = "DOLLAR(0)"
+expected = "$0.00"
+status = "verified"
+
+[[case]]
+formula = "DOLLAR(1234567)"
+expected = "$1,234,567.00"
+status = "verified"
+
+[[case]]
+formula = "TEXT(\"abc\",\"0.00\")"
+expected = "abc"
+status = "verified"
+note = "non-numeric text passes through"
+
+[[case]]
+formula = "TEXT(\"abc\",\"\"\"<\"\"@\"\">\"\"\")"
+expected = "<abc>"
+status = "unverified"
+note = "@ text section"
+
+[[case]]
+formula = "TEXT(#N/A,\"0\")"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "TEXT(1234.567,\"$#,##0.00\")"
+expected = "$1,234.57"
+status = "unverified"
+note = "TEXT doc example; depends on number formatter"
+
+[[case]]
+formula = "TEXT(0.285,\"0.0%\")"
+expected = "28.5%"
+status = "unverified"
+note = "TEXT doc example; depends on number formatter"
+
+[[case]]
+formula = "TEXT(1234567,\"#,##0\")"
+expected = "1,234,567"
+status = "unverified"
+note = "depends on number formatter"
+
+[[case]]
+formula = "TEXT(4.34,\"# ?/?\")"
+expected = "4 1/3"
+status = "unverified"
+note = "TEXT doc example; depends on number formatter"
+
+[[case]]
+formula = "TEXT(12200000,\"0.00E+00\")"
+expected = "1.22E+07"
+status = "unverified"
+note = "TEXT doc example; depends on number formatter"
+
+[[case]]
+formula = "TEXT(1234,\"0000000\")"
+expected = "0001234"
+status = "unverified"
+note = "TEXT doc example; depends on number formatter"
+
+[[case]]
+formula = "TEXT(\"12\",\"000\")"
+expected = "012"
+status = "unverified"
+note = "numeric text is coerced; depends on number formatter"
+
+[[case]]
+formula = "TEXTBEFORE(A2,\"Red\")"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = "Little "
+status = "verified"
+note = "TEXTBEFORE doc example"
+
+[[case]]
+formula = "TEXTBEFORE(A2,\"basket\")"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = "#N/A"
+status = "verified"
+note = "TEXTBEFORE doc example: not found"
+
+[[case]]
+formula = "TEXTBEFORE(A2,\"red\",2)"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = "#N/A"
+status = "verified"
+note = "only one case-sensitive \"red\""
+
+[[case]]
+formula = "TEXTBEFORE(A2,\"red\",2,1)"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = "Little Red Riding Hood's "
+status = "verified"
+note = "case-insensitive"
+
+[[case]]
+formula = "TEXTBEFORE(A2,\"red\",-1)"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = "Little Red Riding Hood's "
+status = "verified"
+note = "negative instance searches from the end"
+
+[[case]]
+formula = "TEXTBEFORE(A2,\"red\",-2,1)"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = "Little "
+status = "verified"
+
+[[case]]
+formula = "TEXTBEFORE(A2,\"Red\",,TRUE)"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = "Little "
+status = "verified"
+note = "omitted instance defaults to 1"
+
+[[case]]
+formula = "TEXTBEFORE(\"a-b-c\",\"-\",3)"
+expected = "#N/A"
+status = "verified"
+note = "instance beyond occurrences"
+
+[[case]]
+formula = "TEXTBEFORE(\"a-b-c\",\"-\",3,0,1)"
+expected = "a-b-c"
+status = "verified"
+note = "match_end treats end as delimiter"
+
+[[case]]
+formula = "TEXTBEFORE(\"a-b-c\",\"-\",3,0,0,\"none\")"
+expected = "none"
+status = "verified"
+note = "if_not_found"
+
+[[case]]
+formula = "TEXTBEFORE(\"a-b\",\"-\",0)"
+expected = "#VALUE!"
+status = "verified"
+note = "instance 0"
+
+[[case]]
+formula = "TEXTBEFORE(\"a-b\",\"-\",4)"
+expected = "#VALUE!"
+status = "verified"
+note = "instance greater than length of text"
+
+[[case]]
+formula = "TEXTBEFORE(\"a-b\",\"-\",1,2)"
+expected = "#VALUE!"
+status = "unverified"
+note = "match_mode outside 0/1"
+
+[[case]]
+formula = "TEXTBEFORE(\"a,b;c\",{\",\",\";\"},2)"
+expected = "a,b"
+status = "verified"
+note = "multiple delimiters"
+
+[[case]]
+formula = "TEXTBEFORE(\"abc\",\"\")"
+expected = ""
+status = "unverified"
+note = "empty delimiter matches immediately"
+
+[[case]]
+formula = "TEXTBEFORE(\"abc\",\"\",-1)"
+expected = "abc"
+status = "unverified"
+note = "empty delimiter from the end"
+
+[[case]]
+formula = "TEXTBEFORE(\"x😀y\",\"y\")"
+expected = "x😀"
+status = "verified"
+
+[[case]]
+formula = "TEXTAFTER(A2,\"Red\")"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = " Riding Hood's red hood"
+status = "verified"
+note = "TEXTAFTER doc example"
+
+[[case]]
+formula = "TEXTAFTER(A2,\"basket\")"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = "#N/A"
+status = "verified"
+note = "TEXTAFTER doc example"
+
+[[case]]
+formula = "TEXTAFTER(A2,\"red\",2)"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "TEXTAFTER(A2,\"red\",2,1)"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = " hood"
+status = "verified"
+
+[[case]]
+formula = "TEXTAFTER(A2,\"red\",-2,1)"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = " Riding Hood's red hood"
+status = "verified"
+
+[[case]]
+formula = "TEXTAFTER(A2,\"hood\",-1,1)"
+inputs = { A2 = "Little Red Riding Hood's red hood" }
+expected = ""
+status = "verified"
+
+[[case]]
+formula = "TEXTAFTER(\"a-b-c\",\"-\",-1)"
+expected = "c"
+status = "verified"
+
+[[case]]
+formula = "TEXTAFTER(\"a-b-c\",\"-\",-3,0,1)"
+expected = "a-b-c"
+status = "verified"
+note = "match_end: start of text is a delimiter for negative instance"
+
+[[case]]
+formula = "TEXTAFTER(\"a-b-c\",\"-\",-3)"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "TEXTAFTER(\"A-b-C\",\"B\",1,1)"
+expected = "-C"
+status = "verified"
+
+[[case]]
+formula = "TEXTAFTER(\"abc\",\"\")"
+expected = "abc"
+status = "unverified"
+note = "empty delimiter"
+
+[[case]]
+formula = "TEXTAFTER(\"abc\",\"x\",1,0,0,5)"
+expected = 5
+status = "verified"
+note = "if_not_found value returned as is"
+
+[[case]]
+formula = "TEXTAFTER(#N/A,\"x\")"
+expected = "#N/A"
+status = "verified"

@@ -1,0 +1,25 @@
+[package]
+name = "vg-formula-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vg-core = { path = "../../vg-core" }
+vg-formula = { path = ".." }
+vg-fn = { path = "../../vg-fn" }
+
+# Not part of the main workspace (built only by the nightly fuzz job).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "parse_eval"
+path = "fuzz_targets/parse_eval.rs"
+test = false
+doc = false
+bench = false
