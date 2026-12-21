@@ -1,0 +1,978 @@
+//! One worksheet: the streaming loader (quick-xml pull parser into the columnar store) and the
+//! `TableSource` implementation over the store.
+use crate::book::MAX_TEXT_BYTES;
+use crate::datefmt::iso8601_to_serial;
+use crate::opc::{xml_err, xml_reader, Package};
+use crate::reader::BookShared;
+use crate::shift::{shared_formula_shift, strip_xlfn};
+use crate::store::{Cell, FormulaRef, SheetData, StringPool, CHUNK, EMPTY};
+use crate::util::{decode_text, parse_cell_ref, utf16_len};
+use parking_lot::{Condvar, Mutex, RwLock};
+use quick_xml::events::{BytesStart, Event};
+use rustc_hash::FxHashMap;
+use std::borrow::Cow;
+use std::io::Read;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use vg_core::{
+    col_name, Cancel, Col, ColType, CoreError, ErrorKind, Progress, Raw, Result, Row, StyleId,
+    TableInfo, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
+};
+
+/// `open_workbook` returns once this many rows of sheet 0 are readable (or the sheet is done).
+pub(crate) const FIRST_ROWS: u32 = 256;
+const BATCH_ROWS: u32 = 2048;
+const BATCH_CELLS: usize = 1 << 16;
+const WAKE_EVERY: Duration = Duration::from_millis(33);
+
+/// Error kept by a finished load (CoreError is not Clone).
+#[derive(Clone, Debug)]
+pub(crate) enum LoadErr {
+    Cancelled,
+    Unsupported(String),
+    Parse(String),
+    Io(String),
+}
+
+impl LoadErr {
+    fn from_core(e: &CoreError) -> LoadErr {
+        match e {
+            CoreError::Cancelled => LoadErr::Cancelled,
+            CoreError::Unsupported(s) => LoadErr::Unsupported(s.clone()),
+            CoreError::Parse(s) => LoadErr::Parse(s.clone()),
+            CoreError::Io(e) => LoadErr::Io(e.to_string()),
+        }
+    }
+    pub(crate) fn to_core(&self) -> CoreError {
+        match self {
+            LoadErr::Cancelled => CoreError::Cancelled,
+            LoadErr::Unsupported(s) => CoreError::Unsupported(s.clone()),
+            LoadErr::Parse(s) => CoreError::Parse(s.clone()),
+            LoadErr::Io(s) => CoreError::Io(std::io::Error::other(s.clone())),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum LoadState {
+    Loading { first_rows: bool },
+    Done(Option<LoadErr>),
+}
+
+/// A worksheet of an [`crate::XlsxBook`]. Rows become readable progressively while the
+/// background loader streams the sheet XML; `info().rows_exact` flips to true when it finishes.
+pub struct XlsxSheet {
+    name: String,
+    book: Arc<BookShared>,
+    data: RwLock<SheetData>,
+    rows: AtomicU64,
+    cols: AtomicU32,
+    progress_done: Arc<AtomicU64>,
+    progress_total: AtomicU64,
+    state: Mutex<LoadState>,
+    cv: Condvar,
+    features: Mutex<Vec<&'static str>>,
+}
+
+impl XlsxSheet {
+    pub(crate) fn new(name: String, book: Arc<BookShared>) -> XlsxSheet {
+        XlsxSheet {
+            name,
+            book,
+            data: RwLock::new(SheetData::default()),
+            rows: AtomicU64::new(0),
+            cols: AtomicU32::new(0),
+            progress_done: Arc::new(AtomicU64::new(0)),
+            progress_total: AtomicU64::new(0),
+            state: Mutex::new(LoadState::Loading { first_rows: false }),
+            cv: Condvar::new(),
+            features: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn finish(&self, r: Result<()>) {
+        let err = r.as_ref().err().map(LoadErr::from_core);
+        if let Some(e) = &err {
+            if !matches!(e, LoadErr::Cancelled) {
+                self.book.warnings.lock().push(format!(
+                    "sheet '{}' failed to load: {}",
+                    self.name,
+                    e.to_core()
+                ));
+            }
+        }
+        let total = self.progress_total.load(Ordering::Relaxed);
+        self.progress_done.store(total, Ordering::Relaxed);
+        *self.state.lock() = LoadState::Done(err);
+        self.cv.notify_all();
+        self.book.notify.wake();
+    }
+
+    fn mark_first_rows(&self) {
+        let mut st = self.state.lock();
+        if let LoadState::Loading { first_rows } = &mut *st {
+            if !*first_rows {
+                *first_rows = true;
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    /// Blocks until the first rows are readable or loading ended; returns the load error if it
+    /// already failed.
+    pub(crate) fn wait_first_rows(&self) -> Option<LoadErr> {
+        let mut st = self.state.lock();
+        loop {
+            match &*st {
+                LoadState::Loading { first_rows: true } => return None,
+                LoadState::Done(e) => return e.clone(),
+                LoadState::Loading { .. } => self.cv.wait(&mut st),
+            }
+        }
+    }
+
+    /// Blocks until the sheet has finished loading. Returns the error that stopped the load
+    /// (rows loaded before the error stay readable).
+    pub fn wait_loaded(&self) -> Result<()> {
+        let mut st = self.state.lock();
+        loop {
+            match &*st {
+                LoadState::Done(None) => return Ok(()),
+                LoadState::Done(Some(e)) => return Err(e.to_core()),
+                LoadState::Loading { .. } => self.cv.wait(&mut st),
+            }
+        }
+    }
+
+    /// True once the background load has ended (successfully or not).
+    pub fn is_loaded(&self) -> bool {
+        matches!(*self.state.lock(), LoadState::Done(_))
+    }
+
+    /// The error that stopped loading, if any, as text.
+    pub fn load_error(&self) -> Option<String> {
+        match &*self.state.lock() {
+            LoadState::Done(Some(e)) => Some(e.to_core().to_string()),
+            _ => None,
+        }
+    }
+
+    /// Approximate heap bytes of this sheet's cell store (strings are counted per workbook).
+    pub fn memory_bytes(&self) -> usize {
+        self.data.read_recursive().bytes()
+    }
+
+    /// Sheet-level features found while loading that the writer drops (merged cells, ...).
+    pub(crate) fn features(&self) -> Vec<&'static str> {
+        self.features.lock().clone()
+    }
+
+    fn sample_cells(&self, col: Col, limit: usize) -> (Vec<Cell>, FxHashMap<StyleId, usize>) {
+        let d = self.data.read_recursive();
+        let rows = self.rows.load(Ordering::Acquire).min(u32::MAX as u64) as u32;
+        let mut cells = Vec::new();
+        let mut styles: FxHashMap<StyleId, usize> = FxHashMap::default();
+        let Some(column) = d.cols.get(col as usize) else {
+            return (cells, styles);
+        };
+        for r in 0..rows {
+            let c = Cell::decode(column.get(r));
+            if c != Cell::Empty {
+                cells.push(c);
+                *styles.entry(column.style(r)).or_default() += 1;
+                if cells.len() >= limit {
+                    break;
+                }
+            }
+        }
+        (cells, styles)
+    }
+}
+
+#[inline]
+fn to_raw<'p>(v: u64, pool: &'p StringPool) -> Raw<'p> {
+    match Cell::decode(v) {
+        Cell::Empty => Raw::Empty,
+        Cell::Number(x) => Raw::Number(x),
+        Cell::Text(id) => Raw::Text(Cow::Borrowed(pool.get(id))),
+        Cell::Bool(b) => Raw::Bool(b),
+        Cell::Error(e) => Raw::Error(e),
+    }
+}
+
+impl TableSource for XlsxSheet {
+    fn info(&self) -> TableInfo {
+        let done = self.is_loaded();
+        TableInfo {
+            name: self.name.clone(),
+            rows: self.rows.load(Ordering::Acquire),
+            rows_exact: done,
+            cols: self.cols.load(Ordering::Acquire),
+            has_header: false,
+            date_system: self.book.date_system,
+            progress: Progress {
+                done: self.progress_done.load(Ordering::Relaxed),
+                total: self.progress_total.load(Ordering::Relaxed),
+            },
+        }
+    }
+
+    fn header(&self, col: Col) -> Cow<'_, str> {
+        Cow::Owned(col_name(col))
+    }
+
+    /// Dominant style of the first 1000 populated cells decides `Date`; otherwise the value types.
+    fn col_hint(&self, col: Col) -> ColType {
+        let (cells, styles) = self.sample_cells(col, 1000);
+        if cells.is_empty() {
+            return ColType::Empty;
+        }
+        let numbers = cells
+            .iter()
+            .filter(|c| matches!(c, Cell::Number(_)))
+            .count();
+        let texts = cells.iter().filter(|c| matches!(c, Cell::Text(_))).count();
+        let bools = cells.iter().filter(|c| matches!(c, Cell::Bool(_))).count();
+        let dominant = styles
+            .iter()
+            .max_by_key(|(s, n)| (**n, std::cmp::Reverse(**s)));
+        if let Some((s, _)) = dominant {
+            if numbers * 2 > cells.len() && self.book.styles.is_date.get(*s as usize) == Some(&true)
+            {
+                return ColType::Date;
+            }
+        }
+        let non_err = numbers + texts + bools;
+        if non_err == 0 {
+            ColType::Mixed
+        } else if numbers == non_err {
+            ColType::Number
+        } else if texts == non_err {
+            ColType::Text
+        } else if bools == non_err {
+            ColType::Bool
+        } else {
+            ColType::Mixed
+        }
+    }
+
+    fn read(
+        &self,
+        rows: Range<Row>,
+        cols: Range<Col>,
+        f: &mut dyn FnMut(Row, &[Raw<'_>]),
+    ) -> Result<()> {
+        let end = rows.end.min(self.rows.load(Ordering::Acquire));
+        let mut r = rows.start;
+        while r < end {
+            // Re-take the locks per chunk so a long read does not stall the loader.
+            let stop = ((r / CHUNK as u64 + 1) * CHUNK as u64).min(end);
+            let d = self.data.read_recursive();
+            let pool = self.book.pool.read_recursive();
+            let mut buf: Vec<Raw<'_>> = Vec::with_capacity(cols.len());
+            while r < stop {
+                buf.clear();
+                for c in cols.clone() {
+                    let v = if c < MAX_COLS_XLSX {
+                        d.get(r as u32, c)
+                    } else {
+                        EMPTY
+                    };
+                    buf.push(to_raw(v, &pool));
+                }
+                f(r, &buf);
+                r += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_col(
+        &self,
+        col: Col,
+        rows: Range<Row>,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(Row, &Raw<'_>),
+    ) -> Result<()> {
+        let end = rows.end.min(self.rows.load(Ordering::Acquire));
+        let mut r = rows.start;
+        while r < end {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let stop = ((r / CHUNK as u64 + 1) * CHUNK as u64).min(end);
+            let d = self.data.read_recursive();
+            let pool = self.book.pool.read_recursive();
+            let column = d.cols.get(col as usize);
+            while r < stop {
+                let v = column.map_or(EMPTY, |c| c.get(r as u32));
+                f(r, &to_raw(v, &pool));
+                r += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ranges aligned to the 4096-row storage chunks.
+    fn partition(&self, n: usize) -> Vec<Range<Row>> {
+        let rows = self.info().rows;
+        let n = (n.max(1) as u64).min(rows.max(1));
+        let chunk = CHUNK as u64;
+        let step = rows.div_ceil(n).div_ceil(chunk).max(1) * chunk;
+        let mut out = Vec::new();
+        let mut s = 0;
+        while s < rows {
+            out.push(s..(s + step).min(rows));
+            s += step;
+        }
+        if out.is_empty() {
+            out.push(0..0);
+        }
+        out
+    }
+
+    fn formula(&self, row: Row, col: Col) -> Option<Cow<'_, str>> {
+        if row >= MAX_ROWS_XLSX || col >= MAX_COLS_XLSX {
+            return None;
+        }
+        let d = self.data.read_recursive();
+        match d.formula(row as u32, col)? {
+            FormulaRef::Own(t) => Some(Cow::Owned(t.to_string())),
+            FormulaRef::Shared {
+                text,
+                row: mr,
+                col: mc,
+            } => {
+                if (mr as u64, mc) == (row, col) {
+                    Some(Cow::Owned(text.to_string()))
+                } else {
+                    Some(Cow::Owned(shared_formula_shift(
+                        text,
+                        row as i64 - mr as i64,
+                        col as i64 - mc as i64,
+                    )))
+                }
+            }
+        }
+    }
+
+    fn style(&self, row: Row, col: Col) -> StyleId {
+        if row >= MAX_ROWS_XLSX {
+            return 0;
+        }
+        self.data.read_recursive().style(row as u32, col)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loader
+// ---------------------------------------------------------------------------------------------
+
+/// Starts the background load of `part` into `sheet`.
+pub(crate) fn spawn_load(sheet: Arc<XlsxSheet>, part: String) {
+    let s2 = sheet.clone();
+    let spawned = std::thread::Builder::new()
+        .name("vg-xlsx-sheet".into())
+        .spawn(move || {
+            let r = load(&s2, &part);
+            s2.finish(r);
+        });
+    if let Err(e) = spawned {
+        sheet.finish(Err(CoreError::Io(e)));
+    }
+}
+
+fn load(sheet: &Arc<XlsxSheet>, part: &str) -> Result<()> {
+    let book = sheet.book.clone();
+    if book.cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let mut pkg = Package::open(&book.src)?;
+    let (r, size) = pkg
+        .open_part(part, Some(sheet.progress_done.clone()))?
+        .ok_or_else(|| CoreError::Parse(format!("worksheet part '{part}' is missing")))?;
+    sheet.progress_total.store(size.max(1), Ordering::Relaxed);
+    let mut p = Parser::new(sheet);
+    p.run(r)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CellT {
+    N,
+    S,
+    Str,
+    B,
+    E,
+    Inline,
+    D,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum FKind {
+    Normal,
+    Shared,
+    Array,
+    DataTable,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Cap {
+    None,
+    V,
+    F,
+    IsT,
+}
+
+enum FStage {
+    Own(Box<str>),
+    Master(u32, Box<str>),
+    Dep(u32),
+}
+
+struct Staged {
+    row: u32,
+    col: u32,
+    val: u64,
+    style: StyleId,
+}
+
+struct Parser<'a> {
+    /// The loader's own handle; when it is the last one, nobody can read the sheet any more.
+    sheet: &'a Arc<XlsxSheet>,
+    book: Arc<BookShared>,
+    cancel: Cancel,
+    // current row / cell
+    next_row: u32,
+    cur_row: u32,
+    next_col: u32,
+    in_cell: bool,
+    c_row: u32,
+    c_col: u32,
+    c_t: CellT,
+    c_style: u32,
+    has_v: bool,
+    has_is: bool,
+    has_f: bool,
+    f_kind: FKind,
+    f_si: Option<u32>,
+    cap: Cap,
+    rph: u32,
+    v: Vec<u8>,
+    f: Vec<u8>,
+    is: Vec<u8>,
+    // batching
+    staged: Vec<Staged>,
+    fstaged: Vec<(u32, u32, FStage)>,
+    si_map: FxHashMap<u32, u32>,
+    batch_rows: u32,
+    rows_seen: u32,
+    max_row: u64,
+    max_col: u32,
+    first_done: bool,
+    last_wake: Instant,
+    // diagnostics
+    too_long: u64,
+    truncated: u64,
+    bad_sst: u64,
+    features: Vec<&'static str>,
+}
+
+fn attr_u32(v: &[u8]) -> Option<u32> {
+    if v.is_empty() || v.len() > 10 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &b in v {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (b - b'0') as u64;
+    }
+    u32::try_from(n).ok()
+}
+
+impl<'a> Parser<'a> {
+    fn new(sheet: &'a Arc<XlsxSheet>) -> Parser<'a> {
+        Parser {
+            sheet,
+            book: sheet.book.clone(),
+            cancel: sheet.book.cancel.clone(),
+            next_row: 0,
+            cur_row: 0,
+            next_col: 0,
+            in_cell: false,
+            c_row: 0,
+            c_col: 0,
+            c_t: CellT::N,
+            c_style: 0,
+            has_v: false,
+            has_is: false,
+            has_f: false,
+            f_kind: FKind::Normal,
+            f_si: None,
+            cap: Cap::None,
+            rph: 0,
+            v: Vec::new(),
+            f: Vec::new(),
+            is: Vec::new(),
+            staged: Vec::with_capacity(BATCH_CELLS),
+            fstaged: Vec::new(),
+            si_map: FxHashMap::default(),
+            batch_rows: 0,
+            rows_seen: 0,
+            max_row: 0,
+            max_col: 0,
+            first_done: false,
+            last_wake: Instant::now(),
+            too_long: 0,
+            truncated: 0,
+            bad_sst: 0,
+            features: Vec::new(),
+        }
+    }
+
+    fn feature(&mut self, f: &'static str) {
+        if !self.features.contains(&f) {
+            self.features.push(f);
+        }
+    }
+
+    fn run<R: Read>(&mut self, r: R) -> Result<()> {
+        let mut x = xml_reader(r);
+        let mut buf = Vec::with_capacity(1 << 12);
+        loop {
+            let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+            match ev {
+                Event::Start(ref e) => self.start(e, false)?,
+                Event::Empty(ref e) => self.start(e, true)?,
+                Event::End(ref e) => {
+                    let ln = e.local_name();
+                    match ln.as_ref() {
+                        b"v" | b"f" => self.cap = Cap::None,
+                        b"t" => {
+                            if self.cap == Cap::IsT {
+                                self.cap = Cap::None
+                            }
+                        }
+                        b"rPh" => self.rph = self.rph.saturating_sub(1),
+                        b"c" => self.end_cell()?,
+                        b"row" => self.end_row()?,
+                        _ => {}
+                    }
+                }
+                Event::Text(ref t) => {
+                    if self.cap != Cap::None {
+                        self.push_text(t.as_ref());
+                    }
+                }
+                Event::CData(ref t) => {
+                    if self.cap != Cap::None {
+                        let esc = quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref()))
+                            .into_owned();
+                        self.push_text(esc.as_bytes());
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        self.commit()?;
+        let mut w = Vec::new();
+        if self.too_long > 0 {
+            w.push(format!(
+                "sheet '{}': {} cells longer than {} characters (kept; Excel truncates them)",
+                self.sheet.name, self.too_long, MAX_CELL_CHARS
+            ));
+        }
+        if self.truncated > 0 {
+            w.push(format!(
+                "sheet '{}': {} cells over {} MB were truncated",
+                self.sheet.name,
+                self.truncated,
+                MAX_TEXT_BYTES >> 20
+            ));
+        }
+        if self.bad_sst > 0 {
+            w.push(format!(
+                "sheet '{}': {} cells reference missing shared strings",
+                self.sheet.name, self.bad_sst
+            ));
+        }
+        self.book.warnings.lock().extend(w);
+        *self.sheet.features.lock() = std::mem::take(&mut self.features);
+        Ok(())
+    }
+
+    fn push_text(&mut self, t: &[u8]) {
+        let dst = match self.cap {
+            Cap::V => &mut self.v,
+            Cap::F => &mut self.f,
+            Cap::IsT => {
+                if self.rph > 0 {
+                    return;
+                }
+                &mut self.is
+            }
+            Cap::None => return,
+        };
+        if dst.len() + t.len() > MAX_TEXT_BYTES {
+            self.truncated += 1;
+            let room = MAX_TEXT_BYTES.saturating_sub(dst.len());
+            dst.extend_from_slice(&t[..room.min(t.len())]);
+        } else {
+            dst.extend_from_slice(t);
+        }
+    }
+
+    fn start(&mut self, e: &BytesStart<'_>, empty: bool) -> Result<()> {
+        let ln = e.local_name();
+        match ln.as_ref() {
+            b"c" => {
+                self.begin_cell(e)?;
+                if empty {
+                    self.end_cell()?;
+                }
+            }
+            b"v" if self.in_cell => {
+                self.has_v = true;
+                self.v.clear();
+                if !empty {
+                    self.cap = Cap::V;
+                }
+            }
+            b"f" if self.in_cell => self.begin_formula(e, empty),
+            b"is" if self.in_cell => {
+                self.has_is = true;
+                self.is.clear();
+            }
+            b"t" if self.in_cell && self.has_is && !empty => self.cap = Cap::IsT,
+            b"rPh" if !empty => self.rph += 1,
+            b"row" => {
+                self.begin_row(e)?;
+                if empty {
+                    self.end_row()?;
+                }
+            }
+            b"col" => {
+                for a in e.attributes().with_checks(false).flatten() {
+                    match a.key.local_name().as_ref() {
+                        b"hidden" if matches!(a.value.as_ref(), b"1" | b"true") => {
+                            self.feature("hidden columns")
+                        }
+                        b"outlineLevel" if a.value.as_ref() != b"0" => {
+                            self.feature("row/column grouping")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b"mergeCells" => self.feature("merged cells"),
+            b"conditionalFormatting" | b"conditionalFormattings" => {
+                self.feature("conditional formatting")
+            }
+            b"dataValidations" => self.feature("data validation"),
+            b"hyperlinks" => self.feature("hyperlinks"),
+            b"autoFilter" => self.feature("autofilter"),
+            b"sheetProtection" | b"protectedRanges" => self.feature("sheet protection"),
+            b"sparklineGroups" => self.feature("sparklines"),
+            b"tableParts" => self.feature("Excel tables"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn begin_row(&mut self, e: &BytesStart<'_>) -> Result<()> {
+        let mut row = None;
+        for a in e.attributes().with_checks(false).flatten() {
+            match a.key.local_name().as_ref() {
+                b"r" => row = attr_u32(&a.value),
+                b"hidden" if matches!(a.value.as_ref(), b"1" | b"true") => {
+                    self.feature("hidden rows")
+                }
+                b"outlineLevel" if a.value.as_ref() != b"0" => self.feature("row/column grouping"),
+                _ => {}
+            }
+        }
+        self.cur_row = match row {
+            Some(r) if r >= 1 => r - 1,
+            Some(_) => return Err(CoreError::Parse("row number 0".into())),
+            None => self.next_row,
+        };
+        if self.cur_row as u64 >= MAX_ROWS_XLSX {
+            return Err(CoreError::Parse(format!(
+                "row {} is beyond the XLSX limit of {MAX_ROWS_XLSX} rows",
+                self.cur_row as u64 + 1
+            )));
+        }
+        self.next_row = self.cur_row + 1;
+        self.next_col = 0;
+        Ok(())
+    }
+
+    fn end_row(&mut self) -> Result<()> {
+        self.rows_seen += 1;
+        self.batch_rows += 1;
+        let limit = if self.first_done {
+            BATCH_ROWS
+        } else {
+            FIRST_ROWS
+        };
+        if self.batch_rows >= limit || self.staged.len() >= BATCH_CELLS {
+            self.commit()?;
+        }
+        Ok(())
+    }
+
+    fn begin_cell(&mut self, e: &BytesStart<'_>) -> Result<()> {
+        let mut pos = None;
+        self.c_t = CellT::N;
+        self.c_style = 0;
+        for a in e.attributes().with_checks(false).flatten() {
+            match a.key.local_name().as_ref() {
+                b"r" => {
+                    pos = Some(parse_cell_ref(&a.value).ok_or_else(|| {
+                        CoreError::Parse(format!(
+                            "bad cell reference '{}'",
+                            String::from_utf8_lossy(&a.value)
+                        ))
+                    })?)
+                }
+                b"t" => {
+                    self.c_t = match a.value.as_ref() {
+                        b"s" => CellT::S,
+                        b"str" => CellT::Str,
+                        b"b" => CellT::B,
+                        b"e" => CellT::E,
+                        b"inlineStr" => CellT::Inline,
+                        b"d" => CellT::D,
+                        _ => CellT::N,
+                    }
+                }
+                b"s" => self.c_style = attr_u32(&a.value).unwrap_or(0),
+                _ => {}
+            }
+        }
+        let (row, col) = match pos {
+            Some((r, c)) => (r, c),
+            None => (self.cur_row as u64, self.next_col),
+        };
+        if row >= MAX_ROWS_XLSX || col >= MAX_COLS_XLSX {
+            return Err(CoreError::Parse(format!(
+                "cell {} is beyond the XLSX grid",
+                vg_core::a1(row, col)
+            )));
+        }
+        self.c_row = row as u32;
+        self.c_col = col;
+        self.next_col = col + 1;
+        self.in_cell = true;
+        self.has_v = false;
+        self.has_is = false;
+        self.has_f = false;
+        self.f_si = None;
+        self.f_kind = FKind::Normal;
+        self.cap = Cap::None;
+        Ok(())
+    }
+
+    fn begin_formula(&mut self, e: &BytesStart<'_>, empty: bool) {
+        self.has_f = true;
+        self.f.clear();
+        self.f_kind = FKind::Normal;
+        self.f_si = None;
+        for a in e.attributes().with_checks(false).flatten() {
+            match a.key.local_name().as_ref() {
+                b"t" => {
+                    self.f_kind = match a.value.as_ref() {
+                        b"shared" => FKind::Shared,
+                        b"array" => FKind::Array,
+                        b"dataTable" => FKind::DataTable,
+                        _ => FKind::Normal,
+                    }
+                }
+                b"si" => self.f_si = attr_u32(&a.value),
+                _ => {}
+            }
+        }
+        if !empty {
+            self.cap = Cap::F;
+        }
+    }
+
+    fn intern(&self, s: &str) -> u32 {
+        self.book.pool.write().intern(s)
+    }
+
+    fn text_cell(&mut self, s: String) -> Cell {
+        if utf16_len(&s) > MAX_CELL_CHARS {
+            self.too_long += 1;
+        }
+        Cell::Text(self.intern(&s))
+    }
+
+    fn number_cell(&mut self) -> Cell {
+        let raw = self.v.trim_ascii();
+        match fast_float2::parse::<f64, _>(raw) {
+            Ok(x) if x.is_finite() => Cell::Number(x),
+            _ => {
+                let s = decode_text(&self.v);
+                self.text_cell(s)
+            }
+        }
+    }
+
+    fn end_cell(&mut self) -> Result<()> {
+        if !self.in_cell {
+            return Ok(());
+        }
+        self.in_cell = false;
+        self.cap = Cap::None;
+        let (row, col) = (self.c_row, self.c_col);
+        let cell = match self.c_t {
+            CellT::N if self.has_v => self.number_cell(),
+            CellT::N => Cell::Empty,
+            CellT::S if self.has_v => {
+                let idx = attr_u32(self.v.trim_ascii());
+                match idx.and_then(|i| self.book.sst.get(i as usize)) {
+                    Some(&id) => Cell::Text(id),
+                    None => {
+                        self.bad_sst += 1;
+                        Cell::Empty
+                    }
+                }
+            }
+            CellT::S => Cell::Empty,
+            CellT::Str if self.has_v => {
+                let s = decode_text(&self.v);
+                self.text_cell(s)
+            }
+            CellT::Str => Cell::Empty,
+            CellT::B if self.has_v => match self.v.trim_ascii() {
+                b"1" => Cell::Bool(true),
+                b"0" => Cell::Bool(false),
+                t if t.eq_ignore_ascii_case(b"true") => Cell::Bool(true),
+                t if t.eq_ignore_ascii_case(b"false") => Cell::Bool(false),
+                _ => {
+                    let s = decode_text(&self.v);
+                    self.text_cell(s)
+                }
+            },
+            CellT::B => Cell::Empty,
+            CellT::E if self.has_v => {
+                let s = decode_text(&self.v);
+                match ErrorKind::parse(s.trim()) {
+                    Some(k) => Cell::Error(k),
+                    None => self.text_cell(s),
+                }
+            }
+            CellT::E => Cell::Empty,
+            CellT::Inline if self.has_is => {
+                let s = decode_text(&self.is);
+                self.text_cell(s)
+            }
+            CellT::Inline if self.has_v => {
+                let s = decode_text(&self.v);
+                self.text_cell(s)
+            }
+            CellT::Inline => Cell::Empty,
+            CellT::D if self.has_v => {
+                let s = decode_text(&self.v);
+                match iso8601_to_serial(&s, self.book.date_system) {
+                    Some(x) => Cell::Number(x),
+                    None => self.text_cell(s),
+                }
+            }
+            CellT::D => Cell::Empty,
+        };
+        let mut has_formula = false;
+        if self.has_f {
+            let text: Box<str> = if self.f.is_empty() {
+                "".into()
+            } else {
+                strip_xlfn(&decode_text(&self.f)).into_boxed_str()
+            };
+            let stage = match (self.f_kind, self.f_si) {
+                (FKind::DataTable, _) => {
+                    self.feature("data tables (what-if analysis)");
+                    None
+                }
+                (FKind::Shared, Some(si)) if !text.is_empty() => Some(FStage::Master(si, text)),
+                (FKind::Shared, Some(si)) => Some(FStage::Dep(si)),
+                _ if !text.is_empty() => Some(FStage::Own(text)),
+                _ => None,
+            };
+            if let Some(s) = stage {
+                has_formula = true;
+                self.fstaged.push((row, col, s));
+            }
+        }
+        let style = self.book.styles.map(self.c_style);
+        if cell != Cell::Empty || style != 0 || has_formula {
+            self.staged.push(Staged {
+                row,
+                col,
+                val: cell.encode(),
+                style,
+            });
+            self.max_row = self.max_row.max(row as u64 + 1);
+            self.max_col = self.max_col.max(col + 1);
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        // Cancelled, or the book and every handle to this sheet were dropped.
+        if self.cancel.is_cancelled() || Arc::strong_count(self.sheet) == 1 {
+            return Err(CoreError::Cancelled);
+        }
+        let n = self.staged.len() as u64;
+        if let Some(max) = self.book.max_cells {
+            let total = self.book.cells.fetch_add(n, Ordering::Relaxed) + n;
+            if total > max {
+                return Err(CoreError::Unsupported(format!(
+                    "workbook has more than {max} populated cells (ReadOptions::max_cells)"
+                )));
+            }
+        }
+        {
+            let mut d = self.sheet.data.write();
+            for s in self.staged.drain(..) {
+                if s.val != EMPTY {
+                    d.set(s.row, s.col, s.val);
+                }
+                if s.style != 0 {
+                    d.set_style(s.row, s.col, s.style);
+                }
+            }
+            for (row, col, f) in self.fstaged.drain(..) {
+                match f {
+                    FStage::Own(t) => d.set_formula_text(row, col, t),
+                    FStage::Master(si, t) => {
+                        let g = d.add_group(row, col, t);
+                        self.si_map.insert(si, g);
+                    }
+                    FStage::Dep(si) => {
+                        if let Some(&g) = self.si_map.get(&si) {
+                            d.set_formula_group(row, col, g);
+                        }
+                    }
+                }
+            }
+        }
+        self.sheet.rows.fetch_max(self.max_row, Ordering::AcqRel);
+        self.sheet.cols.fetch_max(self.max_col, Ordering::AcqRel);
+        self.batch_rows = 0;
+        if !self.first_done {
+            self.first_done = true;
+            self.sheet.mark_first_rows();
+        }
+        if self.last_wake.elapsed() >= WAKE_EVERY {
+            self.last_wake = Instant::now();
+            self.book.notify.wake();
+        }
+        Ok(())
+    }
+}

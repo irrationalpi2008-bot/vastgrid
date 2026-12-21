@@ -12,3 +12,19 @@ workspace = true
 [dependencies]
 vg-core.workspace = true
 vg-numfmt.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+itoa.workspace = true
+ryu.workspace = true
+fast-float2.workspace = true
+tempfile.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "xlsx"
+harness = false
