@@ -11,3 +11,19 @@ workspace = true
 
 [dependencies]
 vg-core.workspace = true
+rayon.workspace = true
+roaring.workspace = true
+aho-corasick.workspace = true
+memchr.workspace = true
+tempfile.workspace = true
+memmap2.workspace = true
+rustc-hash.workspace = true
+fast-float2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "query"
+harness = false

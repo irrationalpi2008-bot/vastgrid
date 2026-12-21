@@ -1,11 +1,29 @@
 //! Background data jobs over a TableSource: external sort, predicate filter, search, column stats.
 //! Owned by WP5. Parameter/result types live in vg-core. Every job: cancellable (JobCtl::check
 //! every ~64K rows), reports progress, never holds more than ~150 MB regardless of table size.
-#![allow(unused_variables)]
+//!
+//! The `RowMap::Mapped` values returned here are backed by [`index::RowSet`] (ascending source
+//! rows: filters) or [`index::Perm`] (ordered rows: sorts, or filters over a sorted base). Passing
+//! a previous result as `base` chains operations (filter then sort).
 use std::sync::{Arc, Mutex};
 use vg_core::{
     CellRange, CellRef, Col, ColumnStats, JobHandle, Notifier, Pred, RangeSummary, RowMap,
     SearchQuery, SortKey, TableSource,
+};
+
+mod cell;
+mod filter;
+pub mod index;
+mod search;
+mod sort;
+mod stats;
+
+pub use cell::{parse_num, Wildcard};
+pub use search::Matcher;
+#[doc(hidden)]
+pub use sort::SortBudget;
+pub use stats::{
+    Hll, Moments, TDigest, TopK, DISTINCT_EXACT_MAX, QUANTILE_EXACT_MAX, SUMMARY_CELL_CAP,
 };
 
 /// Stable multi-key sort. Excel order: numbers < text < bool < errors, blanks ALWAYS last (both
@@ -18,7 +36,21 @@ pub fn sort(
     keys: Vec<SortKey>,
     notify: Arc<dyn Notifier>,
 ) -> JobHandle<RowMap> {
-    todo!()
+    sort_with_budget(src, base, keys, notify, SortBudget::default())
+}
+
+/// `sort` with explicit memory knobs (tests force tiny runs to exercise spill + merge).
+#[doc(hidden)]
+pub fn sort_with_budget(
+    src: Arc<dyn TableSource>,
+    base: RowMap,
+    keys: Vec<SortKey>,
+    notify: Arc<dyn Notifier>,
+    budget: SortBudget,
+) -> JobHandle<RowMap> {
+    JobHandle::spawn("vg-sort", notify, move |ctl| {
+        sort::sort_blocking(src, base, keys, budget, ctl)
+    })
 }
 
 /// Evaluates `pred` with column scans (parallel over `src.partition`) into a roaring bitmap
@@ -29,7 +61,9 @@ pub fn filter(
     pred: Pred,
     notify: Arc<dyn Notifier>,
 ) -> JobHandle<RowMap> {
-    todo!()
+    JobHandle::spawn("vg-filter", notify, move |ctl| {
+        filter::filter_blocking(src, base, pred, ctl)
+    })
 }
 
 /// Hits stream in as they are found (first hit in milliseconds). Cheap to clone.
@@ -51,6 +85,11 @@ impl SearchHits {
             .lock()
             .map_or_else(|_| Vec::new(), |v| v.iter().skip(from).copied().collect())
     }
+    fn extend(&self, hits: &[CellRef]) {
+        if let Ok(mut v) = self.inner.lock() {
+            v.extend_from_slice(hits);
+        }
+    }
 }
 
 pub struct SearchJob {
@@ -60,7 +99,15 @@ pub struct SearchJob {
 
 /// Uses `TableSource::byte_search` when available (memmem/aho-corasick on the mmap), else scans cells.
 pub fn search(src: Arc<dyn TableSource>, q: SearchQuery, notify: Arc<dyn Notifier>) -> SearchJob {
-    todo!()
+    let hits = SearchHits::default();
+    let h = hits.clone();
+    let n = notify.clone();
+    let job = JobHandle::spawn("vg-search", notify, move |ctl| {
+        let push = |x: &[CellRef]| h.extend(x);
+        let mut sink = search::Sink::new(&push, &*n);
+        search::search_blocking(src, q, &mut sink, ctl)
+    });
+    SearchJob { job, hits }
 }
 
 /// One parallel pass with mergeable accumulators (Welford/Chan, HyperLogLog, t-digest-style
@@ -71,15 +118,20 @@ pub fn column_stats(
     col: Col,
     notify: Arc<dyn Notifier>,
 ) -> JobHandle<ColumnStats> {
-    todo!()
+    JobHandle::spawn("vg-stats", notify, move |ctl| {
+        stats::column_stats_blocking(src, view, col, ctl)
+    })
 }
 
 /// Status-bar Sum/Avg/Count over a selection `range` expressed in VIEW coordinates.
+/// Selections above `SUMMARY_CELL_CAP` cells are row-sampled and extrapolated (`approximate`).
 pub fn range_summary(
     src: Arc<dyn TableSource>,
     view: RowMap,
     range: CellRange,
     notify: Arc<dyn Notifier>,
 ) -> JobHandle<RangeSummary> {
-    todo!()
+    JobHandle::spawn("vg-summary", notify, move |ctl| {
+        stats::range_summary_blocking(src, view, range, ctl)
+    })
 }
