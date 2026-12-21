@@ -1,0 +1,273 @@
+//! Parser, printer, shifting, precedents and volatility unit tests.
+use vg_core::{ErrorKind, SheetId};
+use vg_formula::*;
+
+fn ctx() -> ParseCtx {
+    ParseCtx {
+        sheet: SheetId(0),
+        sheet_names: vec!["Sheet1".into()],
+    }
+}
+fn p(s: &str) -> Expr {
+    parse(s, &ctx()).unwrap_or_else(|e| panic!("{s}: {e}"))
+}
+fn pe(s: &str) -> ParseError {
+    parse(s, &ctx()).expect_err(s)
+}
+fn rt(s: &str) -> String {
+    print(&p(s))
+}
+fn ax(idx: u64, abs: bool) -> Axis {
+    Axis { idx, abs }
+}
+
+#[test]
+fn literals() {
+    assert_eq!(p("1.5E-3"), Expr::Num(0.0015));
+    assert_eq!(p(".5"), Expr::Num(0.5));
+    assert_eq!(p("5."), Expr::Num(5.0));
+    assert_eq!(p("\"a\"\"b\""), Expr::Str("a\"b".into()));
+    assert_eq!(p("true"), Expr::Bool(true));
+    assert_eq!(p("#DIV/0!"), Expr::Err(ErrorKind::Div0));
+    assert_eq!(p("#n/a"), Expr::Err(ErrorKind::NA));
+    assert_eq!(p("#GETTING_DATA"), Expr::Err(ErrorKind::GettingData));
+    assert_eq!(p("my_name"), Expr::Name("my_name".into()));
+}
+
+#[test]
+fn references() {
+    assert_eq!(
+        p("$B$7"),
+        Expr::Ref(RefExpr {
+            sheet: None,
+            kind: RefKind::Cell {
+                row: ax(6, true),
+                col: ax(1, true)
+            }
+        })
+    );
+    assert_eq!(
+        p("'My Sheet'!A1:B$2"),
+        Expr::Ref(RefExpr {
+            sheet: Some("My Sheet".into()),
+            kind: RefKind::Range {
+                r0: ax(0, false),
+                c0: ax(0, false),
+                r1: ax(1, true),
+                c1: ax(1, false)
+            }
+        })
+    );
+    assert_eq!(
+        p("'it''s'!A1"),
+        Expr::Ref(RefExpr {
+            sheet: Some("it's".into()),
+            kind: RefKind::Cell {
+                row: ax(0, false),
+                col: ax(0, false)
+            }
+        })
+    );
+    assert_eq!(
+        p("A:$C"),
+        Expr::Ref(RefExpr {
+            sheet: None,
+            kind: RefKind::Cols {
+                c0: ax(0, false),
+                c1: ax(2, true)
+            }
+        })
+    );
+    assert_eq!(
+        p("Sheet2!1:$3"),
+        Expr::Ref(RefExpr {
+            sheet: Some("Sheet2".into()),
+            kind: RefKind::Rows {
+                r0: ax(0, false),
+                r1: ax(2, true)
+            }
+        })
+    );
+    assert!(matches!(p("XFD1"), Expr::Ref(_)));
+    assert!(
+        matches!(p("XFE1"), Expr::Name(_)),
+        "beyond column XFD is a name"
+    );
+    assert!(matches!(p("A0"), Expr::Name(_)));
+    assert!(
+        matches!(p("A2000000"), Expr::Ref(_)),
+        "rows beyond Excel's grid"
+    );
+    assert_eq!(p("Sheet1!#REF!"), Expr::Err(ErrorKind::Ref));
+}
+
+#[test]
+fn precedence() {
+    assert_eq!(rt("-2^2"), "-2^2");
+    assert_eq!(
+        p("-2^2"),
+        Expr::Binary(
+            BinOp::Pow,
+            Box::new(Expr::Unary(UnOp::Neg, Box::new(Expr::Num(2.0)))),
+            Box::new(Expr::Num(2.0))
+        )
+    );
+    // Left-associative ^.
+    assert_eq!(p("2^3^2"), p("(2^3)^2"));
+    assert_eq!(rt("2^(3^2)"), "2^(3^2)");
+    assert_eq!(rt("1+2*3"), "1+2*3");
+    assert_eq!(rt("(1+2)*3"), "(1+2)*3");
+    assert_eq!(rt("1-(2-3)"), "1-(2-3)");
+    assert_eq!(rt("(1-2)-3"), "1-2-3");
+    assert_eq!(rt("1&2+3"), "1&2+3");
+    assert_eq!(rt("(1&2)+3"), "(1&2)+3");
+    assert_eq!(rt("1=2&3"), "1=2&3");
+    assert_eq!(rt("-5%"), "-5%");
+    assert_eq!(rt("-(5%)"), "-(5%)");
+    assert_eq!(rt("2^50%"), "2^50%");
+    assert_eq!(rt("--A1"), "--A1");
+    assert_eq!(rt("A1 B1:C2"), "A1 B1:C2");
+    assert_eq!(rt("SUM((A1,B1),C1)"), "SUM((A1,B1),C1)");
+    assert_eq!(rt("SUM((A1,(B1,C1)))"), "SUM((A1,(B1,C1)))");
+    assert_eq!(rt("1<=2"), "1<=2");
+    assert_eq!(rt("1<>2"), "1<>2");
+    assert_eq!(rt(" SUM ( 1 , 2 ) ".trim()), "SUM(1,2)");
+}
+
+#[test]
+fn calls_and_arrays() {
+    assert_eq!(
+        p("if(A1,,2)"),
+        Expr::Call {
+            name: "IF".into(),
+            args: vec![p("A1"), Expr::Missing, Expr::Num(2.0)]
+        }
+    );
+    assert_eq!(rt("IF(A1,,2)"), "IF(A1,,2)");
+    assert_eq!(rt("F(,)"), "F(,)");
+    assert_eq!(rt("PI()"), "PI()");
+    assert_eq!(rt("_xlfn.XLOOKUP(1,A:A,B:B)"), "XLOOKUP(1,A:A,B:B)");
+    assert_eq!(rt("stdev.s(A1:A3)"), "STDEV.S(A1:A3)");
+    assert_eq!(rt("{1,-2.5;\"a\",TRUE}"), "{1,-2.5;\"a\",TRUE}");
+    assert_eq!(rt("{#N/A}"), "{#N/A}");
+    assert_eq!(rt("LOG10(100)"), "LOG10(100)");
+    assert_eq!(rt("@A1:A3"), "SINGLE(A1:A3)");
+    assert_eq!(rt("1E+300*2"), "1E+300*2");
+    assert_eq!(rt("0.000000001"), "0.000000001");
+    assert_eq!(rt("0.0000000001"), "1E-10");
+}
+
+#[test]
+fn errors_and_limits() {
+    for bad in [
+        "", "1+", "(1", "1)", "SUM(1", "\"abc", "{1,2;3}", "{A1}", "1 2", "#FOO!", "'x'A1", "A1!",
+        "$A", "SUM(1;2)", "1 +* 2", "=1",
+    ] {
+        pe(bad);
+    }
+    // Length limit 8,192 characters.
+    let long = format!("\"{}\"", "a".repeat(8190));
+    assert!(parse(&long, &ctx()).is_ok());
+    let too_long = format!("\"{}\"", "a".repeat(8191));
+    assert!(parse(&too_long, &ctx()).is_err());
+    // 255 arguments.
+    let args = |n: usize| format!("SUM({})", vec!["1"; n].join(","));
+    assert!(parse(&args(255), &ctx()).is_ok());
+    assert!(parse(&args(256), &ctx()).is_err());
+    // 64 nesting levels.
+    let nest = |n: usize| format!("{}1{}", "ABS(".repeat(n), ")".repeat(n));
+    assert!(parse(&nest(64), &ctx()).is_ok());
+    assert!(parse(&nest(65), &ctx()).is_err());
+    // Deep unary chains and long operator chains do not overflow the stack.
+    assert!(parse(&format!("{}1", "-".repeat(8000)), &ctx()).is_err());
+    assert!(parse(&vec!["1"; 1000].join("+"), &ctx()).is_ok());
+}
+
+#[test]
+fn shifting_text() {
+    assert_eq!(shift_formula("A1+$B$2", 1, 1).as_deref(), Ok("B2+$B$2"));
+    assert_eq!(
+        shift_formula("SUM( A1:B2 , \"A1\" ) + A$1*$A1", 2, 3).as_deref(),
+        Ok("SUM( D3:E4 , \"A1\" ) + D$1*$A3")
+    );
+    assert_eq!(shift_formula("Sheet2!A1", 1, 0).as_deref(), Ok("Sheet2!A2"));
+    assert_eq!(
+        shift_formula("'My Sheet'!B2:C3", -1, -1).as_deref(),
+        Ok("'My Sheet'!A1:B2")
+    );
+    assert_eq!(shift_formula("A1+1", -1, 0).as_deref(), Ok("#REF!+1"));
+    assert_eq!(
+        shift_formula("SUM(A1:B5)", 0, -1).as_deref(),
+        Ok("SUM(#REF!)")
+    );
+    assert_eq!(shift_formula("SUM(A:A)", 5, 1).as_deref(), Ok("SUM(B:B)"));
+    assert_eq!(shift_formula("SUM(2:3)", 1, 5).as_deref(), Ok("SUM(3:4)"));
+    assert_eq!(shift_formula("SUM($2:3)", 1, 5).as_deref(), Ok("SUM($2:4)"));
+    assert_eq!(shift_formula("LOG10(A1)", 1, 0).as_deref(), Ok("LOG10(A2)"));
+    assert_eq!(shift_formula("XFD1", 0, 1).as_deref(), Ok("#REF!"));
+    assert!(shift_formula("1+", 1, 1).is_err());
+}
+
+#[test]
+fn shifting_expr() {
+    assert_eq!(shift_expr(&p("A1+$A$1"), 1, 1), p("B2+$A$1"));
+    assert_eq!(shift_expr(&p("A1"), -1, 0), Expr::Err(ErrorKind::Ref));
+    assert_eq!(shift_expr(&p("SUM(A:B)"), 3, 1), p("SUM(B:C)"));
+    assert_eq!(shift_expr(&p("\"A1\"&A1"), 1, 0), p("\"A1\"&A2"));
+}
+
+#[test]
+fn precedents_and_volatility() {
+    let pr = precedents(&p("SUM(A1:B2)+Sheet2!C3*IF(D4,E5)"));
+    assert_eq!(pr.len(), 4);
+    assert_eq!(pr[0].sheet, None);
+    assert_eq!(pr[1].sheet.as_deref(), Some("Sheet2"));
+    assert!(precedents(&p("1+2")).is_empty());
+    let reg = vg_fn::default_registry();
+    assert!(is_volatile(&p("1+NOW()"), &reg));
+    assert!(is_volatile(&p("SUM(OFFSET(A1,1,1))"), &reg));
+    assert!(is_volatile(&p("RANDBETWEEN(1,2)"), &Default::default()));
+    assert!(!is_volatile(&p("SUM(A1)"), &reg));
+}
+
+#[test]
+fn space_before_paren_after_cell_is_intersection() {
+    assert_eq!(
+        p("A1 (B1)"),
+        Expr::Binary(BinOp::Intersect, Box::new(p("A1")), Box::new(p("B1")))
+    );
+    assert_eq!(
+        p("A1:B2 (B1:C3)"),
+        Expr::Binary(BinOp::Intersect, Box::new(p("A1:B2")), Box::new(p("B1:C3")))
+    );
+    assert_eq!(rt("A1 (B1)"), "A1 B1");
+    // Without whitespace, or for a non-reference word, '(' still opens a call.
+    assert!(matches!(p("LOG10(100)"), Expr::Call { .. }));
+    assert!(matches!(p("SUM (1,2)"), Expr::Call { .. }));
+}
+
+#[test]
+fn xlfn_prefix_kept_for_unknown_functions() {
+    for s in [
+        "_xlfn._xlws.FILTER(A1:A9,B1:B9)",
+        "_xlfn._xlws.SORT(A1:A9)",
+        "_xlfn.LET(_xlpm.x,1,_xlpm.x)",
+        "_xlfn.LAMBDA(1)",
+    ] {
+        assert_eq!(rt(s), s);
+    }
+    assert_eq!(rt("_XLFN.filter(A1)"), "_xlfn.FILTER(A1)");
+    assert_eq!(rt("_xlfn.XLOOKUP(1,A:A,B:B)"), "XLOOKUP(1,A:A,B:B)");
+    assert_eq!(rt("_xlfn.IFS(TRUE,1)"), "IFS(TRUE,1)");
+    assert_eq!(rt("_xlfn.SINGLE(A1:A3)"), "SINGLE(A1:A3)");
+    assert!(parse("_xlfn.()", &ctx()).is_err());
+}
+
+#[test]
+fn xlfn_prefix_stripped_for_every_registered_file_name() {
+    let reg = vg_fn::default_registry();
+    for s in reg.iter() {
+        let Some(f) = s.file_name else { continue };
+        assert_eq!(rt(&format!("{f}(1)")), format!("{}(1)", s.name), "{f}");
+    }
+}

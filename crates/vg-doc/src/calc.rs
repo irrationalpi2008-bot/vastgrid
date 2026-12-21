@@ -1,0 +1,207 @@
+//! Formula plumbing: the lock-free `CellProvider` snapshot over every sheet's `LogicalTable`,
+//! and the background recalculation worker (time-budgeted slices, epoch bumps, write-back of
+//! computed values into the overlay so jobs and the save feed see them).
+use crate::backend::Formulas;
+use crate::overlay::LogicalTable;
+use crate::shared::DocShared;
+use crate::DocEvent;
+use std::sync::mpsc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use vg_core::{
+    Cancel, CellProvider, CellRange, CellRef, CoreError, DateSystem, Result, SheetId, Value,
+};
+
+/// Recalculation slice length (keeps the engine lock short so the viewport stays responsive).
+pub const SLICE: Duration = Duration::from_millis(8);
+
+pub struct Calc {
+    pub f: Box<dyn Formulas>,
+    /// At least one formula was ever entered.
+    pub any: bool,
+}
+
+/// Immutable view of all sheets for formula evaluation.
+pub struct Provider {
+    pub sheets: Vec<Arc<LogicalTable>>,
+    pub names: Vec<String>,
+    pub sys: DateSystem,
+}
+
+impl CellProvider for Provider {
+    fn value(&self, sheet: SheetId, at: CellRef) -> Value {
+        self.sheets
+            .get(sheet.0 as usize)
+            .map_or(Value::Empty, |t| t.value(at.row, at.col))
+    }
+    fn scan(
+        &self,
+        sheet: SheetId,
+        range: CellRange,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(CellRef, &Value) -> bool,
+    ) -> Result<()> {
+        let Some(t) = self.sheets.get(sheet.0 as usize) else {
+            return Ok(());
+        };
+        let rows = t.rows();
+        if rows == 0 || range.r0 >= rows {
+            return Ok(());
+        }
+        let r1 = range.r1.min(rows - 1);
+        let mut start = range.r0;
+        let mut go = true;
+        while go && start <= r1 {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let end = (start + 4096).min(r1 + 1);
+            vg_core::TableSource::read(
+                &**t,
+                start..end,
+                range.c0..range.c1 + 1,
+                &mut |r, cells| {
+                    if !go {
+                        return;
+                    }
+                    for (i, c) in cells.iter().enumerate() {
+                        if matches!(c, vg_core::Raw::Empty) {
+                            continue;
+                        }
+                        let v = c.to_value();
+                        if !f(
+                            CellRef {
+                                row: r,
+                                col: range.c0 + i as u32,
+                            },
+                            &v,
+                        ) {
+                            go = false;
+                            return;
+                        }
+                    }
+                },
+            )?;
+            start = end;
+        }
+        Ok(())
+    }
+    fn used_range(&self, sheet: SheetId) -> CellRange {
+        let (rows, cols) = self
+            .sheets
+            .get(sheet.0 as usize)
+            .map_or((0, 0), |t| (t.rows(), t.cols()));
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1: rows.saturating_sub(1),
+            c1: cols.saturating_sub(1),
+        }
+    }
+    fn sheet_id(&self, name: &str) -> Option<SheetId> {
+        self.names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+            .map(|i| SheetId(i as u32))
+    }
+    fn date_system(&self) -> DateSystem {
+        self.sys
+    }
+}
+
+/// Background recalculation: woken after edits, runs slices until the engine reports done.
+pub struct RecalcWorker {
+    tx: mpsc::Sender<()>,
+}
+
+impl RecalcWorker {
+    pub fn start(shared: Weak<DocShared>) -> RecalcWorker {
+        let (tx, rx) = mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("vg-recalc".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    while rx.try_recv().is_ok() {}
+                    let Some(doc) = shared.upgrade() else { return };
+                    run_to_completion(&doc);
+                }
+            });
+        RecalcWorker { tx }
+    }
+    pub fn kick(&self) {
+        let _ = self.tx.send(());
+    }
+}
+
+/// Recalculates in slices; after every slice the changed sheets are invalidated.
+pub fn run_to_completion(doc: &DocShared) {
+    let cancel = Cancel::new();
+    loop {
+        let (done, changed) = {
+            let Ok(mut calc) = doc.calc.lock() else {
+                return;
+            };
+            if !calc.any {
+                return;
+            }
+            let p = doc.provider();
+            let done = calc.f.recalc(&p, SLICE, &cancel);
+            let changed = calc.f.drain_changed();
+            if done {
+                doc.write_back(&mut *calc.f);
+            }
+            (done, changed)
+        };
+        let mut sheets: Vec<SheetId> = changed.iter().map(|c| c.0).collect();
+        sheets.sort_unstable();
+        sheets.dedup();
+        for s in sheets {
+            doc.invalidate(s);
+        }
+        if done {
+            doc.push_event(None);
+            return;
+        }
+        std::thread::yield_now();
+    }
+}
+
+impl DocShared {
+    /// Copies computed formula results into the overlays (new snapshots).
+    pub fn write_back(&self, f: &mut dyn Formulas) {
+        for sheet in self.sheet_list() {
+            let Ok(mut st) = sheet.state.write() else {
+                continue;
+            };
+            let mut updates = Vec::new();
+            for (&(r, c), e) in &st.data.overlay.cells {
+                if e.formula {
+                    if let Some(v) = f.value(sheet.id, CellRef { row: r, col: c }) {
+                        if v != e.value {
+                            updates.push(((r, c), v));
+                        }
+                    }
+                }
+            }
+            if updates.is_empty() {
+                continue;
+            }
+            st.update_overlay(|o| {
+                for (k, v) in updates {
+                    if let Some(e) = o.cells.get_mut(&k) {
+                        e.value = v;
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn push_event(&self, e: Option<DocEvent>) {
+        if let Some(e) = e {
+            if let Ok(mut q) = self.events.lock() {
+                q.push(e);
+            }
+        }
+        self.notify.wake();
+    }
+}

@@ -554,7 +554,7 @@ pub fn merge_summary(a: RangeSummary, b: RangeSummary) -> RangeSummary {
     }
 }
 
-/// `DocumentHost` over `vg_doc::Document` (enabled with the `doc` feature once WP5 lands).
+/// `DocumentHost` over `vg_doc::Document` (default cargo feature `doc`).
 #[cfg(feature = "doc")]
 pub mod doc {
     use super::*;
@@ -594,6 +594,19 @@ pub mod doc {
 
         fn track(&mut self, id: JobId, kind: JobKind) {
             self.jobs.insert(id, (kind, 0.0));
+        }
+
+        fn cancel_kind(&mut self, kind: JobKind) {
+            let old: Vec<JobId> = self
+                .jobs
+                .iter()
+                .filter(|(_, (k, _))| *k == kind)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in old {
+                self.doc.cancel(id);
+                self.jobs.remove(&id);
+            }
         }
 
         /// A per-range summary job ended without a result: stop waiting for it, so the parts
@@ -665,6 +678,8 @@ pub mod doc {
             self.view_active
         }
         fn search(&mut self, q: SearchQuery) {
+            // A new search replaces the running one (its late hits are ignored in `poll`).
+            self.cancel_kind(JobKind::Search);
             let id = self.doc.search(self.sheet, q);
             self.track(id, JobKind::Search);
         }
@@ -674,16 +689,7 @@ pub mod doc {
         }
         fn selection_summary(&mut self, ranges: &[CellRange]) {
             // One vg-doc job per range, merged as they finish; a new request replaces them.
-            let old: Vec<JobId> = self
-                .jobs
-                .iter()
-                .filter(|(_, (k, _))| *k == JobKind::Summary)
-                .map(|(id, _)| *id)
-                .collect();
-            for id in old {
-                self.doc.cancel(id);
-                self.jobs.remove(&id);
-            }
+            self.cancel_kind(JobKind::Summary);
             self.summary_parts = (ranges.len(), None);
             for &range in ranges {
                 let id = self.doc.selection_summary(self.sheet, range);
@@ -765,16 +771,21 @@ pub mod doc {
                             j.1 = fraction;
                         }
                     }
-                    DocEvent::SearchHits { hits, .. } => {
-                        out.push(HostEvent::SearchHits { hits, done: false })
+                    DocEvent::SearchHits { id, hits } => {
+                        if self.jobs.get(&id).is_some_and(|j| j.0 == JobKind::Search) {
+                            out.push(HostEvent::SearchHits { hits, done: false })
+                        }
                     }
                     DocEvent::JobDone { id, result } => {
                         let kind = self.jobs.remove(&id).map(|j| j.0);
                         match result {
-                            JobResult::ViewChanged => {
+                            // vg-doc also ends a search with `ViewChanged`; only sort/filter jobs
+                            // move rows.
+                            JobResult::ViewChanged if kind == Some(JobKind::View) => {
                                 self.view_active = true;
                                 out.push(HostEvent::ViewChanged);
                             }
+                            JobResult::ViewChanged => {}
                             JobResult::Stats(stats) => {
                                 if let Some(JobKind::Stats(col)) = kind {
                                     out.push(HostEvent::Stats { col, stats });
@@ -811,6 +822,112 @@ pub mod doc {
                 }
             }
             out
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+        use vg_core::{CmpOp, NoopNotifier, SortKind, Value};
+
+        /// Polls until no tracked job or indexing is left.
+        fn wait(h: &mut DocHost) -> Vec<HostEvent> {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut all = Vec::new();
+            while Instant::now() < deadline {
+                all.extend(h.poll());
+                if h.jobs.is_empty() && h.indexing.is_none() && h.copy_job.is_none() {
+                    // One more poll picks up anything emitted after the last job finished.
+                    all.extend(h.poll());
+                    return all;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("jobs did not finish: {all:?}");
+        }
+
+        fn open_csv(name: &str, body: &str) -> (tempfile::TempDir, DocHost) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let mut h = DocHost::open(&path, Arc::new(NoopNotifier)).unwrap();
+            wait(&mut h);
+            (dir, h)
+        }
+
+        fn find_row(h: &DocHost, col: Col, text: &str) -> Option<u64> {
+            let g = h.grid();
+            (0..g.shape().rows).find(|&r| g.edit_text(r, col) == text)
+        }
+
+        #[test]
+        fn opens_edits_and_saves_a_csv() {
+            let (dir, mut h) = open_csv("data.csv", "name,qty\na,1\nb,2\nc,3\n");
+            assert_eq!(h.title(), "data.csv");
+            let g = h.grid();
+            assert_eq!(g.shape().cols, 2);
+            let r = find_row(&h, 0, "b").unwrap();
+            assert_eq!(g.edit_text(r, 1), "2");
+            assert!(!h.is_dirty());
+            h.set_cell(r, 1, "20").unwrap();
+            assert!(h.is_dirty());
+            assert_eq!(h.grid().edit_text(r, 1), "20");
+            assert!(h.undo());
+            assert_eq!(h.grid().edit_text(r, 1), "2");
+            assert!(h.redo());
+
+            let out = dir.path().join("out.csv");
+            h.save(&out, SaveKind::Csv);
+            let ev = wait(&mut h);
+            assert!(ev.contains(&HostEvent::Saved(out.clone())), "{ev:?}");
+            assert!(!h.is_dirty());
+            let text = std::fs::read_to_string(&out).unwrap();
+            assert!(text.contains("b,20"), "{text}");
+        }
+
+        #[test]
+        fn search_does_not_report_a_view_change() {
+            let (_dir, mut h) = open_csv("s.csv", "k\nx\ny\nx\n");
+            h.search(SearchQuery {
+                needle: "x".into(),
+                case_sensitive: false,
+                whole_cell: true,
+                col: None,
+            });
+            let ev = wait(&mut h);
+            assert!(!ev.contains(&HostEvent::ViewChanged), "{ev:?}");
+            assert!(!h.view_active());
+            let hits: usize = ev
+                .iter()
+                .map(|e| match e {
+                    HostEvent::SearchHits { hits, .. } => hits.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(hits, 2, "{ev:?}");
+            assert!(ev
+                .iter()
+                .any(|e| matches!(e, HostEvent::SearchHits { done: true, .. })));
+        }
+
+        #[test]
+        fn sort_and_filter_change_the_view() {
+            let (_dir, mut h) = open_csv("v.csv", "n\n3\n1\n2\n");
+            let rows = h.grid().shape().rows;
+            h.sort(vec![SortKey {
+                col: 0,
+                descending: false,
+                kind: SortKind::Auto,
+            }]);
+            assert!(wait(&mut h).contains(&HostEvent::ViewChanged));
+            assert!(h.view_active());
+            h.filter(Pred::Cmp(0, CmpOp::Gt, Value::Number(1.5)));
+            assert!(wait(&mut h).contains(&HostEvent::ViewChanged));
+            assert!(h.grid().shape().rows < rows);
+            h.clear_view();
+            assert!(!h.view_active());
+            assert_eq!(h.grid().shape().rows, rows);
         }
     }
 }

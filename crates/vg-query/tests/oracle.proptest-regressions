@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 780c7952251f5bff97131df5a938671cef92b28c7da61e4e1012655336a9065c # shrinks to rows = [[Number(2.0), Number(-5.0)], [Number(2.0), Number(0.0)]], key = SortKey { col: 0, descending: false, kind: Number }, lim = 0
+cc aab9a6d0721122d11994727eb27b1a16b57148e4f92ff00a59b5087c56ab0f9b # shrinks to vals = [Error(NA), Error(Div0)], filtered = false
+cc 4f6e1db3b21e1d98eaed7387d58f66b6e32bde4b11ab553e23a718dadc99b028 # shrinks to rows = [[Number(0.0), Number(0.0), Text("baabbbaabaaaaaaa")], [Empty, Number(0.0), Text("baabbbaabaaaaab")]], keys = [SortKey { col: 2, descending: true, kind: Number }, SortKey { col: 0, descending: false, kind: Number }], tiny = false

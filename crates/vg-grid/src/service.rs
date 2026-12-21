@@ -35,16 +35,28 @@ struct Slot {
     last_cols: Range<Col>,
     last_epoch: u64,
     dir: i8,
-    /// Cell whose edit text the UI wants, with the model epoch it was asked at.
+    /// Cell whose edit text the UI wants, with its request ticket.
     edit_req: Option<(u64, Col, u64)>,
+    /// Last edit-text ticket handed out.
+    edit_ticket: u64,
 }
 
 struct Published {
     gen: u64,
     epoch: u64,
     window: Arc<CellWindow>,
-    /// Edit text answered by the worker: (row, col, epoch, text).
-    edit: Option<(u64, Col, u64, Arc<str>)>,
+    /// Edit text answered by the worker.
+    edit: Option<EditAnswer>,
+}
+
+struct EditAnswer {
+    row: u64,
+    col: Col,
+    /// Model epoch read just before the text was computed.
+    epoch: u64,
+    /// Newest request ticket this answer satisfies.
+    ticket: u64,
+    text: Arc<str>,
 }
 
 struct Shared {
@@ -136,33 +148,40 @@ impl ViewportService {
     }
 
     /// Asks the worker for `GridModel::edit_text(row, col)` so the UI thread never calls the
-    /// model itself (it may touch disk). Cheap and idempotent: repeating the same cell at the
-    /// same epoch does nothing. The answer appears in [`ViewportService::edit_text`].
-    pub fn request_edit_text(&self, row: u64, col: Col) {
+    /// model itself (it may touch disk). Returns a ticket for [`ViewportService::edit_text`].
+    /// Cheap and idempotent: an answer already computed at the model's current epoch, or a
+    /// pending request for the same cell, is reused. Tickets are used instead of epochs because
+    /// a model's epoch is only a change token (vg-doc's moves both ways while a file indexes).
+    pub fn request_edit_text(&self, row: u64, col: Col) -> u64 {
         let epoch = self.model.epoch();
-        let key = (row, col, epoch);
         {
             let p = self.shared.published.read();
-            if matches!(&p.edit, Some((r, c, e, _)) if (*r, *c, *e) == key) {
-                return;
+            if let Some(a) = &p.edit {
+                if (a.row, a.col, a.epoch) == (row, col, epoch) {
+                    return a.ticket;
+                }
             }
         }
         let mut s = self.shared.slot.lock();
-        if s.edit_req == Some(key) {
-            return;
+        if let Some((r, c, t)) = s.edit_req {
+            if (r, c) == (row, col) {
+                return t;
+            }
         }
-        s.edit_req = Some(key);
+        s.edit_ticket += 1;
+        let ticket = s.edit_ticket;
+        s.edit_req = Some((row, col, ticket));
         drop(s);
         let _ = self.wake.try_send(());
+        ticket
     }
 
-    /// The edit text of `(row, col)` at the model's current epoch, once the worker answered a
-    /// [`ViewportService::request_edit_text`] for it; `None` while pending. Never blocks on the
-    /// model and does not allocate.
-    pub fn edit_text(&self, row: u64, col: Col) -> Option<Arc<str>> {
-        let epoch = self.model.epoch();
+    /// The edit text of `(row, col)` once the worker has answered request `ticket` (or a later
+    /// one for the same cell); `None` while pending. Never blocks on the model and does not
+    /// allocate.
+    pub fn edit_text(&self, row: u64, col: Col, ticket: u64) -> Option<Arc<str>> {
         match &self.shared.published.read().edit {
-            Some((r, c, e, t)) if (*r, *c, *e) == (row, col, epoch) => Some(t.clone()),
+            Some(a) if (a.row, a.col) == (row, col) && a.ticket >= ticket => Some(a.text.clone()),
             _ => None,
         }
     }
@@ -274,10 +293,17 @@ fn worker(
             let inv = std::mem::take(&mut s.invalidate);
             (s.pending.take(), inv, s.edit_req.take())
         };
-        if let Some((row, col, epoch)) = edit_req {
+        if let Some((row, col, ticket)) = edit_req {
             // Small and latency-sensitive (formula bar, F2): answer before the window fetch.
+            let epoch = model.epoch();
             let text: Arc<str> = model.edit_text(row, col).into();
-            shared.published.write().edit = Some((row, col, epoch, text));
+            shared.published.write().edit = Some(EditAnswer {
+                row,
+                col,
+                epoch,
+                ticket,
+                text,
+            });
             notify.wake();
         }
         let Some(req) = req else { continue };
@@ -515,24 +541,29 @@ mod tests {
     }
 
     #[test]
-    fn edit_text_is_answered_off_thread_and_tracks_epoch() {
+    fn edit_text_is_answered_off_thread_by_ticket() {
         let model = Arc::new(DemoModel::new(1000, 10));
         let svc = ViewportService::new(model.clone(), Arc::new(NoopNotifier));
-        assert!(svc.edit_text(5, 1).is_none());
-        svc.request_edit_text(5, 1);
-        let deadline = Instant::now() + T;
-        while svc.edit_text(5, 1).is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(svc.edit_text(5, 1).as_deref(), Some("12.75"));
-        assert!(svc.edit_text(5, 2).is_none());
+        let wait = |t: u64, row: u64, col: Col| {
+            let deadline = Instant::now() + T;
+            loop {
+                if let Some(text) = svc.edit_text(row, col, t) {
+                    return text;
+                }
+                assert!(Instant::now() < deadline, "no answer");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let t1 = svc.request_edit_text(5, 1);
+        assert_eq!(svc.request_edit_text(5, 1), t1, "pending request reused");
+        assert_eq!(&*wait(t1, 5, 1), "12.75");
+        assert!(svc.edit_text(5, 2, t1).is_none(), "other cell");
+        // Same cell at the same epoch: the answer is reused.
+        assert_eq!(svc.request_edit_text(5, 1), t1);
+        // An edit changes the epoch: a new ticket, and the old answer does not satisfy it.
         model.set(5, 1, "hello");
-        // A new epoch makes the old answer stale until it is asked again.
-        assert!(svc.edit_text(5, 1).is_none());
-        svc.request_edit_text(5, 1);
-        while svc.edit_text(5, 1).is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(svc.edit_text(5, 1).as_deref(), Some("hello"));
+        let t2 = svc.request_edit_text(5, 1);
+        assert!(t2 > t1);
+        assert_eq!(&*wait(t2, 5, 1), "hello");
     }
 }

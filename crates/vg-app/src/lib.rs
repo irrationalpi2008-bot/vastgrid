@@ -9,8 +9,8 @@
 //! # Running
 //!
 //! `vastgrid [FILE] [--demo [ROWS] [COLS]]`, for example `vastgrid --demo 100000000 30`.
-//! Opening files needs the `doc` cargo feature (the vg-doc document layer from WP5); until it
-//! lands, the demo table is the data source.
+//! Files are opened through the vg-doc document layer (default cargo feature `doc`); `--demo`
+//! opens the procedural table instead, which is all a `--no-default-features` build offers.
 //!
 //! # Known gaps
 //!

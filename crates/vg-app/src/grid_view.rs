@@ -298,6 +298,8 @@ pub struct GridView {
     autofit_pending: Option<Col>,
     /// F2 / double-click waiting for the cell's edit text from the viewport worker.
     pending_edit: Option<Cursor>,
+    /// Ticket of the edit-text request made for `pending_edit`.
+    pending_ticket: Option<u64>,
     /// Text typed while `pending_edit` waits; appended to the cell text once it arrives.
     pending_typed: String,
     /// Fractional mouse-wheel lines not yet scrolled.
@@ -342,6 +344,7 @@ impl GridView {
             last_gen: 0,
             autofit_pending: None,
             pending_edit: None,
+            pending_ticket: None,
             pending_typed: String::new(),
             wheel_lines: 0.0,
         }
@@ -403,6 +406,7 @@ impl GridView {
         ed.focus = focus_cell;
         self.editor = Some(ed);
         self.pending_edit = None;
+        self.pending_ticket = None;
         self.pending_typed.clear();
     }
 
@@ -420,6 +424,7 @@ impl GridView {
     pub fn request_edit(&mut self) {
         self.editor = None;
         self.pending_edit = Some(self.sel.active);
+        self.pending_ticket = None;
         self.pending_typed.clear();
     }
 
@@ -433,12 +438,13 @@ impl GridView {
             return;
         };
         if self.sel.active != at {
-            self.pending_edit = None;
-            self.pending_typed.clear();
+            self.cancel_edit();
             return;
         }
-        svc.request_edit_text(at.row, at.col);
-        if let Some(t) = svc.edit_text(at.row, at.col) {
+        let ticket = *self
+            .pending_ticket
+            .get_or_insert_with(|| svc.request_edit_text(at.row, at.col));
+        if let Some(t) = svc.edit_text(at.row, at.col, ticket) {
             let typed = std::mem::take(&mut self.pending_typed);
             self.edit_existing(t.to_string(), true);
             if let Some(ed) = &mut self.editor {
@@ -473,6 +479,7 @@ impl GridView {
     pub fn cancel_edit(&mut self) {
         self.editor = None;
         self.pending_edit = None;
+        self.pending_ticket = None;
         self.pending_typed.clear();
     }
 

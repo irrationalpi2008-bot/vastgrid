@@ -104,7 +104,11 @@ pub struct VastgridApp {
     summary_for: Option<u64>,
     toasts: Vec<Toast>,
     actions: Vec<GridAction>,
+    /// Formula-bar text: (cell, ticket it answered, text). Kept while a refresh for the same
+    /// cell is pending, cleared when the app itself changes data.
     formula: Option<(Cursor, u64, String)>,
+    /// Outstanding edit-text request: (cell, model epoch, ticket).
+    formula_req: Option<(Cursor, u64, u64)>,
     name_box: String,
     cut: Option<Cut>,
     title: String,
@@ -139,6 +143,7 @@ impl VastgridApp {
             toasts: Vec::new(),
             actions: Vec::new(),
             formula: None,
+            formula_req: None,
             name_box: String::new(),
             cut: None,
             title: String::new(),
@@ -214,6 +219,7 @@ impl VastgridApp {
         self.summary = None;
         self.summary_for = None;
         self.formula = None;
+        self.formula_req = None;
         self.cut = None;
         self.index_progress = None;
         ctx.memory_mut(|m| m.request_focus(GridView::id()));
@@ -226,6 +232,7 @@ impl VastgridApp {
         self.grid.sel.clamp(shape);
         self.grid.vp.clamp(&self.grid.metrics, shape);
         self.formula = None;
+        self.formula_req = None;
         self.summary_for = None;
         self.find.hits.clear();
         self.find.current = None;
@@ -269,8 +276,8 @@ impl VastgridApp {
     fn open_file(&mut self, path: &Path, _ctx: &Context) {
         self.toast(
             format!(
-                "Can't open {} yet: file support arrives with the document layer (vg-doc). \
-                 Try the demo table meanwhile.",
+                "Can't open {}: this build has no file support (built without the `doc` \
+                 feature). Try the demo table instead.",
                 path.file_name().map_or_else(
                     || path.display().to_string(),
                     |n| n.to_string_lossy().into()
@@ -742,25 +749,34 @@ impl VastgridApp {
     fn formula_bar(&mut self, ctx: &Context) {
         let shape = self.shape();
         let active = self.grid.sel.active;
-        let epoch = self.svc.as_ref().map_or(0, |s| s.model().epoch());
-        // Read the active cell's edit text once per cell/epoch change, not every frame.
-        let stale = self
-            .formula
-            .as_ref()
-            .is_none_or(|(c, e, _)| *c != active || *e != epoch);
-        if stale && shape.rows > 0 {
-            // Answered by the viewport worker: the UI thread never reads the model itself.
-            if let Some(svc) = &self.svc {
-                svc.request_edit_text(active.row, active.col);
-                if let Some(t) = svc.edit_text(active.row, active.col) {
-                    self.formula = Some((active, epoch, t.to_string()));
+        // The viewport worker answers edit-text requests: the UI thread never reads the model.
+        // Ask again when the cell or the model's epoch changes; keep showing the last answer
+        // for the same cell meanwhile (a file still indexing changes its epoch constantly).
+        if let (Some(svc), true) = (&self.svc, shape.rows > 0) {
+            let epoch = svc.model().epoch();
+            if self
+                .formula_req
+                .is_none_or(|(c, e, _)| (c, e) != (active, epoch))
+            {
+                let ticket = svc.request_edit_text(active.row, active.col);
+                self.formula_req = Some((active, epoch, ticket));
+            }
+            if let Some((c, _, ticket)) = self.formula_req {
+                let have = self
+                    .formula
+                    .as_ref()
+                    .is_some_and(|f| (f.0, f.1) == (c, ticket));
+                if !have {
+                    if let Some(t) = svc.edit_text(c.row, c.col, ticket) {
+                        self.formula = Some((c, ticket, t.to_string()));
+                    }
                 }
             }
         }
         let fresh_formula = self
             .formula
             .as_ref()
-            .filter(|(c, e, _)| *c == active && *e == epoch)
+            .filter(|(c, _, _)| *c == active)
             .map(|f| f.2.clone());
         let name_id = egui::Id::new("vastgrid-name-box");
         let bar_id = egui::Id::new("vastgrid-formula-bar");
@@ -1252,6 +1268,15 @@ impl VastgridApp {
         }
         let actions = std::mem::take(&mut self.actions);
         let shape = self.shape();
+        if actions.iter().any(|a| {
+            matches!(
+                a,
+                GridAction::SetCell { .. } | GridAction::Clear(_) | GridAction::Paste { .. }
+            )
+        }) {
+            // The formula bar must not offer the pre-edit text as the cell's content.
+            self.formula = None;
+        }
         for a in actions {
             let Some(host) = &mut self.host else {
                 continue;
