@@ -1,6 +1,5 @@
 //! Excel coercion and comparison rules shared by vg-formula, vg-fn, vg-query and vg-doc.
-//! The bodies here are a correct-but-basic baseline; WP3 (numfmt) owns this file and refines it
-//! (grouping validation, "(5)" negatives, currency, percent, golden-corpus edge cases).
+//! Owned by WP3 (numfmt). Date/time text is converted by vg-numfmt, not here.
 use crate::eval::Locale;
 use crate::value::{ErrorKind, Value};
 use std::cmp::Ordering;
@@ -30,36 +29,186 @@ pub fn to_bool(v: &Value) -> std::result::Result<bool, ErrorKind> {
     }
 }
 
+/// Scans `[digits with valid grouping][.digits][e[+-]digits]` covering all of `t`.
+/// Returns the value (exact decimal-to-binary conversion).
+fn parse_plain(t: &str, loc: &Locale) -> Option<f64> {
+    let b = t.as_bytes();
+    let mut i = 0;
+    let mut n_digits = 0usize;
+    let mut groups = 0usize;
+    let mut group_len = 0usize;
+    // Stack buffer for the cleaned literal handed to the std parser.
+    let mut buf = [0u8; 400];
+    let mut len = 0usize;
+    let mut push = |c: u8| -> Option<()> {
+        *buf.get_mut(len)? = c;
+        len += 1;
+        Some(())
+    };
+    let th = loc.thousands;
+    let dp = loc.decimal;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_digit() {
+            push(c)?;
+            n_digits += 1;
+            group_len += 1;
+        } else if th.is_ascii() && c == th as u8 {
+            let ok = if groups == 0 {
+                (1..=3).contains(&group_len)
+            } else {
+                group_len == 3
+            };
+            if !ok {
+                return None;
+            }
+            groups += 1;
+            group_len = 0;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if groups > 0 && group_len != 3 {
+        return None;
+    }
+    if i < b.len() && dp.is_ascii() && b[i] == dp as u8 {
+        push(b'.')?;
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            push(b[i])?;
+            n_digits += 1;
+            i += 1;
+        }
+    }
+    if n_digits == 0 {
+        return None;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        push(b'e')?;
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            push(b[i])?;
+            i += 1;
+        }
+        let st = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            push(b[i])?;
+            i += 1;
+        }
+        if i == st {
+            return None;
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[..len]).ok()?;
+    s.parse::<f64>().ok()
+}
+
 /// " 1,234.5 ", "$1,000", "10%", "1e3" -> number. Dates/times are handled by vg-numfmt.
+///
+/// Accepted (Excel VALUE()/arithmetic rules, en-US separators from `loc`): surrounding spaces,
+/// one leading `+`/`-` before or after the currency symbol, `(5)` = -5, thousands separators
+/// only in valid groups of three, a decimal part, an exponent, a trailing `%` (divides by 100).
+/// Rejected: `inf`, `nan`, hex, underscores, internal spaces, date or time text, and results
+/// that overflow f64.
 pub fn parse_number_text(s: &str, loc: &Locale) -> Option<f64> {
-    let mut t = s.trim();
+    let mut t = s.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\u{a0}');
     if t.is_empty() {
         return None;
     }
-    let mut scale = 1.0;
+    let mut pct = false;
     if let Some(r) = t.strip_suffix('%') {
-        t = r.trim_end();
-        scale = 0.01;
+        pct = true;
+        t = r.trim_end_matches(' ');
     }
-    let t = t.strip_prefix(loc.currency).unwrap_or(t);
-    let cleaned: String = t.chars().filter(|c| *c != loc.thousands).collect();
-    let lower = cleaned.to_ascii_lowercase();
-    if lower.contains("inf") || lower.contains("nan") {
+    let mut paren = false;
+    if t.len() >= 2 && t.starts_with('(') && t.ends_with(')') {
+        paren = true;
+        t = &t[1..t.len() - 1];
+    }
+    let mut neg = false;
+    let mut signed = false;
+    let mut cur = false;
+    loop {
+        if !signed && (t.starts_with('-') || t.starts_with('+')) {
+            neg = t.starts_with('-');
+            signed = true;
+            t = &t[1..];
+        } else if !cur && !loc.currency.is_empty() && t.starts_with(loc.currency) {
+            cur = true;
+            t = &t[loc.currency.len()..];
+        } else {
+            break;
+        }
+    }
+    if paren && signed {
         return None;
     }
-    let n: f64 = cleaned.parse().ok()?;
-    n.is_finite().then_some(n * scale)
+    let mut n = parse_plain(t, loc)?;
+    if pct {
+        n /= 100.0;
+    }
+    if (neg || paren) && n != 0.0 {
+        n = -n;
+    }
+    n.is_finite().then_some(n)
+}
+
+/// `x` rounded to 15 significant digits, as (mantissa digits, decimal exponent).
+fn sig15(x: f64) -> (u64, i32) {
+    let a = x.abs();
+    let e = a.log10().floor() as i32;
+    // Scale into [1e14, 1e15) and round; correct the estimate of e when it is off by one.
+    let mut m = scale(a, 14 - e).round();
+    let mut e = e;
+    if m >= 1e15 {
+        e += 1;
+        m = scale(a, 14 - e).round();
+    } else if m < 1e14 {
+        e -= 1;
+        m = scale(a, 14 - e).round();
+    }
+    (m as u64, e)
+}
+
+fn scale(a: f64, p: i32) -> f64 {
+    if p >= 0 {
+        if p > 300 {
+            a * 1e300 * 10f64.powi(p - 300)
+        } else {
+            a * 10f64.powi(p)
+        }
+    } else if p < -300 {
+        a / 1e300 / 10f64.powi(-p - 300)
+    } else {
+        a / 10f64.powi(-p)
+    }
 }
 
 /// Equality at ~15 significant digits (so 0.1+0.2 == 0.3).
+///
+/// Both values are rounded to 15 significant digits and compared, so 1E15 equals 1E15+1 and
+/// 0.1+0.2 equals 0.3, while values near zero are compared by their own digits (1E-20 is not
+/// equal to 0 or to 2E-20).
 pub fn num_eq15(a: f64, b: f64) -> bool {
     if a == b {
         return true;
     }
-    if !(a.is_finite() && b.is_finite()) {
+    if !(a.is_finite() && b.is_finite()) || a == 0.0 || b == 0.0 {
         return false;
     }
-    (a - b).abs() <= a.abs().max(b.abs()) * 1e-15
+    if (a < 0.0) != (b < 0.0) {
+        return false;
+    }
+    let (fa, fb) = (a.abs(), b.abs());
+    // Fast rejection: more than ~1e-13 apart relatively can never match at 15 digits.
+    if (fa - fb).abs() > fa.max(fb) * 1e-13 {
+        return false;
+    }
+    sig15(fa) == sig15(fb)
 }
 
 fn rank(v: &Value) -> u8 {
@@ -73,8 +222,52 @@ fn rank(v: &Value) -> u8 {
     }
 }
 
+/// Excel's ascending text sort order for ASCII punctuation (from Microsoft's "sort orders"
+/// documentation): digits first, then these symbols in this order, then letters.
+const PUNCT: &[u8] = b" !\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
+
+/// Sort key of one (already lowercased) character: (class, value).
+/// Classes: 0 = controls, 1 = digits, 2 = punctuation, 3 = letters and everything else.
+#[inline]
+fn char_key(c: char) -> (u8, u32) {
+    if c.is_ascii_digit() {
+        return (1, c as u32);
+    }
+    if c.is_ascii() {
+        if let Some(p) = PUNCT.iter().position(|&x| x as char == c) {
+            return (2, p as u32);
+        }
+        if c.is_ascii_control() {
+            return (0, c as u32);
+        }
+    }
+    (3, c as u32)
+}
+
+/// Excel text comparison: case-insensitive (Unicode lowercase), digits before punctuation
+/// before letters, apostrophes and hyphens ignored; when two strings differ only in those
+/// ignored characters, the one with fewer hyphens/apostrophes sorts first.
+pub(crate) fn cmp_text(a: &str, b: &str) -> Ordering {
+    fn ignored(c: &char) -> bool {
+        *c == '\'' || *c == '-'
+    }
+    fn keys(s: &str) -> impl Iterator<Item = (u8, u32)> + '_ {
+        s.chars()
+            .filter(|c| !ignored(c))
+            .flat_map(char::to_lowercase)
+            .map(char_key)
+    }
+    keys(a).cmp(keys(b)).then_with(|| {
+        let n = |s: &str| s.chars().filter(ignored).count();
+        n(a).cmp(&n(b))
+    })
+}
+
 /// Total order used by sort and lookups: Number < Text < Bool < Error, text case-insensitive,
 /// Empty last. (Formula comparison operators special-case Empty themselves.)
+///
+/// Numbers equal at 15 significant digits compare Equal; FALSE < TRUE; all errors are equal
+/// (Excel keeps their original order in a stable sort).
 pub fn cmp_values(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
@@ -84,9 +277,172 @@ pub fn cmp_values(a: &Value, b: &Value) -> Ordering {
                 x.total_cmp(y)
             }
         }
-        (Value::Text(x), Value::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+        (Value::Text(x), Value::Text(y)) => cmp_text(x, y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Error(x), Value::Error(y)) => x.error_type_code().cmp(&y.error_type_code()),
+        (Value::Error(_), Value::Error(_)) => Ordering::Equal,
         _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> Option<f64> {
+        parse_number_text(s, Locale::en_us())
+    }
+
+    #[test]
+    fn number_text_accepts() {
+        let ok: &[(&str, f64)] = &[
+            ("5", 5.0),
+            (" 1,234.5 ", 1234.5),
+            ("1,234,567", 1234567.0),
+            ("123", 123.0),
+            ("+5", 5.0),
+            ("-5", -5.0),
+            ("$5", 5.0),
+            ("$1,000", 1000.0),
+            ("-$5", -5.0),
+            ("$-5", -5.0),
+            ("($5)", -5.0),
+            ("(5)", -5.0),
+            ("(1,234.5)", -1234.5),
+            ("10%", 0.1),
+            ("10 %", 0.1),
+            ("-50%", -0.5),
+            ("1e3", 1000.0),
+            ("1E+3", 1000.0),
+            ("1.5e-3", 0.0015),
+            (".5", 0.5),
+            ("5.", 5.0),
+            ("0", 0.0),
+            ("-0", 0.0),
+            ("007", 7.0),
+            ("\t42\t", 42.0),
+            ("1,234e2", 123400.0),
+            ("0.1", 0.1),
+            ("12345678901234567890", 12345678901234567890.0),
+        ];
+        for (s, v) in ok {
+            assert_eq!(p(s), Some(*v), "{s:?}");
+        }
+        assert!(p("-0").unwrap().is_sign_positive());
+    }
+
+    #[test]
+    fn number_text_rejects() {
+        for s in [
+            "", " ", "abc", "inf", "-inf", "nan", "NaN", "infinity", "0x10", "1_000", "1 000",
+            "12,34", "1,2345", ",123", "1,,234", "1,234,56", "1.234,5", "1e", "e3", "1e+", "--5",
+            "+-5", "-(5)", "(-5)", "5-", "$", "%", "1/2/2020", "12:30", "1/2", "1 1/2", "TRUE",
+            "1e400", "$$5", "5$", ".", "-", "1.2.3", "(5", "5)", "1..2",
+        ] {
+            assert_eq!(p(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn conversions() {
+        let l = Locale::en_us();
+        assert_eq!(to_number(&Value::Empty, l), Ok(0.0));
+        assert_eq!(to_number(&Value::Bool(true), l), Ok(1.0));
+        assert_eq!(to_number(&Value::Text("3".into()), l), Ok(3.0));
+        assert_eq!(
+            to_number(&Value::Text("abc".into()), l),
+            Err(ErrorKind::Value)
+        );
+        assert_eq!(
+            to_number(&Value::Error(ErrorKind::NA), l),
+            Err(ErrorKind::NA)
+        );
+        assert_eq!(to_bool(&Value::Number(0.0)), Ok(false));
+        assert_eq!(to_bool(&Value::Number(-2.0)), Ok(true));
+        assert_eq!(to_bool(&Value::Text("tRuE".into())), Ok(true));
+        assert_eq!(to_bool(&Value::Text("False".into())), Ok(false));
+        assert_eq!(to_bool(&Value::Text("yes".into())), Err(ErrorKind::Value));
+        assert_eq!(to_bool(&Value::Empty), Ok(false));
+        assert_eq!(
+            to_bool(&Value::Error(ErrorKind::Div0)),
+            Err(ErrorKind::Div0)
+        );
+    }
+
+    #[test]
+    fn eq15() {
+        assert!(num_eq15(0.1 + 0.2, 0.3));
+        assert!(num_eq15(1e15, 1e15 + 1.0));
+        assert!(num_eq15(1.0, 1.0 + 1e-15));
+        assert!(!num_eq15(1.0, 1.0 + 1e-14));
+        assert!(num_eq15(-0.3, -(0.1 + 0.2)));
+        assert!(!num_eq15(0.3, -0.3));
+        assert!(!num_eq15(1e-20, 0.0));
+        assert!(!num_eq15(1e-20, 2e-20));
+        assert!(num_eq15(1e-300, 1e-300 * (1.0 + 1e-16)));
+        assert!(num_eq15(0.0, -0.0));
+        assert!(!num_eq15(f64::NAN, f64::NAN));
+        assert!(num_eq15(123456789012345.0, 123456789012345.4));
+        assert!(!num_eq15(123456789012345.0, 123456789012346.0));
+        assert!(num_eq15(1.7976931348623157e308, 1.7976931348623155e308));
+        assert!(num_eq15(5e-324, 5e-324));
+        assert!(num_eq15(9.999999999999999, 10.0));
+    }
+
+    #[test]
+    fn sig15_digits() {
+        assert_eq!(sig15(1.0), (100_000_000_000_000, 0));
+        assert_eq!(sig15(0.3), (300_000_000_000_000, -1));
+        assert_eq!(sig15(0.1 + 0.2), (300_000_000_000_000, -1));
+        assert_eq!(sig15(9.9999999999999995), (100_000_000_000_000, 1));
+        assert_eq!(sig15(1e-310).1, -310);
+    }
+
+    fn t(s: &str) -> Value {
+        Value::Text(s.into())
+    }
+
+    #[test]
+    fn ordering() {
+        use Ordering::*;
+        let n = Value::Number;
+        assert_eq!(cmp_values(&n(9.0), &t("a")), Less);
+        assert_eq!(cmp_values(&t("a"), &Value::Bool(false)), Less);
+        assert_eq!(cmp_values(&Value::Bool(false), &Value::Bool(true)), Less);
+        assert_eq!(
+            cmp_values(&Value::Bool(true), &Value::Error(ErrorKind::NA)),
+            Less
+        );
+        assert_eq!(
+            cmp_values(&Value::Error(ErrorKind::NA), &Value::Error(ErrorKind::Div0)),
+            Equal
+        );
+        assert_eq!(
+            cmp_values(&Value::Error(ErrorKind::NA), &Value::Empty),
+            Less
+        );
+        assert_eq!(cmp_values(&n(1e9), &Value::Empty), Less);
+        assert_eq!(cmp_values(&n(0.1 + 0.2), &n(0.3)), Equal);
+        assert_eq!(cmp_values(&n(-1.0), &n(1.0)), Less);
+        assert_eq!(cmp_values(&t("abc"), &t("ABC")), Equal);
+        assert_eq!(cmp_values(&t("a"), &t("B")), Less);
+        assert_eq!(cmp_values(&t("Z"), &t("a")), Greater);
+        assert_eq!(cmp_values(&t("10"), &t("9")), Less);
+        assert_eq!(
+            cmp_values(&t("9"), &t("!")),
+            Less,
+            "digits before punctuation"
+        );
+        assert_eq!(cmp_values(&t("!"), &t("a")), Less);
+        assert_eq!(cmp_values(&t(" "), &t("!")), Less);
+        assert_eq!(cmp_values(&t("~"), &t("+")), Less);
+        assert_eq!(cmp_values(&t(">"), &t("a")), Less);
+        assert_eq!(cmp_values(&t("co-op"), &t("coop")), Greater);
+        assert_eq!(cmp_values(&t("coop"), &t("co-op")), Less);
+        assert_eq!(cmp_values(&t("co-op"), &t("cop")), Less);
+        assert_eq!(cmp_values(&t("it's"), &t("its")), Greater);
+        assert_eq!(cmp_values(&t(""), &t("a")), Less);
+        assert_eq!(cmp_values(&t("ÄBC"), &t("äbc")), Equal);
+        assert_eq!(cmp_values(&t("z"), &t("é")), Less);
+        assert_eq!(cmp_values(&t("ab"), &t("abc")), Less);
     }
 }

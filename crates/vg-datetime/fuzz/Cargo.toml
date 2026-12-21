@@ -1,0 +1,24 @@
+# cargo-fuzz target for vg-datetime. Standalone crate (not a workspace member);
+# run with `cargo +nightly fuzz run datetime` from crates/vg-datetime.
+[package]
+name = "vg-datetime-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vg-datetime = { path = ".." }
+
+[[bin]]
+name = "datetime"
+path = "fuzz_targets/datetime.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

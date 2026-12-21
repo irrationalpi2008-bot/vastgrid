@@ -12,3 +12,11 @@ workspace = true
 [dependencies]
 vg-core.workspace = true
 vg-datetime.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "format"
+harness = false
