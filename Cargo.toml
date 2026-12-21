@@ -1,0 +1,84 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/vg-datetime", "crates/vg-core", "crates/vg-numfmt", "crates/vg-csv",
+  "crates/vg-xlsx", "crates/vg-formula", "crates/vg-fn", "crates/vg-query",
+  "crates/vg-doc", "crates/vg-grid", "crates/vg-app", "crates/vg-bench",
+]
+# vg-app (egui) is excluded from the default loop so `cargo check`/`cargo test` at the root stay fast.
+default-members = [
+  "crates/vg-datetime", "crates/vg-core", "crates/vg-numfmt", "crates/vg-csv",
+  "crates/vg-xlsx", "crates/vg-formula", "crates/vg-fn", "crates/vg-query",
+  "crates/vg-doc", "crates/vg-grid", "crates/vg-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+# Skeleton declares the intended dependency edges before code uses them.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+# Internal crates (path deps). Dependency direction is documented in ARCHITECTURE.md.
+[workspace.dependencies]
+vg-datetime = { path = "crates/vg-datetime" }
+vg-core = { path = "crates/vg-core" }
+vg-numfmt = { path = "crates/vg-numfmt" }
+vg-csv = { path = "crates/vg-csv" }
+vg-xlsx = { path = "crates/vg-xlsx" }
+vg-formula = { path = "crates/vg-formula" }
+vg-fn = { path = "crates/vg-fn" }
+vg-query = { path = "crates/vg-query" }
+vg-doc = { path = "crates/vg-doc" }
+vg-grid = { path = "crates/vg-grid" }
+
+# External crates, pre-pinned so agents never edit this file. Unused entries cost nothing:
+# cargo resolves only the ones a crate opts into with `name.workspace = true`.
+memmap2 = "0.9"
+memchr = "2"
+rayon = "1"
+crossbeam-channel = "0.5"
+roaring = "0.10"
+aho-corasick = "1"
+tempfile = "3"
+encoding_rs = "0.8"
+simdutf8 = "0.1"
+fast-float2 = "0.2"
+itoa = "1"
+ryu = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.37"
+libm = "0.2"
+rustc-hash = "2"
+smallvec = "1"
+parking_lot = "0.12"
+hashbrown = "0.15"
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "0.31"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+directories = "6"
+# dev-dependencies
+criterion = { version = "0.5", default-features = false }
+proptest = "1"
+egui_kittest = "0.31"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+opt-level = 3
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Dependencies are optimised even in dev so mmap/SIMD/sort code is usable while iterating.
+[profile.dev.package."*"]
+opt-level = 2

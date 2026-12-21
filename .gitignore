@@ -1,0 +1,10 @@
+/target
+*.csv
+*.tsv
+*.xlsx
+!testdata/**/*.csv
+!testdata/**/*.tsv
+!testdata/**/*.xlsx
+**/fuzz/target
+**/fuzz/corpus
+.DS_Store

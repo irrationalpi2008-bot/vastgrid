@@ -1,0 +1,7 @@
+# work package id: space-separated owned path prefixes (Cargo.lock is always allowed)
+wp1-csv: crates/vg-csv/ crates/vg-bench/ testdata/csv/
+wp2-xlsx: crates/vg-xlsx/ testdata/xlsx/
+wp3-numfmt: crates/vg-datetime/ crates/vg-numfmt/ crates/vg-core/src/coerce.rs testdata/numfmt/
+wp4-formula: crates/vg-formula/ crates/vg-fn/ testdata/formula/
+wp5-query-doc: crates/vg-query/ crates/vg-doc/ testdata/query/
+wp6-grid-app: crates/vg-grid/ crates/vg-app/

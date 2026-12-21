@@ -1,0 +1,153 @@
+# vastgrid architecture
+
+Open-source, cross-platform (Windows, macOS, Linux) desktop spreadsheet in Rust. Opens multi-GB CSV/TSV (100M+ rows) near-instantly with smooth 60 fps scrolling and low RAM, opens/saves XLSX, and behaves like Excel for formulas, dates and number formats. No Electron, no webview, one small binary (target under 10 MB stripped).
+
+v1: open CSV/TSV/XLSX, virtualized grid, sort/filter/search, column stats, basic cell editing with undo, Excel-compatible formulas (about 150 common functions, date serials, number formats), save CSV/XLSX.
+Later: pivot tables (`vg-pivot`), charts (`vg-chart`); both depend only on `vg-core` (`TableSource`, `ColumnStats`) and do not disturb v1.
+
+## 1. Principles
+
+1. The file on disk is the database. CSV is memory-mapped and never copied or fully parsed; derived state (index, sort permutation, filter bitmap) is small and sparse.
+2. The UI thread never touches disk, never waits on a job and never allocates per frame in steady state. A dedicated viewport thread performs every read that can page-fault.
+3. Everything long-running is a cancellable job with progress, a `Notifier` wake-up and bounded memory.
+4. Excel behaviour is the spec. LibreOffice is only a cheap differential oracle; Excel-authored fixtures in `testdata/` are ground truth.
+5. Opening a CSV is lossless: no date/number auto-conversion, no leading-zero loss, cells starting with `= + - @` stay text. Typed edits use Excel entry rules.
+6. Parallel agents only collide at `vg-core`. Cross-crate types live there and nowhere else; every other boundary is a trait declared in the stubs.
+
+## 2. Git and cloud workflow (do this first, one human or one agent)
+
+The dev machine is low-RAM: never build the whole workspace there. Locally only `CARGO_BUILD_JOBS=2 cargo check -p <crate>` / `cargo test -p <crate>`. Everything heavy runs in GitHub Actions.
+
+Bootstrap (the stub workspace already passes check, clippy and the core contract tests):
+
+```
+cd vastgrid
+git init -b main
+cargo fmt --all                       # stubs are valid but not rustfmt-normalised
+cargo check --workspace && cargo test -p vg-core
+git add -A && git commit -m "Workspace skeleton: frozen interfaces and CI"
+gh repo create vastgrid --public --source=. --push     # use --private to start closed
+# main protection (ruleset): require PR, required status check `ci-ok`, linear history, merge queue.
+# Fix the placeholder OWNER in docs; add CODEOWNERS once real team handles exist (path ownership is
+# already enforced by the CI `ownership` job via .github/wp-paths.txt).
+```
+
+Cloud agents: one per work package (section 9), branch `wp/<id>` (for example `wp/wp1-csv`), one PR each, merged through the merge queue once `ci-ok` is green. Each agent receives the brief verbatim from the work-package list plus `AGENTS.md`. Merge order is not strict because stubs compile from minute zero; recommended: WP3 early PR (vg-datetime) first, then whichever finishes.
+
+CI (all in `.github/workflows/`):
+- `ci.yml`: ownership guard (wp/* PRs may only touch their owned paths), `cargo fmt --check`, clippy `-D warnings` and tests on ubuntu/windows/macos with Swatinem/rust-cache, vg-app job (xvfb on Linux), aggregate `ci-ok` required check.
+- `bench.yml` (nightly + `perf` label): `vg-bench gen` streams a seeded 5 GB file onto the runner disk (nothing stored in git), `vg-bench run` emits JSON, github-action-benchmark alerts and fails at +10%. Soft-fail until WP1 lands.
+- `fuzz.yml` (nightly): runs every `crates/*/fuzz` cargo-fuzz target (csv indexer, xlsx reader, formula parser, numfmt).
+- Phase 2 additions (lead): `conformance.yml` (Docker with LibreOffice headless + python openpyxl + xmllint: XSD validation of every writer output part, load-and-diff, formula golden corpus and LO differential with `known-excel-diffs.toml`), `release.yml` via cargo-dist on tag (Windows zip/msi, macOS universal tar/dmg, Linux tar.gz/AppImage built on an old-glibc image), cargo-deny + cargo-audit, cargo-llvm-cov, egui_kittest screenshot tests under xvfb.
+- `dependabot.yml` weekly for cargo and actions.
+
+## 3. Crate graph (dependency direction, all path deps pinned in the root `[workspace.dependencies]`)
+
+```
+vg-datetime            (no deps)                     WP3
+vg-core                -> datetime                   lead (frozen); coerce.rs owned by WP3
+vg-numfmt              -> core, datetime             WP3
+vg-csv                 -> core                       WP1   (memmap2, memchr, rayon, simdutf8, encoding_rs, crossbeam-channel, parking_lot)
+vg-bench (dev only)    -> core, csv                  WP1   (criterion; later also doc)
+vg-xlsx                -> core, numfmt               WP2   (zip, quick-xml, itoa, ryu, fast-float2, tempfile, memmap2)
+vg-formula             -> core, datetime, numfmt     WP4   (rustc-hash, smallvec, hashbrown, rayon)
+vg-fn                  -> core, datetime, numfmt     WP4   (libm)
+vg-query               -> core                       WP5   (rayon, roaring, aho-corasick, memchr, tempfile, memmap2)
+vg-doc                 -> core, numfmt, csv, xlsx, formula, fn, query     WP5
+vg-grid (headless)     -> core                       WP6
+vg-app (bin vastgrid)  -> core, doc, grid            WP6   (eframe/egui glow, rfd, directories)
+```
+
+`vg-core` has zero external dependencies (so the whole stub workspace compiles in under a second). vg-formula and vg-fn never depend on each other: they meet only through `vg_core::Registry`, `FnSpec`, `EvalCtx`. vg-grid and vg-app never see files, overlays or formulas: they meet vg-doc only through `vg_core::GridModel`. vg-xlsx does not depend on vg-formula (it carries a small private reference shifter for shared formulas; Phase 2 swaps it for `vg_formula::shift_formula`).
+
+## 4. Frozen contracts (vg-core; changes only via an "API change" PR touching only vg-core)
+
+- Addressing: `Row = u64`, `Col = u32` (0-based), `CellRef`, `CellRange` (inclusive), `SheetId`, `SheetRange`, `col_name`, `parse_a1`.
+- Values: `Value { Empty, Number(f64), Bool, Text(Arc<str>), Error(ErrorKind), Array(Arc<ArrayVal>) }` (owned: edits, formulas, stats); `Raw<'a>` (borrowed zero-copy cell from a source); full `ErrorKind` set with `as_str/parse/error_type_code`.
+- Sources: `TableSource` (one sheet, read-only): `info()` (rows so far, `rows_exact`, progress), `header`, `col_hint`, zero-copy window `read(rows, cols, visitor)`, sequential `scan_col` (cancellable), `partition(n)` for rayon, `anchor_to_row/row_to_anchor` (`RowAnchor::{Row, Byte}` for byte-anchored scrolling while a CSV indexes), optional `formula`, `style`, `byte_search`. `WorkbookSource` (multi-sheet, styles, props, defined names, `dropped_on_save`).
+- Writing: `SheetFeed` (name, cols, rows, header, `for_each_row` streaming `OutCell { value, formula, style }`), `Eol`.
+- Views: `RowMap { Identity(n) | Mapped(Arc<dyn RowIndex>) }`, `RowIndex { len, get(view)->source, position(source)->view }`. vg-query supplies roaring-bitmap and mmapped-permutation implementations.
+- Jobs: `Cancel`, `Notifier`, `JobCtl` (cancel + progress), `JobHandle<T>` (std thread, `spawn/try_take/wait/cancel`), `Progress`.
+- Formula plumbing: `CellProvider` (values as seen by formulas; `scan` visits non-empty cells), `EvalCtx` (what functions see), `Registry/FnSpec/FnImpl/Arg/CallCtx/FnFlags`, `Locale` (en-US only). Special forms (IF, IFS, IFERROR, IFNA, CHOOSE, SWITCH) are evaluated by vg-formula because they need lazy arguments; vg-fn must not register them.
+- Shared algorithm parameter/result types: `Pred`, `SortKey`, `SearchQuery`, `ColumnStats`, `RangeSummary`, `HistBin`.
+- UI model: `GridModel` (`shape`, `epoch`, `fetch` into a `CellWindow` text arena, `edit_text`, `row_at_fraction`), `CellFlags`, `DisplayCell`.
+- Test double: `MemTable` (real implementation; `synthetic(rows, cols)`), used by every crate's tests.
+- Real (not stubbed) in the skeleton and covered by `crates/vg-core/tests/contract.rs`: addressing, MemTable, JobHandle/Cancel, RowMap, Registry, CellWindow, baseline coerce.
+
+## 5. Data model
+
+CSV/TSV (`vg-csv`):
+- `memmap2` read-only map shared by the indexer, viewport thread and search. UTF-8 is zero-copy (BOM skipped); UTF-16/legacy code pages are transcoded once with `encoding_rs` into a temp UTF-8 file that is then mapped.
+- Sparse row index: one u64 byte offset per 128 records (about 6-12 MB for 100M rows), published progressively. Random access = checkpoint lookup + at most 127 quote-aware record skips.
+- Quote-correct parallel indexing without speculation: pass A counts quote bytes per 8-16 MB chunk (memchr SIMD) and prefix-XORs parity to get each chunk's entry state; pass B scans chunks with the known state. Chunks without any quote take a pure `memchr('\n')` path. Pass B verifies the parity chain; on disagreement (stray quotes) it falls back to a lenient sequential scan and raises a warning. Optional AVX2/NEON/PCLMUL block scanner is a stretch goal behind runtime dispatch with a scalar fallback differential-tested on every OS.
+- Progressive availability: `open()` parses header + first ~1 MB synchronously (first paint in milliseconds). `info().rows` grows with `rows_exact=false`; rows are labelled `~` and scrolling uses `RowAnchor::Byte` until the index finishes, then switches to exact rows.
+- Cells are `Raw::Text` borrowed from the map (owned only to unescape `""` or repair invalid UTF-8); numbers are parsed only when a consumer needs them.
+
+XLSX (`vg-xlsx`): the zip is compressed so it cannot be mapped. The reader streams sheet XML (quick-xml) once into a per-sheet columnar store (typed 8-byte tagged cells, interned shared strings, sparse formula side table, per-cell xf ids, run-length blank rows; about 12-16 B per populated cell, optional spill of cold chunks to a temp file above a cell budget). It implements `TableSource` so everything downstream is format-agnostic. Rows become readable progressively. Capped by the format at 1,048,576 rows.
+
+Document layers (`vg-doc`; nothing mutates the source): source -> sparse edit overlay `FxHashMap<(source row, col), CellEdit>` (edits survive sort/filter because they are keyed by source row; appended rows are a separate Vec) -> formula layer (`Engine` with sparse formula cells and formula blocks) -> view (`RowMap`, composable: filter then sort) -> display (numfmt on visible cells only). No row/column insert-delete in the middle in v1 (documented). Undo/redo is a command log.
+
+Derived state: filter = roaring bitmap (select/rank give view<->source); sort = external parallel merge sort of (order-preserving key, row) runs spilled to temp files, merged into an mmapped u32 (u64 if rows >= 2^32) permutation file, so RAM stays around 150 MB; filter-then-sort chains by passing the previous `RowMap` as `base`.
+
+Save: stream `SheetFeed` (source + overlay + view + computed formula values) to `<target>.tmp`, then atomic rename. Windows cannot replace a mapped file: drop the map, rename, remap and re-index. Whole-file raw copy when nothing changed; per-range byte-copy of unmodified CSV regions is a v1.1 optimisation. XLSX over 1,048,576 rows: dialog offering split into sheets, truncate, or CSV.
+
+## 6. Performance strategy
+
+Targets (CI-gated by `vg-bench`): first paint of a 5 GB CSV under 100 ms (warm); full index 2-4 GB/s warm (5 GB in under 8 s); 60+ fps with frame CPU under 4 ms; heap under 200 MB while browsing; sort of 100M rows seconds-to-minutes with progress and cancel, bounded RAM; binary under 10 MB.
+
+- UI isolation: `vg-grid::ViewportService` is the only caller of `GridModel::fetch`; requests are generation-tagged; stale `CellWindow`s are drawn until fresh ones arrive; prefetch visible +/- 2 pages. Display strings live in one arena per window; egui galleys are cached. Repaint is event-driven (`Notifier::wake` capped to about 30 Hz while jobs run).
+- Scrolling: position is `(first_row: u64, y_off: f32)`; custom scrollbar maps thumb fraction to row (or byte anchor while indexing). egui `ScrollArea`/`TableBuilder` are not used (f32 pixel offsets break above about 16.7M px; 100M rows x 20 px = 2e9 px).
+- Parallelism: rayon pool sized cores-1 at lower priority than UI/viewport threads; jobs are chunked (4-16 MB or 256K rows) and check `JobCtl::check()` at chunk boundaries; a new sort/filter/search/stats supersedes the old one.
+- Search: memmem/aho-corasick directly on the mmap in parallel chunks (ASCII case-fold), byte offset -> row via binary search over checkpoints plus local scan, hits streamed (first hit in milliseconds).
+- Stats: one pass, mergeable accumulators (Welford/Chan, HyperLogLog, t-digest-style quantiles, Misra-Gries top-k, fixed-bin histogram).
+- Formulas: viewport-pull evaluation, time-budgeted recalc slices (about 8 ms), whole-column refs clamped to used range, range aggregates via `CellProvider::scan` (parallel typed column scans inside the provider), formula blocks evaluated lazily per row (virtual calculated column over 100M rows costs O(1) memory).
+- Build/size: no tokio, serde, chrono or regex crates in core paths; glow instead of wgpu; release profile lto=fat, codegen-units=1, panic=abort, strip. Dev profile optimises dependencies (opt-level 2) so SIMD/mmap code is usable while iterating on a low-RAM box.
+
+## 7. Excel fidelity rules (each becomes a golden case; unverified-against-Excel cases are marked `unverified`)
+
+Values and errors: no Inf/NaN reaches a cell (overflow, 0^0, negative base with fractional exponent give #NUM!; x/0 gives #DIV/0!); -0 normalises to 0; denormals flush to 0. Errors propagate left to right (first error wins) except in IFERROR/IFNA/ISERROR/AGGREGATE. Empty is 0 in arithmetic, "" in concatenation, FALSE in boolean context; ISBLANK is true only for truly empty cells.
+Syntax: `-2^2 = 4` (unary minus binds tighter than ^), `2^3^2 = 64` (^ left-associative), postfix `%`, reference operators `:` space `,` bind tightest, `&` below `+ -`, comparisons lowest; A1 refs, whole-column/row ranges, quoted sheet names with `''`, error literals, array constants `{1,2;3,4}`, omitted args `IF(A1,,2)`; formula length 8,192, 255 args, 64 nesting levels.
+Coercion: text to number in arithmetic ("3"+1 = 4, "abc"+1 = #VALUE!); SUM/AVERAGE/MIN/MAX ignore text and booleans inside range/array arguments but coerce them when typed directly (`SUM("3",TRUE) = 4`); COUNT counts numbers only; comparison order Number < Text < Bool, text case-insensitive, no cross-type errors; numeric equality at 15 significant digits (`0.1+0.2=0.3` TRUE); a final +/- result within about 1e-15 relative of zero snaps to 0; display and TEXT use 15 significant digits.
+Rounding: ROUND/ROUNDUP/ROUNDDOWN/FIXED/TEXT round half away from zero on the 15-digit decimal representation (`ROUND(2.675,2) = 2.68`). SUM is plain sequential f64 accumulation in row-major order. Transcendentals via `libm` for cross-OS bit-identical results. MOD takes the divisor's sign; INT floors.
+Text: LEN/LEFT/MID/FIND count UTF-16 code units (an emoji has length 2); 32,767 character limit; FIND is literal/case-sensitive; SEARCH and *IF criteria support `? * ~` wildcards; criteria grammar (`">=5"`, `"<>x"`, `"a*"`) and numeric-text matching.
+Lookups: exact match linear and case-insensitive with wildcards; approximate match (MATCH 1/-1, VLOOKUP/HLOOKUP TRUE, LOOKUP) uses Excel's binary search so results on unsorted data match Excel's quirks; XLOOKUP/XMATCH with all match and search modes.
+Dates (`vg-datetime`): 1900 system with the fake leap day (serial 60 = 1900-02-29, serial 0 = "1/0/1900", serial >= 61 is 1899-12-30 + n, shifted weekdays below 61), 1904 system via workbook flag, time as fraction rounded to the millisecond, range 1900-01-01..9999-12-31; DATE rolls over months/days and maps years 0-1899 to +1900; two-digit year pivot 30; EDATE/EOMONTH clamp the day; DATEDIF incl. the "MD" quirk; WEEKDAY types 1-3 and 11-17; WEEKNUM types 1, 2, 11-17, 21; NETWORKDAYS(.INTL)/WORKDAY(.INTL) with holidays and weekend masks; YEARFRAC bases 0-4; DAYS360 US/EU.
+Number formats (`vg-numfmt`, ECMA-376 18.8.31): sections `pos;neg;zero;text`, conditions `[>100]`, colours, `[$-409]` tags, literals, `_x` and `*x`, `0 # ?` placeholders, thousands separators and scaling commas, `%`, `E+00`, fractions, elapsed `[h]`, AM/PM, subseconds, the m/mm month-vs-minute rule, built-in ids 0-49, General's 11-character rule and `####` overflow; TEXT() uses the same engine; `parse_entry` implements Excel data entry (`50%`, `1/2/2020`, `12:30`, `1 1/2`, `$5`, `(5)` = -5, 15-digit truncation).
+Recalculation: dirty propagation + lazy evaluation with an explicit work stack (1M-long chains must not overflow the stack); volatile functions (NOW TODAY RAND RANDBETWEEN OFFSET INDIRECT) re-evaluate every recalc and OFFSET/INDIRECT dependencies are discovered at eval time; circular reference yields 0 and a flag (or iterates per calcPr when enabled); XLSX load trusts cached values and does not recalc unless `fullCalcOnLoad` or a `<v>` is missing; manual calc mode respected.
+XLSX read: resolve parts through [Content_Types].xml and relationships (never assume `sheet1.xml`), ZIP64, cell types n/s/str/b/e/inlineStr/d, shared strings with rich runs (skip phonetic runs, decode `_xHHHH_`, honour `xml:space`), shared (`t="shared"`) and array formulas, `_xlfn.` prefixes stripped, date detection by parsing the format code (never by id alone), date1904, calcPr, defined names. Charts, drawings, pivots, VBA, images, comments, conditional formats, data validation are reported via `dropped_on_save` and dropped in v1 (re-emission is a later package).
+XLSX write: streaming, schema element order validated against the ECMA XSDs in CI, sharedStrings, minimal deduplicated styles, `_xlfn.` prefixes restored, no calcChain, `fullCalcOnLoad=1`, strings over 32,767 chars truncated with a warning, sheet-name rules, shortest round-trip number text.
+Deferred and documented (return #NAME?, keep formula text for round-trip): dynamic-array spill, LET/LAMBDA, structured table references, external links, 3D references, locale-specific separators.
+Quality gate: golden corpus of at least 2,000 formula cases (`testdata/formula/*.toml`), proptest parse/print round-trip and coercion tables, cargo-fuzz on parser/evaluator/numfmt/xlsx/csv, LibreOffice differential job with a known-divergence list, Excel-authored fixtures in `testdata/excel/` (the maintainer must contribute some).
+
+## 8. GUI stack
+
+egui + eframe 0.31 line (pin the latest 0.3x at WP6 time; bumping requires an API-change PR to the root manifest), `default-features = false`, features `glow`, `default_fonts`, `x11`, `wayland`. Reasons: smallest dependency tree and compile time among serious Rust GUI options (low-RAM box), immediate-mode painter suits a hand-painted virtual grid (about 50 rows x 25 cols drawn per frame, no widget tree), glow avoids the wgpu/naga tree, one static binary, no webview. `rfd` 0.15 with the xdg-portal feature (no GTK; WP6 verifies the required async feature compiles on Linux CI), egui's clipboard for TSV, optional `fontdb` fallback fonts for CJK as v1.1. Rejected: Slint (licensing), iced (bigger tree, weaker text-heavy grid), Tauri/Electron (webview banned), raw wgpu+glyphon (too much custom text/IME work).
+Known gaps (documented): weak CJK/RTL shaping and IME, no native macOS menu bar, partial accessibility. The GridModel boundary and the egui-free vg-grid keep a later renderer swap contained.
+
+## 9. Work packages (6, parallel; each owns disjoint paths; see the work_packages list for full briefs)
+
+| WP | Owns | Summary |
+|----|------|---------|
+| wp1-csv | vg-csv, vg-bench, testdata/csv | mmap CSV reader, parallel progressive indexer, writer, generator, benches, fuzz |
+| wp2-xlsx | vg-xlsx, testdata/xlsx | XLSX streaming reader and schema-correct writer |
+| wp3-numfmt | vg-datetime, vg-numfmt, core/src/coerce.rs, testdata/numfmt | date serials, number formats, entry parsing, coercion rules |
+| wp4-formula | vg-formula, vg-fn, testdata/formula | parser, evaluator, dependency graph, ~150 functions, golden corpus |
+| wp5-query-doc | vg-query, vg-doc, testdata/query | sort/filter/search/stats jobs; then the Document integration layer |
+| wp6-grid-app | vg-grid, vg-app | virtualization math, ViewportService, selection, egui application |
+
+After wave 1 merges (lead): end-to-end wiring checks with `vg-bench run`, conformance.yml, release.yml, dedupe the private shared-formula shifter in vg-xlsx, kittest screenshot tests, Windows/macOS packaging.
+
+## 10. Risks
+
+- Frozen-interface mistakes ripple to every branch. Mitigation: contract tests plus MemTable in the skeleton, a human review of vg-core before fan-out, API changes only through core-only PRs.
+- Excel semantics without Excel: LibreOffice diverges; golden cases start `unverified` until an Excel-authored fixture confirms them (snap-to-zero threshold, shifted weekdays for serials below 61, DATEDIF "MD", unsorted binary search, word-sort collation).
+- Estimated row counts while indexing: resync after a byte anchor can land mid-record on pathological quoting; rows are labelled `~` and fuzzed.
+- mmap hazards: truncation by another process causes SIGBUS/access violation; warn on network/removable paths, offer a buffered fallback later; Windows cannot replace a mapped file (save pipeline drops the map first).
+- SIMD portability: scalar fallback differential-tested on all three OSes; custom SIMD is a stretch behind memchr's SIMD baseline.
+- XLSX memory for very wide million-row sheets: cell budget warning, optional spill; XLSX save over 1,048,576 rows needs a split dialog.
+- XLSX save drops charts/pivots/VBA/etc. in v1: explicit warning dialog and save-as-copy default.
+- egui/OpenGL: macOS GL deprecation, headless VMs lacking GL 3.3, text/IME limits; wgpu feature flag and software fallback are future options.
+- Toolchain/dependency drift: stable Rust 1.100 is pinned by `rust-toolchain.toml` (channel stable; workspace `rust-version = 1.85`); crates whose APIs churn (egui, quick-xml, zip) are used behind thin local adapters; Cargo.lock is committed; the stub manifest prints "unused workspace dependency" notes from cargo until crates start using their pins (harmless).
+- Agent drift and Cargo.lock conflicts: path ownership CI job, AGENTS.md, take-main-and-recheck rule for Cargo.lock.
+- Sort of 100M rows writes up to about 400 MB permutation plus runs to temp: configurable temp dir, progress and cancel.
+- Licensing/trademark: MIT OR Apache-2.0, cargo-deny to block GPL dependencies, clean-room behaviour from public docs and observation, "Excel-compatible" wording only.

@@ -1,0 +1,31 @@
+name: bench
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+permissions:
+  contents: write
+jobs:
+  e2e:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'perf'
+    runs-on: ubuntu-latest
+    continue-on-error: true # becomes a hard gate once WP1 lands vg-bench
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p vg-bench
+      - name: Generate 5 GB file on the runner disk (nothing is stored in git)
+        run: ./target/release/vg-bench gen --rows 60000000 --cols 12 --profile numeric --seed 1 --out "$RUNNER_TEMP/big.csv"
+      - run: ./target/release/vg-bench run "$RUNNER_TEMP/big.csv" --json bench.json
+      - uses: benchmark-action/github-action-benchmark@v1
+        with:
+          tool: customSmallerIsBetter
+          output-file-path: bench.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: ${{ github.ref == 'refs/heads/main' }}
+          alert-threshold: "110%"
+          fail-on-alert: true
+          comment-on-alert: true
