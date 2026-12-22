@@ -213,7 +213,8 @@ impl XlsxBook {
         };
         if !book.entries.is_empty() {
             let s0 = book.sheet_table(0);
-            // Only a cancel or an exceeded cell budget fails the open. Other errors in sheet 0
+            // Only a cancel or an exceeded cell limit (`max_cells`) fails the open; the memory
+            // budget truncates sheet 0 instead (possibly to no rows). Other errors in sheet 0
             // (a missing or corrupt part) stay on that sheet, which keeps the rows read so far
             // and reports itself as incomplete, so the remaining sheets stay readable.
             if let Some(e @ (LoadErr::Cancelled | LoadErr::Unsupported(_))) = s0.wait_first_rows() {

@@ -27,3 +27,8 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
   cells of a row with a bad `r` are skipped with a warning (Excel offers to repair the file).
 - unverified: shared-formula dependents that appear before their master are linked once the
   whole sheet has been read.
+- not Excel behaviour (vastgrid policy, no Excel equivalent): when the workbook memory budget
+  (`ReadOptions::memory_budget`, default 2 GiB) is reached, a sheet stops loading at a row-batch
+  boundary, sheets opened afterwards load no rows, and the loss is reported through
+  `warnings()` / `dropped_on_save()`. Excel instead refuses to open or reports "not enough
+  memory"; there is nothing to verify against Excel here.

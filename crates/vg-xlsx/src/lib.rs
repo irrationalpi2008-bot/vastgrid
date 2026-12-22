@@ -8,6 +8,18 @@
 //! formula groups). Sheet 0 starts loading immediately and `open_workbook` returns as soon as its
 //! first rows are readable; other sheets load on their first `sheet(i)` call.
 //!
+//! ## Memory budget
+//! All sheets of a workbook share one memory budget ([`ReadOptions::memory_budget`], default
+//! [`DEFAULT_MEMORY_BUDGET`] = 2 GiB) covering the string pool and every sheet store. Loaders
+//! account per row batch (one compare-and-swap per batch, never an atomic per cell). When a batch
+//! does not fit, its sheet stops at the previous row boundary and keeps the rows loaded so far;
+//! the budget is then exhausted for the whole workbook (other loaders stop at their next batch,
+//! sheets opened later load nothing). This is a truncation, not an error: `wait_loaded` is `Ok`,
+//! but `info().rows_exact` stays false and progress stays below 1.0, a [`BudgetStop`] is
+//! available from [`XlsxSheet::truncated`] / [`XlsxBook::budget_exceeded`], and the loss is
+//! spelled out in [`XlsxBook::warnings`] and `dropped_on_save()`. `max_cells`, by contrast, is a
+//! hard limit that fails with `CoreError::Unsupported`.
+//!
 //! # Writer
 //! [`write_workbook`] streams `SheetFeed`s into `<out>.tmp` and renames it over `out`. Memory is
 //! constant apart from the shared-string dedupe map (bounded), see [`WriteReport`].
