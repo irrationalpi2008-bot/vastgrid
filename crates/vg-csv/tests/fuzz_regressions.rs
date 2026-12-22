@@ -184,3 +184,29 @@ fn width_counts_a_header_read_after_the_head() {
         assert_eq!(t.header(2), "c");
     }
 }
+
+/// Review follow-up: a complete header record whose line break is the last byte of the
+/// transcoded head is read inside `open`, not deferred to the background transcode.
+#[test]
+fn header_ending_at_the_head_boundary_is_available_at_open() {
+    let mut f = vec![0xFF, 0xFE];
+    let mut text = String::from("name,value\n");
+    for i in 0..200_000 {
+        text.push_str(&format!("{i},x\n"));
+    }
+    for u in text.encode_utf16() {
+        f.extend_from_slice(&u.to_le_bytes());
+    }
+    let (_d, p) = tmp_file(&f);
+    let opts = CsvOptions {
+        delimiter: Some(b','),
+        has_header: Some(true),
+        ..Default::default()
+    };
+    // 22 input bytes = the 11 UTF-16 code units of "name,value\n", ending at the line break.
+    let t = CsvTable::open_with_chunk(&p, opts, Arc::new(NoopNotifier), 22).unwrap();
+    assert_eq!((t.header(0), t.header(1)), ("name".into(), "value".into()));
+    t.wait_indexed();
+    assert_eq!(t.info().rows, 200_000);
+    assert_eq!(t.header(1), "value");
+}

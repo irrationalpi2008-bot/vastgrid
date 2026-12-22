@@ -93,12 +93,13 @@ fuzz_target!(|data: &[u8]| {
     .unwrap();
     assert_eq!(k, early_rows.len());
     let late_header: Vec<_> = early_cols.map(|c| t.header(c).into_owned()).collect();
-    if early_header
-        .iter()
-        .zip(0..)
-        .any(|(h, c)| *h != vg_core::col_name(c))
-    {
-        assert_eq!(early_header, late_header, "header changed after indexing");
+    // A header cut by the transcoded head reads as column letters until it is refined, once,
+    // possibly between two of the calls above.
+    for (c, (e, l)) in early_header.iter().zip(&late_header).enumerate() {
+        assert!(
+            e == l || *e == vg_core::col_name(c as u32),
+            "header {c} changed after indexing: {e:?} -> {l:?}"
+        );
     }
     let info = t.info();
     assert!(info.rows_exact);
