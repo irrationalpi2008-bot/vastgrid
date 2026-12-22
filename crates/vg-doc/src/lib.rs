@@ -168,8 +168,11 @@ pub(crate) enum ExtOutcome {
     Done(JobResult),
     /// Finished; the closure runs on the UI thread inside `poll` (to apply edits as one undo
     /// step) and returns the job's result.
-    Apply(Box<dyn FnOnce(&mut Document) -> JobResult + Send>),
+    Apply(ApplyFn),
 }
+
+/// Deferred UI-thread step of an extension job (see [`ExtOutcome::Apply`]).
+pub(crate) type ApplyFn = Box<dyn FnOnce(&mut Document) -> JobResult + Send>;
 
 #[allow(dead_code)] // Used once find.rs lands.
 /// A background job implemented outside this file (find/replace). Polled on the UI thread.
@@ -1649,8 +1652,7 @@ impl Document {
         let mut keep = Vec::new();
         let mut restart: Vec<(JobId, SheetId, RowMap)> = Vec::new();
         let mut saves = Vec::new();
-        let mut applies: Vec<(JobId, Box<dyn FnOnce(&mut Document) -> JobResult + Send>)> =
-            Vec::new();
+        let mut applies: Vec<(JobId, ApplyFn)> = Vec::new();
         for mut j in jobs.drain(..) {
             let mut done: Option<JobResult> = None;
             match &mut j.work {
