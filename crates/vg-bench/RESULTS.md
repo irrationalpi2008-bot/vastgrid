@@ -30,48 +30,60 @@ To update: replace everything between the two markers with the output of
 The first table is the one the README quotes.
 
 <!-- vg-bench report: BEGIN -->
-Machine: Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs, 16.09 GB RAM, linux 6.18.44-fc-v4990 x86_64.
+Machine: Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs, 16.87 GB RAM, linux 6.18.44-fc-v4990 x86_64.
 
-Cells: time of the measured operation · peak RSS of its process (warm page cache).
+Cells: time of the measured operation · peak RSS of its process (decimal MB/GB; warm page cache).
 
-> **Development run, to be replaced.** Recorded on a 4-vCPU VM before the review fixes:
-> memory figures in this block (RSS and RAM) are MiB/GiB although labelled MB/GB, and
-> "after editing A1" excludes dirty propagation. The 5G column is missing on purpose.
-
-| scenario | format | 100M | 1G |
-|---|---|---|---|
-| first-rows | csv | 2 ms · 55 MB | 2 ms · 56 MB |
-| first-rows | xlsx | 5.7 s · 223 MB | 64.3 s · 1.99 GB |
-| load | csv | 14 ms · 102 MB | 242 ms · 961 MB |
-| load | xlsx | 6.7 s · 222 MB | 63.4 s · 1.99 GB |
-| sort | csv | 86 ms · 139 MB | 1.7 s · 1.08 GB |
-| sort | xlsx | 99 ms · 285 MB | 112 ms · 2.05 GB |
-| filter | csv | 63 ms · 102 MB | 765 ms · 963 MB |
-| filter | xlsx | 48 ms · 223 MB | 74 ms · 1.99 GB |
-| stats | csv | 99 ms · 132 MB | 1.1 s · 986 MB |
-| stats | xlsx | 104 ms · 252 MB | 122 ms · 2.02 GB |
-| save | csv | 1.2 s · 103 MB | 11.7 s · 962 MB |
-| save | xlsx | 16.4 s · 448 MB | 185 s · 3.97 GB |
+| scenario | format | 100M | 1G | 5G |
+|---|---|---|---|---|
+| first-rows | csv | 2 ms · 58 MB | 2 ms · 59 MB | 2 ms · 59 MB |
+| first-rows | xlsx | 5.0 s · 234 MB | 49.4 s · 2.09 GB | skipped[^1] |
+| load | csv | 23 ms · 107 MB | 217 ms · 1.01 GB | 991 ms · 5.01 GB |
+| load | xlsx | 4.9 s · 234 MB | 48.8 s · 2.09 GB | skipped[^1] |
+| sort | csv | 102 ms · 145 MB | 1.5 s · 1.13 GB | 8.9 s · 5.14 GB |
+| sort | xlsx | 84 ms · 299 MB | 72 ms · 2.15 GB | skipped[^1] |
+| filter | csv | 53 ms · 107 MB | 404 ms · 1.01 GB | 1.9 s · 5.02 GB |
+| filter | xlsx | 25 ms · 234 MB | 20 ms · 2.09 GB | skipped[^1] |
+| stats | csv | 89 ms · 131 MB | 481 ms · 1.03 GB | 2.4 s · 5.03 GB |
+| stats | xlsx | 59 ms · 268 MB | 49 ms · 2.12 GB | skipped[^1] |
+| save | csv | 1.0 s · 109 MB | 9.7 s · 1.01 GB | 45.1 s · 5.02 GB |
+| save | xlsx | 13.3 s · 470 MB | 138 s · 4.17 GB | skipped[^1] |
 
 | scenario | cells | full recalc | after editing A1 | setup (enter formulas) | peak RSS |
 |---|---|---|---|---|---|
-| recalc | 1000000 | 3.0 s | 0.11 ms | 2.5 s | 1.73 GB |
-| recalc-chain | 1000000 | 2.6 s | 2.2 s | 2.3 s | 1.52 GB |
+| recalc | 1000000 | 2.5 s | 0.08 ms | 1.8 s | 1.95 GB |
+| recalc-chain | 1000000 | 2.1 s | 2.1 s | 1.4 s | 1.73 GB |
 
 | file | rows x cols | on disk | CSV-equivalent | sheet XML | generated in |
 |---|---|---|---|---|---|
-| csv 100M | 1039964 x 12 | 100 MB | 100 MB | - | 226 ms |
-| xlsx 100M | 1039964 x 12 | 94 MB | 100 MB | 445 MB | 7.2 s |
-| csv 1G | 10192262 x 12 | 1.00 GB | 1000 MB | - | 2.2 s |
-| xlsx 1G | 1048575 x 120 | 952 MB | 1.01 GB | 4.40 GB | 90.2 s |
+| csv 100M | 1039964 x 12 | 100 MB | 100 MB | - | 213 ms |
+| xlsx 100M | 1039964 x 12 | 94 MB | 100 MB | 445 MB | 7.3 s |
+| csv 1G | 10192262 x 12 | 1.00 GB | 1000 MB | - | 1.8 s |
+| xlsx 1G | 1048575 x 120 | 952 MB | 1.01 GB | 4.40 GB | 74.8 s |
+| csv 5G | 50075029 x 12 | 5.00 GB | 5.00 GB | - | 9.4 s |
+
+[^1]: 5G as XLSX = 1048575 rows x 596 cols = 625M cells (the row limit forces width); the reader keeps every cell in RAM (~16 B/cell => ~10.0 GB) which exceeds the memory budget of 9.8 GB
 
 <!-- vg-bench report: END -->
 
-Notes on the development block: XLSX first-rows currently equals the full load because vg-doc
-waits for the whole sheet inside `Document::open` (see "Known issues"; `vg_xlsx::open_workbook`
-alone returned its first 256 rows after ~0.8 s on the 100 MB file). 5G as XLSX is reported
-`skipped` on machines with less than ~17 GB available (1,048,575 rows x 596 cols = 625M cells,
-~10 GB reader store at ~16 B/cell, over the 60% budget).
+Run on 2026-12-22 on a quiet cloud VM (Intel Xeon @ 2.10 GHz, 4 vCPUs, 16.9 GB RAM, Linux
+6.18 x86_64, stable Rust, release build with fat LTO), warm page cache, against `main` at
+e419a77 (vg-formula with dynamic arrays). No sanity warnings were raised.
+
+Reading the table:
+- CSV peak RSS includes the resident pages of the memory-mapped file, so it grows to roughly the
+  file size for scenarios that touch every row; those pages are reclaimable cache, not heap
+  (heap-only figures are `rss_anon_mb` in the JSON).
+- XLSX first-rows equals the full load because vg-doc waits for every sheet inside
+  `Document::open` (see "Known issues"). `vg_xlsx::open_workbook` alone returns its first 256
+  rows in under a second on the 100 MB file.
+- XLSX sort/filter/stats are about as fast at "1G" as at "100M": both tables have about 1M rows
+  and the operation touches a single column; "1G" XLSX is wider (120 columns), not longer.
+- 5G as XLSX is `skipped`: the 1,048,576-row limit forces 596 columns, which is 625M cells or
+  about 10 GB of reader store. That is above this suite's feasibility limit (60% of available
+  RAM). The limit is not vg-xlsx's `ReadOptions::memory_budget`.
+- Save time ends when the saved file has been renamed into place and re-opened by vg-doc. It
+  does not include an fsync.
 
 ## Methodology
 
@@ -127,10 +139,10 @@ its running job (`Document::cancel`, recalc `Cancel`) and reports `timeout`; the
 child that has not exited 30 s after its deadline. XLSX open inside vg-doc is not cancellable,
 so that case relies on the kill.
 
-**Estimated runtime of the full suite** (`--sizes 100M,1G,5G`, this machine class): about
-30 minutes on the first run (the 100M+1G part took 13.6 min here, dominated by XLSX 1G: generation
-90 s, ~65 s load in each of its 6 child processes, save 185 s; CSV 5G adds ~2-3 min; 5G XLSX is
-skipped on a 15 GB machine), about 1.5 min less when files are reused. Disk: ~6.1 GB of data
+**Runtime of the full suite** (`--sizes 100M,1G,5G`, the machine above): about 11 minutes on
+the first run, dominated by XLSX 1G (75 s generation, about 50 s load in each of its 6 child
+processes, 138 s save). 5G XLSX is skipped on a 17 GB machine. About 1.5 min less when files are
+reused. Disk: ~6.1 GB of data
 files plus up to 5 GB of transient save output (removed after each save, and stale save output
 of killed runs is removed at suite start).
 
