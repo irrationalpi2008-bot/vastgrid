@@ -327,9 +327,13 @@ fn shift_inverse() {
     run_big_stack(strat, |(e, dr, dc)| {
         // Shift only formulas whose relative refs stay on the grid both ways.
         let s = print(&e);
-        let fwd = shift_formula(&s, dr, dc).unwrap();
-        prop_assume!(!fwd.contains("#REF!") || s.contains("#REF!"));
-        let back = shift_formula(&fwd, -dr, -dc).unwrap();
+        let fwd = shift_formula(&s, dr, dc);
+        prop_assert!(fwd.is_ok(), "{s}: {fwd:?}");
+        let fwd = fwd.unwrap();
+        prop_assume!(fwd.matches("#REF!").count() == s.matches("#REF!").count());
+        let back = shift_formula(&fwd, -dr, -dc);
+        prop_assert!(back.is_ok(), "{s} -> {fwd}: {back:?}");
+        let back = back.unwrap();
         prop_assert_eq!(back, s);
         // Text and AST shifting agree.
         prop_assert_eq!(parse(&fwd, &ctx()).unwrap(), shift_expr(&e, dr, dc));
