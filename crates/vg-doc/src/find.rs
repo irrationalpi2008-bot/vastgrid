@@ -949,7 +949,7 @@ impl Scanner {
             styles: &styles,
             sys: self.shared.date_system(),
             look_in: self.look_in,
-            edits: !data.overlay.cells.is_empty(),
+            edits: data.has_cell_edits(),
             fmts: !(data.overlay.fmt.is_empty() && data.overlay.col_fmt.is_empty()),
         };
         let piece = (self.chunk_rows(cols.len()) / (self.threads as u64 * 2)).max(64);

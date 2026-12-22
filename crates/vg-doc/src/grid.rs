@@ -319,6 +319,21 @@ impl GridModel for Sheet {
         if let Some(e) = data.edit(r, col) {
             return e.input.to_string();
         }
+        // A spilled cell has no formula of its own; like Excel's formula bar, show the
+        // anchor's (e.g. "=SEQUENCE(3)"). Editing it types over the spill and blocks it.
+        if data.is_spilled(r, col) {
+            let anchor = doc
+                .calc
+                .try_lock()
+                .ok()
+                .and_then(|c| c.f.spill_anchor(self.id, CellRef { row: r, col }));
+            if let Some(a) = anchor {
+                if let Some(e) = data.edit(a.row, a.col) {
+                    return e.input.to_string();
+                }
+            }
+            return String::new();
+        }
         if let Some(b) = block {
             let engine_text = doc
                 .calc

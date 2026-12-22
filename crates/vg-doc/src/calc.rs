@@ -5,6 +5,7 @@ use crate::backend::Formulas;
 use crate::overlay::LogicalTable;
 use crate::shared::DocShared;
 use crate::DocEvent;
+use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
@@ -184,12 +185,13 @@ pub fn run_to_completion(doc: &DocShared) {
             let p = doc.provider();
             let done = calc.f.recalc(&p, SLICE, &cancel);
             let changed = calc.f.drain_changed();
+            let mut sheets: Vec<SheetId> = changed.iter().map(|c| c.0).collect();
             if done {
-                doc.write_back(&mut *calc.f);
+                sheets.extend(doc.write_back(&mut *calc.f));
             }
-            (done, changed)
+            (done, sheets)
         };
-        let mut sheets: Vec<SheetId> = changed.iter().map(|c| c.0).collect();
+        let mut sheets = changed;
         sheets.sort_unstable();
         sheets.dedup();
         for s in sheets {
@@ -204,24 +206,53 @@ pub fn run_to_completion(doc: &DocShared) {
 }
 
 impl DocShared {
-    /// Copies computed formula results into the overlays (new snapshots).
-    pub fn write_back(&self, f: &mut dyn Formulas) {
+    /// Copies computed formula results into the overlays (new snapshots): the value of every
+    /// formula cell, and the spill cells of every dynamic-array formula (the overlay's derived
+    /// `spill` map, rebuilt from the engine so a spill that shrank or got blocked loses its
+    /// cells). Returns the sheets whose spill cells changed (to invalidate their views).
+    pub fn write_back(&self, f: &mut dyn Formulas) -> Vec<SheetId> {
+        let mut spill_changed = Vec::new();
         for sheet in self.sheet_list() {
             let Ok(mut st) = sheet.state.write() else {
                 continue;
             };
             let mut updates = Vec::new();
+            let mut spill: FxHashMap<(u64, u32), Value> = FxHashMap::default();
             for (&(r, c), e) in &st.data.overlay.cells {
-                if e.formula {
-                    if let Some(v) = f.value(sheet.id, CellRef { row: r, col: c }) {
-                        if v != e.value {
-                            updates.push(((r, c), v));
+                if !e.formula {
+                    continue;
+                }
+                let at = CellRef { row: r, col: c };
+                if let Some(v) = f.value(sheet.id, at) {
+                    if v != e.value {
+                        updates.push(((r, c), v));
+                    }
+                }
+                if let Some(range) = f.spill_range(sheet.id, at) {
+                    for row in range.r0..=range.r1 {
+                        for col in range.c0..=range.c1 {
+                            if (row, col) == (r, c) {
+                                continue;
+                            }
+                            match f.value(sheet.id, CellRef { row, col }) {
+                                Some(Value::Empty) | None => {}
+                                Some(v) => {
+                                    spill.insert((row, col), v);
+                                }
+                            }
                         }
                     }
                 }
             }
-            if updates.is_empty() {
+            let same_spill = st.data.overlay.spill.len() == spill.len()
+                && spill
+                    .iter()
+                    .all(|(k, v)| st.data.overlay.spill.get(k).is_some_and(|e| e.value == *v));
+            if updates.is_empty() && same_spill {
                 continue;
+            }
+            if !same_spill {
+                spill_changed.push(sheet.id);
             }
             st.update_overlay(|o| {
                 for (k, v) in updates {
@@ -229,8 +260,12 @@ impl DocShared {
                         e.value = v;
                     }
                 }
+                if !same_spill {
+                    o.set_spill(spill);
+                }
             });
         }
+        spill_changed
     }
 
     pub fn push_event(&self, e: Option<DocEvent>) {

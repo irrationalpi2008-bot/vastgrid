@@ -57,6 +57,15 @@ pub trait Formulas: Send {
     fn ensure(&mut self, p: &dyn CellProvider, s: SheetId, at: CellRef) -> Value;
     fn formula_text(&self, s: SheetId, at: CellRef) -> Option<String>;
     fn drain_changed(&mut self) -> Vec<(SheetId, CellRange)>;
+    /// The range the dynamic-array formula at `at` currently spills into (anchor included);
+    /// `None` when it does not spill (or is blocked: it then shows `#SPILL!`).
+    fn spill_range(&self, _s: SheetId, _at: CellRef) -> Option<CellRange> {
+        None
+    }
+    /// The anchor of the spill covering `at` (`at` itself for an anchor), if any.
+    fn spill_anchor(&self, _s: SheetId, _at: CellRef) -> Option<CellRef> {
+        None
+    }
 }
 
 pub struct XlsxWrite<'a> {
@@ -319,7 +328,12 @@ impl EngineFormulas {
     fn engine(&mut self) -> &mut vg_formula::Engine {
         let opts = self.opts.clone();
         self.engine.get_or_insert_with(|| {
-            vg_formula::Engine::new(Arc::new(vg_fn::default_registry()), opts)
+            // Formulas the user enters get Excel 365 dynamic-array (spill) semantics. Formulas
+            // of an opened XLSX are never registered here (their cached values are used), so
+            // the file's legacy/dynamic flag has no bearing on the engine.
+            let mut e = vg_formula::Engine::new(Arc::new(vg_fn::default_registry()), opts);
+            e.set_dynamic_arrays(true);
+            e
         })
     }
 }
@@ -381,5 +395,11 @@ impl Formulas for EngineFormulas {
             Some(e) => e.drain_changed(),
             None => Vec::new(),
         }
+    }
+    fn spill_range(&self, s: SheetId, at: CellRef) -> Option<CellRange> {
+        self.engine.as_ref().and_then(|e| e.spill_range(s, at))
+    }
+    fn spill_anchor(&self, s: SheetId, at: CellRef) -> Option<CellRef> {
+        self.engine.as_ref().and_then(|e| e.spill_anchor(s, at))
     }
 }

@@ -572,8 +572,8 @@ impl Document {
 
     /// Appended-row count needed to address logical row `r`.
     fn appended_for(&self, data: &overlay::LogicalTable, r: Row) -> Result<u64, DocError> {
-        let rows = data.rows();
-        if r < rows {
+        // Rows a spill covers exist without being appended: addressing one still appends.
+        if r < data.src_rows() + data.overlay.appended {
             return Ok(data.overlay.appended);
         }
         if !data.src.info().rows_exact {

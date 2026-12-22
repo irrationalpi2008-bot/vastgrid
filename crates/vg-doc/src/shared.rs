@@ -138,7 +138,11 @@ impl DocShared {
     }
     pub fn provider(&self) -> Provider {
         Provider {
-            sheets: self.sheet_list().iter().map(|s| s.data()).collect(),
+            sheets: self
+                .sheet_list()
+                .iter()
+                .map(|s| s.data().hiding_spill())
+                .collect(),
             names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
             sys: self.date_system(),
         }

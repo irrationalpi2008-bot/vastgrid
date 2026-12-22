@@ -269,12 +269,38 @@ pub struct Overlay {
     pub rows_map: Option<Arc<AxisMap>>,
     /// Logical column -> source column after column inserts/deletes (None = identity).
     pub cols_map: Option<Arc<AxisMap>>,
+    /// Values of dynamic-array spill cells (everything a spill covers except its anchor).
+    /// DERIVED state: refreshed by the recalculation write-back from the formula engine, never
+    /// part of an undo command, never an edit (no input text, no EDITED flag). A user edit at
+    /// the same key takes precedence. Invisible to the formula provider (`hide_spill`), which
+    /// must see only real data or the spill would block itself.
+    pub spill: FxHashMap<Key, CellEdit>,
+    /// One past the last row any spill cell occupies (0 = no spill); rows past the source and
+    /// the appended rows exist while a spill covers them.
+    pub spill_end: Row,
 }
 
 impl Overlay {
     /// True when the overlay changes nothing (reads may go straight to the source).
     pub fn is_empty(&self) -> bool {
-        self.cells.is_empty() && self.appended == 0 && !self.is_mapped()
+        self.cells.is_empty() && self.spill.is_empty() && self.appended == 0 && !self.is_mapped()
+    }
+    /// Replaces the spill values (`values`: computed spill cells with non-empty values).
+    pub fn set_spill(&mut self, values: FxHashMap<Key, Value>) {
+        self.spill_end = values.keys().map(|k| k.0 + 1).max().unwrap_or(0);
+        self.spill = values
+            .into_iter()
+            .map(|(k, value)| {
+                (
+                    k,
+                    CellEdit {
+                        input: "".into(),
+                        value,
+                        formula: false,
+                    },
+                )
+            })
+            .collect();
     }
     /// True when rows or columns were inserted/deleted (logical != source coordinates).
     pub fn is_mapped(&self) -> bool {
@@ -283,6 +309,22 @@ impl Overlay {
     pub fn max_col(&self) -> Option<Col> {
         self.cells.keys().map(|k| k.1).max()
     }
+    /// Like `max_col`, counting spill cells too.
+    pub fn max_col_with_spill(&self) -> Option<Col> {
+        self.cells
+            .keys()
+            .chain(self.spill.keys())
+            .map(|k| k.1)
+            .max()
+    }
+}
+
+/// Both flavours of the edit index (with and without spill cells), built on first use and
+/// shared between a snapshot and its spill-hiding twin.
+#[derive(Default)]
+struct Indexes {
+    full: OnceLock<EditIndex>,
+    plain: OnceLock<EditIndex>,
 }
 
 /// Per-snapshot lookup structures for fast column scans.
@@ -321,7 +363,9 @@ pub struct LogicalTable {
     /// Source rows at the time appended rows were first created (None = no appended rows).
     /// Ignored while a row map exists (the map's length is the source-backed row count).
     pub append_base: Option<Row>,
-    index: OnceLock<EditIndex>,
+    /// Formula-provider view: spill cells (derived values) are not visible.
+    hide_spill: bool,
+    index: Arc<Indexes>,
 }
 
 impl LogicalTable {
@@ -330,14 +374,49 @@ impl LogicalTable {
             src,
             overlay,
             append_base,
-            index: OnceLock::new(),
+            hide_spill: false,
+            index: Arc::default(),
         }
     }
 
+    /// The same snapshot without its spill cells: what formulas must see as data (a spill that
+    /// saw its own values would block itself). Shares the edit index; O(1).
+    pub fn hiding_spill(self: &Arc<Self>) -> Arc<LogicalTable> {
+        if self.overlay.spill.is_empty() {
+            return self.clone();
+        }
+        Arc::new(LogicalTable {
+            src: self.src.clone(),
+            overlay: self.overlay.clone(),
+            append_base: self.append_base,
+            hide_spill: true,
+            index: self.index.clone(),
+        })
+    }
+
+    fn spills(&self) -> bool {
+        !self.hide_spill && !self.overlay.spill.is_empty()
+    }
+
+    /// True when any cell of the overlay can differ from the source (edits or visible spill).
+    pub fn has_cell_edits(&self) -> bool {
+        !self.overlay.cells.is_empty() || self.spills()
+    }
+
     fn index(&self) -> &EditIndex {
-        self.index.get_or_init(|| {
+        let slot = if self.spills() {
+            &self.index.full
+        } else {
+            &self.index.plain
+        };
+        slot.get_or_init(|| {
             let mut ix = EditIndex::default();
-            for &(r, c) in self.overlay.cells.keys() {
+            let spill = if self.spills() {
+                Some(self.overlay.spill.keys())
+            } else {
+                None
+            };
+            for &(r, c) in self.overlay.cells.keys().chain(spill.into_iter().flatten()) {
                 ix.by_col.entry(c).or_default().push(r);
                 ix.rows.insert(r);
             }
@@ -358,7 +437,13 @@ impl LogicalTable {
     }
 
     pub fn rows(&self) -> u64 {
-        self.src_rows() + self.overlay.appended
+        let src = self.src_rows();
+        let spill = if self.spills() {
+            self.overlay.spill_end.saturating_sub(src)
+        } else {
+            0
+        };
+        src + self.overlay.appended.max(spill)
     }
 
     /// Logical columns backed by the source (or blank inserted columns).
@@ -371,11 +456,35 @@ impl LogicalTable {
 
     pub fn cols(&self) -> Col {
         let src = self.src_cols();
-        self.overlay.max_col().map_or(src, |m| src.max(m + 1))
+        let m = if self.spills() {
+            self.overlay.max_col_with_spill()
+        } else {
+            self.overlay.max_col()
+        };
+        m.map_or(src, |m| src.max(m + 1))
     }
 
+    /// The user's edit of a cell (spill cells are not edits).
     pub fn edit(&self, r: Row, c: Col) -> Option<&CellEdit> {
         self.overlay.cells.get(&(r, c))
+    }
+
+    /// The overlay's value for a cell: the user's edit, else a spilled value.
+    pub fn cell_edit(&self, r: Row, c: Col) -> Option<&CellEdit> {
+        self.overlay.cells.get(&(r, c)).or_else(|| {
+            if self.spills() {
+                self.overlay.spill.get(&(r, c))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Whether a cell holds a spilled (derived) value rather than data of its own.
+    pub fn is_spilled(&self, r: Row, c: Col) -> bool {
+        self.spills()
+            && !self.overlay.cells.contains_key(&(r, c))
+            && self.overlay.spill.contains_key(&(r, c))
     }
 
     /// Source row of logical row `r` (None for inserted and appended rows).
@@ -402,7 +511,7 @@ impl LogicalTable {
 
     /// Value as seen by formulas and the feed (edits first, then the source).
     pub fn value(&self, r: Row, c: Col) -> Value {
-        if let Some(e) = self.edit(r, c) {
+        if let Some(e) = self.cell_edit(r, c) {
             return e.value.clone();
         }
         self.src_value(r, c)
@@ -480,7 +589,7 @@ impl LogicalTable {
         row.clear();
         row.extend(
             cols.clone()
-                .map(|c| self.edit(r, c).map_or(Raw::Empty, edited)),
+                .map(|c| self.cell_edit(r, c).map_or(Raw::Empty, edited)),
         );
     }
 
@@ -494,7 +603,7 @@ impl LogicalTable {
         let src_rows = self.src_rows();
         let end = rows.end.min(self.rows());
         let plan = self.col_plan(&cols);
-        let ix = (!self.overlay.cells.is_empty()).then(|| self.index());
+        let ix = (self.has_cell_edits()).then(|| self.index());
         let mut blank: Vec<Raw<'_>> = Vec::with_capacity(cols.len());
         let mut spare: Vec<Raw<'static>> = Vec::with_capacity(cols.len());
         for seg in self.row_segs(rows.start..end) {
@@ -515,7 +624,7 @@ impl LogicalTable {
                             } if !edited_row => return f(r, cells),
                             ColPlan::Identity => {
                                 row.extend(cells.iter().zip(cols.clone()).map(|(raw, c)| {
-                                    match self.edit(r, c) {
+                                    match self.cell_edit(r, c) {
                                         Some(e) => edited(e),
                                         None => raw.clone(),
                                     }
@@ -523,7 +632,11 @@ impl LogicalTable {
                             }
                             ColPlan::Mapped { idx, .. } => {
                                 row.extend(idx.iter().zip(cols.clone()).map(|(i, c)| {
-                                    let edit = if edited_row { self.edit(r, c) } else { None };
+                                    let edit = if edited_row {
+                                        self.cell_edit(r, c)
+                                    } else {
+                                        None
+                                    };
                                     match edit {
                                         Some(e) => edited(e),
                                         None => i
@@ -562,7 +675,7 @@ impl LogicalTable {
     ) -> Result<()> {
         let src_rows = self.src_rows();
         let end = rows.end.min(self.rows());
-        let edits: &[Row] = if self.overlay.cells.is_empty() {
+        let edits: &[Row] = if !self.has_cell_edits() {
             &[]
         } else {
             self.index().by_col.get(&col).map_or(&[], |v| v.as_slice())
@@ -574,7 +687,7 @@ impl LogicalTable {
                 *i += 1;
             }
             if *i < edits.len() && edits[*i] == r {
-                if let Some(e) = self.edit(r, col) {
+                if let Some(e) = self.cell_edit(r, col) {
                     return f(r, &edited(e));
                 }
             }
@@ -644,7 +757,7 @@ impl TableSource for LogicalTable {
         let src_rows = self.src_rows();
         let end = rows.end.min(self.rows());
         if rows.start < src_rows {
-            let ix = (!self.overlay.cells.is_empty()).then(|| self.index());
+            let ix = (self.has_cell_edits()).then(|| self.index());
             self.src.read(
                 rows.start..end.min(src_rows),
                 cols.clone(),
@@ -653,7 +766,7 @@ impl TableSource for LogicalTable {
                         let row: Vec<Raw<'_>> = cells
                             .iter()
                             .zip(cols.clone())
-                            .map(|(raw, c)| match self.edit(r, c) {
+                            .map(|(raw, c)| match self.cell_edit(r, c) {
                                 Some(e) => edited(e),
                                 None => raw.clone(),
                             })
@@ -683,7 +796,7 @@ impl TableSource for LogicalTable {
         }
         let src_rows = self.src_rows();
         let end = rows.end.min(self.rows());
-        let edits: &[Row] = if self.overlay.cells.is_empty() {
+        let edits: &[Row] = if !self.has_cell_edits() {
             &[]
         } else {
             self.index().by_col.get(&col).map_or(&[], |v| v.as_slice())
@@ -696,7 +809,7 @@ impl TableSource for LogicalTable {
                         i += 1;
                     }
                     if i < edits.len() && edits[i] == r {
-                        if let Some(e) = self.edit(r, col) {
+                        if let Some(e) = self.cell_edit(r, col) {
                             return f(r, &edited(e));
                         }
                     }
@@ -707,7 +820,7 @@ impl TableSource for LogicalTable {
             if (r - src_rows) % 4096 == 0 && cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            let raw = self.edit(r, col).map_or(Raw::Empty, edited);
+            let raw = self.cell_edit(r, col).map_or(Raw::Empty, edited);
             f(r, &raw);
         }
         Ok(())
@@ -843,5 +956,37 @@ mod tests {
         assert_eq!(t.value(3, 1), Value::Text("t3".into()));
         let p = t.partition(3);
         assert_eq!(p.last().unwrap().end, 7);
+    }
+
+    #[test]
+    fn spill_cells_are_values_for_readers_but_hidden_from_the_provider_view() {
+        let mut o = Overlay::default();
+        o.set_spill(
+            [
+                ((1, 0), Value::Number(2.0)),
+                ((7, 2), Value::Text("z".into())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let t = Arc::new(lt(o));
+        // Rows and columns grow to hold the spill; reads and scans see the values.
+        assert_eq!(t.rows(), 8);
+        assert_eq!(t.cols(), 3);
+        assert_eq!(t.value(1, 0), Value::Number(2.0));
+        assert!(t.edit(1, 0).is_none(), "a spill cell is not an edit");
+        assert!(t.is_spilled(7, 2));
+        let mut col2 = vec![];
+        t.scan_col(2, 0..8, &Cancel::new(), &mut |r, raw| {
+            col2.push((r, raw.to_value()))
+        })
+        .unwrap();
+        assert_eq!(col2.last(), Some(&(7, Value::Text("z".into()))));
+        // The formula engine's view has none of it.
+        let h = t.hiding_spill();
+        assert_eq!(h.rows(), 5);
+        assert_eq!(h.cols(), 2);
+        assert_eq!(h.value(1, 0), Value::Number(1.0));
+        assert!(!h.is_spilled(7, 2));
     }
 }
