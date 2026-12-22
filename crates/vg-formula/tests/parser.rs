@@ -366,3 +366,19 @@ fn invocation_shift_precedents_volatile() {
     assert!(is_volatile(&p("LAMBDA(x,NOW())(1)"), &reg));
     assert!(!is_volatile(&p("LAMBDA(x,x)(1)"), &reg));
 }
+
+#[test]
+fn spill_range_operator() {
+    for (src, want) in [
+        ("A1#", "ANCHORARRAY(A1)"),
+        ("SUM($B$2#)", "SUM(ANCHORARRAY($B$2))"),
+        ("-Sheet2!A1#*2", "-ANCHORARRAY(Sheet2!A1)*2"),
+        ("_xlfn.ANCHORARRAY(C3)", "ANCHORARRAY(C3)"),
+    ] {
+        assert_eq!(rt(src), want, "{src}");
+    }
+    for bad in ["A1:B2#", "1#", "A1 #", "#", "SUM(A1)#"] {
+        assert!(vg_formula::parse(bad, &ctx()).is_err(), "{bad}");
+    }
+    assert!(matches!(p("#N/A"), Expr::Err(_)));
+}

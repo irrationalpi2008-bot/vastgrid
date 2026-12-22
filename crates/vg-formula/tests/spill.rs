@@ -146,8 +146,7 @@ fn readers_of_spilled_cells_follow_the_anchor() {
     e.set_formula(S, at("B1"), "A1:A3*10").unwrap();
     e.set_formula(S, at("D1"), "B3+1").unwrap();
     e.set_formula(S, at("E1"), "SUM(B1:B3)").unwrap();
-    e.set_formula(S, at("F1"), "SUM(_xlfn.ANCHORARRAY(B1))")
-        .unwrap();
+    e.set_formula(S, at("F1"), "SUM(B1#)").unwrap();
     e.set_formula(S, at("G1"), "ROWS(_xlfn.ANCHORARRAY(B1))")
         .unwrap();
     recalc(&mut e, &p);
@@ -260,11 +259,34 @@ fn single_values_and_anchorarray_without_spill() {
     let p = Prov::default();
     let mut e = dyn_eng();
     e.set_formula(S, at("A1"), "5").unwrap();
-    e.set_formula(S, at("B1"), "_xlfn.ANCHORARRAY(A1)").unwrap();
+    e.set_formula(S, at("B1"), "A1#").unwrap();
     e.set_formula(S, at("C1"), "SUM(A1:A3)").unwrap();
     recalc(&mut e, &p);
     assert_eq!(e.value(S, at("A1")), Some(n(5.0)));
     assert_eq!(e.spill_range(S, at("A1")), None);
     assert_eq!(e.value(S, at("B1")), Some(Value::Error(ErrorKind::Ref)));
     assert_eq!(e.value(S, at("C1")), Some(n(5.0)));
+}
+
+#[test]
+fn dynamic_functions_spill_and_chain() {
+    let p = Prov::default();
+    for (i, v) in [3.0, 1.0, 2.0, 1.0].iter().enumerate() {
+        p.set(&format!("A{}", i + 1), n(*v));
+    }
+    let mut e = dyn_eng();
+    e.set_formula(S, at("C1"), "SORT(UNIQUE(A1:A4))").unwrap();
+    e.set_formula(S, at("D1"), "SEQUENCE(ROWS(C1#),1,10,10)")
+        .unwrap();
+    e.set_formula(S, at("E1"), "LET(x,C1#,SUM(x*D1#))").unwrap();
+    recalc(&mut e, &p);
+    assert_eq!(e.spill_range(S, at("C1")), Some(rng("C1", "C3")));
+    assert_eq!(e.value(S, at("C3")), Some(n(3.0)));
+    assert_eq!(e.value(S, at("D3")), Some(n(30.0)));
+    assert_eq!(e.value(S, at("E1")), Some(n(140.0)));
+    p.set("A4", n(4.0));
+    e.mark_changed(S, at("A4"));
+    recalc(&mut e, &p);
+    assert_eq!(e.spill_range(S, at("D1")), Some(rng("D1", "D4")));
+    assert_eq!(e.value(S, at("E1")), Some(n(300.0)));
 }

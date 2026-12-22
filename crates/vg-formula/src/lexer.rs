@@ -134,7 +134,11 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                     i += l;
                     Tok::Err(k)
                 }
-                None => return Err(err("unknown error literal", start)),
+                // Not an error literal: the spill-range operator of `A1#`.
+                None => {
+                    i += 1;
+                    Tok::Op('#')
+                }
             }
         } else if is_word_start(c) {
             let mut j = i;

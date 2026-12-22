@@ -180,6 +180,20 @@ impl P<'_> {
         callable = callable && (paren || matches!(lhs, Expr::Call { .. }));
         loop {
             let t = self.peek().clone();
+            // `A1#`: the spill range of the dynamic-array formula at A1, stored in files as
+            // `_xlfn.ANCHORARRAY(A1)`. Binds tighter than every other operator.
+            if t == Tok::Op('#') && !self.tok().ws {
+                if !matches!(&lhs, Expr::Ref(r) if matches!(r.kind, crate::RefKind::Cell { .. })) {
+                    return perr("'#' must follow a cell reference", self.pos());
+                }
+                self.bump();
+                lhs = Expr::Call {
+                    name: "ANCHORARRAY".into(),
+                    args: vec![lhs],
+                };
+                callable = false;
+                continue;
+            }
             if callable && t == Tok::Op('(') && !self.tok().ws {
                 let args = self.arg_list()?;
                 lhs = Expr::Invoke(Box::new(lhs), args);
