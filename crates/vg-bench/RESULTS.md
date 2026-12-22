@@ -46,7 +46,7 @@ Cells: time of the measured operation · peak RSS of its process (decimal MB/GB;
 | filter | xlsx | 36 ms · 235 MB | 27 ms · 2.09 GB | skipped[^1] |
 | stats | csv | 81 ms · 135 MB | 471 ms · 1.03 GB | 2.6 s · 5.03 GB |
 | stats | xlsx | 72 ms · 267 MB | 53 ms · 2.12 GB | skipped[^1] |
-| save | csv | 1.4 s · 108 MB | 13.6 s · 1.01 GB | 64.3 s · 5.02 GB |
+| save | csv | 658 ms · 110 MB | 6.7 s · 1.01 GB | 32.3 s · 5.02 GB |
 | save | xlsx | 9.6 s · 371 MB | 101 s · 3.16 GB | skipped[^1] |
 
 | scenario | cells | full recalc | after editing A1 | setup (enter formulas) | peak RSS |
@@ -72,8 +72,7 @@ d59e7c6 (vg-formula with dynamic arrays; vg-doc with lazy `dropped_on_save`, str
 spills). No sanity warnings were raised. Data files were reused from an identical run on e419a77
 an hour earlier. Compared with that run, XLSX first rows dropped from 5.0 s to 0.81 s (100M) and
 from 49 s to 9.7 s (1G) because vg-doc no longer waits for the whole workbook, and XLSX save got
-about 27% faster. CSV save got about 35-43% slower (1.0 to 1.4 s, 9.7 to 13.6 s, 45 to 64 s);
-that change came with vg-doc's save feed in d59e7c6, not with vg-csv.
+about 27% faster. CSV save was about 35-43% slower on d59e7c6; vg-doc's save feed was fixed in #25 (see the re-measured row). The `save | csv` row was re-measured on main at 046a1f2 (after the vg-doc save-feed fix in #25): 658 ms / 6.7 s / 32.3 s, previously 1.4 s / 13.6 s / 64.3 s on d59e7c6.
 
 Reading the table:
 - CSV peak RSS includes the resident pages of the memory-mapped file, so it grows to roughly the
@@ -162,7 +161,6 @@ object: CPU model, logical CPUs, RAM, OS, kernel, arch). Builds use stable Rust 
 
 - (Fixed in d59e7c6) `vg-doc` `RealBackend::open` used to call `XlsxBook::dropped_on_save()`
   eagerly, which made `Document::open` on an XLSX wait for the full load.
-- CSV save through vg-doc is about 40% slower since d59e7c6 (see the note under the results).
 - XLSX save through vg-doc re-opens the saved file while the previous store is still referenced,
   doubling peak memory during save.
 - The vg-formula engine uses roughly 1.5-1.7 KB of RAM per formula cell (1M simple formulas peak
