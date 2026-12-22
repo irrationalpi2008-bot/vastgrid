@@ -37,6 +37,7 @@ mod grid;
 mod overlay;
 mod refs;
 mod shared;
+mod source;
 mod structure;
 #[doc(hidden)]
 pub mod testkit;
@@ -364,10 +365,7 @@ impl Document {
         opened: Opened,
         pad: (u64, Col),
     ) -> Document {
-        let calc = Calc {
-            f: backend.new_formulas(&opened.props),
-            any: false,
-        };
+        let calc = Calc::new(backend.new_formulas(&opened.props));
         let shared = Arc::new_cyclic(|weak: &Weak<DocShared>| {
             let sheets = opened
                 .sheets
@@ -391,6 +389,7 @@ impl Document {
                 sys: RwLock::new(opened.props.date_system),
                 events: Mutex::new(Vec::new()),
                 notify,
+                recalc_wanted: std::sync::atomic::AtomicBool::new(false),
             }
         });
         let n = opened.sheets.len();
@@ -1604,10 +1603,15 @@ impl Document {
             None => (None, None),
         };
         if let Ok(mut calc) = self.shared.calc.lock() {
-            *calc = Calc {
-                f: self.shared.backend.new_formulas(&opened.props),
-                any: false,
-            };
+            let old = std::mem::replace(
+                &mut *calc,
+                Calc::new(self.shared.backend.new_formulas(&opened.props)),
+            );
+            // An engine holding the formulas of a big file takes a while to free: not on the
+            // UI thread.
+            if old.any {
+                std::thread::spawn(move || drop(old));
+            }
         }
         let weak = Arc::downgrade(&self.shared);
         let old = self.shared.sheet_list();
@@ -1726,6 +1730,9 @@ impl Document {
 
     pub fn poll(&mut self) -> Vec<DocEvent> {
         self.start_formula_scans();
+        if self.shared.recalc_wanted.swap(false, Ordering::AcqRel) {
+            self.recalc.kick();
+        }
         let mut out: Vec<DocEvent> = self
             .shared
             .events
@@ -2066,7 +2073,7 @@ fn save_job(
             .f
             .recalc(&p, Duration::from_millis(50), ctl.cancel_token());
         if done {
-            shared.write_back(&mut *calc.f, None);
+            shared.write_back(&mut calc, true);
             break;
         }
     }

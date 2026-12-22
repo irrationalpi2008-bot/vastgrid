@@ -2,10 +2,10 @@
 //! and the background recalculation worker (time-budgeted slices, epoch bumps, write-back of
 //! computed values into the overlay so jobs and the save feed see them).
 use crate::backend::Formulas;
-use crate::overlay::LogicalTable;
+use crate::overlay::{Key, LogicalTable, SpillCells};
 use crate::shared::DocShared;
 use crate::DocEvent;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
@@ -13,6 +13,7 @@ use std::time::Duration;
 use vg_core::{
     Cancel, CellProvider, CellRange, CellRef, CoreError, DateSystem, Result, SheetId, Value,
 };
+use vg_formula::ArrayMode;
 
 /// Recalculation slice length (keeps the engine lock short so the viewport stays responsive).
 pub const SLICE: Duration = Duration::from_millis(8);
@@ -21,6 +22,31 @@ pub struct Calc {
     pub f: Box<dyn Formulas>,
     /// At least one formula was ever entered.
     pub any: bool,
+    /// Ranges the engine reported changed (`Formulas::drain_changed`) that no write-back has
+    /// published yet. Shared by every driver of the recalculation (worker, save, find), so
+    /// whichever finishes it publishes the changes of the others' slices too.
+    pub pending: Vec<(SheetId, CellRange)>,
+}
+
+impl Calc {
+    /// A calculation state around `f` with no formula entered yet.
+    pub fn new(f: Box<dyn Formulas>) -> Calc {
+        Calc {
+            f,
+            any: false,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Moves the engine's changed ranges into `pending`; returns the sheets they are on.
+    pub fn drain(&mut self) -> Vec<SheetId> {
+        let changed = self.f.drain_changed();
+        let mut sheets: Vec<SheetId> = changed.iter().map(|c| c.0).collect();
+        sheets.sort_unstable();
+        sheets.dedup();
+        self.pending.extend(changed);
+        sheets
+    }
 }
 
 /// Immutable view of all sheets for formula evaluation.
@@ -184,10 +210,10 @@ pub fn run_to_completion(doc: &DocShared) {
             }
             let p = doc.provider();
             let done = calc.f.recalc(&p, SLICE, &cancel);
-            let changed = calc.f.drain_changed();
-            let mut sheets: Vec<SheetId> = changed.iter().map(|c| c.0).collect();
+            // Every slice's changes stay pending: the write-back needs them all.
+            let mut sheets = calc.drain();
             if done {
-                sheets.extend(doc.write_back(&mut *calc.f, Some(&changed)));
+                sheets.extend(doc.write_back(&mut calc, false));
             }
             (done, sheets)
         };
@@ -205,59 +231,63 @@ pub fn run_to_completion(doc: &DocShared) {
     }
 }
 
+/// Ranges with at most this many cells are checked cell by cell against the recalculated
+/// source values (larger ones walk the map).
+const CELLWISE: u64 = 4096;
+
 impl DocShared {
     /// Copies computed formula results into the overlays (new snapshots): the value of every
-    /// formula cell, and the spill cells of every dynamic-array formula (the overlay's derived
-    /// `spill` map, so a spill that shrank or got blocked loses its cells).
+    /// overlay formula cell, the spill cells of every array formula (the overlay's derived
+    /// `spill` map, so a spill that shrank or got blocked loses its cells) and the
+    /// recalculated values of formulas stored in the source (`SpillCells::calc`).
     ///
-    /// `changed` (the engine's `drain_changed` result) limits the spill rebuild to the sheets
-    /// and anchors it touches; `None` rebuilds everything (save, find). Returns the sheets whose
-    /// spill cells changed (to invalidate their views).
+    /// The changes the engine reported since the last write-back (`Calc::pending`, plus what
+    /// the engine holds now) limit the source formulas looked at to those inside them and,
+    /// unless `full` (save, find: every spill is rebuilt), the spill rebuild to the sheets and
+    /// anchors they touch. Returns the sheets whose spill cells changed (to invalidate their
+    /// views).
     ///
     /// While a sheet's source is still loading, spill cells past the loaded rows are not
     /// shown (they could hide data that has not arrived yet); `Document::poll` re-registers the
     /// formulas once the source is complete so blocking is checked against the full data.
-    pub fn write_back(
-        &self,
-        f: &mut dyn Formulas,
-        changed: Option<&[(SheetId, CellRange)]>,
-    ) -> Vec<SheetId> {
+    pub fn write_back(&self, calc: &mut Calc, full: bool) -> Vec<SheetId> {
+        calc.drain();
+        let mut all = std::mem::take(&mut calc.pending);
+        all.sort_unstable_by_key(|(s, r)| (s.0, r.r0, r.c0, r.r1, r.c1));
+        all.dedup();
+        let f = &mut *calc.f;
         let mut spill_changed = Vec::new();
+        let tracks = f.tracks_source();
         for sheet in self.sheet_list() {
             let data = sheet.data();
+            let ov = &data.overlay;
             let mut updates = Vec::new();
-            let old = &data.overlay.spill;
-            let ranges: Vec<CellRange> = changed
-                .map(|c| c.iter().filter(|x| x.0 == sheet.id).map(|x| x.1).collect())
-                .unwrap_or_default();
-            let rebuild = changed.is_none() || !ranges.is_empty() || old.stale;
+            let old = &ov.spill;
+            let ranges: Vec<CellRange> = all
+                .iter()
+                .filter(|x| x.0 == sheet.id)
+                .map(|x| x.1)
+                .collect();
+            let rebuild = full || !ranges.is_empty() || old.stale;
             let loaded = data.src.info().done;
             let src_rows = data.src_rows();
             let mut spill: FxHashMap<(u64, u32), Value> = FxHashMap::default();
             let mut anchors: FxHashMap<(u64, u32), (u64, u32)> = FxHashMap::default();
-            for (&(r, c), e) in &data.overlay.cells {
-                if !e.formula {
-                    continue;
-                }
-                let at = CellRef { row: r, col: c };
-                if let Some(v) = f.value(sheet.id, at) {
-                    if v != e.value {
-                        updates.push(((r, c), v));
-                    }
-                }
-                if !rebuild {
-                    continue;
-                }
-                let Some(range) = f.spill_range(sheet.id, at) else {
-                    continue;
-                };
+            let mut fixed: FxHashSet<(u64, u32)> = FxHashSet::default();
+            // Copies the spill of the anchor at `key` (range from the engine) into `spill`.
+            let fill = |f: &dyn Formulas,
+                        key: (u64, u32),
+                        range: CellRange,
+                        spill: &mut FxHashMap<(u64, u32), Value>,
+                        anchors: &mut FxHashMap<(u64, u32), (u64, u32)>| {
+                let (r, c) = key;
                 let last = (range.r1, range.c1);
                 if (range.r0, range.c0) != last {
                     anchors.insert((r, c), last);
                 }
                 // An anchor no change touched keeps its (already computed) cells.
                 let untouched = !old.stale
-                    && changed.is_some()
+                    && !full
                     && old.map.contains_key(&last)
                     && !ranges.iter().any(|x| {
                         x.r0 <= range.r1 && range.r0 <= x.r1 && x.c0 <= range.c1 && range.c0 <= x.c1
@@ -283,15 +313,82 @@ impl DocShared {
                         }
                     }
                 }
+            };
+            for (&(r, c), e) in &ov.cells {
+                if !e.formula {
+                    continue;
+                }
+                let at = CellRef { row: r, col: c };
+                if let Some(v) = f.value(sheet.id, at) {
+                    if v != e.value {
+                        updates.push(((r, c), v));
+                    }
+                }
+                if !rebuild {
+                    continue;
+                }
+                if let Some(range) = f.spill_range(sheet.id, at) {
+                    fill(&*f, (r, c), range, &mut spill, &mut anchors);
+                    if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
+                        fixed.insert((r, c));
+                    }
+                }
             }
-            let same_spill = !rebuild || (!old.stale && old.map == spill && old.anchors == anchors);
-            if updates.is_empty() && same_spill {
+            // Array formulas stored in the source (and not typed over).
+            if tracks && rebuild && !ov.src_arrays.is_empty() {
+                let inv = ov.src_inverse();
+                for a in ov.src_arrays.iter() {
+                    let Some(key) = ov.logical_of(&inv, a.anchor.0, a.anchor.1) else {
+                        continue;
+                    };
+                    if ov.cells.contains_key(&key) {
+                        continue;
+                    }
+                    let at = CellRef {
+                        row: key.0,
+                        col: key.1,
+                    };
+                    if let Some(range) = f.spill_range(sheet.id, at) {
+                        fill(&*f, key, range, &mut spill, &mut anchors);
+                        if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
+                            fixed.insert(key);
+                        }
+                    } else if f.formula_text(sheet.id, at).is_none() && !old.stale {
+                        // Not registered yet (registration runs in slices): keep the cached
+                        // cells published with it.
+                        if let Some(&last) = old.anchors.get(&key) {
+                            anchors.insert(key, last);
+                            if old.fixed.contains(&key) {
+                                fixed.insert(key);
+                            }
+                            for row in key.0..=last.0 {
+                                for col in key.1..=last.1 {
+                                    if let Some(v) = old.map.get(&(row, col)) {
+                                        spill.insert((row, col), v.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let calc_updates = if tracks {
+                source_values(f, sheet.id, &data, &ranges)
+            } else {
+                Vec::new()
+            };
+            let calc_changed = calc_updates
+                .iter()
+                .any(|(k, v)| old.calc.get(k) != v.as_ref());
+            let same_spill = !rebuild
+                || (!old.stale && old.map == spill && old.anchors == anchors && old.fixed == fixed);
+            if updates.is_empty() && same_spill && !calc_changed && !old.stale {
                 continue;
             }
             let Ok(mut st) = sheet.state.write() else {
                 continue;
             };
-            if !same_spill {
+            if !same_spill || calc_changed || old.stale {
                 spill_changed.push(sheet.id);
             }
             st.update_overlay(|o| {
@@ -300,8 +397,33 @@ impl DocShared {
                         e.value = v;
                     }
                 }
-                if !same_spill {
-                    o.set_spill_anchored(spill, anchors);
+                if !same_spill || calc_changed || old.stale {
+                    let cur = o.spill.clone();
+                    let mut calc = cur.calc.clone();
+                    if calc_changed {
+                        let m = Arc::make_mut(&mut calc);
+                        for (k, v) in calc_updates {
+                            match v {
+                                Some(v) => m.insert(k, v),
+                                None => m.remove(&k),
+                            };
+                        }
+                    }
+                    let masked = if cur.stale {
+                        Arc::new(o.masked_keys())
+                    } else {
+                        cur.masked.clone()
+                    };
+                    let (map, anchors, fixed) = if same_spill && !cur.stale {
+                        (cur.map.clone(), cur.anchors.clone(), cur.fixed.clone())
+                    } else {
+                        (spill, anchors, fixed)
+                    };
+                    o.spill = Arc::new(
+                        SpillCells::new(map)
+                            .with_anchors(anchors)
+                            .with_source(fixed, calc, masked),
+                    );
                 }
             });
         }
@@ -316,4 +438,68 @@ impl DocShared {
         }
         self.notify.wake();
     }
+}
+
+/// Recalculated values of the source formulas of `sheet` to store in `SpillCells::calc`:
+/// `(key, Some(value))` where the engine's value differs from the file's cached value,
+/// `(key, None)` where the entry must go (same value again, or no longer a source formula).
+/// `ranges` (the engine's changes on `sheet`) limits the cells looked at.
+fn source_values(
+    f: &dyn Formulas,
+    sheet: SheetId,
+    data: &LogicalTable,
+    ranges: &[CellRange],
+) -> Vec<(Key, Option<Value>)> {
+    let old = &data.overlay.spill.calc;
+    let mut out = Vec::new();
+    let mut seen: FxHashSet<Key> = FxHashSet::default();
+    let mut check = |key: Key, out: &mut Vec<(Key, Option<Value>)>| {
+        if !seen.insert(key) {
+            return;
+        }
+        let at = CellRef {
+            row: key.0,
+            col: key.1,
+        };
+        // Only cells that still store a formula of the source (not typed over, not covered
+        // by a formula block or someone's spill).
+        let v = if data.edit(key.0, key.1).is_some() || f.array_mode(sheet, at).is_none() {
+            None
+        } else {
+            f.value(sheet, at)
+                .filter(|v| *v != data.src_value(key.0, key.1))
+        };
+        if v.is_some() || old.contains_key(&key) {
+            out.push((key, v));
+        }
+    };
+    for r in ranges {
+        for at in f.formulas_in(sheet, *r) {
+            check((at.row, at.col), &mut out);
+        }
+        if old.is_empty() {
+            continue;
+        }
+        // Entries of cells that are no longer formulas (cleared, typed over).
+        let area = r.rows().saturating_mul(r.cols() as u64);
+        if area <= CELLWISE {
+            for row in r.r0..=r.r1 {
+                for col in r.c0..=r.c1 {
+                    if old.contains_key(&(row, col)) {
+                        check((row, col), &mut out);
+                    }
+                }
+            }
+        } else {
+            let keys: Vec<Key> = old
+                .keys()
+                .filter(|k| r.contains(CellRef { row: k.0, col: k.1 }))
+                .copied()
+                .collect();
+            for k in keys {
+                check(k, &mut out);
+            }
+        }
+    }
+    out
 }

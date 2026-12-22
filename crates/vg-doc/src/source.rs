@@ -1,0 +1,410 @@
+//! Formulas stored in the source (XLSX) and the formula engine.
+//!
+//! Opening a workbook evaluates nothing: every cell shows the value cached in the file
+//! (ARCHITECTURE: "XLSX load trusts cached values"). For edits to recalculate the formulas
+//! that depend on them, as in Excel, the stored formulas are registered with the engine once
+//! their sheet has finished loading, by the background formula scan (`crate::structure`,
+//! [`register`]), which enumerates them with `TableSource::for_each_formula`
+//! (O(formulas)). Registration never evaluates: each formula is stored CLEAN with its cached
+//! value (`vg_formula::Engine::set_formula_cached`), its precedents taken from its text. It
+//! runs in slices of [`SLICE_FORMULAS`] formulas, each under the engine lock only briefly, so
+//! the UI and the viewport keep working.
+//!
+//! - A formula whose cached value is missing (no `<v>`), or a dynamic array cached as
+//!   `#SPILL!` (its blocker is unknown), is registered dirty and computed by the next
+//!   recalculation instead.
+//! - Cells with a user edit (typed over) or inside a formula block are skipped: the user's
+//!   content wins.
+//! - Edits made before a sheet was registered (the user can type while the file loads) are
+//!   replayed once its formulas are in the engine, so formulas registered with now-stale
+//!   cached values are recalculated.
+//!
+//! Array formulas keep the file's semantics: a dynamic array (`ArrayFormula::dynamic`) is
+//! registered as a dynamic-array formula whose spill is seeded with the cached values of its
+//! range, a legacy Ctrl+Shift+Enter array as a fixed-range array formula
+//! (`vg_formula::ArrayMode::Fixed`). The other cells of their ranges hold plain cached values
+//! in the file; they are formula output, so the overlay masks them
+//! (`SpillCells::masked`): readers see the engine's current spill there (published in the
+//! overlay's spill map) or nothing, and the anchor is never blocked by its own cached cells.
+//! A re-spill that shrinks leaves the cells it no longer covers empty, as in Excel.
+//!
+//! Recalculated values are published by the write-back (`DocShared::write_back`) in
+//! `SpillCells::calc`, which every reader (grid, jobs, provider, save feed) sees.
+use crate::calc::Calc;
+use crate::overlay::{LogicalTable, SpillCells, SrcArray};
+use crate::shared::{Block, DocShared, Sheet};
+use rustc_hash::FxHashSet;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use vg_core::{
+    ArrayFormula, ArrayVal, CellRange, CellRef, Col, ErrorKind, Row, SheetId, TableSource, Value,
+};
+use vg_formula::ArrayMode;
+
+/// Formulas registered per engine-lock acquisition.
+pub const SLICE_FORMULAS: usize = 2048;
+
+/// One formula stored in the source (SOURCE coordinates, text without '=').
+pub struct SrcFormula {
+    pub row: Row,
+    pub col: Col,
+    pub text: Box<str>,
+}
+
+/// Array semantics of the source formula whose array info is `af`, anchored at logical `at`.
+pub fn mode_of(af: Option<ArrayFormula>, at: CellRef) -> ArrayMode {
+    match af {
+        Some(a) if a.dynamic => ArrayMode::Dynamic,
+        Some(a) => ArrayMode::Fixed(CellRange {
+            r0: at.row,
+            c0: at.col,
+            r1: at.row + a.last_row.saturating_sub(a.first_row),
+            c1: at.col + a.last_col.saturating_sub(a.first_col),
+        }),
+        None => ArrayMode::Scalar,
+    }
+}
+
+/// Values of the source cells `r0..=r1 x c0..=c1` (row-major).
+fn read_block(src: &dyn TableSource, r0: Row, c0: Col, r1: Row, c1: Col) -> Vec<Value> {
+    let cols = (c1 - c0 + 1) as usize;
+    let rows = (r1 - r0 + 1) as usize;
+    let mut out = vec![Value::Empty; rows * cols];
+    let _ = src.read(r0..r1 + 1, c0..c1 + 1, &mut |r, cells| {
+        let base = (r - r0) as usize * cols;
+        for (i, c) in cells.iter().enumerate().take(cols) {
+            out[base + i] = c.to_value();
+        }
+    });
+    out
+}
+
+/// The cached result of the source formula at (sr, sc): its value, or for an array formula
+/// the values of its whole range in the file as `Value::Array`.
+fn cached_of(src: &dyn TableSource, sr: Row, sc: Col, af: Option<ArrayFormula>) -> Value {
+    match af {
+        Some(a) if (a.last_row, a.last_col) != (sr, sc) && a.last_row >= sr && a.last_col >= sc => {
+            let data = read_block(src, sr, sc, a.last_row, a.last_col);
+            Value::Array(Arc::new(ArrayVal {
+                rows: (a.last_row - sr + 1) as u32,
+                cols: a.last_col - sc + 1,
+                data,
+            }))
+        }
+        _ => read_block(src, sr, sc, sr, sc)
+            .pop()
+            .unwrap_or(Value::Empty),
+    }
+}
+
+/// True when the cached result cannot be trusted and the formula must be computed: no
+/// cached value at all, or a dynamic array that was blocked when saved.
+fn needs_eval(cached: &Value, mode: ArrayMode) -> bool {
+    let first = match cached {
+        Value::Array(a) => a.data.first().cloned().unwrap_or_default(),
+        v => v.clone(),
+    };
+    matches!(first, Value::Empty)
+        || (mode == ArrayMode::Dynamic && first == Value::Error(ErrorKind::Spill))
+}
+
+/// Whether `sh` still shows `src` (not closed, saved over or replaced).
+fn shows(sh: &Sheet, src: &Arc<dyn TableSource>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(&sh.data().src), Arc::as_ptr(src))
+}
+
+/// Registers the formulas `list` stored in `src` (the source of `sh`) with the engine, then
+/// replays earlier edits (see the module docs). Returns false when the sheet stopped showing
+/// `src` midway (nothing more to do).
+pub fn register(
+    doc: &DocShared,
+    sh: &Sheet,
+    src: &Arc<dyn TableSource>,
+    list: &[SrcFormula],
+) -> bool {
+    let sheet = sh.id;
+    if list.is_empty() || !doc.calc.lock().is_ok_and(|c| c.f.tracks_source()) {
+        return true;
+    }
+    // The arrays first: from now on their cached cells are formula output (masked) and
+    // published as spill cells, so nothing can be blocked by them.
+    let arrays: Vec<(SrcArray, ArrayFormula)> = list
+        .iter()
+        .filter_map(|f| {
+            let a = src.array_formula(f.row, f.col)?;
+            Some((
+                SrcArray {
+                    anchor: (f.row, f.col),
+                    last: (a.last_row.max(f.row), a.last_col.max(f.col)),
+                    dynamic: a.dynamic,
+                },
+                a,
+            ))
+        })
+        .collect();
+    if !arrays.is_empty() {
+        let Ok(_calc) = doc.calc.lock() else {
+            return false;
+        };
+        let Ok(mut st) = sh.state.write() else {
+            return false;
+        };
+        if !std::ptr::addr_eq(Arc::as_ptr(&st.data.src), Arc::as_ptr(src)) {
+            return false;
+        }
+        st.update_overlay(|o| {
+            o.src_arrays = Arc::new(arrays.iter().map(|(a, _)| a.clone()).collect());
+            let cur = o.spill.clone();
+            let mut map = cur.map.clone();
+            let mut anchors = cur.anchors.clone();
+            let mut fixed = cur.fixed.clone();
+            let inv = o.src_inverse();
+            for (a, _) in &arrays {
+                let (Some(ka), Some(kl)) = (
+                    o.logical_of(&inv, a.anchor.0, a.anchor.1),
+                    o.logical_of(&inv, a.last.0, a.last.1),
+                ) else {
+                    continue;
+                };
+                if ka != kl {
+                    anchors.insert(ka, kl);
+                }
+                if !a.dynamic {
+                    fixed.insert(ka);
+                }
+                let vals = read_block(&**src, a.anchor.0, a.anchor.1, a.last.0, a.last.1);
+                let cols = (a.last.1 - a.anchor.1 + 1) as usize;
+                for (i, v) in vals.into_iter().enumerate() {
+                    let sr = a.anchor.0 + (i / cols) as Row;
+                    let sc = a.anchor.1 + (i % cols) as Col;
+                    if (sr, sc) == a.anchor || matches!(v, Value::Empty) {
+                        continue;
+                    }
+                    if let Some(k) = o.logical_of(&inv, sr, sc) {
+                        map.insert(k, v);
+                    }
+                }
+            }
+            let mut masked = (*cur.masked).clone();
+            masked.extend(o.masked_keys());
+            let masked = Arc::new(masked);
+            let mut fresh = SpillCells::new(map).with_anchors(anchors).with_source(
+                fixed,
+                cur.calc.clone(),
+                masked,
+            );
+            fresh.stale = cur.stale;
+            o.spill = Arc::new(fresh);
+        });
+        drop(st);
+        doc.invalidate(sheet);
+    }
+    let mut dirty = false;
+    for chunk in list.chunks(SLICE_FORMULAS) {
+        let Ok(mut calc) = doc.calc.lock() else {
+            return false;
+        };
+        if !shows(sh, src) {
+            return false;
+        }
+        let (data, blocks) = match sh.state.read() {
+            Ok(st) => (st.data.clone(), st.blocks.clone()),
+            Err(_) => return false,
+        };
+        let p = doc.provider();
+        let inv = data.overlay.src_inverse();
+        let masked = &data.overlay.spill.masked;
+        let mut any = false;
+        for f in chunk {
+            let Some(key) = data.overlay.logical_of(&inv, f.row, f.col) else {
+                continue;
+            };
+            let at = CellRef {
+                row: key.0,
+                col: key.1,
+            };
+            if data.edit(key.0, key.1).is_some()
+                || masked.contains(&key)
+                || blocks.iter().any(|b| b.range.contains(at))
+                || calc.f.array_mode(sheet, at).is_some()
+            {
+                continue;
+            }
+            let af = src.array_formula(f.row, f.col);
+            let mode = mode_of(af, at);
+            let cached = cached_of(&**src, f.row, f.col, af);
+            let ok = if needs_eval(&cached, mode) {
+                dirty = true;
+                calc.f.set_formula_mode(sheet, at, &f.text, mode).is_ok()
+            } else {
+                calc.f
+                    .set_formula_cached(&p, sheet, at, &f.text, mode, cached)
+                    .is_ok()
+            };
+            any |= ok;
+        }
+        if any {
+            calc.any = true;
+        }
+        drop(calc);
+        std::thread::yield_now();
+    }
+    // Replay the edits made before these formulas were in the engine.
+    let Ok(mut calc) = doc.calc.lock() else {
+        return false;
+    };
+    let replayed = replay_edits(doc, &mut calc);
+    drop(calc);
+    if dirty || replayed {
+        doc.recalc_wanted.store(true, Ordering::Release);
+        doc.notify.wake();
+    }
+    true
+}
+
+/// Marks every cell the user changed (edits, formula blocks, spills of entered formulas) as
+/// changed, so formulas registered with cached values computed from the file's inputs
+/// recalculate. Returns true when there was anything to replay.
+fn replay_edits(doc: &DocShared, calc: &mut Calc) -> bool {
+    let mut any = false;
+    for sh in doc.sheet_list() {
+        let (data, blocks) = match sh.state.read() {
+            Ok(st) => (st.data.clone(), st.blocks.clone()),
+            Err(_) => continue,
+        };
+        for (&(r, c), e) in &data.overlay.cells {
+            let at = CellRef { row: r, col: c };
+            let range = match e.formula.then(|| calc.f.spill_range(sh.id, at)).flatten() {
+                Some(sp) => sp,
+                None => CellRange::new(at, at),
+            };
+            calc.f.mark_range_changed(sh.id, range);
+            any = true;
+        }
+        for b in &blocks {
+            calc.f.mark_range_changed(sh.id, b.range);
+            any = true;
+        }
+    }
+    any
+}
+
+/// The source formula at logical `key` shows again (an edit over it was undone, a block over
+/// it removed): registers it with the engine, dirty (its inputs may have changed meanwhile).
+pub fn restore(
+    calc: &mut Calc,
+    sheet: SheetId,
+    data: &LogicalTable,
+    blocks: &[Block],
+    key: (Row, Col),
+) {
+    if !calc.f.tracks_source() || data.edit(key.0, key.1).is_some() {
+        return;
+    }
+    let at = CellRef {
+        row: key.0,
+        col: key.1,
+    };
+    if blocks.iter().any(|b| b.range.contains(at)) {
+        return;
+    }
+    let Some((sr, sc)) = data.src_cell(key.0, key.1) else {
+        return;
+    };
+    let Some(text) = data.src.formula(sr, sc) else {
+        return;
+    };
+    let mode = mode_of(data.src.array_formula(sr, sc), at);
+    if calc.f.set_formula_mode(sheet, at, &text, mode).is_ok() {
+        calc.any = true;
+    }
+}
+
+/// Source formula cells (SOURCE coordinates) of `sh` once its formulas were scanned.
+pub fn scanned(sh: &Sheet) -> Option<Arc<Vec<(Row, Col)>>> {
+    let state = sh.src_formulas.lock().ok()?;
+    match state.as_ref()? {
+        crate::structure::FormulaScan::Done { cells, .. } => Some(cells.clone()),
+        crate::structure::FormulaScan::TooLarge {
+            registered: Some(cells),
+            ..
+        } => Some(cells.clone()),
+        _ => None,
+    }
+}
+
+/// [`restore`] for every source formula inside `range` (logical).
+pub fn restore_range(
+    calc: &mut Calc,
+    sh: &Sheet,
+    data: &LogicalTable,
+    blocks: &[Block],
+    range: CellRange,
+) {
+    if !calc.f.tracks_source() {
+        return;
+    }
+    let Some(cells) = scanned(sh) else { return };
+    let inv = data.overlay.src_inverse();
+    for &(sr, sc) in cells.iter() {
+        if let Some(k) = data.overlay.logical_of(&inv, sr, sc) {
+            if range.contains(CellRef { row: k.0, col: k.1 }) {
+                restore(calc, sh.id, data, blocks, k);
+            }
+        }
+    }
+}
+
+/// A source formula before its sheet's engine state was rebuilt: its SOURCE cell, its
+/// logical cell then (None: not addressable) and the engine's settled result there (None:
+/// none, or not this formula's).
+pub type Prior = ((Row, Col), Option<(Row, Col)>, Option<Value>);
+
+/// Re-registers the source formulas of a sheet whose engine state was dropped and rebuilt
+/// in new coordinates (`crate::undo::resync`): each keeps the result the engine had for it
+/// before (`prior`, keyed by SOURCE cell), unless that is not final or the formula moved and
+/// depends on its own position (ROW(), COLUMN(), CELL()); those are computed again.
+pub fn reregister(
+    calc: &mut Calc,
+    p: &dyn vg_core::CellProvider,
+    sheet: SheetId,
+    data: &LogicalTable,
+    blocks: &[Block],
+    prior: &[Prior],
+) {
+    let inv = data.overlay.src_inverse();
+    let edited: FxHashSet<(Row, Col)> = data.overlay.cells.keys().copied().collect();
+    for ((sr, sc), old_key, value) in prior {
+        let Some(key) = data.overlay.logical_of(&inv, *sr, *sc) else {
+            continue;
+        };
+        let at = CellRef {
+            row: key.0,
+            col: key.1,
+        };
+        if edited.contains(&key) || blocks.iter().any(|b| b.range.contains(at)) {
+            continue;
+        }
+        let Some(text) = data.src.formula(*sr, *sc) else {
+            continue;
+        };
+        let mode = mode_of(data.src.array_formula(*sr, *sc), at);
+        let moved = *old_key != Some(key);
+        let ok = match value {
+            Some(v) if !(moved && position_dependent(&text)) => calc
+                .f
+                .set_formula_cached(p, sheet, at, &text, mode, v.clone())
+                .is_ok(),
+            _ => calc.f.set_formula_mode(sheet, at, &text, mode).is_ok(),
+        };
+        if ok {
+            calc.any = true;
+        }
+    }
+}
+
+/// Whether a formula's result can depend on the cell it is in (a cheap textual test).
+fn position_dependent(text: &str) -> bool {
+    let t = text.to_ascii_uppercase();
+    ["ROW(", "COLUMN(", "CELL("].iter().any(|f| t.contains(f))
+}

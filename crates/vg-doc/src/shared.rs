@@ -118,6 +118,9 @@ pub struct DocShared {
     pub sys: RwLock<DateSystem>,
     pub events: Mutex<Vec<DocEvent>>,
     pub notify: Arc<dyn Notifier>,
+    /// Set by background work (source formula registration) that needs a recalculation;
+    /// `Document::poll` starts it.
+    pub recalc_wanted: std::sync::atomic::AtomicBool,
 }
 
 impl DocShared {

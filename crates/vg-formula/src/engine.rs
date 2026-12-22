@@ -42,6 +42,11 @@ struct FCell {
     statics: SmallVec<[CellRef; 2]>,
     /// Dynamic-array formula: evaluated in array context, a multi-cell result spills.
     dynamic: bool,
+    /// Legacy (Ctrl+Shift+Enter) array formula over this fixed range (anchor = top-left):
+    /// evaluated in array context, its result is fitted to the range (see [`fit_fixed`]) and
+    /// shown through the same machinery as a spill.
+    /// Boxed: rare, and kept out of every ordinary formula cell's footprint.
+    fixed: Option<Box<CellRange>>,
     /// Active spill (range includes the anchor itself; `value` holds the top-left element).
     spill: Option<Spill>,
     /// Range a multi-cell result could not spill into (the cell shows #SPILL!).
@@ -257,6 +262,106 @@ fn cell_range(at: CellRef) -> CellRange {
         c0: at.col,
         r1: at.row,
         c1: at.col,
+    }
+}
+
+/// The range of a legacy array formula anchored at `at` with the extent of `r` (re-anchored
+/// at `at`); None when it runs off the grid.
+fn fixed_range(at: CellRef, r: CellRange) -> Option<CellRange> {
+    let r1 = at.row.checked_add(r.rows().checked_sub(1)?)?;
+    let c1 = (at.col as u64).checked_add(r.cols() as u64 - 1)?;
+    let range = CellRange {
+        r0: at.row,
+        c0: at.col,
+        r1,
+        c1: c1 as Col,
+    };
+    (r1 <= crate::parse::MAX_ROW && c1 <= crate::parse::MAX_COL).then_some(range)
+}
+
+fn is_multi(r: CellRange) -> bool {
+    r.r1 > r.r0 || r.c1 > r.c0
+}
+
+/// Fits the result of a legacy array formula to its `rows x cols` range, as Excel fills a
+/// Ctrl+Shift+Enter range: a scalar fills every cell, a single row (column) repeats down
+/// (across), and cells beyond the result's extent are `#N/A`.
+fn fit_fixed(v: Value, rows: u64, cols: u64) -> ArrayVal {
+    let (rows, cols) = (rows.min(u32::MAX as u64), cols.min(u32::MAX as u64));
+    let mut data = Vec::with_capacity((rows * cols) as usize);
+    match v {
+        Value::Array(a) if a.rows >= 1 && a.cols >= 1 && !a.data.is_empty() => {
+            let (ar, ac) = (a.rows as u64, a.cols as u64);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let sr = if ar == 1 { 0 } else { r };
+                    let sc = if ac == 1 { 0 } else { c };
+                    data.push(if sr < ar && sc < ac {
+                        a.data
+                            .get((sr * ac + sc) as usize)
+                            .cloned()
+                            .unwrap_or(Value::Error(ErrorKind::NA))
+                    } else {
+                        Value::Error(ErrorKind::NA)
+                    });
+                }
+            }
+        }
+        Value::Array(_) => data.resize((rows * cols) as usize, Value::Error(ErrorKind::Calc)),
+        v => data.resize((rows * cols) as usize, v),
+    }
+    ArrayVal {
+        rows: rows as u32,
+        cols: cols as u32,
+        data,
+    }
+}
+
+/// The cell value and spill of an array formula registered with a known (cached) result.
+/// A dynamic formula's array result spills from `at` over its own extent; a legacy array
+/// formula's result is fitted to its fixed range. Anything else keeps a scalar.
+fn seed_array(
+    at: CellRef,
+    v: Value,
+    dynamic: bool,
+    fixed: Option<CellRange>,
+) -> (Value, Option<Spill>) {
+    if let Some(range) = fixed {
+        let a = fit_fixed(v, range.rows(), range.cols() as u64);
+        let first = a.data.first().cloned().unwrap_or_default();
+        if !is_multi(range) {
+            return (first, None);
+        }
+        return (
+            first,
+            Some(Spill {
+                range,
+                data: Arc::new(a),
+            }),
+        );
+    }
+    let Value::Array(a) = v else { return (v, None) };
+    let first = a.data.first().cloned().unwrap_or_default();
+    if !dynamic || a.rows == 0 || a.cols == 0 || a.data.len() != a.rows as usize * a.cols as usize {
+        return (first, None);
+    }
+    let r1 = at.row.checked_add(a.rows as u64 - 1);
+    let c1 = (at.col as u64).checked_add(a.cols as u64 - 1);
+    match (r1, c1) {
+        (Some(r1), Some(c1))
+            if r1 <= crate::parse::MAX_ROW
+                && c1 <= crate::parse::MAX_COL
+                && (a.rows > 1 || a.cols > 1) =>
+        {
+            let range = CellRange {
+                r0: at.row,
+                c0: at.col,
+                r1,
+                c1: c1 as Col,
+            };
+            (first, Some(Spill { range, data: a }))
+        }
+        _ => (first, None),
     }
 }
 
@@ -947,40 +1052,169 @@ impl EngineImpl {
         src: &str,
         dynamic: bool,
     ) -> Result<(), ParseError> {
+        let mode = if dynamic {
+            crate::ArrayMode::Dynamic
+        } else {
+            crate::ArrayMode::Scalar
+        };
+        self.define(s, at, src, mode, None)
+    }
+
+    pub(crate) fn set_formula_array(
+        &mut self,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: crate::ArrayMode,
+    ) -> Result<(), ParseError> {
+        self.define(s, at, src, mode, None)
+    }
+
+    pub(crate) fn set_formula_cached(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: crate::ArrayMode,
+        cached: Value,
+    ) -> Result<(), ParseError> {
+        self.define(s, at, src, mode, Some((p, cached)))
+    }
+
+    /// Stores a formula. Without `cached` the cell is dirty (evaluated by the next recalc or
+    /// pull). With `cached` nothing is evaluated: the cell is clean with that result (an array
+    /// result seeds the spill of an array formula) and its precedents are registered
+    /// statically from the formula text, so a later change to any of them dirties it.
+    fn define(
+        &mut self,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: crate::ArrayMode,
+        cached: Option<(&dyn CellProvider, Value)>,
+    ) -> Result<(), ParseError> {
         let expr = parse_at(src, s)?;
         self.version += 1;
         let gen = self.next_gen();
         let statics = static_cells(&expr);
         let k = (s, at);
+        let (dynamic, fixed) = match mode {
+            crate::ArrayMode::Scalar => (false, None),
+            crate::ArrayMode::Dynamic => (true, None),
+            crate::ArrayMode::Fixed(r) => (false, fixed_range(at, r)),
+        };
+        let clean = cached.is_some();
+        let volatile = clean && crate::shift::is_volatile(&expr, &self.reg);
+        let mut deps = Vec::new();
+        let (value, spill) = match cached {
+            Some((p, v)) => {
+                deps = self.static_deps(p, s, &expr);
+                let (v, sp) = seed_array(at, v, dynamic, fixed);
+                (Some(v), sp)
+            }
+            None => (None, None),
+        };
+        let spill_range = spill.as_ref().map(|sp| sp.range);
         let old = self.cells.insert(
             k,
             FCell {
                 expr: Arc::new(expr),
                 src: src.into(),
-                value: None,
-                dirty: true,
-                volatile: false,
+                value,
+                dirty: !clean,
+                volatile,
                 gen,
                 statics,
                 dynamic,
-                spill: None,
+                fixed: fixed.map(Box::new),
+                spill,
                 blocked: None,
             },
         );
+        let replaced = old.is_some();
         if let Some(old) = old {
             self.forget_deps(Node::Cell(k));
             self.release_spill(k, old.spill.map(|sp| sp.range), old.blocked);
         }
+        self.circular.remove(&k);
+        self.idx.entry(s).or_default().insert((at.row, at.col));
+        grow(&mut self.extent, s, cell_range(at));
+        if clean {
+            if volatile {
+                self.volatile.insert(k);
+            } else {
+                self.volatile.remove(&k);
+            }
+            self.dirty.remove(&k);
+            if let Some(r) = spill_range {
+                self.spills.entry(s).or_default().push((r, at));
+                grow(&mut self.extent, s, r);
+            }
+            self.register_deps(Node::Cell(k), &deps);
+            // The result is what the cell already showed; only a replaced formula's readers
+            // must look again.
+            if replaced {
+                self.changed.push((s, cell_range(at)));
+                self.propagate_except(s, spill_range.unwrap_or(cell_range(at)), k);
+            }
+            return Ok(());
+        }
         // A formula entered inside another formula's spill range blocks it.
         self.wake_spills(s, cell_range(at), Some(at));
         self.volatile.remove(&k);
-        self.circular.remove(&k);
         self.dirty.insert(k);
-        self.idx.entry(s).or_default().insert((at.row, at.col));
-        grow(&mut self.extent, s, cell_range(at));
         self.changed.push((s, cell_range(at)));
         self.propagate(s, cell_range(at));
         Ok(())
+    }
+
+    /// Precedents of `expr` (written at sheet `s`) as ranges, resolved without evaluating:
+    /// every reference in the text, whichever branch would read it (a superset of what an
+    /// evaluation discovers; OFFSET/INDIRECT targets are covered by volatility instead).
+    fn static_deps(&self, p: &dyn CellProvider, s: SheetId, expr: &Expr) -> Vec<SheetRange> {
+        let mr = crate::parse::MAX_ROW;
+        let mc = crate::parse::MAX_COL as Col;
+        let mut out = Vec::new();
+        for r in crate::shift::precedents(expr) {
+            let sheet = match &r.sheet {
+                None => s,
+                Some(n) => match p.sheet_id(n) {
+                    Some(id) => id,
+                    None => continue,
+                },
+            };
+            let range = match r.kind {
+                crate::RefKind::Cell { row, col } => cell_range(CellRef {
+                    row: row.idx,
+                    col: col.idx as Col,
+                }),
+                crate::RefKind::Range { r0, c0, r1, c1 } => CellRange::new(
+                    CellRef {
+                        row: r0.idx,
+                        col: c0.idx as Col,
+                    },
+                    CellRef {
+                        row: r1.idx,
+                        col: c1.idx as Col,
+                    },
+                ),
+                crate::RefKind::Cols { c0, c1 } => CellRange {
+                    r0: 0,
+                    c0: c0.idx.min(c1.idx) as Col,
+                    r1: mr,
+                    c1: c0.idx.max(c1.idx) as Col,
+                },
+                crate::RefKind::Rows { r0, r1 } => CellRange {
+                    r0: r0.idx.min(r1.idx),
+                    c0: 0,
+                    r1: r0.idx.max(r1.idx),
+                    c1: mc,
+                },
+            };
+            out.push(SheetRange { sheet, range });
+        }
+        out
     }
 
     pub(crate) fn set_formula_block(
@@ -1244,8 +1478,12 @@ impl EngineImpl {
 
     /// Range a dynamic-array result would spill into (None for scalars and legacy cells).
     fn spill_target(&self, k: Key, v: &Value) -> Option<CellRange> {
+        let fc = self.cells.get(&k)?;
+        if let Some(r) = fc.fixed.as_deref() {
+            return is_multi(*r).then_some(*r);
+        }
         let Value::Array(a) = v else { return None };
-        if !self.cells.get(&k)?.dynamic || a.rows == 0 || a.cols == 0 {
+        if !fc.dynamic || a.rows == 0 || a.cols == 0 {
             return None;
         }
         let r1 = k.1.row.checked_add(a.rows as u64 - 1)?;
@@ -1264,37 +1502,57 @@ impl EngineImpl {
         let Some(fc) = self.cells.get(&k) else {
             return v;
         };
-        if !fc.dynamic {
+        if !fc.dynamic && fc.fixed.is_none() {
             return v;
         }
         let (s, at) = k;
+        let fixed = fc.fixed.as_deref().copied();
         let old_range = fc.spill.as_ref().map(|sp| sp.range);
         let old_data = fc.spill.as_ref().map(|sp| sp.data.clone());
-        let (cell_value, new_spill, blocked) = match v {
-            Value::Array(a) if a.rows >= 1 && a.cols >= 1 && !a.data.is_empty() => {
-                let r1 = at.row.checked_add(a.rows as u64 - 1);
-                let c1 = (at.col as u64).checked_add(a.cols as u64 - 1);
-                match (r1, c1) {
-                    (Some(r1), Some(c1))
-                        if r1 <= crate::parse::MAX_ROW && c1 <= crate::parse::MAX_COL =>
-                    {
-                        let range = CellRange {
-                            r0: at.row,
-                            c0: at.col,
-                            r1,
-                            c1: c1 as u32,
-                        };
-                        if self.spill_is_blocked(p, k, range) {
-                            (Value::Error(ErrorKind::Spill), None, Some(range))
-                        } else {
-                            (a.data[0].clone(), Some(Spill { range, data: a }), None)
-                        }
-                    }
-                    // Off the grid: #SPILL! with nothing to wait for.
-                    _ => (Value::Error(ErrorKind::Spill), None, None),
-                }
+        let (cell_value, new_spill, blocked) = if let Some(range) = fixed {
+            let a = fit_fixed(v, range.rows(), range.cols() as u64);
+            if !is_multi(range) {
+                (a.data.first().cloned().unwrap_or_default(), None, None)
+            } else if self.spill_is_blocked(p, k, range) {
+                (Value::Error(ErrorKind::Spill), None, Some(range))
+            } else {
+                let first = a.data.first().cloned().unwrap_or_default();
+                (
+                    first,
+                    Some(Spill {
+                        range,
+                        data: Arc::new(a),
+                    }),
+                    None,
+                )
             }
-            v => (v, None, None),
+        } else {
+            match v {
+                Value::Array(a) if a.rows >= 1 && a.cols >= 1 && !a.data.is_empty() => {
+                    let r1 = at.row.checked_add(a.rows as u64 - 1);
+                    let c1 = (at.col as u64).checked_add(a.cols as u64 - 1);
+                    match (r1, c1) {
+                        (Some(r1), Some(c1))
+                            if r1 <= crate::parse::MAX_ROW && c1 <= crate::parse::MAX_COL =>
+                        {
+                            let range = CellRange {
+                                r0: at.row,
+                                c0: at.col,
+                                r1,
+                                c1: c1 as u32,
+                            };
+                            if self.spill_is_blocked(p, k, range) {
+                                (Value::Error(ErrorKind::Spill), None, Some(range))
+                            } else {
+                                (a.data[0].clone(), Some(Spill { range, data: a }), None)
+                            }
+                        }
+                        // Off the grid: #SPILL! with nothing to wait for.
+                        _ => (Value::Error(ErrorKind::Spill), None, None),
+                    }
+                }
+                v => (v, None, None),
+            }
         };
         let new_range = new_spill.as_ref().map(|sp| sp.range);
         let data_changed = match (&old_data, &new_spill) {
@@ -1545,7 +1803,7 @@ impl EngineImpl {
             depth: Cell::new(0),
         };
         let (expr, shift, dynamic) = if let Some(fc) = self.cells.get(&k) {
-            (fc.expr.clone(), (0, 0), fc.dynamic)
+            (fc.expr.clone(), (0, 0), fc.dynamic || fc.fixed.is_some())
         } else if let Some((_, b)) = self.block_at(k.0, k.1) {
             (
                 b.expr.clone(),
@@ -1991,6 +2249,43 @@ impl EngineImpl {
 
     pub(crate) fn value(&self, s: SheetId, at: CellRef) -> Option<Value> {
         self.cached(s, at)
+    }
+
+    pub(crate) fn array_mode(&self, s: SheetId, at: CellRef) -> Option<crate::ArrayMode> {
+        let fc = self.cells.get(&(s, at))?;
+        Some(match (fc.fixed.as_deref(), fc.dynamic) {
+            (Some(r), _) => crate::ArrayMode::Fixed(*r),
+            (None, true) => crate::ArrayMode::Dynamic,
+            (None, false) => crate::ArrayMode::Scalar,
+        })
+    }
+
+    pub(crate) fn cached_result(&self, s: SheetId, at: CellRef) -> Option<Value> {
+        let fc = self.cells.get(&(s, at))?;
+        if fc.dirty || fc.blocked.is_some() || self.circular.contains(&(s, at)) {
+            return None;
+        }
+        match &fc.spill {
+            Some(sp) => Some(Value::Array(sp.data.clone())),
+            None => fc.value.clone(),
+        }
+    }
+
+    pub(crate) fn formulas_in(&self, s: SheetId, range: CellRange) -> Vec<CellRef> {
+        match self.idx.get(&s) {
+            Some(set) => set
+                .range((range.r0, range.c0)..=(range.r1, range.c1))
+                .filter(|(_, c)| *c >= range.c0 && *c <= range.c1)
+                .map(|&(row, col)| CellRef { row, col })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub(crate) fn mark_range_changed(&mut self, s: SheetId, range: CellRange) {
+        self.version += 1;
+        self.wake_spills(s, range, None);
+        self.propagate(s, range);
     }
 
     pub(crate) fn ensure(&mut self, p: &dyn CellProvider, s: SheetId, at: CellRef) -> Value {

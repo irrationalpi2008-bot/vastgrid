@@ -175,6 +175,18 @@ pub fn is_volatile(e: &Expr, reg: &Registry) -> bool {
     shift::is_volatile(e, reg)
 }
 
+/// How a formula takes part in an array formula.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ArrayMode {
+    /// An ordinary formula with legacy implicit intersection.
+    Scalar,
+    /// An Excel 365 dynamic-array formula: a multi-cell result spills.
+    Dynamic,
+    /// A legacy Ctrl+Shift+Enter array formula over this range (its top-left cell is the
+    /// anchor; see [`Engine::set_formula_array`]).
+    Fixed(CellRange),
+}
+
 #[derive(Clone, Debug)]
 pub struct CalcOptions {
     pub manual: bool,
@@ -282,6 +294,68 @@ impl Engine {
         dynamic: bool,
     ) -> Result<(), ParseError> {
         self.inner.set_formula_mode(s, at, src, dynamic)
+    }
+    /// Stores a formula with explicit array semantics (dirty, like
+    /// [`Engine::set_formula_dynamic`]). [`ArrayMode::Fixed`] is a legacy Ctrl+Shift+Enter
+    /// array formula over a fixed range anchored at `at`: it is evaluated in array context and
+    /// its result is fitted to the range (a scalar fills it, a single row/column repeats,
+    /// cells past the result are `#N/A`); the other cells of the range read the fitted
+    /// values like spilled cells. Like a spill, data or another formula inside the range
+    /// makes the anchor show `#SPILL!`.
+    pub fn set_formula_array(
+        &mut self,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: ArrayMode,
+    ) -> Result<(), ParseError> {
+        self.inner.set_formula_array(s, at, src, mode)
+    }
+    /// Registers a formula whose result is already known (the cached value of a formula
+    /// stored in a file) WITHOUT evaluating anything: the cell is clean and shows `cached`
+    /// until one of its precedents changes. Precedents are taken from the formula text
+    /// (every reference, sheet names resolved through `p`; OFFSET/INDIRECT targets are
+    /// covered because those functions are volatile), so a later
+    /// [`Engine::mark_changed`] / [`Engine::set_formula`] / [`Engine::clear`] of any input
+    /// dirties it and its dependents exactly like a formula that was evaluated. Volatile
+    /// formulas are re-evaluated by every following [`Engine::recalc`] pass, as entered ones.
+    ///
+    /// For an array formula (`mode` not [`ArrayMode::Scalar`]) `cached` is the whole result
+    /// as `Value::Array` (row-major over the spill / fixed range, anchor first); a dynamic
+    /// array's spill is seeded with it, so readers of its cells see the cached values and
+    /// a later re-evaluation that shrinks it releases the cells it no longer covers.
+    /// Replacing an existing formula dirties that cell's readers.
+    pub fn set_formula_cached(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: ArrayMode,
+        cached: Value,
+    ) -> Result<(), ParseError> {
+        self.inner.set_formula_cached(p, s, at, src, mode, cached)
+    }
+    /// Array semantics of the formula stored at `at` (None when no formula is stored there;
+    /// formula blocks report None).
+    pub fn array_mode(&self, s: SheetId, at: CellRef) -> Option<ArrayMode> {
+        self.inner.array_mode(s, at)
+    }
+    /// The settled result of the formula stored at `at`, in the form
+    /// [`Engine::set_formula_cached`] takes: `Value::Array` of the whole spill/fixed range for
+    /// a spilling array formula, else the cell value. None when there is no formula there or
+    /// its result is not final (dirty, never evaluated, a blocked spill or circular).
+    pub fn cached_result(&self, s: SheetId, at: CellRef) -> Option<Value> {
+        self.inner.cached_result(s, at)
+    }
+    /// Cells of `range` that store a formula (row-major; formula blocks are not included).
+    pub fn formulas_in(&self, s: SheetId, range: CellRange) -> Vec<CellRef> {
+        self.inner.formulas_in(s, range)
+    }
+    /// Input cells of `range` changed: dirty their dependents (like [`Engine::mark_changed`]
+    /// for every cell of the range, in one step).
+    pub fn mark_range_changed(&mut self, s: SheetId, range: CellRange) {
+        self.inner.mark_range_changed(s, range)
     }
     /// The range a dynamic-array formula at `at` currently spills into (anchor included); None
     /// when it holds no formula, does not spill, or is blocked (`#SPILL!`).

@@ -1,0 +1,658 @@
+//! Formulas stored in an opened XLSX: shown with their cached values (nothing evaluated at
+//! open) and recalculated, as in Excel, when the cells they depend on are edited.
+use std::borrow::Cow;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use vg_core::{
+    ArrayFormula, Cancel, CellWindow, Col, DateSystem, NoopNotifier, OutCell, Raw, Row, SheetFeed,
+    SheetId, StyleSheet,
+};
+use vg_doc::{DocEvent, Document, JobId, JobResult, SaveFormat, SaveScope};
+
+const S0: SheetId = SheetId(0);
+const S1: SheetId = SheetId(1);
+
+fn open(path: &Path) -> Document {
+    Document::open(path, Arc::new(NoopNotifier)).unwrap()
+}
+
+fn text(doc: &Document, sheet: SheetId, row: u64, col: Col) -> String {
+    let g = doc.grid(sheet);
+    let mut w = CellWindow::new(row..row + 1, col..col + 1);
+    g.fetch(row..row + 1, col..col + 1, &mut w);
+    w.get(row, col).map(|c| c.0.to_string()).unwrap_or_default()
+}
+
+/// Polls the document until `cond` holds (panics after 30 s with `what`).
+fn wait(doc: &mut Document, what: &str, mut cond: impl FnMut(&Document) -> bool) {
+    let start = Instant::now();
+    loop {
+        doc.poll();
+        if !doc.is_recalculating() && cond(doc) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Waits until `sheet!(row, col)` shows `want`.
+fn expect(doc: &mut Document, sheet: SheetId, row: u64, col: Col, want: &str) {
+    let mut last = String::new();
+    let start = Instant::now();
+    loop {
+        doc.poll();
+        if !doc.is_recalculating() {
+            last = text(doc, sheet, row, col);
+            if last == want {
+                return;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "cell {sheet:?} ({row},{col}): want {want:?}, still {last:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Waits until the first sheet has finished loading, without polling the document (so no
+/// formula registration starts).
+fn wait_loaded(doc: &Document) {
+    let g = doc.grid(S0);
+    let start = Instant::now();
+    while !g.shape().rows_exact {
+        assert!(start.elapsed() < Duration::from_secs(30), "load timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Opens and waits until the stored formulas are registered (and anything that kicked off
+/// has finished recalculating).
+fn open_ready(path: &Path) -> Document {
+    let mut doc = open(path);
+    wait(&mut doc, "source formulas registered", |d| {
+        d.source_formulas_ready()
+    });
+    // Let a recalculation that registration may have asked for start and finish.
+    for _ in 0..5 {
+        doc.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    wait(&mut doc, "settled", |_| true);
+    doc
+}
+
+fn wait_job(doc: &mut Document, id: JobId) -> JobResult {
+    let start = Instant::now();
+    loop {
+        for e in doc.poll() {
+            if let DocEvent::JobDone { id: i, result } = e {
+                if i == id {
+                    return result;
+                }
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "job timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn save_xlsx(doc: &mut Document, path: &Path) {
+    let id = doc.save(path, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    let r = wait_job(doc, id);
+    assert!(matches!(r, JobResult::Saved(_)), "{r:?}");
+}
+
+fn set(doc: &mut Document, sheet: SheetId, row: u64, col: Col, input: &str) {
+    doc.set_cell(sheet, row, col, input).unwrap();
+}
+
+/// Builds a workbook through the document (formulas computed by the engine, saved with their
+/// values as cached values) and returns its path.
+fn book(dir: &Path, name: &str, cells: &[(u64, Col, &str)]) -> std::path::PathBuf {
+    let mut doc = Document::new_empty(Arc::new(NoopNotifier));
+    for &(r, c, input) in cells {
+        set(&mut doc, S0, r, c, input);
+    }
+    wait(&mut doc, "built", |_| true);
+    let path = dir.join(name);
+    save_xlsx(&mut doc, &path);
+    path
+}
+
+// ------------------------------------------------------------------ hand-written workbooks
+
+/// One cell of a hand-written sheet.
+#[derive(Clone)]
+enum C {
+    Num(f64),
+    /// Formula text (without '=') with its cached value (None: no cached value).
+    F(&'static str, Option<f64>),
+    /// Array formula anchor: text, cached anchor value, last (row, col) of its range, dynamic.
+    A(&'static str, f64, (Row, Col), bool),
+}
+
+struct Feed {
+    name: String,
+    rows: Vec<Vec<Option<C>>>,
+}
+
+impl SheetFeed for Feed {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn cols(&self) -> Col {
+        self.rows.iter().map(|r| r.len()).max().unwrap_or(0) as Col
+    }
+    fn rows(&self) -> u64 {
+        self.rows.len() as u64
+    }
+    fn for_each_row(
+        &self,
+        _cancel: &Cancel,
+        f: &mut dyn FnMut(Row, &[OutCell<'_>]),
+    ) -> vg_core::Result<()> {
+        for (r, row) in self.rows.iter().enumerate() {
+            let cells: Vec<OutCell<'_>> = row
+                .iter()
+                .enumerate()
+                .map(|(c, cell)| match cell {
+                    None => OutCell::new(Raw::Empty, None, 0),
+                    Some(C::Num(x)) => OutCell::new(Raw::Number(*x), None, 0),
+                    Some(C::F(t, v)) => OutCell::new(
+                        v.map_or(Raw::Empty, Raw::Number),
+                        Some(Cow::Borrowed(*t)),
+                        0,
+                    ),
+                    Some(C::A(t, v, last, dynamic)) => OutCell {
+                        value: Raw::Number(*v),
+                        formula: Some(Cow::Borrowed(*t)),
+                        style: 0,
+                        array: Some(ArrayFormula {
+                            first_row: r as Row,
+                            first_col: c as Col,
+                            last_row: last.0,
+                            last_col: last.1,
+                            dynamic: *dynamic,
+                        }),
+                    },
+                })
+                .collect();
+            f(r as Row, &cells);
+        }
+        Ok(())
+    }
+}
+
+fn write(path: &Path, sheets: Vec<(&str, Vec<Vec<Option<C>>>)>) {
+    let feeds: Vec<Feed> = sheets
+        .into_iter()
+        .map(|(n, rows)| Feed {
+            name: n.to_string(),
+            rows,
+        })
+        .collect();
+    let refs: Vec<&dyn SheetFeed> = feeds.iter().map(|f| f as &dyn SheetFeed).collect();
+    let styles = StyleSheet::default();
+    vg_xlsx::write_workbook(
+        path,
+        &vg_xlsx::WriteBook {
+            sheets: &refs,
+            styles: &styles,
+            names: &[],
+        },
+        &vg_xlsx::WriteOptions {
+            full_calc_on_load: false,
+            date_system: DateSystem::Y1900,
+            split_over_limit: false,
+        },
+        &Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+}
+
+/// Array-formula info of cell (row, col) of the first sheet of a workbook, as read back.
+fn array_in(path: &Path, row: Row, col: Col) -> Option<ArrayFormula> {
+    let book = vg_xlsx::open_workbook(
+        path,
+        &vg_xlsx::ReadOptions::default(),
+        &Cancel::new(),
+        Arc::new(NoopNotifier),
+    )
+    .unwrap();
+    let sheet = vg_core::WorkbookSource::sheet(&book, 0);
+    let start = Instant::now();
+    while !sheet.info().done {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    sheet.array_formula(row, col)
+}
+
+// ------------------------------------------------------------------ tests
+
+#[test]
+fn edited_input_recalculates_a_stored_formula() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(dir.path(), "b.xlsx", &[(0, 1, "3"), (0, 0, "=B1*2")]);
+    // The repro: open, edit, poll (no waiting for registration first).
+    let mut doc = open(&path);
+    expect(&mut doc, S0, 0, 0, "6");
+    set(&mut doc, S0, 0, 1, "5");
+    expect(&mut doc, S0, 0, 0, "10");
+    assert_eq!(doc.grid(S0).edit_text(0, 0), "=B1*2");
+    // And after registration has completed.
+    set(&mut doc, S0, 0, 1, "7");
+    expect(&mut doc, S0, 0, 0, "14");
+}
+
+#[test]
+fn chains_of_stored_formulas_recalculate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(
+        dir.path(),
+        "chain.xlsx",
+        &[
+            (0, 1, "3"),
+            (0, 0, "=B1*2"),
+            (0, 2, "=A1+1"),
+            (1, 2, "=SUM(A1:C1)"),
+        ],
+    );
+    let mut doc = open_ready(&path);
+    assert_eq!(text(&doc, S0, 0, 2), "7");
+    set(&mut doc, S0, 0, 1, "10");
+    expect(&mut doc, S0, 0, 2, "21");
+    expect(&mut doc, S0, 1, 2, "51");
+    assert_eq!(text(&doc, S0, 0, 0), "20");
+}
+
+#[test]
+fn cross_sheet_references_recalculate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.xlsx");
+    write(
+        &path,
+        vec![
+            ("Data", vec![vec![Some(C::Num(3.0))]]),
+            (
+                "Calc",
+                vec![vec![
+                    Some(C::F("Data!A1*10", Some(30.0))),
+                    Some(C::F("A1+1", Some(31.0))),
+                ]],
+            ),
+        ],
+    );
+    let mut doc = open_ready(&path);
+    assert_eq!(text(&doc, S1, 0, 1), "31");
+    set(&mut doc, S0, 0, 0, "4");
+    expect(&mut doc, S1, 0, 0, "40");
+    expect(&mut doc, S1, 0, 1, "41");
+}
+
+#[test]
+fn cached_values_are_shown_without_evaluation_until_an_input_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stale.xlsx");
+    // A1 = B1*2 cached as 99 (not what the formula gives), C1 has no cached value.
+    write(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::F("B1*2", Some(99.0))),
+                    Some(C::Num(3.0)),
+                    Some(C::F("B1+1", None)),
+                ],
+                vec![Some(C::Num(1.0))],
+            ],
+        )],
+    );
+    let doc = open(&path);
+    wait_loaded(&doc);
+    assert_eq!(text(&doc, S0, 0, 0), "99", "shown as cached at open");
+    let mut doc2 = open_ready(&path);
+    assert_eq!(
+        text(&doc2, S0, 0, 0),
+        "99",
+        "registration evaluates nothing"
+    );
+    // A formula without a cached value is computed.
+    expect(&mut doc2, S0, 0, 2, "4");
+    // An edit that does not feed it leaves it alone (as Excel's recalc does).
+    set(&mut doc2, S0, 1, 0, "2");
+    wait(&mut doc2, "settled", |_| true);
+    assert_eq!(text(&doc2, S0, 0, 0), "99");
+    // Its input changes: recalculated.
+    set(&mut doc2, S0, 0, 1, "4");
+    expect(&mut doc2, S0, 0, 0, "8");
+    expect(&mut doc2, S0, 0, 2, "5");
+    drop(doc);
+}
+
+#[test]
+fn undo_of_the_input_edit_restores_the_previous_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(dir.path(), "u.xlsx", &[(0, 1, "3"), (0, 0, "=B1*2")]);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 1, "5");
+    expect(&mut doc, S0, 0, 0, "10");
+    assert!(doc.undo());
+    expect(&mut doc, S0, 0, 0, "6");
+    assert!(doc.redo());
+    expect(&mut doc, S0, 0, 0, "10");
+}
+
+#[test]
+fn typing_over_a_stored_formula_and_undoing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(
+        dir.path(),
+        "o.xlsx",
+        &[(0, 1, "3"), (0, 0, "=B1*2"), (0, 2, "=A1+1")],
+    );
+    let mut doc = open_ready(&path);
+    // A value typed over the stored formula is what its readers see; the input no longer
+    // drives it.
+    set(&mut doc, S0, 0, 0, "100");
+    expect(&mut doc, S0, 0, 2, "101");
+    set(&mut doc, S0, 0, 1, "4");
+    wait(&mut doc, "settled", |_| true);
+    assert_eq!(text(&doc, S0, 0, 0), "100");
+    assert_eq!(text(&doc, S0, 0, 2), "101");
+    // Undo the B1 edit, then the override: the stored formula is back and live.
+    assert!(doc.undo());
+    assert!(doc.undo());
+    expect(&mut doc, S0, 0, 0, "6");
+    expect(&mut doc, S0, 0, 2, "7");
+    set(&mut doc, S0, 0, 1, "8");
+    expect(&mut doc, S0, 0, 0, "16");
+    expect(&mut doc, S0, 0, 2, "17");
+}
+
+#[test]
+fn insert_a_row_above_then_edit_an_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(
+        dir.path(),
+        "ins.xlsx",
+        &[
+            (1, 1, "3"),
+            (1, 0, "=B2*2"),
+            (2, 0, "=A2+B2"),
+            (3, 0, "=ROW()"),
+        ],
+    );
+    let mut doc = open_ready(&path);
+    doc.insert_rows(S0, 0, 1).unwrap();
+    expect(&mut doc, S0, 2, 0, "6");
+    expect(&mut doc, S0, 3, 0, "9");
+    // Position-dependent formulas that moved are computed again.
+    expect(&mut doc, S0, 4, 0, "5");
+    assert_eq!(doc.grid(S0).edit_text(2, 0), "=B3*2");
+    set(&mut doc, S0, 2, 1, "7");
+    expect(&mut doc, S0, 2, 0, "14");
+    expect(&mut doc, S0, 3, 0, "21");
+    // Undo the edit and the insert: back where we were, still live.
+    assert!(doc.undo());
+    expect(&mut doc, S0, 2, 0, "6");
+    assert!(doc.undo());
+    expect(&mut doc, S0, 1, 0, "6");
+    expect(&mut doc, S0, 3, 0, "4");
+    set(&mut doc, S0, 1, 1, "10");
+    expect(&mut doc, S0, 1, 0, "20");
+    expect(&mut doc, S0, 2, 0, "30");
+}
+
+#[test]
+fn delete_a_row_then_edit_an_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(
+        dir.path(),
+        "del.xlsx",
+        &[(0, 3, "x"), (2, 1, "3"), (2, 0, "=B3*2"), (3, 0, "=A3+1")],
+    );
+    let mut doc = open_ready(&path);
+    doc.delete_rows(S0, 0, 1).unwrap();
+    expect(&mut doc, S0, 1, 0, "6");
+    set(&mut doc, S0, 1, 1, "4");
+    expect(&mut doc, S0, 1, 0, "8");
+    expect(&mut doc, S0, 2, 0, "9");
+}
+
+#[test]
+fn stored_dynamic_array_respills_grows_and_shrinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(
+        dir.path(),
+        "seq.xlsx",
+        &[(0, 1, "3"), (0, 0, "=SEQUENCE(B1)"), (0, 2, "=SUM(A1:A10)")],
+    );
+    let mut doc = open_ready(&path);
+    let col_a = |d: &Document| -> Vec<String> { (0..5).map(|r| text(d, S0, r, 0)).collect() };
+    assert_eq!(col_a(&doc), ["1", "2", "3", "", ""]);
+    assert_eq!(doc.grid(S0).edit_text(1, 0), "=SEQUENCE(B1)");
+    // Grow from 3 to 4: no #SPILL! from its own cached cells.
+    set(&mut doc, S0, 0, 1, "4");
+    expect(&mut doc, S0, 3, 0, "4");
+    assert_eq!(col_a(&doc), ["1", "2", "3", "4", ""]);
+    expect(&mut doc, S0, 0, 2, "10");
+    // Shrink from 4 to 2: the freed cells (including cells cached in the file) are empty.
+    set(&mut doc, S0, 0, 1, "2");
+    expect(&mut doc, S0, 2, 0, "");
+    assert_eq!(col_a(&doc), ["1", "2", "", "", ""]);
+    expect(&mut doc, S0, 0, 2, "3");
+    // A freed cell is not data any more: a formula reading it sees it empty.
+    set(&mut doc, S0, 5, 2, "=COUNTA(A1:A5)");
+    expect(&mut doc, S0, 5, 2, "2");
+    // Undo the shrink: grows back.
+    assert!(doc.undo());
+    assert!(doc.undo());
+    expect(&mut doc, S0, 3, 0, "4");
+    assert_eq!(col_a(&doc), ["1", "2", "3", "4", ""]);
+    // Typing into the spill blocks it; clearing that unblocks it.
+    set(&mut doc, S0, 1, 0, "x");
+    expect(&mut doc, S0, 0, 0, "#SPILL!");
+    assert!(doc.undo());
+    expect(&mut doc, S0, 0, 0, "1");
+    assert_eq!(col_a(&doc), ["1", "2", "3", "4", ""]);
+}
+
+#[test]
+fn stored_dynamic_array_saves_its_current_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(
+        dir.path(),
+        "s1.xlsx",
+        &[(0, 1, "4"), (0, 0, "=SEQUENCE(B1)")],
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 1, "2");
+    expect(&mut doc, S0, 2, 0, "");
+    let out = dir.path().join("s2.xlsx");
+    save_xlsx(&mut doc, &out);
+    // Re-opened: the shrunk spill, still a live dynamic array.
+    let a = array_in(&out, 0, 0).expect("still an array formula");
+    assert!(a.dynamic && (a.last_row, a.last_col) == (1, 0), "{a:?}");
+    let mut doc2 = open_ready(&out);
+    let col_a = |d: &Document| -> Vec<String> { (0..5).map(|r| text(d, S0, r, 0)).collect() };
+    assert_eq!(col_a(&doc2), ["1", "2", "", "", ""]);
+    set(&mut doc2, S0, 0, 1, "3");
+    expect(&mut doc2, S0, 2, 0, "3");
+    // The saved document (re-targeted at the new file) is live too.
+    set(&mut doc, S0, 0, 1, "5");
+    expect(&mut doc, S0, 4, 0, "5");
+}
+
+#[test]
+fn legacy_array_formula_recalculates_over_its_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cse.xlsx");
+    // {=A1:A3*10} entered over B1:B3, and a single-cell {=SUM(A1:A3*A1:A3)} in C1.
+    write(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::A("A1:A3*10", 10.0, (2, 1), false)),
+                    Some(C::A("SUM(A1:A3*A1:A3)", 14.0, (0, 2), false)),
+                ],
+                vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+                vec![Some(C::Num(3.0)), Some(C::Num(30.0))],
+            ],
+        )],
+    );
+    let mut doc = open_ready(&path);
+    assert_eq!(text(&doc, S0, 2, 1), "30");
+    set(&mut doc, S0, 1, 0, "5");
+    expect(&mut doc, S0, 1, 1, "50");
+    assert_eq!(text(&doc, S0, 0, 1), "10");
+    assert_eq!(text(&doc, S0, 2, 1), "30");
+    expect(&mut doc, S0, 0, 2, "35");
+    // Saved back as a legacy array formula.
+    let out = dir.path().join("cse2.xlsx");
+    save_xlsx(&mut doc, &out);
+    let a = array_in(&out, 0, 1).expect("still an array formula");
+    assert!(!a.dynamic && (a.last_row, a.last_col) == (2, 1), "{a:?}");
+    let mut doc2 = open_ready(&out);
+    assert_eq!(text(&doc2, S0, 1, 1), "50");
+    set(&mut doc2, S0, 2, 0, "4");
+    expect(&mut doc2, S0, 2, 1, "40");
+}
+
+#[test]
+fn edits_made_while_loading_reach_formulas_registered_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(dir.path(), "early.xlsx", &[(0, 1, "3"), (0, 0, "=B1*2")]);
+    let mut doc = open(&path);
+    // Wait for the sheet to load WITHOUT polling: registration (started by `poll`) has not
+    // begun, so the formula is registered after the edit, with a stale cached value.
+    wait_loaded(&doc);
+    assert!(!doc.source_formulas_ready());
+    set(&mut doc, S0, 0, 1, "21");
+    expect(&mut doc, S0, 0, 0, "42");
+    assert!(doc.source_formulas_ready());
+    set(&mut doc, S0, 0, 1, "1");
+    expect(&mut doc, S0, 0, 0, "2");
+}
+
+#[test]
+fn volatile_stored_formulas_recalc_on_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vol.xlsx");
+    write(
+        &path,
+        vec![(
+            "S",
+            vec![vec![
+                Some(C::F("INDIRECT(\"B1\")*2", Some(-1.0))),
+                Some(C::Num(3.0)),
+            ]],
+        )],
+    );
+    let mut doc = open_ready(&path);
+    // Cached until something triggers a recalculation.
+    assert_eq!(text(&doc, S0, 0, 0), "-1");
+    set(&mut doc, S0, 5, 5, "1");
+    expect(&mut doc, S0, 0, 0, "6");
+    set(&mut doc, S0, 0, 1, "4");
+    expect(&mut doc, S0, 0, 0, "8");
+}
+
+#[test]
+fn sort_and_save_see_recalculated_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(dir.path(), "v.xlsx", &[(0, 1, "3"), (0, 0, "=B1*2")]);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 1, "50");
+    expect(&mut doc, S0, 0, 0, "100");
+    let out = dir.path().join("v.csv");
+    let id = doc.save(
+        &out,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let csv = std::fs::read_to_string(&out).unwrap();
+    assert!(csv.starts_with("100,50"), "{csv:?}");
+}
+
+#[test]
+fn stored_dynamic_array_after_inserting_rows_and_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(
+        dir.path(),
+        "ins_seq.xlsx",
+        &[(0, 1, "3"), (0, 0, "=SEQUENCE(B1)")],
+    );
+    let mut doc = open_ready(&path);
+    doc.insert_rows(S0, 0, 1).unwrap();
+    doc.insert_cols(S0, 0, 1).unwrap();
+    let col_b = |d: &Document| -> Vec<String> { (0..6).map(|r| text(d, S0, r, 1)).collect() };
+    expect(&mut doc, S0, 3, 1, "3");
+    assert_eq!(col_b(&doc), ["", "1", "2", "3", "", ""]);
+    assert_eq!(doc.grid(S0).edit_text(1, 1), "=SEQUENCE(C2)");
+    set(&mut doc, S0, 1, 2, "4");
+    expect(&mut doc, S0, 4, 1, "4");
+    assert_eq!(col_b(&doc), ["", "1", "2", "3", "4", ""]);
+    set(&mut doc, S0, 1, 2, "1");
+    expect(&mut doc, S0, 2, 1, "");
+    assert_eq!(col_b(&doc), ["", "1", "", "", "", ""]);
+    // Nothing of the old spill shows anywhere.
+    for r in 0..6 {
+        assert_eq!(text(&doc, S0, r, 0), "", "row {r}");
+    }
+}
+
+#[test]
+fn save_right_after_an_edit_writes_every_recalculated_value() {
+    // A long chain A2 = A1+1, ...: the save starts while the edit's recalculation runs, and
+    // must publish the changes of every slice (the worker's included) before writing.
+    const N: usize = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chain.xlsx");
+    let rows: Vec<Vec<Option<C>>> = (0..N)
+        .map(|r| {
+            vec![Some(if r == 0 {
+                C::Num(1.0)
+            } else {
+                let t: &'static str = Box::leak(format!("A{r}+1").into_boxed_str());
+                C::F(t, Some(r as f64 + 1.0))
+            })]
+        })
+        .collect();
+    write(&path, vec![("S", rows)]);
+    let mut doc = open_ready(&path);
+    assert_eq!(text(&doc, S0, N as u64 - 1, 0), N.to_string());
+    set(&mut doc, S0, 0, 0, "1001");
+    let out = dir.path().join("chain.csv");
+    let id = doc.save(
+        &out,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let csv = std::fs::read_to_string(&out).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), N);
+    for (i, l) in lines.iter().enumerate() {
+        assert_eq!(*l, (1001 + i).to_string(), "row {i}");
+    }
+    expect(&mut doc, S0, N as u64 - 1, 0, &(1000 + N).to_string());
+}
