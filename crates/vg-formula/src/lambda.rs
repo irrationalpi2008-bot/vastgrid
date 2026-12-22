@@ -800,6 +800,117 @@ fn to_r(b: Bound) -> R {
     }
 }
 
+/// The first construct of `e` the evaluator cannot calculate (see [`crate::Unsupported`]):
+/// a name that no LET/LAMBDA of the formula binds (a workbook defined name, or the first sheet
+/// of a 3D reference `Sheet1:Sheet3!A1`), a function that is neither registered nor a special
+/// form (add-in, cube, web and pivot functions), or a range between references on different
+/// sheets. Scoping is approximated: a name bound anywhere in the formula counts as bound.
+pub(crate) fn unsupported_in(e: &Expr, reg: &vg_core::Registry) -> Option<crate::Unsupported> {
+    let mut bound: Vec<String> = Vec::new();
+    collect_bindings(e, &mut bound);
+    let mut out = None;
+    check(e, reg, &bound, &mut out);
+    out
+}
+
+/// Names the LETs and LAMBDAs of `e` bind.
+fn collect_bindings(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Call { name, args } => {
+            match bare(name).to_ascii_uppercase().as_str() {
+                // LET(name1, value1, ..., calculation)
+                "LET" => {
+                    for (i, a) in args.iter().enumerate() {
+                        if i % 2 == 0 && i + 1 < args.len() {
+                            out.extend(param_name(a));
+                        }
+                    }
+                }
+                // LAMBDA(param1, ..., calculation)
+                "LAMBDA" => {
+                    for a in args.iter().take(args.len().saturating_sub(1)) {
+                        out.extend(lambda_param(a).map(|p| p.0));
+                    }
+                }
+                _ => {}
+            }
+            args.iter().for_each(|a| collect_bindings(a, out));
+        }
+        Expr::Unary(_, a) | Expr::Percent(a) => collect_bindings(a, out),
+        Expr::Binary(_, a, b) => {
+            collect_bindings(a, out);
+            collect_bindings(b, out);
+        }
+        Expr::Array(rows) => rows.iter().flatten().for_each(|a| collect_bindings(a, out)),
+        Expr::Invoke(f, args) => {
+            collect_bindings(f, out);
+            args.iter().for_each(|a| collect_bindings(a, out));
+        }
+        _ => {}
+    }
+}
+
+fn check(
+    e: &Expr,
+    reg: &vg_core::Registry,
+    bound: &[String],
+    out: &mut Option<crate::Unsupported>,
+) {
+    if out.is_some() {
+        return;
+    }
+    let is_bound = |n: &str| {
+        let n = n
+            .strip_prefix('[')
+            .and_then(|x| x.strip_suffix(']'))
+            .unwrap_or(n);
+        bound.iter().any(|b| key_eq(b, n))
+    };
+    match e {
+        Expr::Name(n) => {
+            if !is_bound(n) {
+                *out = Some(crate::Unsupported::DefinedName);
+            }
+        }
+        Expr::Call { name, args } => {
+            let up = bare(name).to_ascii_uppercase();
+            if !(is_bound(name) || reg.get(&up).is_some() || SPECIAL_FORMS.contains(&up.as_str())) {
+                *out = Some(crate::Unsupported::Function);
+                return;
+            }
+            args.iter().for_each(|a| check(a, reg, bound, out));
+        }
+        Expr::Unary(_, a) | Expr::Percent(a) => check(a, reg, bound, out),
+        Expr::Binary(op, a, b) => {
+            match (op, &**a, &**b) {
+                // `S1!A1:S2!B2`, and `S1:S2!A1` (parsed as the name S1, a range, S2!A1).
+                (crate::BinOp::Range, Expr::Ref(x), Expr::Ref(y)) if x.sheet != y.sheet => {
+                    *out = Some(crate::Unsupported::Reference);
+                    return;
+                }
+                (crate::BinOp::Range, Expr::Name(n), Expr::Ref(y))
+                    if y.sheet.is_some() && !is_bound(n) =>
+                {
+                    *out = Some(crate::Unsupported::Reference);
+                    return;
+                }
+                _ => {}
+            }
+            check(a, reg, bound, out);
+            check(b, reg, bound, out);
+        }
+        Expr::Array(rows) => rows
+            .iter()
+            .flatten()
+            .for_each(|a| check(a, reg, bound, out)),
+        Expr::Invoke(f, args) => {
+            check(f, reg, bound, out);
+            args.iter().for_each(|a| check(a, reg, bound, out));
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

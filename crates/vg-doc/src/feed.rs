@@ -104,20 +104,23 @@ impl SaveFeed<'_> {
         }
     }
 
-    /// Array range of a dynamic-array (spilling) anchor at logical (r, c). Only in source
+    /// Array range of an array formula anchored at logical (r, c): a dynamic array's current
+    /// spill, or a legacy (Ctrl+Shift+Enter) array formula's fixed range. Only in source
     /// order, where output rows are logical rows: a view reorders rows, so a spill's extent
-    /// no longer is a range of the output. The other spill cells keep their cached values.
+    /// no longer is a range of the output. The other cells of the range keep their cached
+    /// values.
     fn spill_array(&self, r: Row, c: Col) -> Option<ArrayFormula> {
         if !matches!(self.order, Order::All) {
             return None;
         }
-        let &(last_row, last_col) = self.data.overlay.spill.anchors.get(&(r, c))?;
+        let spill = &self.data.overlay.spill;
+        let &(last_row, last_col) = spill.anchors.get(&(r, c))?;
         Some(ArrayFormula {
             first_row: r,
             first_col: c,
             last_row,
             last_col,
-            dynamic: true,
+            dynamic: !spill.fixed.contains(&(r, c)),
         })
     }
 
