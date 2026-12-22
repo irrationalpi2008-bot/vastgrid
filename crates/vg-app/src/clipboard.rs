@@ -546,6 +546,12 @@ pub trait SystemClipboard {
     /// skip HTML for large pastes, for text the app put on the clipboard itself, and when the
     /// clipboard's HTML does not belong to `pasted_text`; see [`ArboardClipboard`].
     fn paste_html_as_tsv(&mut self, pasted_text: &str) -> Option<String>;
+    /// The clipboard's raw HTML flavour under the same rules as
+    /// [`SystemClipboard::paste_html_as_tsv`] (hosts that import HTML themselves use it);
+    /// `None` when there is none. Defaults to `None`.
+    fn paste_html(&mut self, _pasted_text: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Text-only clipboard through egui (`OutputCommand::CopyText`).
@@ -659,6 +665,11 @@ impl SystemClipboard for ArboardClipboard {
     }
 
     fn paste_html_as_tsv(&mut self, pasted_text: &str) -> Option<String> {
+        self.paste_html(pasted_text)
+            .and_then(|html| html_to_tsv(&html))
+    }
+
+    fn paste_html(&mut self, pasted_text: &str) -> Option<String> {
         // Cheap checks first: no clipboard round trip for our own or huge pastes.
         if !html_paste_allowed(self.last_put, pasted_text, pasted_text) {
             return None;
@@ -669,10 +680,7 @@ impl SystemClipboard for ArboardClipboard {
         }
         drop(clip_text);
         let html = self.inner.get().html().ok()?;
-        if html.len() > MAX_HTML_PASTE_HTML {
-            return None;
-        }
-        html_to_tsv(&html)
+        (html.len() <= MAX_HTML_PASTE_HTML).then_some(html)
     }
 }
 

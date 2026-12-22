@@ -7,7 +7,9 @@ use crate::filter::{FilterDialog, FilterOutcome};
 use crate::find_replace::{FindOutcome, FindReplace};
 use crate::fmt::{group_digits, short_number};
 use crate::grid_view::{selected_ranges, GridAction, GridView, Palette, MAC};
-use crate::host::{unsupported, DemoHost, DocumentHost, EditOp, HostEvent, SaveKind};
+use crate::host::{
+    same_clipboard, unsupported, DemoHost, DocumentHost, EditOp, HostEvent, SaveKind,
+};
 use crate::insert_delete::{
     direct_op, InsDelDialog, InsDelKind, InsDelOp, InsDelOutcome, CONFIRM_LIMIT,
 };
@@ -61,34 +63,6 @@ enum Cut {
         range: CellRange,
         text: Arc<str>,
     },
-}
-
-/// Whether pasted text is the text we put on the clipboard (platforms may rewrite line ends):
-/// equal once `\r\n` counts as `\n` and trailing line ends are ignored. Compares in one pass
-/// without allocating (clipboard texts can be hundreds of megabytes).
-fn same_clipboard(ours: &str, pasted: &str) -> bool {
-    fn trim(mut s: &str) -> &str {
-        loop {
-            if let Some(t) = s.strip_suffix("\r\n") {
-                s = t;
-            } else if let Some(t) = s.strip_suffix('\n') {
-                s = t;
-            } else {
-                return s;
-            }
-        }
-    }
-    fn norm(s: &str) -> impl Iterator<Item = char> + '_ {
-        let mut it = s.chars().peekable();
-        std::iter::from_fn(move || {
-            let c = it.next()?;
-            if c == '\r' && it.peek() == Some(&'\n') {
-                return it.next();
-            }
-            Some(c)
-        })
-    }
-    norm(trim(ours)).eq(norm(trim(pasted)))
 }
 
 #[derive(Clone, Debug)]
@@ -723,7 +697,12 @@ impl VastgridApp {
                         }
                     }
                 }
-                HostEvent::Copied { text, cells } => {
+                HostEvent::Copied {
+                    text,
+                    cells,
+                    html: host_html,
+                    cut: native_cut,
+                } => {
                     // O(1) here apart from the clipboard itself: the host counted the cells and
                     // the cut shares the text.
                     if let Some(Cut::Copying(range)) = self.cut.take() {
@@ -733,12 +712,17 @@ impl VastgridApp {
                             text: text.clone(),
                         });
                         self.toast("Cut: paste to move the cells", false);
+                    } else if native_cut {
+                        // The host moves the cells itself on the next paste.
+                        self.toast("Cut: paste to move the cells", false);
                     } else if cells > 1000 {
                         self.toast("Copied to the clipboard", false);
                     }
                     let html =
                         if self.clipboard.supports_html() && text.len() <= HTML_CLIPBOARD_LIMIT {
-                            tsv_to_html(&text)
+                            // The host's own table (formats, raw values) beats one rebuilt from
+                            // the text.
+                            host_html.map_or_else(|| tsv_to_html(&text), |h| h.to_string())
                         } else {
                             String::new()
                         };
@@ -1161,6 +1145,18 @@ impl VastgridApp {
             .save_file()
         {
             host.save(&p, kind);
+            // Only now: the list may wait for the whole workbook to finish loading.
+            let dropped = if kind == SaveKind::Xlsx {
+                host.dropped_on_save()
+            } else {
+                Vec::new()
+            };
+            if !dropped.is_empty() {
+                self.toast(
+                    format!("Saved without unsupported features: {}", dropped.join(", ")),
+                    true,
+                );
+            }
         }
     }
 
@@ -1738,6 +1734,13 @@ impl VastgridApp {
                     ui.spinner();
                     ui.label("Searching for data edge…");
                 }
+                if self.host.as_ref().is_some_and(|h| h.calculating()) {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label("Calculating…");
+                    // The recalculation ends without a host event: keep polling its flag.
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
                 let status = self.host.as_ref().and_then(|h| h.job_status());
                 if let Some(js) = status {
                     ui.separator();
@@ -2104,6 +2107,7 @@ impl VastgridApp {
         }
         let mut jumped = false;
         for a in actions {
+            let mut paste_html: Option<String> = None;
             let a = match a {
                 GridAction::Jump { key, extend } => {
                     self.push_jump(key, extend);
@@ -2118,12 +2122,21 @@ impl VastgridApp {
                     self.apply_insdel(op);
                     continue;
                 }
-                GridAction::Paste { row, col, text } => GridAction::Paste {
-                    row,
-                    col,
-                    // A richer clipboard flavour (HTML tables from other spreadsheets) wins.
-                    text: self.clipboard.paste_html_as_tsv(&text).unwrap_or(text),
-                },
+                GridAction::Paste { row, col, text } => {
+                    if self.host.as_ref().is_some_and(|h| h.wants_html_paste()) {
+                        // The host picks between its own snapshot, the HTML table and the text.
+                        paste_html = self.clipboard.paste_html(&text);
+                        GridAction::Paste { row, col, text }
+                    } else {
+                        GridAction::Paste {
+                            row,
+                            col,
+                            // A richer clipboard flavour (HTML tables from other spreadsheets)
+                            // wins.
+                            text: self.clipboard.paste_html_as_tsv(&text).unwrap_or(text),
+                        }
+                    }
+                }
                 a => a,
             };
             let Some(host) = &mut self.host else {
@@ -2141,6 +2154,12 @@ impl VastgridApp {
                 GridAction::Copy => {
                     self.cut = None;
                     host.copy(&self.grid.sel);
+                    Ok(())
+                }
+                GridAction::Cut if host.native_cut() => {
+                    // The host moves the cells on paste: no app-side cut state.
+                    self.cut = None;
+                    host.cut(&self.grid.sel);
                     Ok(())
                 }
                 GridAction::Cut => {
@@ -2165,10 +2184,10 @@ impl VastgridApp {
                                 .to_string())
                         } else {
                             host.clear_ranges(&[range])
-                                .and_then(|()| host.paste_tsv((row, col), &text))
+                                .and_then(|()| host.paste((row, col), &text, None))
                         }
                     }
-                    _ => host.paste_tsv((row, col), &text),
+                    _ => host.paste((row, col), &text, paste_html.as_deref()),
                 },
                 GridAction::Sort { col, descending } => {
                     host.sort(vec![SortKey {

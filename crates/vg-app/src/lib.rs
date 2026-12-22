@@ -4,7 +4,8 @@
 //!   status bar, dialogs and toasts.
 //! - [`grid_view::GridView`]: the custom painted, virtualized grid widget.
 //! - [`host::DocumentHost`]: the only door to data, with a demo implementation over
-//!   `vg_grid::DemoModel` and (feature `doc`) one over `vg_doc::Document`.
+//!   `vg_grid::DemoModel` and (feature `doc`) one over `vg_doc::Document`, which supports every
+//!   editing operation (fill, find/replace, insert/delete, native cut/copy/paste).
 //!
 //! # Running
 //!
@@ -24,8 +25,16 @@
 //!   is allocation-free: scroll math and `ViewportService::request/latest` are covered by
 //!   `vg-grid`'s `frame_budget` test, column layout, header lookup and selection geometry by
 //!   `grid_view::tests::grid_frame_work_does_not_allocate`.
-//! - Cut+paste is two undo steps (clear source, paste), and under the `doc` feature a
-//!   multi-range Delete is one undo step per range.
+//! - Under the `doc` feature a multi-range Delete is one undo step per range. Cut+paste is one
+//!   undo step there (vg-doc moves the cells), but only on the sheet and without a sort/filter
+//!   view, and a cut is cancelled by any later edit; the `--demo` table still cuts as two
+//!   undo steps (clear source, paste).
+//! - Copy and cut through vg-doc snapshot the range on the UI thread and are limited to
+//!   `vg_doc::MAX_CELL_OP` (4 million) cells; the demo table copies up to
+//!   [`host::COPY_LIMIT`] cells.
+//! - Find uses Excel wildcards (`*`, `?`, `~`) for documents opened through vg-doc, and
+//!   inserting or deleting rows/columns is refused (with vg-doc's message) while the sheet is
+//!   sorted or filtered, a job is running, or the file is still loading.
 pub mod app;
 pub mod args;
 pub mod clipboard;
