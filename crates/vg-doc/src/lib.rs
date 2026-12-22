@@ -1641,6 +1641,7 @@ impl Document {
 
     /// Drained by the UI every frame in which it was woken.
     pub fn poll(&mut self) -> Vec<DocEvent> {
+        self.start_formula_scans();
         let mut out: Vec<DocEvent> = self
             .shared
             .events

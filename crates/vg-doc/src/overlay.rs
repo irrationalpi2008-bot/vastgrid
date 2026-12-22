@@ -33,33 +33,64 @@ pub struct Seg {
     pub src: Option<u64>,
 }
 
-/// Piecewise map from logical indices to source indices along one axis. Indices at or past
-/// [`AxisMap::len`] map to nothing. Source indices increase with logical ones (only inserts and
-/// deletes are expressible, never moves), which keeps the inverse a binary search.
+/// Piecewise map from logical indices to source indices along one axis. Source indices
+/// increase with logical ones (only inserts and deletes are expressible, never moves), which
+/// keeps the inverse a binary search.
+///
+/// Past [`AxisMap::len`] the map either maps nothing (closed map: rows, whose count is final
+/// once a row edit is allowed) or continues as an identity TAIL: logical `len + k` is source
+/// `tail + k`, without bound. Column maps are open-ended because a CSV source widens lazily
+/// while it is read (a later, longer record adds columns): those columns must stay visible and
+/// be saved however late they appear.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AxisMap {
     segs: Vec<Seg>,
+    /// Source index of logical index `len()` for an open-ended map.
+    tail: Option<u64>,
 }
 
 impl AxisMap {
-    /// `0..n` mapped onto itself.
+    /// `0..n` mapped onto itself, nothing past it (closed).
     pub fn identity(n: u64) -> AxisMap {
         let mut m = AxisMap::default();
         m.push(n, Some(0));
         m
     }
 
-    /// Logical length covered by the map.
+    /// Every index mapped onto itself, without bound (open-ended).
+    pub fn open_identity() -> AxisMap {
+        AxisMap {
+            segs: Vec::new(),
+            tail: Some(0),
+        }
+    }
+
+    /// Logical length covered by the explicit segments (the tail starts here).
     pub fn len(&self) -> u64 {
         self.segs.last().map_or(0, |s| s.start + s.len)
     }
 
-    /// True when this is exactly `identity(n)`.
+    /// Source index of logical index `len()` when the map is open-ended.
+    pub fn tail(&self) -> Option<u64> {
+        self.tail
+    }
+
+    /// Logical length backed by a source of `src_len` indices.
+    pub fn backed(&self, src_len: u64) -> u64 {
+        self.len() + self.tail.map_or(0, |t| src_len.saturating_sub(t))
+    }
+
+    /// True when the map changes nothing: `identity(n)` for a closed map, or the open
+    /// identity.
     pub fn is_identity(&self, n: u64) -> bool {
-        match self.segs.as_slice() {
-            [] => n == 0,
-            [s] => s.start == 0 && s.len == n && s.src == Some(0),
+        let straight = match self.segs.as_slice() {
+            [] => true,
+            [s] => s.start == 0 && s.src == Some(0),
             _ => false,
+        };
+        match self.tail {
+            None => straight && self.len() == n,
+            Some(t) => straight && t == self.len(),
         }
     }
 
@@ -84,17 +115,29 @@ impl AxisMap {
 
     /// Source index of logical index `i`.
     pub fn get(&self, i: u64) -> Option<u64> {
+        let len = self.len();
+        if i >= len {
+            return self.tail.map(|t| t + (i - len));
+        }
         let k = self.segs.partition_point(|s| s.start + s.len <= i);
         let s = self.segs.get(k)?;
-        (s.start <= i).then_some(())?;
         s.src.map(|x| x + (i - s.start))
     }
 
-    /// Segments clipped to `range` (only the part of `range` the map covers).
+    /// Segments clipped to `range` (including the tail, if the map has one).
     pub fn segments(&self, range: Range<u64>) -> impl Iterator<Item = Seg> + '_ {
         let k = self
             .segs
             .partition_point(|s| s.start + s.len <= range.start);
+        let len = self.len();
+        let tail = self.tail.and_then(|t| {
+            let lo = range.start.max(len);
+            (lo < range.end).then(|| Seg {
+                start: lo,
+                len: range.end - lo,
+                src: Some(t + (lo - len)),
+            })
+        });
         self.segs[k..]
             .iter()
             .take_while(move |s| s.start < range.end)
@@ -107,22 +150,40 @@ impl AxisMap {
                     src: s.src.map(|x| x + (lo - s.start)),
                 }
             })
+            .chain(tail)
     }
 
     /// Inverse lookup table (source index -> logical index) for many queries.
     pub fn inverse(&self) -> Inverse {
-        Inverse {
-            runs: self
-                .segs
-                .iter()
-                .filter_map(|s| s.src.map(|x| (x, s.len, s.start)))
-                .collect(),
+        let mut runs: Vec<(u64, u64, u64)> = self
+            .segs
+            .iter()
+            .filter_map(|s| s.src.map(|x| (x, s.len, s.start)))
+            .collect();
+        if let Some(t) = self.tail {
+            runs.push((t, u64::MAX - t, self.len()));
+        }
+        Inverse { runs }
+    }
+
+    /// Turns the first `upto - len()` indices of the tail into explicit segments.
+    fn extend_to(&mut self, upto: u64) {
+        let len = self.len();
+        if let (Some(t), true) = (self.tail, upto > len) {
+            self.push(upto - len, Some(t));
+            self.tail = Some(t + (upto - len));
         }
     }
 
-    /// Inserts `n` unmapped indices before `at` (no-op at or past the end).
+    /// Inserts `n` unmapped indices before `at` (no-op past the end of a closed map).
     pub fn insert(&mut self, at: u64, n: u64) {
-        if at >= self.len() || n == 0 {
+        self.extend_to(at);
+        let len = self.len();
+        if n == 0 || at > len || (at == len && self.tail.is_none()) {
+            return;
+        }
+        if at == len {
+            self.push(n, None);
             return;
         }
         let old = std::mem::take(&mut self.segs);
@@ -138,9 +199,10 @@ impl AxisMap {
         }
     }
 
-    /// Removes logical indices `at..at + n` (clipped to the map).
+    /// Removes logical indices `at..at + n` (from the tail too, for an open map).
     pub fn delete(&mut self, at: u64, n: u64) {
         let end = at.saturating_add(n);
+        self.extend_to(end);
         let old = std::mem::take(&mut self.segs);
         for s in old {
             let (lo, hi) = (s.start, s.start + s.len);
@@ -167,7 +229,7 @@ impl Inverse {
     pub fn get(&self, src: u64) -> Option<u64> {
         let k = self.runs.partition_point(|r| r.0 + r.1 <= src);
         let &(x, len, start) = self.runs.get(k)?;
-        (x <= src && src < x + len).then(|| start + (src - x))
+        (x <= src && src - x < len).then(|| start + (src - x))
     }
 }
 
@@ -240,7 +302,16 @@ enum ColPlan {
     Mapped {
         src: Option<Range<Col>>,
         idx: Vec<Option<usize>>,
+        /// The source read is exactly the window (cells can be passed on as they are).
+        contiguous: bool,
     },
+}
+
+/// Empties a row buffer so its allocation can be reused for rows of another lifetime (the
+/// in-place `collect` keeps the allocation; nothing is converted because it is empty).
+fn recycle<'b>(mut v: Vec<Raw<'_>>) -> Vec<Raw<'b>> {
+    v.clear();
+    v.into_iter().map(|_| Raw::Empty).collect()
 }
 
 /// Immutable (source + overlay) snapshot. Cheap to clone via Arc.
@@ -293,7 +364,7 @@ impl LogicalTable {
     /// Logical columns backed by the source (or blank inserted columns).
     pub fn src_cols(&self) -> Col {
         match &self.overlay.cols_map {
-            Some(m) => m.len() as Col,
+            Some(m) => m.backed(self.src.info().cols as u64) as Col,
             None => self.src.info().cols,
         }
     }
@@ -386,13 +457,20 @@ impl LogicalTable {
         let lo = srcs.iter().flatten().min().copied();
         let hi = srcs.iter().flatten().max().copied();
         match (lo, hi) {
-            (Some(lo), Some(hi)) => ColPlan::Mapped {
-                src: Some(lo..hi + 1),
-                idx: srcs.iter().map(|s| s.map(|x| (x - lo) as usize)).collect(),
-            },
+            (Some(lo), Some(hi)) => {
+                let idx: Vec<Option<usize>> =
+                    srcs.iter().map(|s| s.map(|x| (x - lo) as usize)).collect();
+                let contiguous = idx.iter().enumerate().all(|(k, i)| *i == Some(k));
+                ColPlan::Mapped {
+                    src: Some(lo..hi + 1),
+                    idx,
+                    contiguous,
+                }
+            }
             _ => ColPlan::Mapped {
                 src: None,
                 idx: vec![None; cols.len()],
+                contiguous: false,
             },
         }
     }
@@ -418,6 +496,7 @@ impl LogicalTable {
         let plan = self.col_plan(&cols);
         let ix = (!self.overlay.cells.is_empty()).then(|| self.index());
         let mut blank: Vec<Raw<'_>> = Vec::with_capacity(cols.len());
+        let mut spare: Vec<Raw<'static>> = Vec::with_capacity(cols.len());
         for seg in self.row_segs(rows.start..end) {
             let src_range = match &plan {
                 ColPlan::Identity => Some(cols.clone()),
@@ -428,33 +507,34 @@ impl LogicalTable {
                     self.src.read(s0..s0 + seg.len, sc, &mut |sr, cells| {
                         let r = seg.start + (sr - s0);
                         let edited_row = ix.is_some_and(|ix| ix.rows.contains(&r));
+                        let mut row = recycle(std::mem::take(&mut spare));
                         match &plan {
-                            ColPlan::Identity if !edited_row => f(r, cells),
+                            ColPlan::Identity if !edited_row => return f(r, cells),
+                            ColPlan::Mapped {
+                                contiguous: true, ..
+                            } if !edited_row => return f(r, cells),
                             ColPlan::Identity => {
-                                let row: Vec<Raw<'_>> = cells
-                                    .iter()
-                                    .zip(cols.clone())
-                                    .map(|(raw, c)| match self.edit(r, c) {
+                                row.extend(cells.iter().zip(cols.clone()).map(|(raw, c)| {
+                                    match self.edit(r, c) {
                                         Some(e) => edited(e),
                                         None => raw.clone(),
-                                    })
-                                    .collect();
-                                f(r, &row);
+                                    }
+                                }));
                             }
                             ColPlan::Mapped { idx, .. } => {
-                                let row: Vec<Raw<'_>> = idx
-                                    .iter()
-                                    .zip(cols.clone())
-                                    .map(|(i, c)| match self.edit(r, c) {
-                                        Some(e) if edited_row => edited(e),
-                                        _ => i
+                                row.extend(idx.iter().zip(cols.clone()).map(|(i, c)| {
+                                    let edit = if edited_row { self.edit(r, c) } else { None };
+                                    match edit {
+                                        Some(e) => edited(e),
+                                        None => i
                                             .and_then(|i| cells.get(i))
                                             .map_or(Raw::Empty, Raw::clone),
-                                    })
-                                    .collect();
-                                f(r, &row);
+                                    }
+                                }));
                             }
                         }
+                        f(r, &row);
+                        spare = recycle(row);
                     })?;
                 }
                 _ => {

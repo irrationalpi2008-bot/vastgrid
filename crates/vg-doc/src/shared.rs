@@ -9,14 +9,7 @@ use crate::overlay::{LogicalTable, Overlay};
 use crate::DocEvent;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use vg_core::{
-    CellRange, Col, DateSystem, Notifier, Row, RowMap, SheetId, StyleSheet, TableSource,
-};
-
-/// Source cells (SOURCE coordinates) holding formulas, found by one scan of a source
-/// (`crate::structure`). Tied to the source by a weak pointer so it never keeps a released
-/// (unmapped) file alive and is recomputed after the file is replaced.
-pub type SourceFormulas = (Weak<dyn TableSource>, Arc<Vec<(Row, Col)>>);
+use vg_core::{CellRange, DateSystem, Notifier, Row, RowMap, SheetId, StyleSheet, TableSource};
 
 /// A virtual calculated column created by `fill_down` (LOGICAL coordinates).
 #[derive(Clone, Debug, PartialEq)]
@@ -81,8 +74,8 @@ pub struct Sheet {
     pub doc: Weak<DocShared>,
     /// Minimum (rows, cols) reported by `shape` (a new empty workbook shows a blank grid).
     pub pad: (u64, vg_core::Col),
-    /// Cached scan of the formulas stored in the source (see [`SourceFormulas`]).
-    pub src_formulas: Mutex<Option<SourceFormulas>>,
+    /// Background scan of the formulas stored in the source (`crate::structure`).
+    pub src_formulas: Mutex<Option<crate::structure::FormulaScan>>,
 }
 
 impl Sheet {

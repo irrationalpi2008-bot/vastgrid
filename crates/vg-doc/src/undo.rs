@@ -2,16 +2,16 @@
 //! single grouped command), applied forwards for do/redo and backwards for undo.
 //!
 //! Structural edits (row/column insert/delete, `crate::structure`) are recorded as
-//! [`Command::Structure`]: before/after snapshots of every sheet they touched (the Arc'd overlay
-//! with its axis maps, and the formula blocks). Applying one installs a snapshot and re-syncs the
-//! formula engine for those sheets. Snapshots share their overlays with the document, so the
-//! memory they hold is proportional to the edits, never to the source.
+//! [`Command::Structure`]: per touched sheet the axis edit plus exactly what it removed and
+//! rewrote (see `crate::structure::SheetDelta`), so the log holds memory proportional to what
+//! the edit changed, never a copy of the overlay.
 use crate::calc::Calc;
-use crate::overlay::{CellEdit, Key, LogicalTable, Overlay};
+use crate::overlay::{CellEdit, Key, LogicalTable};
 use crate::shared::{Block, DocShared};
+pub use crate::structure::StructureChange;
 use crate::DocEvent;
 use std::sync::Arc;
-use vg_core::{CellRange, CellRef, Col, DefinedName, Row, SheetId};
+use vg_core::{CellRange, CellRef, Col, SheetId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
@@ -48,32 +48,9 @@ pub enum Command {
         cols: Vec<ColFmtChange>,
     },
     Group(Vec<Command>),
-    /// Row/column insert/delete: whole-sheet snapshots before and after.
+    /// Row/column insert/delete: an invertible delta per touched sheet
+    /// (see `crate::structure::StructureChange`).
     Structure(Arc<StructureChange>),
-}
-
-/// The state of one sheet that a structural edit replaces.
-#[derive(Clone, Debug)]
-pub struct SheetSnap {
-    pub sheet: SheetId,
-    pub overlay: Arc<Overlay>,
-    pub append_base: Option<Row>,
-    pub blocks: Vec<Block>,
-}
-
-/// Before/after snapshots of a structural edit (only sheets it changed).
-#[derive(Debug)]
-pub struct StructureChange {
-    pub before: Vec<SheetSnap>,
-    pub after: Vec<SheetSnap>,
-    /// Workbook defined names (before, after) when any of them was rewritten.
-    pub names: Option<(Vec<DefinedName>, Vec<DefinedName>)>,
-}
-
-impl PartialEq for StructureChange {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
 }
 
 /// The whole sheet, as far as the formula engine can address it.
@@ -185,40 +162,7 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
             }
             doc.invalidate(*sheet);
         }
-        Command::Structure(change) => {
-            let snaps = if forward {
-                &change.after
-            } else {
-                &change.before
-            };
-            {
-                // Lock order: calc before sheet state.
-                let Ok(mut calc) = doc.calc.lock() else {
-                    return;
-                };
-                for snap in snaps {
-                    let Some(sh) = doc.sheet(snap.sheet) else {
-                        continue;
-                    };
-                    let Ok(mut st) = sh.state.write() else {
-                        continue;
-                    };
-                    st.data = Arc::new(LogicalTable::new(
-                        st.data.src.clone(),
-                        snap.overlay.clone(),
-                        snap.append_base,
-                    ));
-                    st.blocks = snap.blocks.clone();
-                    // A view over the other coordinates is meaningless; the document re-runs
-                    // the sheet's view pipeline (`Document::after_apply`).
-                    st.view = None;
-                    resync(&mut calc, snap.sheet, &st.data, &st.blocks);
-                }
-            }
-            for snap in snaps {
-                doc.invalidate(snap.sheet);
-            }
-        }
+        Command::Structure(change) => crate::structure::apply_change(doc, change, forward),
         Command::ColFmt { sheet, cols } => {
             let Some(sh) = doc.sheet(*sheet) else { return };
             if let Ok(mut st) = sh.state.write() {

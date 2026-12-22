@@ -7,61 +7,92 @@
 //! rows/columns to source rows/columns (inserted ones map to nothing and read blank), and every
 //! piece of state keyed by logical coordinates is re-keyed: overlay cells, per-cell and
 //! whole-column number formats, appended rows and formula blocks. See `overlay.rs` for how reads
-//! translate through the maps (segment by segment; identity maps cost nothing).
+//! translate through the maps (segment by segment; identity maps cost nothing). Column maps are
+//! open-ended (an identity tail past the last edit) so columns a CSV source only discovers
+//! later, in longer records, stay visible and are saved.
 //!
 //! Formulas follow Excel ([`crate::refs::adjust_formula`]): references at or after an insert
 //! move, ranges that straddle it grow, references into deleted rows/columns become `#REF!` and
-//! ranges that lose part of their extent shrink. This applies to every formula in every sheet
-//! that refers to the edited sheet:
+//! ranges that lose part of their extent shrink. This applies to every formula on the edited
+//! sheet and to every formula elsewhere that mentions the edited sheet's name (a cheap textual
+//! filter decides which ones are parsed at all):
 //! - overlay formulas (typed, pasted or filled) are rewritten in place;
 //! - formula blocks (virtual calculated columns) are moved, split around inserted rows (an
 //!   inserted row is blank, as in Excel, where a fill-down produces ordinary cells) and cut on
 //!   delete. A block stays one relative template only if the adjusted formulas of its cells are
 //!   still one template; a part where they are not is materialised into overlay formulas (up to
 //!   [`MAX_CELL_OP`] cells, otherwise the edit is refused);
-//! - formulas stored in the source (XLSX) are found by one scan of the source (cached per
-//!   source, at most [`MAX_FORMULA_SCAN`] cells per sheet, refused beyond) and every one whose
-//!   text changes becomes an overlay formula with the rewritten text, keeping its cached value
-//!   until the engine recalculates it. Unchanged source formulas keep reading through the maps,
-//!   so a later save writes correct formulas;
+//! - formulas stored in the source (XLSX) are found by a background scan started when the file
+//!   is opened (see [`FormulaScan`]); every one whose text changes becomes an overlay formula
+//!   with the rewritten text, keeping its cached value until the engine recalculates it.
+//!   Unchanged source formulas keep reading through the maps, so a later save writes correct
+//!   formulas;
 //! - workbook defined names are rewritten too.
 //!
-//! The formula engine is then re-synchronised for every touched sheet (all its formulas are
-//! cleared and registered again in the new coordinates) and a recalculation is kicked.
+//! A formula that cannot be parsed and is affected (on the edited sheet, or mentioning it)
+//! makes the edit fail with a message naming the cell, rather than being left silently wrong.
 //!
-//! Each edit is one undo step ([`Command::Structure`]: before/after snapshots of the touched
-//! sheets, sharing the overlays with the document).
+//! The formula engine is then re-synchronised (the edited sheet is cleared and registered again
+//! in the new coordinates; on other sheets only the rewritten cells are re-set) and a
+//! recalculation is kicked.
 //!
-//! # Limitations (documented, refused with `DocError::Unsupported`)
+//! # Undo
+//!
+//! Each edit is one undo step: [`Command::Structure`] holds a [`SheetDelta`] per touched sheet,
+//! i.e. the axis edit, the axis maps before/after (a few segments), the cells and formats the
+//! edit deleted, the formula cells it rewrote or created (old and new), and the sheet's formula
+//! blocks before/after. That is enough to invert the edit exactly and its size is proportional
+//! to what the edit changed, never to the overlay or the source.
+//!
+//! # Limitations (refused with `DocError::Unsupported`)
 //! - Not while the sheet is sorted or filtered (clear the view first): deleting the visible
-//!   rows of a filtered view, as Excel does, is out of scope.
-//! - Row edits wait until the file has finished loading; so do column edits on sources that
-//!   may store formulas (XLSX), which must be scanned completely first.
+//!   rows of a filtered view, as Excel does, is out of scope. Undoing/redoing a structural edit
+//!   clears the edited sheet's sort/filter (its rows and column indices no longer apply).
+//! - Row edits wait until the file has finished loading; so does any edit in a workbook whose
+//!   sources may store formulas (XLSX) until their formulas have been scanned. The scan runs in
+//!   the background from the first `Document::poll` after opening; an edit that needs it waits
+//!   up to [`SCAN_WAIT`] and otherwise asks to try again. Each sheet must have at most
+//!   [`MAX_FORMULA_SCAN`] cells (every sheet is needed: any of them may refer to the edited
+//!   one).
 //! - Not while a save is running.
 //! - Inserts that would push non-empty cells past the last row the formula engine addresses
-//!   ([`vg_formula::MAX_ROW`]) or past column XFD.
+//!   ([`vg_formula::MAX_ROW`]) or past column XFD (number formats pushed past it are dropped).
 //! - Inserted rows and columns are blank and unformatted (Excel copies the formatting of the
 //!   row above / column to the left; not done here). Whole-column number formats move with
 //!   their columns.
-//! - Running searches, statistics and find/replace jobs are cancelled (their results would be
-//!   in the old coordinates).
+//! - Running or finished-but-undelivered searches, statistics and find/replace jobs are
+//!   cancelled (their results would be in the old coordinates).
 use crate::backend::SourceKind;
 use crate::overlay::{AxisMap, CellEdit, Key, LogicalTable, Overlay};
 use crate::refs::{adjust_formula, RefCtx, RefEdit};
-use crate::shared::{Block, Sheet};
-use crate::undo::{Command, SheetSnap, StructureChange};
-use crate::{poisoned, DocError, Document, Kind, Work, MAX_CELL_OP};
-use rustc_hash::FxHashMap;
-use std::sync::Arc;
-use vg_core::{CellRange, CellRef, Col, DefinedName, Row, SheetId, Value};
+use crate::shared::{Block, DocShared, Sheet};
+use crate::undo::{resync, Command};
+use crate::{poisoned, DocError, Document, JobResult, Kind, Work, MAX_CELL_OP};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use vg_core::{CellRange, CellRef, Col, DefinedName, Row, SheetId, TableSource, Value};
 use vg_formula::{Axis, Expr, ParseCtx, RefKind};
 
-/// Largest source (rows x columns of one sheet) scanned for stored formulas before its first
-/// structural edit; sources that may store formulas and are larger refuse structural edits.
+/// Largest source (rows x columns of one sheet) scanned for stored formulas; sources that may
+/// store formulas and are larger refuse structural edits.
 pub const MAX_FORMULA_SCAN: u64 = 32_000_000;
+
+/// How long a structural edit waits for a background formula scan that is still running.
+pub const SCAN_WAIT: Duration = Duration::from_millis(300);
 
 const MAX_ROW: u64 = vg_formula::MAX_ROW;
 const MAX_COL: u64 = vg_formula::MAX_COL;
+
+/// Jobs whose results are in document coordinates (cancelled by a structural edit).
+const COORD_JOBS: [Kind; 5] = [
+    Kind::Search,
+    Kind::Stats,
+    Kind::Summary,
+    Kind::Find,
+    Kind::Replace,
+];
 
 impl Document {
     /// Inserts `n` blank rows before row `at` (view coordinates, as `set_cell`; the sheet must
@@ -145,13 +176,9 @@ impl Document {
                 )));
             }
         }
-        let mut src_formulas = Vec::with_capacity(sheets.len());
-        for (s, (data, _)) in sheets.iter().zip(&snaps) {
-            src_formulas.push(self.source_formulas(s, data)?);
-        }
+        let src_formulas = self.source_formulas(&sheets, &snaps)?;
         let mut budget = MAX_CELL_OP;
-        let mut before = Vec::new();
-        let mut after = Vec::new();
+        let mut deltas = Vec::new();
         for ((s, (data, blocks)), srcf) in sheets.iter().zip(&snaps).zip(&src_formulas) {
             let job = SheetJob {
                 id: s.id,
@@ -163,26 +190,14 @@ impl Document {
                 ax,
                 names: &names,
             };
-            if let Some((overlay, append_base, new_blocks)) = job.run(&mut budget)? {
-                before.push(SheetSnap {
-                    sheet: s.id,
-                    overlay: data.overlay.clone(),
-                    append_base: data.append_base,
-                    blocks: blocks.clone(),
-                });
-                after.push(SheetSnap {
-                    sheet: s.id,
-                    overlay: Arc::new(overlay),
-                    append_base,
-                    blocks: new_blocks,
-                });
+            if let Some(d) = job.run(&mut budget)? {
+                deltas.push(d);
             }
         }
         let defined =
             rewrite_names(&self.names, &names, sheet, &edit).map(|new| (self.names.clone(), new));
         let cmd = Command::Structure(Arc::new(StructureChange {
-            before,
-            after,
+            sheets: deltas,
             names: defined,
         }));
         self.apply(&cmd, true);
@@ -192,8 +207,8 @@ impl Document {
     }
 
     /// Document-level follow-up of applying `cmd` (do, undo or redo): structural edits swap the
-    /// defined names, cancel jobs whose results are in the old coordinates and re-run the views
-    /// of the sheets they touched.
+    /// defined names, cancel jobs whose results are in the old coordinates (running or finished
+    /// but not yet delivered) and clear the sort/filter of the edited sheet.
     pub(crate) fn after_apply(&mut self, cmd: &Command, forward: bool) {
         match cmd {
             Command::Group(v) => {
@@ -205,22 +220,22 @@ impl Document {
                 if let Some((before, after)) = &ch.names {
                     self.names = if forward { after } else { before }.clone();
                 }
-                for k in [
-                    Kind::Search,
-                    Kind::Stats,
-                    Kind::Summary,
-                    Kind::Find,
-                    Kind::Replace,
-                ] {
+                for k in COORD_JOBS {
                     self.supersede(k);
                 }
-                for snap in &ch.after {
+                for j in &mut self.jobs {
+                    if COORD_JOBS.contains(&j.kind) {
+                        j.work = Work::Ready(JobResult::Cancelled);
+                    }
+                }
+                for d in ch.sheets.iter().filter(|d| d.shift.is_some()) {
                     let has_view = self
                         .views
-                        .get(snap.sheet.0 as usize)
-                        .is_some_and(|v| !v.is_empty());
+                        .get(d.sheet.0 as usize)
+                        .is_some_and(|v| !v.is_empty())
+                        || self.jobs.iter().any(|j| j.kind == Kind::View(d.sheet));
                     if has_view {
-                        self.relaunch_view(snap.sheet);
+                        self.clear_view(d.sheet);
                     }
                 }
             }
@@ -228,58 +243,217 @@ impl Document {
         }
     }
 
-    /// Source cells holding formulas (SOURCE coordinates), scanned once per source.
+    /// Starts the background formula scan of every sheet whose source may store formulas and
+    /// has none yet (cheap when there is nothing to do; called from `poll`).
+    pub(crate) fn start_formula_scans(&self) {
+        if matches!(self.kind, SourceKind::Csv { .. }) {
+            return;
+        }
+        for sh in self.shared.sheet_list() {
+            let src = sh.data().src.clone();
+            let info = src.info();
+            if !info.rows_exact {
+                continue;
+            }
+            let Ok(mut state) = sh.src_formulas.lock() else {
+                continue;
+            };
+            if state.as_ref().is_some_and(|s| same_src(s.src(), &src)) {
+                continue;
+            }
+            let cells = info.rows.saturating_mul(info.cols as u64);
+            if cells > MAX_FORMULA_SCAN {
+                *state = Some(FormulaScan::TooLarge {
+                    src: Arc::downgrade(&src),
+                    cells,
+                });
+                continue;
+            }
+            let done = Arc::new(AtomicU64::new(0));
+            *state = Some(FormulaScan::Running {
+                src: Arc::downgrade(&src),
+                done: done.clone(),
+                total: cells,
+            });
+            let weak = Arc::downgrade(&sh);
+            let spawned = std::thread::Builder::new()
+                .name("vg-formula-scan".into())
+                .spawn(move || scan_thread(weak, src, done));
+            if spawned.is_err() {
+                *state = None;
+            }
+        }
+    }
+
+    /// Source cells holding formulas (SOURCE coordinates) of every sheet, from the background
+    /// scans (waiting up to [`SCAN_WAIT`] for running ones).
     fn source_formulas(
         &self,
-        sh: &Sheet,
-        data: &LogicalTable,
-    ) -> Result<Arc<Vec<(Row, Col)>>, DocError> {
+        sheets: &[Arc<Sheet>],
+        snaps: &[(Arc<LogicalTable>, Vec<Block>)],
+    ) -> Result<Vec<Arc<Vec<(Row, Col)>>>, DocError> {
         if matches!(self.kind, SourceKind::Csv { .. }) {
-            return Ok(Arc::default());
+            return Ok(vec![Arc::default(); sheets.len()]);
         }
-        let src = &data.src;
-        let mut cache = sh.src_formulas.lock().map_err(|_| poisoned())?;
-        if let Some((w, list)) = cache.as_ref() {
-            if std::sync::Weak::ptr_eq(w, &Arc::downgrade(src)) {
-                return Ok(list.clone());
-            }
-        }
-        let info = src.info();
-        if !info.rows_exact {
-            return Err(DocError::Unsupported(
-                "rows and columns can be inserted or deleted once the file has finished loading"
-                    .into(),
-            ));
-        }
-        let cells = info.rows.saturating_mul(info.cols as u64);
-        if cells > MAX_FORMULA_SCAN {
-            return Err(DocError::Unsupported(format!(
-                "this sheet has {cells} cells; rows and columns can be inserted or deleted in \
-                 sheets of up to {MAX_FORMULA_SCAN} cells that may contain formulas (save as \
-                 CSV to lift the limit)"
-            )));
-        }
-        let mut list = Vec::new();
-        for r in 0..info.rows {
-            for c in 0..info.cols {
-                if src.formula(r, c).is_some() {
-                    list.push((r, c));
+        let deadline = Instant::now() + SCAN_WAIT;
+        loop {
+            self.start_formula_scans();
+            let mut out = Vec::with_capacity(sheets.len());
+            for (sh, (data, _)) in sheets.iter().zip(snaps) {
+                let src = &data.src;
+                if !src.info().rows_exact {
+                    return Err(DocError::Unsupported(
+                        "rows and columns can be inserted or deleted once the workbook has \
+                         finished loading"
+                            .into(),
+                    ));
+                }
+                let state = sh.src_formulas.lock().map_err(|_| poisoned())?;
+                match state.as_ref() {
+                    Some(FormulaScan::Done { src: w, cells }) if same_src(w, src) => {
+                        out.push(cells.clone())
+                    }
+                    Some(FormulaScan::TooLarge { src: w, cells }) if same_src(w, src) => {
+                        return Err(DocError::Unsupported(format!(
+                            "a sheet of this workbook has {cells} cells; rows and columns can \
+                             be inserted or deleted in workbooks whose sheets have up to \
+                             {MAX_FORMULA_SCAN} cells (save as CSV to lift the limit)"
+                        )));
+                    }
+                    _ => break,
                 }
             }
+            if out.len() == sheets.len() {
+                return Ok(out);
+            }
+            if Instant::now() >= deadline {
+                return Err(DocError::Unsupported(
+                    "still analysing the formulas in this workbook; try again in a moment".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        let list = Arc::new(list);
-        *cache = Some((Arc::downgrade(src), list.clone()));
-        Ok(list)
     }
 }
 
+// ------------------------------------------------------------------ source formula scan
+
+/// State of the background scan of one sheet's source for stored formulas. Every state names
+/// the source it is about by a weak pointer, so it never keeps a released (unmapped) file
+/// alive and a replaced source is scanned again.
+pub enum FormulaScan {
+    Running {
+        src: Weak<dyn TableSource>,
+        /// Cells probed so far (progress).
+        done: Arc<AtomicU64>,
+        total: u64,
+    },
+    /// Source cells (SOURCE coordinates) that store a formula.
+    Done {
+        src: Weak<dyn TableSource>,
+        cells: Arc<Vec<(Row, Col)>>,
+    },
+    /// More than [`MAX_FORMULA_SCAN`] cells: not scanned.
+    TooLarge {
+        src: Weak<dyn TableSource>,
+        cells: u64,
+    },
+}
+
+impl FormulaScan {
+    fn src(&self) -> &Weak<dyn TableSource> {
+        match self {
+            FormulaScan::Running { src, .. }
+            | FormulaScan::Done { src, .. }
+            | FormulaScan::TooLarge { src, .. } => src,
+        }
+    }
+
+    /// Fraction of the scan done (1.0 when finished).
+    pub fn progress(&self) -> f32 {
+        match self {
+            FormulaScan::Running { done, total, .. } => {
+                (done.load(Ordering::Relaxed) as f32 / (*total).max(1) as f32).min(1.0)
+            }
+            _ => 1.0,
+        }
+    }
+}
+
+fn same_src(w: &Weak<dyn TableSource>, src: &Arc<dyn TableSource>) -> bool {
+    std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(src))
+}
+
+/// Body of the scan thread: stops as soon as the sheet no longer shows `src` (closed, saved
+/// over, released before a replace).
+fn scan_thread(sheet: Weak<Sheet>, src: Arc<dyn TableSource>, done: Arc<AtomicU64>) {
+    let alive = || {
+        sheet
+            .upgrade()
+            .is_some_and(|s| std::ptr::addr_eq(Arc::as_ptr(&s.data().src), Arc::as_ptr(&src)))
+    };
+    let found = probe_source_formulas(&*src, &alive, &done);
+    let Some(sh) = sheet.upgrade() else { return };
+    let Ok(mut state) = sh.src_formulas.lock() else {
+        return;
+    };
+    let ours =
+        matches!(state.as_ref(), Some(FormulaScan::Running { src: w, .. }) if same_src(w, &src));
+    if ours {
+        *state = found.map(|cells| FormulaScan::Done {
+            src: Arc::downgrade(&src),
+            cells: Arc::new(cells),
+        });
+    }
+}
+
+/// Source cells that store a formula (SOURCE coordinates), or None when `alive` turned false.
+///
+/// Probes every cell, O(rows x cols). Issue #22 (vg-core `TableSource::for_each_formula`)
+/// makes this O(formulas); adopting it only changes this function.
+fn probe_source_formulas(
+    src: &dyn TableSource,
+    alive: &dyn Fn() -> bool,
+    done: &AtomicU64,
+) -> Option<Vec<(Row, Col)>> {
+    let info = src.info();
+    let mut out = Vec::new();
+    for r in 0..info.rows {
+        if r % 1024 == 0 {
+            if !alive() {
+                return None;
+            }
+            done.store(r * info.cols as u64, Ordering::Relaxed);
+        }
+        for c in 0..info.cols {
+            if src.formula(r, c).is_some() {
+                out.push((r, c));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// True when formula text might refer to sheet `name` (`name!` or `'name'!`, ignoring case).
+/// A cheap filter: a false positive only costs a parse.
+fn mentions_sheet(text: &str, name: &str) -> bool {
+    if !text.contains('!') {
+        return false;
+    }
+    let t = text.to_lowercase();
+    let n = name.to_lowercase();
+    t.contains(&format!("{n}!")) || t.contains(&format!("'{}'!", n.replace('\'', "''")))
+}
+
+// ------------------------------------------------------------------ the edit and its delta
+
 /// A row or column edit along one axis.
-#[derive(Copy, Clone, Debug)]
-struct AxisEdit {
-    rows: bool,
-    insert: bool,
-    at: u64,
-    n: u64,
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AxisEdit {
+    pub rows: bool,
+    pub insert: bool,
+    pub at: u64,
+    pub n: u64,
 }
 
 impl AxisEdit {
@@ -297,6 +471,14 @@ impl AxisEdit {
             at,
             n,
         })
+    }
+
+    /// The edit that undoes this one's re-keying.
+    fn inverse(self) -> AxisEdit {
+        AxisEdit {
+            insert: !self.insert,
+            ..self
+        }
     }
 
     fn what(&self) -> &'static str {
@@ -334,17 +516,18 @@ impl AxisEdit {
         Ok(())
     }
 
-    /// New index of `i` along the edited axis (None = deleted).
+    /// New index of `i` along the edited axis (None = deleted, or pushed off the sheet).
     fn index(&self, i: u64) -> Option<u64> {
-        if i < self.at {
-            Some(i)
+        let j = if i < self.at {
+            i
         } else if self.insert {
-            Some(i.saturating_add(self.n))
+            i.checked_add(self.n)?
         } else if i - self.at < self.n {
-            None
+            return None;
         } else {
-            Some(i - self.n)
-        }
+            i - self.n
+        };
+        (j <= self.max()).then_some(j)
     }
 
     /// New key of a cell (None = deleted).
@@ -365,6 +548,42 @@ impl AxisEdit {
     }
 }
 
+/// What a structural edit did to one sheet, enough to apply it again or invert it exactly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetDelta {
+    pub sheet: SheetId,
+    /// The axis edit when this is the edited sheet (re-keys everything); None for sheets whose
+    /// formulas were only rewritten.
+    pub shift: Option<AxisEdit>,
+    /// (before, after).
+    pub rows_map: (Option<Arc<AxisMap>>, Option<Arc<AxisMap>>),
+    pub cols_map: (Option<Arc<AxisMap>>, Option<Arc<AxisMap>>),
+    pub appended: (u64, u64),
+    pub append_base: (Option<Row>, Option<Row>),
+    /// Entries the re-keying dropped (deleted, or pushed off the sheet), at their OLD keys.
+    pub removed_cells: Vec<(Key, CellEdit)>,
+    pub removed_fmt: Vec<(Key, Arc<str>)>,
+    pub removed_col_fmt: Vec<(Col, Arc<str>)>,
+    /// Formula cells rewritten or created, at their NEW keys: (key, before, after).
+    pub cells: Vec<(Key, Option<CellEdit>, CellEdit)>,
+    /// Formula blocks (before, after).
+    pub blocks: (Vec<Block>, Vec<Block>),
+}
+
+/// A structural edit: one delta per sheet it touched, plus the defined names it rewrote.
+#[derive(Debug)]
+pub struct StructureChange {
+    pub sheets: Vec<SheetDelta>,
+    /// Workbook defined names (before, after) when any of them was rewritten.
+    pub names: Option<(Vec<DefinedName>, Vec<DefinedName>)>,
+}
+
+impl PartialEq for StructureChange {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
 fn rekey<V>(m: &mut FxHashMap<Key, V>, ax: AxisEdit) {
     *m = std::mem::take(m)
         .into_iter()
@@ -372,48 +591,116 @@ fn rekey<V>(m: &mut FxHashMap<Key, V>, ax: AxisEdit) {
         .collect();
 }
 
-/// Moves everything keyed by logical coordinates of the edited sheet and updates its maps.
-fn shift_overlay(o: &mut Overlay, data: &LogicalTable, ax: AxisEdit) {
-    rekey(&mut o.cells, ax);
-    rekey(&mut o.fmt, ax);
-    if ax.rows {
-        let backed = data.src_rows();
-        let rows = data.rows();
-        if ax.at < backed {
-            let mut m = o
-                .rows_map
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| AxisMap::identity(backed));
-            ax.apply_map(&mut m);
-            o.rows_map = (!m.is_identity(data.src.info().rows)).then(|| Arc::new(m));
+fn rekey_cols<V>(m: &mut FxHashMap<Col, V>, ax: AxisEdit) {
+    *m = std::mem::take(m)
+        .into_iter()
+        .filter_map(|(c, v)| ax.index(c as u64).map(|c| (c as Col, v)))
+        .collect();
+}
+
+/// Applies (or inverts) a delta to a sheet's overlay.
+fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
+    if forward {
+        if let Some(ax) = d.shift {
+            rekey(&mut o.cells, ax);
+            rekey(&mut o.fmt, ax);
+            if !ax.rows {
+                rekey_cols(&mut o.col_fmt, ax);
+            }
         }
-        if ax.insert {
-            if ax.at >= backed && ax.at < rows {
-                o.appended += ax.n;
-            }
-        } else {
-            let lo = ax.at.max(backed);
-            let hi = ax.at.saturating_add(ax.n).min(rows);
-            if hi > lo {
-                o.appended -= hi - lo;
-            }
+        for (k, _, new) in &d.cells {
+            o.cells.insert(*k, new.clone());
         }
     } else {
-        let backed = data.src_cols() as u64;
-        if ax.at < backed {
-            let mut m = o
-                .cols_map
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| AxisMap::identity(backed));
-            ax.apply_map(&mut m);
-            o.cols_map = (!m.is_identity(data.src.info().cols as u64)).then(|| Arc::new(m));
+        for (k, old, _) in &d.cells {
+            match old {
+                Some(e) => o.cells.insert(*k, e.clone()),
+                None => o.cells.remove(k),
+            };
         }
-        o.col_fmt = std::mem::take(&mut o.col_fmt)
-            .into_iter()
-            .filter_map(|(c, v)| ax.index(c as u64).map(|c| (c as Col, v)))
-            .collect();
+        if let Some(ax) = d.shift {
+            let inv = ax.inverse();
+            rekey(&mut o.cells, inv);
+            rekey(&mut o.fmt, inv);
+            if !ax.rows {
+                rekey_cols(&mut o.col_fmt, inv);
+            }
+            o.cells.extend(d.removed_cells.iter().cloned());
+            o.fmt.extend(d.removed_fmt.iter().cloned());
+            o.col_fmt.extend(d.removed_col_fmt.iter().cloned());
+        }
+    }
+    let pick = |p: &(Option<Arc<AxisMap>>, Option<Arc<AxisMap>>)| {
+        if forward {
+            p.1.clone()
+        } else {
+            p.0.clone()
+        }
+    };
+    o.rows_map = pick(&d.rows_map);
+    o.cols_map = pick(&d.cols_map);
+    o.appended = if forward { d.appended.1 } else { d.appended.0 };
+}
+
+fn single(k: Key) -> CellRange {
+    CellRange {
+        r0: k.0,
+        c0: k.1,
+        r1: k.0,
+        c1: k.1,
+    }
+}
+
+/// Applies a structural edit forwards (do/redo) or backwards (undo) and re-syncs the engine.
+pub(crate) fn apply_change(doc: &DocShared, ch: &StructureChange, forward: bool) {
+    {
+        // Lock order: calc before sheet state.
+        let Ok(mut calc) = doc.calc.lock() else {
+            return;
+        };
+        for d in &ch.sheets {
+            let Some(sh) = doc.sheet(d.sheet) else {
+                continue;
+            };
+            let Ok(mut st) = sh.state.write() else {
+                continue;
+            };
+            let mut o = (*st.data.overlay).clone();
+            apply_delta(&mut o, d, forward);
+            let base = if forward {
+                d.append_base.1
+            } else {
+                d.append_base.0
+            };
+            st.data = Arc::new(LogicalTable::new(st.data.src.clone(), Arc::new(o), base));
+            st.blocks = if forward { &d.blocks.1 } else { &d.blocks.0 }.clone();
+            if d.shift.is_some() {
+                // A view over the other coordinates is meaningless (the document clears the
+                // sheet's sort/filter in `Document::after_apply`).
+                st.view = None;
+            }
+            if d.shift.is_some() || d.blocks.0 != d.blocks.1 {
+                resync(&mut calc, d.sheet, &st.data, &st.blocks);
+                continue;
+            }
+            for (k, old, new) in &d.cells {
+                let at = CellRef { row: k.0, col: k.1 };
+                match if forward { Some(new) } else { old.as_ref() } {
+                    Some(e) if e.formula => {
+                        if calc.f.set_formula(d.sheet, at, &e.input[1..]).is_ok() {
+                            calc.any = true;
+                        }
+                    }
+                    _ => {
+                        calc.f.clear(d.sheet, single(*k));
+                        calc.f.mark_changed(d.sheet, at);
+                    }
+                }
+            }
+        }
+    }
+    for d in &ch.sheets {
+        doc.invalidate(d.sheet);
     }
 }
 
@@ -435,7 +722,11 @@ fn formula_edit(text: String, value: Value) -> CellEdit {
     }
 }
 
-/// The new state of one sheet after a structural edit (on it or on a sheet it refers to).
+fn a1(k: Key) -> String {
+    format!("{}{}", vg_core::col_name(k.1), k.0 + 1)
+}
+
+/// The delta of one sheet for a structural edit (on it or on a sheet it may refer to).
 struct SheetJob<'a> {
     id: SheetId,
     /// The edited sheet.
@@ -457,37 +748,103 @@ impl SheetJob<'_> {
         }
     }
 
-    /// Rewrites `text` (without '='); None when no reference changes or it does not parse.
-    fn adjust(&self, text: &str) -> Option<String> {
+    fn edited(&self) -> bool {
+        self.id == self.target
+    }
+
+    /// Whether a formula of this sheet can be affected at all (textual filter).
+    fn relevant(&self, text: &str) -> bool {
+        self.edited()
+            || self
+                .names
+                .get(self.target.0 as usize)
+                .is_some_and(|n| mentions_sheet(text, n))
+    }
+
+    fn unreadable(&self, at: &str, msg: &str) -> DocError {
+        let sheet = self
+            .names
+            .get(self.id.0 as usize)
+            .map_or("?", String::as_str);
+        DocError::Unsupported(format!(
+            "the formula in {sheet}!{at} cannot be read ({msg}); fix or clear it before \
+             inserting or deleting {}",
+            self.ax.what()
+        ))
+    }
+
+    /// Rewrites `text` (without '='): None when no reference changes; an error when an
+    /// affected formula cannot be parsed.
+    fn adjust_strict(&self, text: &str, at: Key) -> Result<Option<String>, DocError> {
+        if !self.relevant(text) {
+            return Ok(None);
+        }
+        adjust_formula(text, &self.ctx(), self.edit).map_err(|e| self.unreadable(&a1(at), &e))
+    }
+
+    /// Rewrites block template text that is known to parse.
+    fn adjust_lenient(&self, text: &str) -> Option<String> {
         adjust_formula(text, &self.ctx(), self.edit).ok().flatten()
     }
 
-    /// New (overlay, append_base, blocks), or None when the sheet does not change.
-    #[allow(clippy::type_complexity)]
-    fn run(
-        &self,
-        budget: &mut u64,
-    ) -> Result<Option<(Overlay, Option<Row>, Vec<Block>)>, DocError> {
-        let edited = self.id == self.target;
-        let data = self.data;
-        let mut o = (*data.overlay).clone();
-        let mut changed = edited;
-        if edited {
-            shift_overlay(&mut o, data, self.ax);
+    /// New key of a cell of this sheet.
+    fn new_key(&self, k: Key) -> Option<Key> {
+        if self.edited() {
+            self.ax.key(k)
+        } else {
+            Some(k)
         }
-        for e in o.cells.values_mut() {
+    }
+
+    /// Old key of a cell after the edit (None for cells in inserted rows/columns).
+    fn old_key(&self, k: Key) -> Option<Key> {
+        if self.edited() {
+            self.ax
+                .inverse()
+                .key(k)
+                .filter(|&o| self.ax.key(o) == Some(k))
+        } else {
+            Some(k)
+        }
+    }
+
+    /// The sheet's delta, or None when the edit does not change it.
+    fn run(&self, budget: &mut u64) -> Result<Option<SheetDelta>, DocError> {
+        let data = self.data;
+        let ov = &data.overlay;
+        let ax = self.ax;
+        let mut d = SheetDelta {
+            sheet: self.id,
+            shift: self.edited().then_some(ax),
+            rows_map: (ov.rows_map.clone(), ov.rows_map.clone()),
+            cols_map: (ov.cols_map.clone(), ov.cols_map.clone()),
+            appended: (ov.appended, ov.appended),
+            append_base: (data.append_base, data.append_base),
+            removed_cells: Vec::new(),
+            removed_fmt: Vec::new(),
+            removed_col_fmt: Vec::new(),
+            cells: Vec::new(),
+            blocks: (self.blocks.to_vec(), Vec::new()),
+        };
+        if self.edited() {
+            self.shift(&mut d);
+        }
+        // Overlay formulas.
+        for (k, e) in &ov.cells {
             if !e.formula {
                 continue;
             }
-            if let Some(t) = self.adjust(&e.input[1..]) {
-                e.input = format!("={t}").into();
-                changed = true;
+            let Some(nk) = self.new_key(*k) else { continue };
+            if let Some(t) = self.adjust_strict(&e.input[1..], *k)? {
+                let mut new = e.clone();
+                new.input = format!("={t}").into();
+                d.cells.push((nk, Some(e.clone()), new));
             }
         }
         // Formulas stored in the source, as long as nothing hides them.
         if !self.src_formulas.is_empty() {
-            let rinv = data.overlay.rows_map.as_ref().map(|m| m.inverse());
-            let cinv = data.overlay.cols_map.as_ref().map(|m| m.inverse());
+            let rinv = ov.rows_map.as_ref().map(|m| m.inverse());
+            let cinv = ov.cols_map.as_ref().map(|m| m.inverse());
             let backed = data.src_rows();
             for &(sr, sc) in self.src_formulas {
                 let lr = match &rinv {
@@ -502,53 +859,109 @@ impl SheetJob<'_> {
                     continue;
                 };
                 let at = CellRef { row: lr, col: lc };
-                if data.overlay.cells.contains_key(&(lr, lc))
+                if ov.cells.contains_key(&(lr, lc))
                     || self.blocks.iter().any(|b| b.range.contains(at))
                 {
                     continue;
                 }
-                let new_key = if edited {
-                    self.ax.key((lr, lc))
-                } else {
-                    Some((lr, lc))
+                let Some(nk) = self.new_key((lr, lc)) else {
+                    continue;
                 };
-                let Some(new_key) = new_key else { continue };
                 let Some(text) = data.src.formula(sr, sc) else {
                     continue;
                 };
-                if let Some(t) = self.adjust(&text) {
+                if let Some(t) = self.adjust_strict(&text, (lr, lc))? {
                     take_budget(budget, 1)?;
-                    o.cells
-                        .insert(new_key, formula_edit(t, data.src_value(lr, lc)));
-                    changed = true;
+                    d.cells
+                        .push((nk, None, formula_edit(t, data.src_value(lr, lc))));
                 }
             }
         }
-        let mut blocks = Vec::with_capacity(self.blocks.len());
+        // Formula blocks.
+        let mut created: FxHashSet<Key> = d.cells.iter().map(|c| c.0).collect();
         for b in self.blocks {
-            let parts = self.block_parts(b, budget)?;
-            if !matches!(parts.as_slice(), [Part::Block(x)] if x == b) {
-                changed = true;
+            if !self.edited() && !self.relevant(&b.anchor) {
+                d.blocks.1.push(b.clone());
+                continue;
             }
-            for p in parts {
+            for p in self.block_parts(b, budget)? {
                 match p {
-                    Part::Block(x) => blocks.push(x),
+                    Part::Block(x) => d.blocks.1.push(x),
                     Part::Cells(cells) => {
                         for (k, t) in cells {
-                            o.cells
-                                .entry(k)
-                                .or_insert_with(|| formula_edit(t, Value::Empty));
+                            let vacant = self.old_key(k).is_none_or(|o| !ov.cells.contains_key(&o));
+                            if vacant && created.insert(k) {
+                                d.cells.push((k, None, formula_edit(t, Value::Empty)));
+                            }
                         }
                     }
                 }
             }
         }
-        if !changed {
-            return Ok(None);
+        let changed = self.edited() || !d.cells.is_empty() || d.blocks.0 != d.blocks.1;
+        Ok(changed.then_some(d))
+    }
+
+    /// Fills in what re-keying the edited sheet drops, and its maps/appended rows after.
+    fn shift(&self, d: &mut SheetDelta) {
+        let ax = self.ax;
+        let data = self.data;
+        let ov = &data.overlay;
+        d.removed_cells = ov
+            .cells
+            .iter()
+            .filter(|(k, _)| ax.key(**k).is_none())
+            .map(|(k, e)| (*k, e.clone()))
+            .collect();
+        d.removed_fmt = ov
+            .fmt
+            .iter()
+            .filter(|(k, _)| ax.key(**k).is_none())
+            .map(|(k, f)| (*k, f.clone()))
+            .collect();
+        let mut appended = ov.appended;
+        if ax.rows {
+            let backed = data.src_rows();
+            let rows = data.rows();
+            if ax.at < backed {
+                let mut m = ov
+                    .rows_map
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| AxisMap::identity(backed));
+                ax.apply_map(&mut m);
+                d.rows_map.1 = (!m.is_identity(data.src.info().rows)).then(|| Arc::new(m));
+            }
+            if ax.insert {
+                if ax.at >= backed && ax.at < rows {
+                    appended += ax.n;
+                }
+            } else {
+                let lo = ax.at.max(backed);
+                let hi = ax.at.saturating_add(ax.n).min(rows);
+                if hi > lo {
+                    appended -= hi - lo;
+                }
+            }
+        } else {
+            d.removed_col_fmt = ov
+                .col_fmt
+                .iter()
+                .filter(|(c, _)| ax.index(**c as u64).is_none())
+                .map(|(c, f)| (*c, f.clone()))
+                .collect();
+            // Open-ended: columns the source only reveals later move with the edit too.
+            let mut m = ov
+                .cols_map
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(AxisMap::open_identity);
+            ax.apply_map(&mut m);
+            d.cols_map.1 = (!m.is_identity(0)).then(|| Arc::new(m));
         }
-        let base =
-            (o.appended > 0).then(|| data.append_base.unwrap_or_else(|| data.src.info().rows));
-        Ok(Some((o, base, blocks)))
+        d.appended.1 = appended;
+        d.append_base.1 =
+            (appended > 0).then(|| data.append_base.unwrap_or_else(|| data.src.info().rows));
     }
 
     /// The block's cells after the edit: blocks that are still one template, and cells
@@ -589,7 +1002,10 @@ impl SheetJob<'_> {
         };
         let cuts = match vg_formula::parse(&b.anchor, &pctx) {
             Ok(e) => self.breakpoints(&e, lo),
-            Err(_) => Vec::new(),
+            Err(e) => {
+                let at = vg_core::col_name(r.c0) + &(r.r0 + 1).to_string();
+                return Err(self.unreadable(&at, &e.to_string()));
+            }
         };
         // Template text of the block cell at position `p` along the axis (cross offset 0).
         let at_pos = |p: u64| -> String {
@@ -597,7 +1013,7 @@ impl SheetJob<'_> {
             let (dr, dc) = if ax.rows { (d, 0) } else { (0, d) };
             vg_formula::shift_formula(&b.anchor, dr, dc).unwrap_or_else(|_| b.anchor.clone())
         };
-        let adjusted = |t: String| self.adjust(&t).unwrap_or(t);
+        let adjusted = |t: String| self.adjust_lenient(&t).unwrap_or(t);
         let canon = |t: &str| match vg_formula::parse(t, &pctx) {
             Ok(e) => vg_formula::print(&e),
             Err(_) => t.to_string(),
