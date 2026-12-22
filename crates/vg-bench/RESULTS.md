@@ -79,9 +79,10 @@ Reading the table:
 - CSV peak RSS includes the resident pages of the memory-mapped file, so it grows to roughly the
   file size for scenarios that touch every row; those pages are reclaimable cache, not heap
   (heap-only figures are `rss_anon_mb` in the JSON).
-- XLSX first-rows is the time to the first painted window. For the 1G XLSX it is 9.7 s because
-  the first rows of a 120-column sheet sit in a 4.4 GB sheet XML stream that also has to be
-  inflated; load is the time until the whole sheet is in memory.
+- XLSX first-rows is dominated by `xl/sharedStrings.xml`, which vg-xlsx parses completely before
+  the first sheet rows: 36 MB in the 100M file (0.81 s) and 323 MB in the 1G file (9.7 s). The
+  generated text columns are all unique words, which is close to the worst case; workbooks with
+  few distinct strings open faster.
 - XLSX sort/filter/stats are about as fast at "1G" as at "100M": both tables have about 1M rows
   and the operation touches a single column; "1G" XLSX is wider (120 columns), not longer.
 - 5G as XLSX is `skipped`: the 1,048,576-row limit forces 596 columns, which is 625M cells or
