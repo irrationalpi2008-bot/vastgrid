@@ -634,12 +634,17 @@ impl Formulas for MockFormulas {
         self.values
             .retain(|(cs, at), _| !(*cs == s && range.contains(*at)));
         self.blocks.retain(|(bs, r, _)| {
-            !(*bs == s && range.contains(CellRef { row: r.r0, col: r.c0 }) && {
-                range.contains(CellRef {
-                    row: r.r1,
-                    col: r.c1,
+            !(*bs == s
+                && range.contains(CellRef {
+                    row: r.r0,
+                    col: r.c0,
                 })
-            })
+                && {
+                    range.contains(CellRef {
+                        row: r.r1,
+                        col: r.c1,
+                    })
+                })
         });
         self.dirty = true;
     }

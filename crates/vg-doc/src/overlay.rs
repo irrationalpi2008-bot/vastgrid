@@ -92,7 +92,9 @@ impl AxisMap {
 
     /// Segments clipped to `range` (only the part of `range` the map covers).
     pub fn segments(&self, range: Range<u64>) -> impl Iterator<Item = Seg> + '_ {
-        let k = self.segs.partition_point(|s| s.start + s.len <= range.start);
+        let k = self
+            .segs
+            .partition_point(|s| s.start + s.len <= range.start);
         self.segs[k..]
             .iter()
             .take_while(move |s| s.start < range.end)
@@ -343,9 +345,9 @@ impl LogicalTable {
             return Value::Empty;
         };
         let mut v = Value::Empty;
-        let _ = self
-            .src
-            .read(sr..sr + 1, sc..sc + 1, &mut |_, cells| v = cells[0].to_value());
+        let _ = self.src.read(sr..sr + 1, sc..sc + 1, &mut |_, cells| {
+            v = cells[0].to_value()
+        });
         v
     }
 
@@ -386,10 +388,7 @@ impl LogicalTable {
         match (lo, hi) {
             (Some(lo), Some(hi)) => ColPlan::Mapped {
                 src: Some(lo..hi + 1),
-                idx: srcs
-                    .iter()
-                    .map(|s| s.map(|x| (x - lo) as usize))
-                    .collect(),
+                idx: srcs.iter().map(|s| s.map(|x| (x - lo) as usize)).collect(),
             },
             _ => ColPlan::Mapped {
                 src: None,
@@ -426,38 +425,37 @@ impl LogicalTable {
             };
             match (seg.src, src_range) {
                 (Some(s0), Some(sc)) => {
-                    self.src
-                        .read(s0..s0 + seg.len, sc, &mut |sr, cells| {
-                            let r = seg.start + (sr - s0);
-                            let edited_row = ix.is_some_and(|ix| ix.rows.contains(&r));
-                            match &plan {
-                                ColPlan::Identity if !edited_row => f(r, cells),
-                                ColPlan::Identity => {
-                                    let row: Vec<Raw<'_>> = cells
-                                        .iter()
-                                        .zip(cols.clone())
-                                        .map(|(raw, c)| match self.edit(r, c) {
-                                            Some(e) => edited(e),
-                                            None => raw.clone(),
-                                        })
-                                        .collect();
-                                    f(r, &row);
-                                }
-                                ColPlan::Mapped { idx, .. } => {
-                                    let row: Vec<Raw<'_>> = idx
-                                        .iter()
-                                        .zip(cols.clone())
-                                        .map(|(i, c)| match self.edit(r, c) {
-                                            Some(e) if edited_row => edited(e),
-                                            _ => i
-                                                .and_then(|i| cells.get(i))
-                                                .map_or(Raw::Empty, Raw::clone),
-                                        })
-                                        .collect();
-                                    f(r, &row);
-                                }
+                    self.src.read(s0..s0 + seg.len, sc, &mut |sr, cells| {
+                        let r = seg.start + (sr - s0);
+                        let edited_row = ix.is_some_and(|ix| ix.rows.contains(&r));
+                        match &plan {
+                            ColPlan::Identity if !edited_row => f(r, cells),
+                            ColPlan::Identity => {
+                                let row: Vec<Raw<'_>> = cells
+                                    .iter()
+                                    .zip(cols.clone())
+                                    .map(|(raw, c)| match self.edit(r, c) {
+                                        Some(e) => edited(e),
+                                        None => raw.clone(),
+                                    })
+                                    .collect();
+                                f(r, &row);
                             }
-                        })?;
+                            ColPlan::Mapped { idx, .. } => {
+                                let row: Vec<Raw<'_>> = idx
+                                    .iter()
+                                    .zip(cols.clone())
+                                    .map(|(i, c)| match self.edit(r, c) {
+                                        Some(e) if edited_row => edited(e),
+                                        _ => i
+                                            .and_then(|i| cells.get(i))
+                                            .map_or(Raw::Empty, Raw::clone),
+                                    })
+                                    .collect();
+                                f(r, &row);
+                            }
+                        }
+                    })?;
                 }
                 _ => {
                     for r in seg.start..seg.start + seg.len {

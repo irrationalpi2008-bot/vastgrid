@@ -114,12 +114,7 @@ impl Document {
                 ax.what()
             )));
         }
-        let names: Vec<String> = self
-            .shared
-            .names
-            .read()
-            .map_err(|_| poisoned())?
-            .clone();
+        let names: Vec<String> = self.shared.names.read().map_err(|_| poisoned())?.clone();
         let sheets = self.shared.sheet_list();
         let mut snaps: Vec<(Arc<LogicalTable>, Vec<Block>)> = Vec::with_capacity(sheets.len());
         for s in &sheets {
@@ -183,8 +178,8 @@ impl Document {
                 });
             }
         }
-        let defined = rewrite_names(&self.names, &names, sheet, &edit)
-            .map(|new| (self.names.clone(), new));
+        let defined =
+            rewrite_names(&self.names, &names, sheet, &edit).map(|new| (self.names.clone(), new));
         let cmd = Command::Structure(Arc::new(StructureChange {
             before,
             after,
@@ -469,7 +464,10 @@ impl SheetJob<'_> {
 
     /// New (overlay, append_base, blocks), or None when the sheet does not change.
     #[allow(clippy::type_complexity)]
-    fn run(&self, budget: &mut u64) -> Result<Option<(Overlay, Option<Row>, Vec<Block>)>, DocError> {
+    fn run(
+        &self,
+        budget: &mut u64,
+    ) -> Result<Option<(Overlay, Option<Row>, Vec<Block>)>, DocError> {
         let edited = self.id == self.target;
         let data = self.data;
         let mut o = (*data.overlay).clone();
@@ -548,10 +546,8 @@ impl SheetJob<'_> {
         if !changed {
             return Ok(None);
         }
-        let base = (o.appended > 0).then(|| {
-            data.append_base
-                .unwrap_or_else(|| data.src.info().rows)
-        });
+        let base =
+            (o.appended > 0).then(|| data.append_base.unwrap_or_else(|| data.src.info().rows));
         Ok(Some((o, base, blocks)))
     }
 
@@ -617,8 +613,8 @@ impl SheetJob<'_> {
                 let first = adjusted(at_pos(s0));
                 let uniform = s1 == s0 || {
                     let (dr, dc) = if ax.rows { (1, 0) } else { (0, 1) };
-                    let next = vg_formula::shift_formula(&first, dr, dc)
-                        .unwrap_or_else(|_| first.clone());
+                    let next =
+                        vg_formula::shift_formula(&first, dr, dc).unwrap_or_else(|_| first.clone());
                     canon(&next) == canon(&adjusted(at_pos(s0 + 1)))
                 };
                 let n0 = (s0 as i128 + d) as u64;

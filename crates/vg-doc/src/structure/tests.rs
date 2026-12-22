@@ -6,8 +6,8 @@ use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use vg_core::{
-    Cancel, CellFlags, CellProvider, CellWindow, CmpOp, DateSystem, MemTable,
-    NoopNotifier, Notifier, Pred, TableSource,
+    Cancel, CellFlags, CellProvider, CellWindow, CmpOp, DateSystem, MemTable, NoopNotifier,
+    Notifier, Pred, TableSource,
 };
 
 const S0: SheetId = SheetId(0);
@@ -27,10 +27,7 @@ fn doc_over(formulas: &[((u64, u32), &str)]) -> Document {
     let header = Some((0..4).map(|c| format!("H{c}")).collect());
     let src = FormulaTable {
         table: MemTable::from_rows(header, grid_rows()),
-        formulas: formulas
-            .iter()
-            .map(|(k, f)| (*k, f.to_string()))
-            .collect(),
+        formulas: formulas.iter().map(|(k, f)| (*k, f.to_string())).collect(),
     };
     mock_from_table(Arc::new(src), noop())
 }
@@ -386,7 +383,12 @@ fn non_uniform_block_parts_are_materialised() {
         let st = sh.state.read().unwrap();
         // Old B7 keeps its range start (a one-cell block); old B8:B10 all clamp their start
         // to the deletion point, which is no template: materialised.
-        assert_eq!(st.data.overlay.cells.len(), 3, "{:?}", st.data.overlay.cells);
+        assert_eq!(
+            st.data.overlay.cells.len(),
+            3,
+            "{:?}",
+            st.data.overlay.cells
+        );
         assert_eq!(st.blocks.len(), 1, "{:?}", st.blocks);
     }
     doc.undo();
@@ -708,10 +710,7 @@ impl Model {
                 f: &mut dyn FnMut(CellRef, &Value) -> bool,
             ) -> vg_core::Result<()> {
                 for (k, _) in self.0.cells.iter() {
-                    let at = CellRef {
-                        row: k.0,
-                        col: k.1,
-                    };
+                    let at = CellRef { row: k.0, col: k.1 };
                     let v = self.value(s, at);
                     if range.contains(at) && v != Value::Empty && !f(at, &v) {
                         break;
