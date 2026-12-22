@@ -152,7 +152,50 @@ const DATETIME: &[&str] = &[
 ];
 
 /// finance.rs
-const FINANCE: &[&str] = &[];
+const FINANCE: &[&str] = &[
+    "ACCRINT",
+    "COUPDAYBS",
+    "COUPDAYS",
+    "COUPDAYSNC",
+    "COUPNCD",
+    "COUPNUM",
+    "COUPPCD",
+    "CUMIPMT",
+    "CUMPRINC",
+    "DB",
+    "DDB",
+    "DISC",
+    "DOLLARDE",
+    "DOLLARFR",
+    "DURATION",
+    "EFFECT",
+    "FV",
+    "INTRATE",
+    "IPMT",
+    "ISPMT",
+    "MDURATION",
+    "NOMINAL",
+    "NPER",
+    "PDURATION",
+    "PMT",
+    "PPMT",
+    "PRICE",
+    "PRICEDISC",
+    "PRICEMAT",
+    "PV",
+    "RATE",
+    "RECEIVED",
+    "RRI",
+    "SLN",
+    "SYD",
+    "TBILLEQ",
+    "TBILLPRICE",
+    "TBILLYIELD",
+    "VDB",
+    "YIELD",
+    "YIELDDISC",
+    "YIELDMAT",
+];
 
 /// engineering.rs
 const ENGINEERING: &[&str] = &[];
@@ -170,6 +213,12 @@ const PARTIAL: &[(&str, u64)] = &[
     // math.rs
     // stat.rs / statdist.rs
     // finance.rs
+    ("FVSCHEDULE", 0b1),
+    ("IRR", 0b10),
+    ("MIRR", 0b110),
+    ("NPV", 0b1),
+    ("XIRR", 0b100),
+    ("XNPV", 0b1),
     // engineering.rs
     // database.rs
     // dynarray.rs
