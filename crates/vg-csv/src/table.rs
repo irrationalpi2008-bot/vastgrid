@@ -85,6 +85,9 @@ struct Index {
     done: Mutex<bool>,
     done_cv: Condvar,
     done_flag: AtomicBool,
+    /// Indexing ended before the end of the file (transcode failure, stop): `done` without
+    /// `rows_exact`, so callers never mistake the rows indexed so far for the whole file.
+    incomplete: AtomicBool,
     warnings: Mutex<Vec<String>>,
     /// Stray quotes seen so far: some cell texts are not verbatim byte ranges.
     stray: AtomicBool,
@@ -102,6 +105,7 @@ impl Index {
             done: Mutex::new(false),
             done_cv: Condvar::new(),
             done_flag: AtomicBool::new(false),
+            incomplete: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
             stray: AtomicBool::new(false),
             bad_utf8: AtomicU64::new(u64::MAX),
@@ -119,6 +123,9 @@ impl Index {
     /// Final warnings + done flag.
     fn finish_run(&self, st: &RunState) {
         self.note(st);
+        if !st.completed {
+            self.incomplete.store(true, Ordering::Release);
+        }
         if st.completed {
             if st.stray_quotes > 0 {
                 self.warn(format!(
@@ -142,6 +149,15 @@ impl Index {
     }
     fn is_done(&self) -> bool {
         self.done_flag.load(Ordering::Acquire)
+    }
+    /// Done and every record of the file indexed.
+    fn is_exact(&self) -> bool {
+        self.is_done() && !self.incomplete.load(Ordering::Acquire)
+    }
+    /// Ends indexing early: the file holds more rows than were indexed.
+    fn finish_incomplete(&self) {
+        self.incomplete.store(true, Ordering::Release);
+        self.finish();
     }
     fn finish(&self) {
         let mut d = self.done.lock();
@@ -755,7 +771,7 @@ fn background_index(
                     transcode_dir().display()
                 ));
                 inner.complete_header();
-                inner.idx.finish();
+                inner.idx.finish_incomplete();
                 notify.wake();
                 return;
             }
@@ -1065,7 +1081,7 @@ impl TableSource for CsvTable {
         TableInfo {
             name: i.name.clone(),
             rows: i.data_rows(),
-            rows_exact: done,
+            rows_exact: done && i.idx.is_exact(),
             done,
             cols: i.cols.load(Ordering::Relaxed),
             has_header: i.h == 1,
@@ -1245,5 +1261,29 @@ impl TableSource for CsvTable {
         sink: &mut dyn FnMut(Row, Col),
     ) -> Option<Result<()>> {
         crate::search::byte_search(&self.inner, q, cancel, sink)
+    }
+}
+
+#[cfg(test)]
+mod index_state_tests {
+    use super::Index;
+
+    #[test]
+    fn early_end_is_done_but_not_exact() {
+        let i = Index::new();
+        assert!(!i.is_done() && !i.is_exact());
+        i.finish_incomplete();
+        assert!(i.is_done());
+        assert!(
+            !i.is_exact(),
+            "a transcode failure must not claim the whole file"
+        );
+    }
+
+    #[test]
+    fn normal_finish_is_exact() {
+        let i = Index::new();
+        i.finish();
+        assert!(i.is_done() && i.is_exact());
     }
 }
