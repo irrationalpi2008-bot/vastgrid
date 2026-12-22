@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=vastgrid
+GenericName=Spreadsheet
+Comment=Open multi-GB CSV, TSV and XLSX files instantly
+Exec=vastgrid %f
+Icon=vastgrid
+Terminal=false
+Categories=Office;Spreadsheet;
+MimeType=text/csv;text/tab-separated-values;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;
+Keywords=csv;tsv;xlsx;excel;spreadsheet;table;
+StartupWMClass=vastgrid

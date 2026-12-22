@@ -1,0 +1,52 @@
+name: Bug report
+description: Something does not work, crashes, or differs from Excel.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for the report. A small file that reproduces the problem helps more than anything else.
+  - type: input
+    id: version
+    attributes:
+      label: vastgrid version
+      description: Output of `vastgrid --version`, or the commit if built from source.
+      placeholder: vastgrid 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [Windows, macOS, Linux (X11), Linux (Wayland), Other]
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options: [".msi installer", "Windows .zip", "macOS .dmg / .zip", "AppImage", ".deb", "Linux .tar.gz", "Built from source"]
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: For a wrong formula result, give the formula, the inputs, vastgrid's result and Excel's result.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a CSV with ...
+        2. Sort column B descending
+        3. ...
+  - type: textarea
+    id: file
+    attributes:
+      label: Sample file and size
+      description: Attach a small file that reproduces it (or describe the file - size, rows, columns, encoding, delimiter). Do not attach private data.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or log output
+      render: text

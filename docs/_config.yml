@@ -1,0 +1,6 @@
+# GitHub Pages (Settings -> Pages -> Deploy from a branch -> main, /docs).
+title: vastgrid
+description: A fast desktop spreadsheet for multi-GB CSV, TSV and XLSX files.
+theme: jekyll-theme-cayman
+exclude:
+  - handoff

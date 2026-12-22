@@ -1,0 +1,225 @@
+# Builds vastgrid installers for Windows, macOS and Linux.
+#
+# - Push a tag `vX.Y.Z` (must equal the workspace version in Cargo.toml): builds, smoke-tests and
+#   publishes everything to a GitHub Release together with SHA256SUMS.txt.
+# - workflow_dispatch, or a pull request touching packaging: dry run. Same builds and smoke tests,
+#   artifacts are uploaded to the workflow run only; no tag, no release.
+#
+# Signing is optional and off unless the secrets listed in docs/releasing.md exist.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "packaging/**"
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        name: Read the version and check it against the tag
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::no [workspace.package] version in Cargo.toml"; exit 1; }
+          publish=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version (expected v$version)"
+              exit 1
+            fi
+            publish=true
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "### vastgrid $version (publish: $publish)" >> "$GITHUB_STEP_SUMMARY"
+
+  linux:
+    needs: meta
+    # Oldest supported GitHub runner: the binary needs glibc >= 2.35 (Ubuntu 22.04, Debian 12, Fedora 36).
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { key: release-linux }
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev libxkbcommon-x11-0 libgl1-mesa-dri xvfb
+      - name: Build
+        run: cargo build --release --locked -p vg-app --target x86_64-unknown-linux-gnu
+      - name: Install appimagetool
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          echo "APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
+      - name: Package (tar.gz, .deb, AppImage)
+        env: { APPIMAGE_EXTRACT_AND_RUN: "1" }
+        run: packaging/linux/package.sh target/x86_64-unknown-linux-gnu/release/vastgrid "$VERSION" dist
+      - name: Smoke test
+        env: { APPIMAGE_EXTRACT_AND_RUN: "1" }
+        run: |
+          set -x
+          ls -l dist
+          bash packaging/smoke/linux.sh dist "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vastgrid-linux
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: meta
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+      - uses: Swatinem/rust-cache@v2
+        with: { key: release-macos }
+      - name: Build aarch64 and x86_64, merge into a universal binary
+        run: |
+          cargo build --release --locked -p vg-app --target aarch64-apple-darwin
+          cargo build --release --locked -p vg-app --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create -output target/universal/vastgrid \
+            target/aarch64-apple-darwin/release/vastgrid target/x86_64-apple-darwin/release/vastgrid
+          lipo -info target/universal/vastgrid
+      - name: Import signing certificate (only if secrets are set)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        if: env.MACOS_CERT_P12_BASE64 != ''
+        run: |
+          kc="$RUNNER_TEMP/sign.keychain-db"; kcpw=$(openssl rand -hex 16)
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$kc"
+          security set-key-partition-list -S apple-tool:,apple: -k "$kcpw" "$kc"
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          echo "MACOS_SIGN_IDENTITY=$MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
+      - name: Package (.app in .dmg and .zip)
+        run: packaging/macos/package.sh target/universal/vastgrid "$VERSION" dist
+      - name: Notarize (only if secrets are set)
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        if: env.APPLE_ID != '' && env.MACOS_SIGN_IDENTITY != ''
+        run: |
+          dmg=$(ls dist/*.dmg)
+          xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "$dmg"
+      - name: Smoke test
+        run: bash packaging/smoke/macos.sh dist "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vastgrid-macos
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { key: release-windows }
+      - name: Build
+        run: cargo build --release --locked -p vg-app --target x86_64-pc-windows-msvc
+      - name: Install WiX
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Decode signing certificate (only if secrets are set)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+        if: env.WINDOWS_CERT_PFX_BASE64 != ''
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          "WINDOWS_SIGN_CERT_PFX=$pfx" >> $env:GITHUB_ENV
+      - name: Package (.zip and .msi)
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: ./packaging/windows/package.ps1 -Exe target/x86_64-pc-windows-msvc/release/vastgrid.exe -Version $env:VERSION -Out dist
+      - name: Smoke test
+        shell: pwsh
+        run: ./packaging/smoke/windows.ps1 -Dist dist -Version $env:VERSION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vastgrid-windows
+          path: dist/*
+          if-no-files-found: error
+
+  checksums:
+    needs: [meta, linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vastgrid-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum -- * | tee SHA256SUMS.txt
+          { echo '### Artifacts'; echo; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS.txt
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          cat >> notes.md <<'EOF'
+
+          ---
+          Downloads: Windows `.msi` (installer) or `.zip` (portable); macOS `.dmg` or `.zip` (universal: Apple silicon and Intel);
+          Linux `.AppImage`, `.deb` or `.tar.gz` (x86_64, glibc 2.35+). Verify with `sha256sum -c SHA256SUMS.txt`.
+          Binaries are currently unsigned: see the README's install section for the one-time OS prompts.
+          EOF
+          cat notes.md
+      - name: Publish GitHub Release
+        if: needs.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""; case "$VERSION" in *-*) pre="--prerelease";; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "vastgrid $VERSION" \
+            --notes-file notes.md $pre

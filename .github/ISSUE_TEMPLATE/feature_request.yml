@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an improvement or a missing Excel feature.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The task and the file sizes involved, not only the feature you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like vastgrid to do?
+      description: If this is an Excel feature, name it and describe how Excel behaves.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Workarounds or alternatives you have tried

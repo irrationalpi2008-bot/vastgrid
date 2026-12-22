@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Architecture and design
+    url: https://github.com/irrationalpi2008-bot/vastgrid/blob/main/ARCHITECTURE.md
+    about: "Read the design notes before proposing large changes. Interface changes to vg-core use an issue titled \"API change: ...\"."

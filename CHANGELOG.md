@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to vastgrid are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Release notes on GitHub are taken
+from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
+
+## [Unreleased]
+
+_Nothing yet._
+
+## [0.1.0]
+
+First public version: all v1 engines integrated into the desktop app.
+
+### Added
+- CSV/TSV engine (`vg-csv`): memory-mapped reader, delimiter and encoding sniffing, parallel
+  quote-correct progressive indexer with a sparse row index, CSV writer, and the `vg-bench`
+  data generator and benchmark runner.
+- XLSX engine (`vg-xlsx`): streaming columnar reader (shared strings, shared formulas, date
+  detection, 1900/1904 date systems) and a constant-memory, schema-ordered writer.
+- Excel dates and number formats (`vg-datetime`, `vg-numfmt`): date serials with the 1900 leap-year
+  quirk, ECMA-376 number formats, Excel data-entry parsing and coercion rules.
+- Formulas (`vg-formula`, `vg-fn`): parser, evaluator with Excel operator semantics and special
+  forms, dependency graph with incremental recalculation, about 160 worksheet functions and a
+  golden test corpus.
+- Query jobs and document layer (`vg-query`, `vg-doc`): external sort, roaring-bitmap filters,
+  parallel search, streaming column statistics; edit overlay, undo/redo, formula layer and
+  streamed atomic save to CSV/XLSX.
+- Desktop app (`vg-app`, binary `vastgrid`): virtualized grid for 100M+ rows with a viewport
+  thread, selection, editing, formula bar, find, go to, sort/filter, column statistics panel,
+  clipboard as TSV, themes, recent files and drag-and-drop open.
+- Release pipeline (`.github/workflows/release.yml`): tag `vX.Y.Z` builds and smoke-tests
+  Windows `.msi` + `.zip`, macOS universal `.dmg` + `.zip`, Linux `.AppImage` + `.deb` + `.tar.gz`
+  and publishes them with `SHA256SUMS.txt`; `workflow_dispatch` runs the same as a dry run.
+- Packaging files under `packaging/`, app icon, `LICENSE-MIT` and `LICENSE-APACHE`.
+- Public README, CONTRIBUTING, issue templates and a GitHub Pages site under `docs/`.
+
+[Unreleased]: https://github.com/irrationalpi2008-bot/vastgrid/commits/main
+[0.1.0]: https://github.com/irrationalpi2008-bot/vastgrid/commits/main
