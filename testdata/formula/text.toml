@@ -1631,3 +1631,544 @@ note = "if_not_found value returned as is"
 formula = "TEXTAFTER(#N/A,\"x\")"
 expected = "#N/A"
 status = "verified"
+
+
+# ---- TEXTSPLIT, VALUETOTEXT, ARRAYTOTEXT, *B functions, ASC, DBCS, array TEXTBEFORE/TEXTAFTER
+
+[[case]]
+formula = "TEXTSPLIT(\"Dakota Lennon Sanchez\",\" \")"
+array = "{\"Dakota\",\"Lennon\",\"Sanchez\"}"
+status = "verified"
+note = "TEXTSPLIT doc example"
+
+[[case]]
+formula = "TEXTSPLIT(A2,\".\")"
+inputs = { A2 = "Do. Or do not. There is no try. -Anonymous" }
+array = "{\"Do\",\" Or do not\",\" There is no try\",\" -Anonymous\"}"
+status = "verified"
+note = "TEXTSPLIT doc example: split across columns"
+
+[[case]]
+formula = "TEXTSPLIT(A2,,\".\")"
+inputs = { A2 = "Do. Or do not. There is no try. -Anonymous" }
+array = "{\"Do\";\" Or do not\";\" There is no try\";\" -Anonymous\"}"
+status = "verified"
+note = "TEXTSPLIT doc example: col_delimiter omitted, split down rows"
+
+[[case]]
+formula = "TEXTSPLIT(\"1,2,3;4,5,6\",\",\",\";\")"
+array = "{\"1\",\"2\",\"3\";\"4\",\"5\",\"6\"}"
+status = "verified"
+note = "TEXTSPLIT doc example: rows and columns; results are text"
+
+[[case]]
+formula = "TEXTSPLIT(\"1,2,3;4,5\",\",\",\";\")"
+array = "{\"1\",\"2\",\"3\";\"4\",\"5\",#N/A}"
+status = "verified"
+note = "short rows padded with #N/A by default"
+
+[[case]]
+formula = "TEXTSPLIT(\"1,2,3;4,5\",\",\",\";\",FALSE,0,\"-\")"
+array = "{\"1\",\"2\",\"3\";\"4\",\"5\",\"-\"}"
+status = "verified"
+note = "pad_with"
+
+[[case]]
+formula = "TEXTSPLIT(\"a,,b\",\",\")"
+array = "{\"a\",\"\",\"b\"}"
+status = "verified"
+note = "consecutive delimiters keep an empty cell"
+
+[[case]]
+formula = "TEXTSPLIT(\"a,,b\",\",\",,TRUE)"
+array = "{\"a\",\"b\"}"
+status = "verified"
+note = "ignore_empty"
+
+[[case]]
+formula = "TEXTSPLIT(\"a;;b\",\",\",\";\",TRUE)"
+array = "{\"a\";\"b\"}"
+status = "unverified"
+note = "ignore_empty also drops empty rows"
+
+[[case]]
+formula = "TEXTSPLIT(\"a,b;c\",{\",\",\";\"})"
+array = "{\"a\",\"b\",\"c\"}"
+status = "verified"
+note = "several delimiters as an array constant"
+
+[[case]]
+formula = "TEXTSPLIT(\"aXbxc\",\"x\")"
+array = "{\"aXb\",\"c\"}"
+status = "verified"
+note = "match_mode 0 is case-sensitive"
+
+[[case]]
+formula = "TEXTSPLIT(\"aXbxc\",\"x\",,,1)"
+array = "{\"a\",\"b\",\"c\"}"
+status = "verified"
+note = "match_mode 1 is case-insensitive"
+
+[[case]]
+formula = "TEXTSPLIT(\"abc\",\",\")"
+array = "\"abc\""
+status = "verified"
+note = "nothing to split: 1x1 result"
+
+[[case]]
+formula = "TEXTSPLIT(\"abc\",\",\")"
+expected = "abc"
+status = "verified"
+note = "1x1 result in scalar context"
+
+[[case]]
+formula = "TEXTSPLIT(\"a--b\",{\"-\",\"--\"})"
+array = "{\"a\",\"b\"}"
+status = "unverified"
+note = "the longest delimiter matching at a position wins"
+
+[[case]]
+formula = "TEXTSPLIT(\"abc\",\"\")"
+expected = "#VALUE!"
+status = "verified"
+note = "empty delimiter"
+
+[[case]]
+formula = "TEXTSPLIT(\"abc\",,\"\")"
+expected = "#VALUE!"
+status = "unverified"
+note = "no usable delimiter on either axis"
+
+[[case]]
+formula = "TEXTSPLIT(#N/A,\",\")"
+expected = "#N/A"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "TEXTSPLIT(\"a,b\",\",\",,,2)"
+expected = "#VALUE!"
+status = "unverified"
+note = "match_mode outside 0/1"
+
+[[case]]
+formula = "TEXTSPLIT(\",\",\",\",,TRUE)"
+expected = "#CALC!"
+status = "unverified"
+note = "everything ignored: empty array"
+
+[[case]]
+formula = "TEXTSPLIT(A1:A2,\",\")"
+inputs = { A1 = "a,b", A2 = "c,d" }
+array = "{\"a\";\"c\"}"
+status = "unverified"
+note = "array text: top-left of each split (no arrays of arrays)"
+
+[[case]]
+formula = "TEXTSPLIT(12.5,\".\")"
+array = "{\"12\",\"5\"}"
+status = "verified"
+note = "numbers are split as text"
+
+[[case]]
+formula = "VALUETOTEXT(\"Seattle\")"
+expected = "Seattle"
+status = "verified"
+note = "concise: text unchanged"
+
+[[case]]
+formula = "VALUETOTEXT(\"Seattle\",1)"
+expected = "\"Seattle\""
+status = "verified"
+note = "strict: text quoted"
+
+[[case]]
+formula = "VALUETOTEXT(TRUE,1)"
+expected = "TRUE"
+status = "verified"
+note = "booleans are not quoted"
+
+[[case]]
+formula = "VALUETOTEXT(1234.01234)"
+expected = "1234.01234"
+status = "verified"
+
+[[case]]
+formula = "LEN(VALUETOTEXT(#VALUE!))"
+expected = 7
+status = "verified"
+note = "errors are converted to their text \"#VALUE!\""
+
+[[case]]
+formula = "ISTEXT(VALUETOTEXT(#N/A))"
+expected = true
+status = "verified"
+note = "errors are converted to text"
+
+[[case]]
+formula = "VALUETOTEXT(\"a\"\"b\",1)"
+expected = "\"a\"\"b\""
+status = "unverified"
+note = "strict doubles embedded quotes"
+
+[[case]]
+formula = "VALUETOTEXT(\"x\",2)"
+expected = "#VALUE!"
+status = "verified"
+note = "format must be 0 or 1"
+
+[[case]]
+formula = "VALUETOTEXT(A1)"
+expected = ""
+status = "unverified"
+note = "blank cell"
+
+[[case]]
+formula = "VALUETOTEXT({1,\"b\"},1)"
+array = "{\"1\",\"\"\"b\"\"\"}"
+status = "verified"
+note = "lifts over arrays"
+
+[[case]]
+formula = "ARRAYTOTEXT(A1:B3)"
+inputs = { A1 = true, B1 = "#VALUE!", A2 = 1234.01234, B2 = "Seattle", A3 = "Hello", B3 = "1,123" }
+expected = "TRUE, #VALUE!, 1234.01234, Seattle, Hello, 1,123"
+status = "verified"
+note = "ARRAYTOTEXT doc example, concise"
+
+[[case]]
+formula = "ARRAYTOTEXT(A1:B3,1)"
+inputs = { A1 = true, B1 = "#VALUE!", A2 = 1234.01234, B2 = "Seattle", A3 = "Hello", B3 = "1,123" }
+expected = "{TRUE,#VALUE!;1234.01234,\"Seattle\";\"Hello\",\"1,123\"}"
+status = "verified"
+note = "ARRAYTOTEXT doc example, strict"
+
+[[case]]
+formula = "ARRAYTOTEXT({1,2;3,4},1)"
+expected = "{1,2;3,4}"
+status = "verified"
+
+[[case]]
+formula = "ARRAYTOTEXT({1,2;3,4})"
+expected = "1, 2, 3, 4"
+status = "verified"
+
+[[case]]
+formula = "ARRAYTOTEXT(\"abc\",1)"
+expected = "{\"abc\"}"
+status = "unverified"
+note = "a scalar is a 1x1 array"
+
+[[case]]
+formula = "ARRAYTOTEXT({1,2},5)"
+expected = "#VALUE!"
+status = "verified"
+note = "format must be 0 or 1"
+
+[[case]]
+formula = "ARRAYTOTEXT(A1:B2,1)"
+inputs = { A1 = 1, B2 = 2 }
+expected = "{1,;,2}"
+status = "unverified"
+note = "blank cells render as nothing"
+
+[[case]]
+formula = "ARRAYTOTEXT(A1:A2,#N/A)"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "LENB(\"abc\")"
+expected = 3
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "LENB(\"\")"
+expected = 0
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "LENB(12.5)"
+expected = 4
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "LENB(TRUE)"
+expected = 4
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "LENB(#N/A)"
+expected = "#N/A"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "LEFTB(\"abcdef\",2)"
+expected = "ab"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "LEFTB(\"abc\")"
+expected = "a"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "LEFTB(\"abc\",10)"
+expected = "abc"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "LEFTB(\"abc\",0)"
+expected = ""
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "LEFTB(\"abc\",-1)"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "RIGHTB(\"abcdef\",2)"
+expected = "ef"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "RIGHTB(\"abc\")"
+expected = "c"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "RIGHTB(\"abc\",10)"
+expected = "abc"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "RIGHTB(\"abc\",0)"
+expected = ""
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "RIGHTB(\"abc\",-1)"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "MIDB(\"abcdef\",2,3)"
+expected = "bcd"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "MIDB(\"abc\",5,2)"
+expected = ""
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "MIDB(\"abc\",1,10)"
+expected = "abc"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "MIDB(\"abc\",0,1)"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "MIDB(\"abc\",1,-1)"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "FINDB(\"c\",\"abcabc\")"
+expected = 3
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "FINDB(\"c\",\"abcabc\",4)"
+expected = 6
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "FINDB(\"C\",\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "FINDB(\"\",\"abc\")"
+expected = 1
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "FINDB(\"a\",\"abc\",0)"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "SEARCHB(\"C\",\"abc\")"
+expected = 3
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "SEARCHB(\"b?\",\"abcd\")"
+expected = 2
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "SEARCHB(\"x\",\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "SEARCHB(\"a\",\"aXa\",2)"
+expected = 3
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "SEARCHB(#DIV/0!,\"a\")"
+expected = "#DIV/0!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "REPLACEB(\"abcdef\",2,3,\"X\")"
+expected = "aXef"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "REPLACEB(\"abc\",1,0,\"X\")"
+expected = "Xabc"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "REPLACEB(\"abc\",10,1,\"X\")"
+expected = "abcX"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "REPLACEB(\"abc\",0,1,\"X\")"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "REPLACEB(\"abc\",1,-1,\"X\")"
+expected = "#VALUE!"
+status = "verified"
+note = "en-US is a single-byte locale: same as the non-B function"
+
+[[case]]
+formula = "ASC(\"Excel\")"
+expected = "Excel"
+status = "verified"
+note = "ASCII text is unchanged"
+
+[[case]]
+formula = "ASC(12.5)"
+expected = "12.5"
+status = "verified"
+note = "numbers become text"
+
+[[case]]
+formula = "ASC(TRUE)"
+expected = "TRUE"
+status = "verified"
+
+[[case]]
+formula = "ASC(#N/A)"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "ASC(\"ＡＢ\")"
+expected = "ＡＢ"
+status = "unverified"
+note = "non-DBCS locale: full-width text is left unchanged"
+
+[[case]]
+formula = "DBCS(\"Excel\")"
+expected = "Excel"
+status = "verified"
+note = "ASCII text is unchanged"
+
+[[case]]
+formula = "DBCS(12.5)"
+expected = "12.5"
+status = "verified"
+note = "numbers become text"
+
+[[case]]
+formula = "DBCS(TRUE)"
+expected = "TRUE"
+status = "verified"
+
+[[case]]
+formula = "DBCS(#N/A)"
+expected = "#N/A"
+status = "verified"
+
+[[case]]
+formula = "DBCS(\"ＡＢ\")"
+expected = "ＡＢ"
+status = "unverified"
+note = "non-DBCS locale: full-width text is left unchanged"
+
+[[case]]
+formula = "TEXTBEFORE({\"a-b\",\"c-d\"},\"-\")"
+array = "{\"a\",\"c\"}"
+status = "verified"
+note = "TEXTBEFORE lifts over an array of texts"
+
+[[case]]
+formula = "TEXTAFTER(A1:A2,\"-\")"
+inputs = { A1 = "a-b", A2 = "c-d" }
+array = "{\"b\";\"d\"}"
+status = "verified"
+note = "TEXTAFTER lifts over a range"
+
+[[case]]
+formula = "TEXTBEFORE(\"a-b_c\",{\"_\",\"-\"})"
+expected = "a"
+status = "verified"
+note = "delimiter array: first occurrence of any"
+
+[[case]]
+formula = "TEXTAFTER(\"a-b_c\",{\"_\",\"-\"},-1)"
+expected = "c"
+status = "verified"
+note = "delimiter array from the end"
+
+[[case]]
+formula = "TEXTAFTER(\"a-b_c\",{\"_\",\"-\"},2)"
+expected = "c"
+status = "verified"

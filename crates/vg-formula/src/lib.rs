@@ -8,8 +8,10 @@ use vg_core::{Cancel, CellProvider, CellRange, CellRef, ErrorKind, Registry, She
 
 mod engine;
 mod eval;
+mod lambda;
 mod lexer;
 mod parse;
+mod scalar_params;
 mod shift;
 
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
@@ -102,8 +104,12 @@ pub struct RefExpr {
     pub kind: RefKind,
 }
 
-/// Canonical syntax tree. Precedence (high to low): ':' ' ' ','; unary minus (binds tighter than
-/// ^, so -2^2 = 4); postfix %; ^ (LEFT associative, 2^3^2 = 64); * /; + -; &; comparisons.
+/// Canonical syntax tree. Precedence (high to low): invocation `f(1)(2)`; ':' ' ' ','; unary
+/// minus (binds tighter than ^, so -2^2 = 4); postfix %; ^ (LEFT associative, 2^3^2 = 64); * /;
+/// + -; &; comparisons.
+///
+/// LET names and LAMBDA parameters are [`Expr::Name`]s (kept as written, including the
+/// `_xlpm.` prefix files use); a call of a bound name is an ordinary [`Expr::Call`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Num(f64),
@@ -111,6 +117,8 @@ pub enum Expr {
     Bool(bool),
     Err(ErrorKind),
     Ref(RefExpr),
+    /// A name as written: a LET/LAMBDA name, or `[name]` (brackets included) for an optional
+    /// LAMBDA parameter.
     Name(String),
     Unary(UnOp, Box<Expr>),
     Percent(Box<Expr>),
@@ -122,6 +130,10 @@ pub enum Expr {
     },
     /// {1,2;3,4}
     Array(Vec<Vec<Expr>>),
+    /// Call of the value of an expression (a lambda) with arguments: `LAMBDA(x,x+1)(5)`,
+    /// `f(1)(2)`. The callee parses as a function call, another invocation or a parenthesised
+    /// expression immediately followed by `(`; any other callee prints in parentheses.
+    Invoke(Box<Expr>, Vec<Expr>),
     /// Omitted argument.
     Missing,
 }
@@ -231,11 +243,12 @@ impl Engine {
     ) -> RecalcStatus {
         self.inner.recalc(p, budget, cancel)
     }
-    /// Cached value only (no evaluation).
+    /// Cached value only (no evaluation). Cells inside a spill range report the spilled value.
     pub fn value(&self, s: SheetId, at: CellRef) -> Option<Value> {
         self.inner.value(s, at)
     }
-    /// Evaluates a dirty/virtual cell on demand (viewport pull).
+    /// Evaluates a dirty/virtual cell on demand (viewport pull); a cell inside a spill range
+    /// brings its anchor up to date and returns the spilled value.
     pub fn ensure(&mut self, p: &dyn CellProvider, s: SheetId, at: CellRef) -> Value {
         self.inner.ensure(p, s, at)
     }
@@ -248,6 +261,36 @@ impl Engine {
     }
     pub fn circular_cells(&self) -> Vec<(SheetId, CellRef)> {
         self.inner.circular_cells()
+    }
+    /// Whether formulas stored by [`Engine::set_formula`] from now on use Excel 365
+    /// dynamic-array semantics (default false: legacy implicit intersection, as formulas
+    /// stored without the dynamic-array flag in XLSX files).
+    pub fn set_dynamic_arrays(&mut self, on: bool) {
+        self.inner.set_dynamic_arrays(on)
+    }
+    /// Stores a formula with explicit semantics. With `dynamic` a multi-cell result spills from
+    /// `at` into the cells to its right and below; when any of them holds data, another
+    /// formula, a formula block or another spill, or the result runs off the grid, the cell
+    /// shows `#SPILL!` (and is re-evaluated once that cell changes). Spilled values are served
+    /// by [`Engine::value`] / [`Engine::ensure`] for every cell of the spill range, are seen by
+    /// other formulas, and `A1#` (`_xlfn.ANCHORARRAY(A1)`) refers to the range.
+    pub fn set_formula_dynamic(
+        &mut self,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        dynamic: bool,
+    ) -> Result<(), ParseError> {
+        self.inner.set_formula_mode(s, at, src, dynamic)
+    }
+    /// The range a dynamic-array formula at `at` currently spills into (anchor included); None
+    /// when it holds no formula, does not spill, or is blocked (`#SPILL!`).
+    pub fn spill_range(&self, s: SheetId, at: CellRef) -> Option<CellRange> {
+        self.inner.spill_range(s, at)
+    }
+    /// The anchor of the spill covering `at` (`at` itself for an anchor), if any.
+    pub fn spill_anchor(&self, s: SheetId, at: CellRef) -> Option<CellRef> {
+        self.inner.spill_anchor(s, at)
     }
 }
 
@@ -281,8 +324,27 @@ pub struct EvalEnv {
 }
 
 /// Parse + evaluate one formula at a given position with no dependency tracking. Parse errors
-/// evaluate to `#NAME?` (Excel would refuse the entry).
+/// evaluate to `#NAME?` (Excel would refuse the entry). Legacy (non-spilling) semantics: a
+/// multi-cell result is implicitly intersected with the formula's cell.
 pub fn eval_with(src: &str, p: &dyn CellProvider, reg: &Registry, env: &EvalEnv) -> Value {
+    eval_mode(src, p, reg, env, false)
+}
+
+/// Like [`eval_with`] with Excel 365 dynamic-array semantics: the formula is evaluated in array
+/// context and a multi-cell result is returned whole as `Value::Array` (what would spill from
+/// `env.at`). A 1x1 result is returned as a scalar, empty elements read as 0 and an empty
+/// result is `#CALC!`. Spill blocking is the engine's business and is not checked here.
+pub fn eval_dynamic(src: &str, p: &dyn CellProvider, reg: &Registry, env: &EvalEnv) -> Value {
+    eval_mode(src, p, reg, env, true)
+}
+
+fn eval_mode(
+    src: &str,
+    p: &dyn CellProvider,
+    reg: &Registry,
+    env: &EvalEnv,
+    dynamic: bool,
+) -> Value {
     let e = match parse(
         src,
         &ParseCtx {
@@ -298,7 +360,7 @@ pub fn eval_with(src: &str, p: &dyn CellProvider, reg: &Registry, env: &EvalEnv)
         Some(x) => eval::Rand::Fixed(x),
         None => eval::Rand::Xor(std::cell::Cell::new(eval::seed())),
     };
-    let ev = eval::Ev::new(
+    let mut ev = eval::Ev::new(
         p,
         &host,
         reg,
@@ -307,5 +369,6 @@ pub fn eval_with(src: &str, p: &dyn CellProvider, reg: &Registry, env: &EvalEnv)
         env.now.unwrap_or_else(eval::now_serial_utc),
         rand,
     );
+    ev.dynamic = dynamic;
     ev.eval_formula(&e)
 }

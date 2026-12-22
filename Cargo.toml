@@ -64,6 +64,8 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 egui = "0.31"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 directories = "6"
+# System clipboard with HTML flavour for vg-app (already in the tree via egui-winit).
+arboard = { version = "3", default-features = false }
 # dev-dependencies
 criterion = { version = "0.5", default-features = false }
 proptest = "1"
