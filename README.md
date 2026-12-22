@@ -41,7 +41,8 @@ database instead:
 - **Lossless by default.** Opening a CSV never converts your data: no lost leading zeros, no dates
   invented out of `1-2`, cells starting with `=` stay text.
 
-Measured numbers are in [Benchmarks](#benchmarks).
+Measured numbers are in [Benchmarks](#benchmarks): on a 4-vCPU cloud VM a 5 GB CSV shows its first
+screen in 8 ms and is fully indexed in 1.2 s (warm page cache).
 
 ## Features
 
@@ -202,33 +203,50 @@ data model, performance strategy, the Excel-fidelity rules and the risks.
 
 ## Benchmarks
 
-The benchmark harness lives in [`crates/vg-bench`](crates/vg-bench): `vg-bench gen` writes a seeded
-synthetic CSV (numeric, wide, quoted or ragged), `vg-bench run` measures open-to-first-row, full
-index throughput, scroll fetch latency, sort, filter, search, column stats and peak memory. The
-nightly [`bench` workflow](.github/workflows/bench.yml) runs it on a generated 5 GB file and fails
-on a regression of more than 10%.
+The benchmark harness lives in [`crates/vg-bench`](crates/vg-bench). `vg-bench suite` generates
+seeded synthetic CSV and XLSX files (100 MB, 1 GB and 5 GB of CSV-equivalent data) and runs every
+scenario through `vg_doc::Document`, the same layer the app uses, each in a fresh process so its
+peak memory is its own. Full results, methodology and the formula recalculation numbers are in
+[`crates/vg-bench/RESULTS.md`](crates/vg-bench/RESULTS.md); the nightly
+[`bench` workflow](.github/workflows/bench.yml) tracks regressions.
+
+Machine: Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs, 16.87 GB RAM, linux 6.18.44-fc-v4990 x86_64.
+
+Cells: time of the measured operation · peak RSS of its process (decimal MB/GB; warm page cache).
+
+| scenario | format | 100M | 1G | 5G |
+|---|---|---|---|---|
+| first-rows | csv | 2 ms · 58 MB | 4 ms · 59 MB | 8 ms · 59 MB |
+| first-rows | xlsx | 809 ms · 133 MB | 9.7 s · 1.08 GB | skipped[^1] |
+| load | csv | 20 ms · 107 MB | 201 ms · 1.01 GB | 1.2 s · 5.01 GB |
+| load | xlsx | 4.7 s · 234 MB | 49.1 s · 2.09 GB | skipped[^1] |
+| sort | csv | 95 ms · 145 MB | 1.6 s · 1.14 GB | 8.8 s · 5.14 GB |
+| sort | xlsx | 87 ms · 299 MB | 72 ms · 2.15 GB | skipped[^1] |
+| filter | csv | 55 ms · 107 MB | 421 ms · 1.01 GB | 2.0 s · 5.02 GB |
+| filter | xlsx | 36 ms · 235 MB | 27 ms · 2.09 GB | skipped[^1] |
+| stats | csv | 81 ms · 135 MB | 471 ms · 1.03 GB | 2.6 s · 5.03 GB |
+| stats | xlsx | 72 ms · 267 MB | 53 ms · 2.12 GB | skipped[^1] |
+| save | csv | 658 ms · 110 MB | 6.7 s · 1.01 GB | 32.3 s · 5.02 GB |
+| save | xlsx | 9.6 s · 371 MB | 101 s · 3.16 GB | skipped[^1] |
+
+[^1]: 5G as XLSX = 1048575 rows x 596 cols = 625M cells (the row limit forces width); the reader keeps every cell in RAM (~16 B/cell => ~10.0 GB) which exceeds the memory budget of 9.8 GB
+
+How to read it:
+- *first-rows* is the time until the first screen of cells is ready; *load* is until the whole file
+  is indexed (CSV) or loaded (XLSX). A CSV can be scrolled while it is still loading.
+- CSV peak memory includes the memory-mapped file's resident pages, so it grows to roughly the
+  file size when a scenario touches every row; that is reclaimable page cache, not heap.
+- The "1G" XLSX is 1,048,575 rows x 120 columns (the row limit forces width), so XLSX sort, filter
+  and stats on one column cost about the same at 100M and 1G.
+- These are vastgrid's own numbers. Side-by-side Excel and LibreOffice Calc timings have not been
+  measured yet and are not claimed here.
+
+Reproduce:
 
 ```sh
-cargo run --release -p vg-bench -- gen --rows 60000000 --cols 12 --profile numeric --seed 1 --out big.csv
-cargo run --release -p vg-bench -- run big.csv --json bench.json
+cargo build --release -p vg-bench
+./target/release/vg-bench suite --sizes 100M,1G,5G --dir /path/to/benchdata --out results.json --md results.md
 ```
-
-<!-- BENCHMARK-PLACEHOLDER: replace this table with the numbers from crates/vg-bench/RESULTS.md
-     once it is on main. Do not fill in numbers that were not measured. -->
-
-> **Placeholder - results pending.** Published, reproducible numbers will come from
-> `crates/vg-bench/RESULTS.md` (not on `main` yet). Until then this table is intentionally empty.
-
-| Workload (5 GB CSV, 60M rows x 12 cols) | vastgrid | Excel | LibreOffice Calc |
-|---|---|---|---|
-| Open to first screen | *pending* | *pending* | *pending* |
-| Full index / import | *pending* | *pending* | *pending* |
-| Peak memory while browsing | *pending* | *pending* | *pending* |
-| Sort one column | *pending* | *pending* | *pending* |
-| Find a value | *pending* | *pending* | *pending* |
-
-Design targets (not measurements) are listed in
-[ARCHITECTURE.md §6](ARCHITECTURE.md#6-performance-strategy).
 
 ## Contributing
 
