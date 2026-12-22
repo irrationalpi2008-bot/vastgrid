@@ -23,6 +23,7 @@ mod html;
 mod r1c1;
 mod tsv;
 
+use crate::backend::SourceKind;
 use crate::grid::{display, plain_text, style_code};
 use crate::overlay::{CellEdit, Key, LogicalTable};
 use crate::refs::{adjust_formula, RefCtx, RefEdit};
@@ -128,6 +129,12 @@ impl ClipCell {
             self.input.to_string()
         }
     }
+}
+
+/// True for digit strings written with a leading zero (`007`, `-01.5`): kept as text.
+fn leading_zero(t: &str) -> bool {
+    let d = t.trim().trim_start_matches(['+', '-']).as_bytes();
+    d.len() > 1 && d[0] == b'0' && d[1].is_ascii_digit()
 }
 
 /// Edit text of a constant value (numbers in their shortest round-trip form; text that Excel's
@@ -568,15 +575,35 @@ impl Document {
                             None => (data.formula(r, c).map(|f| f.into_owned()), false),
                         },
                     };
-                    let value = if live {
+                    let mut value = if live {
                         calc.f.ensure(&p, sheet, at)
                     } else {
                         data.value(r, c)
                     };
+                    // CSV stores no types: an untouched cell reads as what Excel's entry rules
+                    // make of its text (`1` is a number, `TRUE` a boolean, a date a date).
+                    let mut coerced_fmt: Option<Arc<str>> = None;
+                    if edit.is_none()
+                        && formula.is_none()
+                        && matches!(self.kind, SourceKind::Csv { .. })
+                    {
+                        if let Value::Text(t) = &value {
+                            match backend.parse_entry(t, sys) {
+                                // Leading zeros (`001`) are identifiers the CSV meant as text.
+                                vg_numfmt::Entry::Number(n, auto) if !leading_zero(t) => {
+                                    value = Value::Number(n);
+                                    coerced_fmt = auto.map(Arc::from);
+                                }
+                                vg_numfmt::Entry::Bool(b) => value = Value::Bool(b),
+                                _ => {}
+                            }
+                        }
+                    }
                     let code = data
                         .fmt_override(r, c)
                         .cloned()
-                        .or_else(|| style_code(&styles, &*backend, data.style(r, c)));
+                        .or_else(|| style_code(&styles, &*backend, data.style(r, c)))
+                        .or(coerced_fmt);
                     let shown = display(&value, code.as_deref(), &*backend, sys).0;
                     let input: Arc<str> = match (&formula, edit) {
                         (Some(f), _) => format!("={f}").into(),

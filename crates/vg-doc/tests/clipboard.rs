@@ -222,3 +222,105 @@ fn copy_to_html_carries_formats_and_r1c1() {
     assert_eq!(shown(&g, 0, 2), "1,234.50");
     assert_eq!(g.edit_text(1, 2), "=C1/2");
 }
+
+/// Source cells of an untyped CSV: number, text, date-like, boolean-like and a typed-in `'007`.
+fn untyped_doc(dir: &Path) -> (Document, Arc<dyn GridModel>) {
+    let path = csv(
+        dir,
+        "1,abc,2024-01-05,TRUE,x\n2.50,hello,1/2/2024,false,y\n",
+    );
+    let mut doc = Document::open(&path, noop()).unwrap();
+    let g = doc.grid(S0);
+    wait_indexed(&g);
+    doc.set_cell(S0, 0, 4, "'007").unwrap();
+    (doc, g)
+}
+
+fn assert_moved_same(g: &Arc<dyn GridModel>, dc: Col) {
+    for r in 0..2u64 {
+        for c in [0, 1, 4] {
+            if (r, c) == (1, 0) {
+                continue; // source is the raw "2.50"; the moved number is 2.5 (checked by caller)
+            }
+            assert_eq!(
+                g.edit_text(r, c + dc),
+                g.edit_text(r, c),
+                "edit_text at ({r},{c})"
+            );
+        }
+    }
+}
+
+#[test]
+fn copy_paste_untyped_csv_cells_keep_value_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, g) = untyped_doc(dir.path());
+    let before: Vec<String> = (0..5).map(|c| g.edit_text(0, c)).collect();
+    assert_eq!(before[0], "1");
+    assert_eq!(before[4], "'007");
+    let clip = doc.copy(S0, rng(0, 0, 1, 4)).unwrap();
+    doc.paste(S0, rng(0, 7, 0, 7), &clip, PasteMode::All)
+        .unwrap();
+    assert_moved_same(&g, 7);
+    for c in [0, 1, 4] {
+        assert_eq!(shown(&g, 0, c + 7), shown(&g, 0, c));
+    }
+    assert_eq!(shown(&g, 0, 11), "007");
+    assert_date_bool_coerced(&g);
+}
+
+/// Date-like and boolean-like CSV text become a date serial (with a date format) and booleans.
+fn assert_date_bool_coerced(g: &Arc<dyn GridModel>) {
+    assert_eq!(g.edit_text(0, 9), "45296");
+    assert_ne!(shown(g, 0, 9), "45296");
+    assert_eq!(g.edit_text(0, 10), "TRUE");
+    assert_eq!(g.edit_text(1, 10), "FALSE");
+    assert_eq!(g.edit_text(1, 7), "2.5");
+}
+
+#[test]
+fn cut_paste_untyped_csv_cells_keep_value_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, g) = untyped_doc(dir.path());
+    let edits: Vec<Vec<String>> = (0..2)
+        .map(|r| (0..5).map(|c| g.edit_text(r, c)).collect())
+        .collect();
+    let shows: Vec<Vec<String>> = (0..2)
+        .map(|r| (0..5).map(|c| shown(&g, r, c)).collect())
+        .collect();
+    let clip = doc.cut(S0, rng(0, 0, 1, 4)).unwrap();
+    doc.paste(S0, rng(0, 7, 0, 7), &clip, PasteMode::All)
+        .unwrap();
+    for r in 0..2usize {
+        for c in [0usize, 1, 4] {
+            if (r, c) == (1, 0) {
+                continue; // source is the raw "2.50"; the moved number is 2.5
+            }
+            let (rr, cc) = (r as u64, c as u64 as Col + 7);
+            assert_eq!(g.edit_text(rr, cc), edits[r][c], "edit_text ({r},{c})");
+            assert_eq!(shown(&g, rr, cc), shows[r][c], "display ({r},{c})");
+        }
+    }
+    assert_eq!(g.edit_text(0, 7), "1");
+    assert_eq!(shown(&g, 0, 11), "007");
+    assert_date_bool_coerced(&g);
+}
+
+#[test]
+fn untyped_csv_leading_zero_text_stays_text_on_cut_and_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = csv(dir.path(), "007,5\n");
+    let mut doc = Document::open(&path, noop()).unwrap();
+    let g = doc.grid(S0);
+    wait_indexed(&g);
+    let clip = doc.copy(S0, rng(0, 0, 0, 1)).unwrap();
+    doc.paste(S0, rng(2, 0, 2, 0), &clip, PasteMode::All)
+        .unwrap();
+    assert_eq!(g.edit_text(2, 0), "'007");
+    assert_eq!(g.edit_text(2, 1), "5");
+    let clip = doc.cut(S0, rng(0, 0, 0, 1)).unwrap();
+    doc.paste(S0, rng(4, 0, 4, 0), &clip, PasteMode::All)
+        .unwrap();
+    assert_eq!(g.edit_text(4, 0), "'007");
+    assert_eq!(g.edit_text(4, 1), "5");
+}
