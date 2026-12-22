@@ -42,11 +42,8 @@ use shared::{Block, DocShared, Sheet};
 use undo::{Change, Command};
 
 // Temporary until the wave-2 feature modules land (they are placeholders for now).
-#[allow(unused_imports)]
 pub use clipboard::*;
-#[allow(unused_imports)]
 pub use fill::*;
-#[allow(unused_imports)]
 pub use find::*;
 #[allow(unused_imports)]
 pub use structure::*;
@@ -147,7 +144,6 @@ impl ViewSpec {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Find/Replace are used once find.rs lands.
 enum Kind {
     View(SheetId),
     Search,
@@ -160,7 +156,6 @@ enum Kind {
     Replace,
 }
 
-#[allow(dead_code)] // Used once find.rs lands.
 /// What an extension job reports from [`ExtJob::poll`] when it has finished.
 pub(crate) enum ExtOutcome {
     /// Finished with this result.
@@ -173,7 +168,6 @@ pub(crate) enum ExtOutcome {
 /// Deferred UI-thread step of an extension job (see [`ExtOutcome::Apply`]).
 pub(crate) type ApplyFn = Box<dyn FnOnce(&mut Document) -> JobResult + Send>;
 
-#[allow(dead_code)] // Used once find.rs lands.
 /// A background job implemented outside this file (find/replace). Polled on the UI thread.
 pub(crate) trait ExtJob: Send {
     /// Pushes any events it has (e.g. `DocEvent::SearchHits`); `Some` when finished.
@@ -193,7 +187,6 @@ struct SaveDone {
     gen: u64,
 }
 
-#[allow(dead_code)] // Ext is used once find.rs lands.
 enum Work {
     Filter {
         sheet: SheetId,
@@ -312,6 +305,8 @@ pub struct Document {
     seen_rows: Vec<(u64, bool, f32)>,
     xlsx_split: bool,
     active: SheetId,
+    /// State of recent find/replace jobs (see `find.rs`).
+    find_jobs: find::FindJobs,
 }
 
 fn empty_source() -> Arc<dyn TableSource> {
@@ -415,6 +410,7 @@ impl Document {
             seen_rows: vec![(u64::MAX, false, -1.0); n],
             xlsx_split: false,
             active: SheetId(0),
+            find_jobs: Vec::new(),
         }
     }
 
@@ -730,7 +726,7 @@ impl Document {
             return Ok(());
         }
         let n = range.r1 - range.r0;
-        let (data, identity, top, rows) = {
+        let (data, identity, top, rows, blocks) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let identity = st.view.is_none();
             let top = st.logical_row(range.r0);
@@ -746,7 +742,7 @@ impl Document {
                     .map(|r| st.logical_row(r))
                     .collect()
             };
-            (st.data.clone(), identity, top, rows)
+            (st.data.clone(), identity, top, rows, st.blocks.clone())
         };
         let last_needed = if rows.is_empty() {
             top + n
@@ -758,7 +754,23 @@ impl Document {
                 let formula = match data.edit(top, c) {
                     Some(e) if e.formula => Some(e.input[1..].to_string()),
                     Some(_) => None,
-                    None => data.formula(top, c).map(|f| f.into_owned()),
+                    // A cell of a filled formula column: its template shifted to this cell.
+                    None => match blocks
+                        .iter()
+                        .rev()
+                        .find(|b| b.range.contains(CellRef { row: top, col: c }))
+                    {
+                        Some(b) => self
+                            .shared
+                            .backend
+                            .shift_formula(
+                                &b.anchor,
+                                top as i64 - b.range.r0 as i64,
+                                c as i64 - b.range.c0 as i64,
+                            )
+                            .ok(),
+                        None => data.formula(top, c).map(|f| f.into_owned()),
+                    },
                 };
                 let input = match data.edit(top, c) {
                     Some(e) => e.input.to_string(),
