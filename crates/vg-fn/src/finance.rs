@@ -24,6 +24,9 @@ use ErrorKind::{Div0, Num};
 const MAX_ITER: usize = 100;
 /// Convergence threshold on the change of the rate (Excel: 0.0000001).
 const EPS: f64 = 1e-7;
+/// Most periods CUMIPMT/CUMPRINC sum and VDB walks; beyond it they return #NUM! instead of
+/// looping for a very long time.
+const MAX_PERIODS: f64 = 1e6;
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
@@ -271,6 +274,7 @@ fn cumulative(v: &[Value], principal: bool) -> R<f64> {
     guard(r > 0.0 && n > 0.0 && pv_ > 0.0, Num)?;
     guard(s >= 1.0 && e >= s && e <= n, Num)?;
     guard(t == 0.0 || t == 1.0, Num)?;
+    guard(e - s < MAX_PERIODS, Num)?;
     let p = pmt(r, n, pv_, 0.0, t)?;
     let mut sum = 0.0;
     let mut per = s;
@@ -679,6 +683,7 @@ fn vdb(
     )?;
     let int_start = start.floor();
     let int_end = end.ceil();
+    guard(int_end <= MAX_PERIODS, Num)?;
     if no_switch {
         let (ls, le) = (int_start as u64, int_end as u64);
         let mut sum = 0.0;
@@ -1059,6 +1064,11 @@ fn f_mduration(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     })
 }
 
+/// ACCRINT: interest accrued over the quasi-coupon periods anchored on `first_interest`, from
+/// `issue` (calc_method TRUE or omitted, or settlement not after `first_interest`) or else from
+/// the last coupon date before settlement. Unverified: Excel's exact calc_method FALSE
+/// behaviour when settlement falls after the first interest date, and its day counts for
+/// partial 30/360 periods around month ends.
 fn f_accrint(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     let has_par = present(args, 4);
     let has_method = present(args, 7);
@@ -1529,6 +1539,29 @@ mod tests {
             m.call("SLN", &[n(1.0), n(0.0), n(0.0)]),
             ve(ErrorKind::Div0)
         );
+    }
+
+    #[test]
+    fn huge_period_counts_are_capped() {
+        let m = Mock::new();
+        let start = std::time::Instant::now();
+        let big = [n(0.01), n(1e12), n(1.0), n(1.0), n(1e12), n(0.0)];
+        assert_eq!(m.call("CUMIPMT", &big), ve(ErrorKind::Num));
+        assert_eq!(m.call("CUMPRINC", &big), ve(ErrorKind::Num));
+        assert_eq!(
+            m.call("VDB", &[n(1.0), n(0.0), n(1e12), n(0.0), n(1e12)]),
+            ve(ErrorKind::Num)
+        );
+        assert_eq!(
+            m.call("VDB", &[n(1.0), n(0.0), n(1e12), n(1e12 - 1.0), n(1e12)]),
+            ve(ErrorKind::Num)
+        );
+        close(
+            m.call("VDB", &[n(1.0), n(0.0), n(1e12), n(0.0), n(1.0)]),
+            2e-12,
+            1e-16,
+        );
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[test]
