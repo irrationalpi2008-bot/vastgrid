@@ -319,3 +319,30 @@ fn fractions_best_fit() {
     assert_eq!(best_fraction(std::f64::consts::PI, 9), (22, 7));
     assert_eq!(best_fraction(0.001, 9), (0, 1));
 }
+
+#[test]
+fn number_to_text_into_reuses_buffer_and_locale() {
+    let en = l();
+    let de = Locale {
+        decimal: ',',
+        thousands: '.',
+        list_sep: ';',
+        currency: en.currency,
+        months: en.months,
+        days: en.days,
+    };
+    let mut out = String::from("stale");
+    number_to_text_into(1.0 / 3.0, &de, &mut out);
+    assert_eq!(out, "0,333333333333333");
+    number_to_text_into(-1234567890123456.0, &de, &mut out);
+    assert_eq!(out, "-1,23456789012346E+15");
+    number_to_text_into(f64::NAN, en, &mut out);
+    assert_eq!(out, "0");
+    assert_eq!(number_to_text(-0.0, en), "0");
+    assert_eq!(number_to_text(1e-5, en), "0.00001");
+    assert_eq!(number_to_text(123e300, en), "1.23E+302");
+    assert_eq!(
+        number_to_text(0.000_123_456_789_012_345_67, en),
+        "0.000123456789012346"
+    );
+}

@@ -55,6 +55,14 @@ fn run_format(case: &TVal) -> Result<(), String> {
             return Err(format!("builtin {id} = {b:?}"));
         }
     }
+    if case.str("fn") == Some("to_text") {
+        let got = number_to_text(case.num("value").ok_or("missing value")?, loc);
+        return if got == want {
+            Ok(())
+        } else {
+            Err(format!("got {got:?}"))
+        };
+    }
     if case.str("fn") == Some("text") {
         let v = match (case.str("vtype"), case.get("value")) {
             (Some("bool"), Some(TVal::Bool(b))) => Value::Bool(*b),

@@ -406,19 +406,25 @@ pub(crate) fn render_date(
     }
     let p10 = 10i64.pow(u32::from(sec.subsec));
     let per_day = 86_400 * p10;
-    let s1900 = vg_datetime::to_1900(x, sys);
-    let total = round15(s1900 * per_day as f64).round();
-    if total.is_nan() || total >= ((vg_datetime::MAX_DAY + 1) * per_day) as f64 {
+    // One rounding of the value itself feeds both the clock fields and the elapsed units, so
+    // they always agree; the 1904 offset is a whole number of days added afterwards.
+    let own = round15(x * per_day as f64).round();
+    let offset = match sys {
+        DateSystem::Y1900 => 0,
+        DateSystem::Y1904 => vg_datetime::OFFSET_1904 as i64 * per_day,
+    };
+    let limit = ((vg_datetime::MAX_DAY + 1) * per_day - offset) as f64;
+    if own.is_nan() || own >= limit {
         return false;
     }
-    let total = total as i64;
+    let own = own as i64;
+    let total = own + offset;
     let day = total / per_day;
     let rem = total % per_day;
     let secs = rem / p10;
     let sub = rem % p10;
     let (h, mi, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    // Elapsed units count from the value itself (not shifted to the 1900 system).
-    let elapsed_secs = || ((x * per_day as f64).round() as i64) / p10;
+    let elapsed_secs = || own / p10;
     let Some(c) = vg_datetime::day_to_civil(day) else {
         return false;
     };
@@ -490,12 +496,25 @@ pub(crate) fn render_text(sec: &Section, s: &str, out: &mut String) {
 }
 
 /// General section (possibly with literals) or a literal-only section.
-pub(crate) fn render_general(sec: &Section, xa: f64, max_chars: usize, out: &mut String) {
+/// Returns the number of characters the General parts produced (all ASCII).
+pub(crate) fn render_general(sec: &Section, xa: f64, max_chars: usize, out: &mut String) -> usize {
+    let mut n = 0;
     for t in &sec.toks {
         if !lit(t, out) && matches!(t, Tok::General | Tok::At) {
+            let before = out.len();
             write_general(out, xa, max_chars);
+            n += out.len() - before;
         }
     }
+    n
+}
+
+/// Number of General slots in a section (for width fitting).
+pub(crate) fn general_slots(sec: &Section) -> usize {
+    sec.toks
+        .iter()
+        .filter(|t| matches!(t, Tok::General | Tok::At))
+        .count()
 }
 
 /// Literal-only sections ignore the value.

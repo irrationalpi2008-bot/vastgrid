@@ -232,7 +232,8 @@ fn hashes(out: &mut Formatted, width: Option<u32>) {
     out.overflow_hashes = true;
 }
 
-/// Renders the number with the chosen section; false when it cannot be shown (####).
+/// Renders the number with the chosen section. None when it cannot be shown (####);
+/// otherwise the number of characters written by General slots (sign excluded).
 fn render_into(
     inner: &Inner,
     x: f64,
@@ -240,37 +241,44 @@ fn render_into(
     loc: &Locale,
     gen_chars: usize,
     out: &mut Formatted,
-) -> bool {
+) -> Option<usize> {
     let p = inner.pick(x);
     let xa = x.abs();
     let sec = match p.idx {
         None => {
+            let before = out.text.len();
             render::write_general(&mut out.text, x, gen_chars);
-            return true;
+            return Some(out.text.len() - before - usize::from(x < 0.0));
         }
-        Some(i) => match inner.sections.get(i) {
-            Some(s) => s,
-            None => return false,
-        },
+        Some(i) => inner.sections.get(i)?,
     };
     out.color = sec.color;
     if sec.kind == Kind::Date {
         if x < 0.0 {
-            return false;
+            return None;
         }
-        return render::render_date(sec, x, sys, loc, &mut out.text);
+        return render::render_date(sec, x, sys, loc, &mut out.text).then_some(0);
     }
     if p.minus {
         out.text.push('-');
     }
-    match sec.kind {
-        Kind::Number => render::render_number(sec, xa, &mut out.text),
-        Kind::Fraction => render::render_fraction(sec, xa, &mut out.text),
+    let g = match sec.kind {
+        Kind::Number => {
+            render::render_number(sec, xa, &mut out.text);
+            0
+        }
+        Kind::Fraction => {
+            render::render_fraction(sec, xa, &mut out.text);
+            0
+        }
         Kind::General | Kind::Text => render::render_general(sec, xa, gen_chars, &mut out.text),
-        Kind::Literal => render::render_literal(sec, &mut out.text),
-        Kind::Date => {}
-    }
-    true
+        Kind::Literal => {
+            render::render_literal(sec, &mut out.text);
+            0
+        }
+        Kind::Date => 0,
+    };
+    Some(g)
 }
 
 /// Like [`format_number`] but writes into `out`, reusing its `text` buffer (no allocation once
@@ -293,10 +301,10 @@ pub fn format_number_into(
     }
     let x = if x == 0.0 { 0.0 } else { x };
     let inner = &*f.inner;
-    if !render_into(inner, x, sys, loc, GENERAL_CHARS, out) {
+    let Some(general_len) = render_into(inner, x, sys, loc, GENERAL_CHARS, out) else {
         hashes(out, col_width_chars);
         return;
-    }
+    };
     let Some(w) = col_width_chars else {
         return;
     };
@@ -305,17 +313,20 @@ pub fn format_number_into(
     if len <= w {
         return;
     }
-    let p = inner.pick(x);
-    let general_like = match p.idx {
-        None => true,
-        Some(i) => inner
-            .sections
-            .get(i)
-            .is_some_and(|s| s.kind == Kind::General),
-    };
-    if general_like {
-        // General shrinks its digits to the column before giving up.
-        for budget in (1..=GENERAL_CHARS.min(w)).rev() {
+    if general_len > 0 {
+        // General shrinks its digits to the column before giving up: the budget follows from
+        // the other characters once, without re-rendering per step.
+        let slots = match inner.pick(x).idx {
+            None => 1,
+            Some(i) => inner
+                .sections
+                .get(i)
+                .map_or(1, render::general_slots)
+                .max(1),
+        };
+        let other = len - general_len;
+        let budget = (w.saturating_sub(other) / slots).min(GENERAL_CHARS);
+        if budget > 0 {
             out.text.clear();
             render_into(inner, x, sys, loc, budget, out);
             if out.text.chars().count() <= w {
@@ -375,6 +386,67 @@ pub fn format_value(f: &Format, v: &Value, sys: DateSystem, loc: &Locale) -> For
             text: ErrorKind::Value.as_str().to_string(),
             ..Formatted::default()
         },
+    }
+}
+
+/// Excel's number-to-text conversion, as used by `&`, text functions and other places that
+/// coerce a number to text (not the General *display*, which [`format_general`] implements).
+///
+/// Up to 15 significant digits, rounded half away from zero, trailing zeros trimmed, and the
+/// locale's decimal separator. Scientific `d.dddE+XX` (at least two exponent digits) is used
+/// from 1E+15 upwards and below 1E-5. Those two thresholds are unverified: `=1/3&""` gives
+/// `0.333333333333333` and `=1234567890123456&""` gives `1.23456789012346E+15` in Excel, but
+/// the small-magnitude switch has not been confirmed. Zero, NaN and infinities give `0`.
+pub fn number_to_text(x: f64, loc: &Locale) -> String {
+    let mut out = String::new();
+    number_to_text_into(x, loc, &mut out);
+    out
+}
+
+/// [`number_to_text`] writing into `out` (cleared first), so callers can reuse a buffer.
+pub fn number_to_text_into(x: f64, loc: &Locale, out: &mut String) {
+    out.clear();
+    let d = dec::Dec::from_f64(x);
+    if d.is_zero() || !x.is_finite() {
+        out.push('0');
+        return;
+    }
+    if x < 0.0 {
+        out.push('-');
+    }
+    let digits = &d.d[..d.n];
+    let push = |out: &mut String, ds: &[u8]| out.extend(ds.iter().map(|&v| char::from(b'0' + v)));
+    // Decimal exponent of the leading digit.
+    let e = d.exp - 1;
+    if !(-5..15).contains(&e) {
+        push(out, &digits[..1]);
+        if digits.len() > 1 {
+            out.push(loc.decimal);
+            push(out, &digits[1..]);
+        }
+        out.push('E');
+        out.push(if e < 0 { '-' } else { '+' });
+        let a = e.unsigned_abs();
+        if a >= 100 {
+            out.push(char::from(b'0' + (a / 100) as u8));
+        }
+        out.push(char::from(b'0' + (a / 10 % 10) as u8));
+        out.push(char::from(b'0' + (a % 10) as u8));
+    } else if e >= 0 {
+        let int_len = d.exp as usize;
+        if digits.len() <= int_len {
+            push(out, digits);
+            out.extend(std::iter::repeat_n('0', int_len - digits.len()));
+        } else {
+            push(out, &digits[..int_len]);
+            out.push(loc.decimal);
+            push(out, &digits[int_len..]);
+        }
+    } else {
+        out.push('0');
+        out.push(loc.decimal);
+        out.extend(std::iter::repeat_n('0', (-d.exp) as usize));
+        push(out, digits);
     }
 }
 

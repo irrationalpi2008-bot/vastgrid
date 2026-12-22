@@ -96,6 +96,19 @@ proptest! {
     }
 
     #[test]
+    fn number_to_text_is_15_digits(x in prop_oneof![any::<f64>(), -1e6f64..1e6, -1e-3f64..1e-3]) {
+        prop_assume!(x.is_finite());
+        let t = number_to_text(x, Locale::en_us());
+        let back: f64 = t.parse().unwrap();
+        // Same value as x printed with 15 significant digits (ties aside, which are rare).
+        let want: f64 = format!("{x:.14e}").parse().unwrap();
+        prop_assert!(back == want || (back - want).abs() <= 1e-14 * want.abs(), "{x} -> {t}");
+        let mant = t.trim_start_matches('-').split('E').next().unwrap_or("");
+        prop_assert!(mant.chars().filter(char::is_ascii_digit).count() <= 15 + 5, "{x} -> {t}");
+        prop_assert!(!mant.contains('.') || !mant.ends_with('0'), "{x} -> {t}");
+    }
+
+    #[test]
     fn general_fits_and_round_trips(x in prop_oneof![any::<f64>(), -1e6f64..1e6, -1.0f64..1.0]) {
         prop_assume!(x.is_finite());
         let g = format_general(x, 11);

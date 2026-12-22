@@ -47,10 +47,22 @@ fn parse_plain(t: &str, loc: &Locale) -> Option<f64> {
     };
     let th = loc.thousands;
     let dp = loc.decimal;
+    // Excel keeps 15 significant digits of a numeral and zeroes the rest (truncation).
+    let mut sig = 0usize;
+    let mut digit = |c: u8| -> u8 {
+        if sig > 0 || c != b'0' {
+            sig += 1;
+        }
+        if sig > 15 {
+            b'0'
+        } else {
+            c
+        }
+    };
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_digit() {
-            push(c)?;
+            push(digit(c))?;
             n_digits += 1;
             group_len += 1;
         } else if th.is_ascii() && c == th as u8 {
@@ -76,7 +88,7 @@ fn parse_plain(t: &str, loc: &Locale) -> Option<f64> {
         push(b'.')?;
         i += 1;
         while i < b.len() && b[i].is_ascii_digit() {
-            push(b[i])?;
+            push(digit(b[i]))?;
             n_digits += 1;
             i += 1;
         }
@@ -244,23 +256,71 @@ fn char_key(c: char) -> (u8, u32) {
     (3, c as u32)
 }
 
+/// Base letter(s) of a lowercase Latin letter with a diacritic or a ligature, so accented
+/// letters sort next to their base letter (é between e and f) as in Excel's collation.
+/// Returns (first, optional second) base characters; other characters map to themselves.
+#[inline]
+fn fold(c: char) -> (char, Option<char>) {
+    let base = match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'æ' => return ('a', Some('e')),
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' | 'ð' => 'd',
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'œ' => return ('o', Some('e')),
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ß' => return ('s', Some('s')),
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'þ' => return ('t', Some('h')),
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => c,
+    };
+    (base, None)
+}
+
 /// Excel text comparison: case-insensitive (Unicode lowercase), digits before punctuation
-/// before letters, apostrophes and hyphens ignored; when two strings differ only in those
-/// ignored characters, the one with fewer hyphens/apostrophes sorts first.
+/// before letters, accented Latin letters next to their base letter, apostrophes and hyphens
+/// ignored. Ties are broken by the accents (unaccented first), then by the number of ignored
+/// hyphens/apostrophes (fewer first).
+///
+/// The digit/punctuation order follows Microsoft's documented sort order and has not been
+/// checked against Excel itself (unverified).
 pub(crate) fn cmp_text(a: &str, b: &str) -> Ordering {
     fn ignored(c: &char) -> bool {
         *c == '\'' || *c == '-'
     }
-    fn keys(s: &str) -> impl Iterator<Item = (u8, u32)> + '_ {
+    fn lower(s: &str) -> impl Iterator<Item = char> + '_ {
         s.chars()
             .filter(|c| !ignored(c))
             .flat_map(char::to_lowercase)
+    }
+    fn primary(s: &str) -> impl Iterator<Item = (u8, u32)> + '_ {
+        lower(s)
+            .flat_map(|c| {
+                let (x, y) = fold(c);
+                std::iter::once(x).chain(y)
+            })
             .map(char_key)
     }
-    keys(a).cmp(keys(b)).then_with(|| {
-        let n = |s: &str| s.chars().filter(ignored).count();
-        n(a).cmp(&n(b))
-    })
+    primary(a)
+        .cmp(primary(b))
+        .then_with(|| lower(a).cmp(lower(b)))
+        .then_with(|| {
+            let n = |s: &str| s.chars().filter(ignored).count();
+            n(a).cmp(&n(b))
+        })
 }
 
 /// Total order used by sort and lookups: Number < Text < Bool < Error, text case-insensitive,
@@ -322,7 +382,11 @@ mod tests {
             ("\t42\t", 42.0),
             ("1,234e2", 123400.0),
             ("0.1", 0.1),
-            ("12345678901234567890", 12345678901234567890.0),
+            ("12345678901234567890", 12345678901234500000.0),
+            ("12345678901234567", 12345678901234500.0),
+            ("0.12345678901234567", 0.123456789012345),
+            ("1,234,567,890,123,456", 1234567890123450.0),
+            ("-1234567890123456.7e2", -123456789012345000.0),
         ];
         for (s, v) in ok {
             assert_eq!(p(s), Some(*v), "{s:?}");
@@ -442,7 +506,24 @@ mod tests {
         assert_eq!(cmp_values(&t("it's"), &t("its")), Greater);
         assert_eq!(cmp_values(&t(""), &t("a")), Less);
         assert_eq!(cmp_values(&t("ÄBC"), &t("äbc")), Equal);
-        assert_eq!(cmp_values(&t("z"), &t("é")), Less);
+        assert_eq!(
+            cmp_values(&t("é"), &t("z")),
+            Less,
+            "accents fold to the base letter"
+        );
+        assert_eq!(cmp_values(&t("éclair"), &t("zebra")), Less);
+        assert_eq!(
+            cmp_values(&t("e"), &t("é")),
+            Less,
+            "unaccented first on a tie"
+        );
+        assert_eq!(cmp_values(&t("é"), &t("f")), Less);
+        assert_eq!(cmp_values(&t("Ångström"), &t("Zulu")), Less);
+        assert_eq!(cmp_values(&t("Ölz"), &t("oma")), Less);
+        assert_eq!(cmp_values(&t("straße"), &t("strasse")), Greater);
+        assert_eq!(cmp_values(&t("straße"), &t("strasst")), Less);
+        assert_eq!(cmp_values(&t("Æon"), &t("aeon")), Greater);
+        assert_eq!(cmp_values(&t("Æon"), &t("af")), Less);
         assert_eq!(cmp_values(&t("ab"), &t("abc")), Less);
     }
 }

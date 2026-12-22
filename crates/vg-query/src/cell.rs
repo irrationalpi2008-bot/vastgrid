@@ -139,66 +139,164 @@ const ASCII_W: [u8; 128] = {
 /// Lead byte of a non-ASCII character's weight.
 const WIDE: u8 = 0xF0;
 
-/// Streams the collation weight bytes of a string (see [`ASCII_W`]), counting the ignored
-/// apostrophes and hyphens it skips.
+/// Base letter(s) of a lowercase Latin letter with a diacritic or a ligature, so accented
+/// letters sort next to their base letter (é between e and f). Mirrors the private `fold` in
+/// `vg_core::coerce`; `text_order_matches_coerce` keeps the two in step.
+#[inline]
+fn fold(c: char) -> (char, Option<char>) {
+    let base = match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'æ' => return ('a', Some('e')),
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' | 'ð' => 'd',
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'œ' => return ('o', Some('e')),
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ß' => return ('s', Some('s')),
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'þ' => return ('t', Some('h')),
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => c,
+    };
+    (base, None)
+}
+
+/// Separator between the primary and secondary halves of a weight string. Every primary
+/// weight is >= 1, so a string whose primary half is a prefix of another's sorts first.
+const SEP: u8 = 0;
+
+/// Streams the collation weight bytes of a string: the primary weights of its lower-cased,
+/// accent-folded characters (see [`ASCII_W`]), then [`SEP`], then the secondary weights of
+/// its lower-cased (unfolded) characters, which break ties by accent. Byte order of the
+/// whole string equals `vg_core::coerce::cmp_values` on texts, apart from the final
+/// tie-break on ignored apostrophes and hyphens, which it counts in `ignored`.
+///
+/// Secondary weights: an ASCII character is its code point + 1, anything else is [`WIDE`]
+/// followed by its code point in three bytes (prefix-free, ordered by code point).
 pub(crate) struct Weights<'a> {
+    src: &'a str,
     chars: std::str::Chars<'a>,
     lower: Option<std::char::ToLowercase>,
-    pend: [u8; 3],
+    secondary: bool,
+    done: bool,
+    pend: [u8; 8],
     pn: usize,
+    pi: usize,
     pub(crate) ignored: u32,
 }
 
 impl<'a> Weights<'a> {
     pub(crate) fn new(s: &'a str) -> Self {
         Weights {
+            src: s,
             chars: s.chars(),
             lower: None,
-            pend: [0; 3],
+            secondary: false,
+            done: false,
+            pend: [0; 8],
             pn: 0,
+            pi: 0,
             ignored: 0,
         }
     }
-    fn emit(&mut self, c: char) -> u8 {
-        if c.is_ascii() {
-            return ASCII_W[c as usize];
-        }
-        let cp = c as u32;
-        self.pend = [(cp >> 16) as u8, (cp >> 8) as u8, cp as u8];
-        self.pn = 3;
-        WIDE
-    }
-}
 
-impl Iterator for Weights<'_> {
-    type Item = u8;
-    fn next(&mut self) -> Option<u8> {
-        if self.pn > 0 {
-            self.pn -= 1;
-            return Some(self.pend[2 - self.pn]);
+    fn push(&mut self, b: u8) {
+        self.pend[self.pn] = b;
+        self.pn += 1;
+    }
+
+    fn push_wide(&mut self, cp: u32) {
+        self.push(WIDE);
+        self.push((cp >> 16) as u8);
+        self.push((cp >> 8) as u8);
+        self.push(cp as u8);
+    }
+
+    /// Queues the weight bytes of one lower-cased character.
+    fn emit(&mut self, c: char) {
+        if self.secondary {
+            if c.is_ascii() {
+                self.push(c as u8 + 1);
+            } else {
+                self.push_wide(c as u32);
+            }
+            return;
         }
+        let (x, y) = fold(c);
+        for c in std::iter::once(x).chain(y) {
+            if c.is_ascii() {
+                self.push(ASCII_W[c as usize]);
+            } else {
+                self.push_wide(c as u32);
+            }
+        }
+    }
+
+    /// Next lower-cased, non-ignored character of the current pass.
+    fn next_char(&mut self) -> Option<char> {
         loop {
             if let Some(l) = &mut self.lower {
                 if let Some(c) = l.next() {
-                    return Some(self.emit(c));
+                    return Some(c);
                 }
                 self.lower = None;
             }
             let c = self.chars.next()?;
             if c == '\'' || c == '-' {
-                self.ignored += 1;
+                if !self.secondary {
+                    self.ignored += 1;
+                }
                 continue;
             }
             if c.is_ascii() {
-                return Some(ASCII_W[c as usize]);
+                return Some(c.to_ascii_lowercase());
             }
             self.lower = Some(c.to_lowercase());
         }
     }
 }
 
+impl Iterator for Weights<'_> {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        loop {
+            if self.pi < self.pn {
+                self.pi += 1;
+                return Some(self.pend[self.pi - 1]);
+            }
+            if self.done {
+                return None;
+            }
+            self.pn = 0;
+            self.pi = 0;
+            match self.next_char() {
+                Some(c) => self.emit(c),
+                None if !self.secondary => {
+                    self.secondary = true;
+                    self.chars = self.src.chars();
+                    self.push(SEP);
+                }
+                None => self.done = true,
+            }
+        }
+    }
+}
+
 /// Excel text order (same as `coerce::cmp_values` on two texts): case-insensitive, digits
-/// before punctuation before letters, `'` and `-` ignored except as a final tie-break (fewer
+/// before punctuation before letters, accented letters next to their base letter (accents
+/// break ties, unaccented first), `'` and `-` ignored except as a final tie-break (fewer
 /// first). Allocation-free.
 pub fn cmp_text(a: &str, b: &str) -> Ordering {
     let (mut x, mut y) = (Weights::new(a), Weights::new(b));
@@ -221,7 +319,18 @@ pub fn collate_window(s: &str, off: usize, out: &mut [u8]) -> (bool, u32) {
     out.fill(0);
     let end = off + out.len();
     let mut pos = 0usize;
+    let mut put = |w: u8, pos: &mut usize| -> bool {
+        if *pos >= end {
+            return false;
+        }
+        if *pos >= off {
+            out[*pos - off] = w;
+        }
+        *pos += 1;
+        true
+    };
     if s.is_ascii() {
+        // Fast path: no folding, so the secondary half is the primary characters again.
         let mut ignored = 0u32;
         for &b in s.as_bytes() {
             let w = ASCII_W[b as usize];
@@ -229,25 +338,28 @@ pub fn collate_window(s: &str, off: usize, out: &mut [u8]) -> (bool, u32) {
                 ignored += 1;
                 continue;
             }
-            if pos >= end {
+            if !put(w, &mut pos) {
                 return (true, ignored);
             }
-            if pos >= off {
-                out[pos - off] = w;
+        }
+        if !put(SEP, &mut pos) {
+            return (true, ignored);
+        }
+        for &b in s.as_bytes() {
+            if ASCII_W[b as usize] == 0 {
+                continue;
             }
-            pos += 1;
+            if !put(b.to_ascii_lowercase() + 1, &mut pos) {
+                return (true, ignored);
+            }
         }
         return (false, ignored);
     }
     let mut it = Weights::new(s);
     while let Some(w) = it.next() {
-        if pos >= end {
+        if !put(w, &mut pos) {
             return (true, it.ignored);
         }
-        if pos >= off {
-            out[pos - off] = w;
-        }
-        pos += 1;
     }
     (false, it.ignored)
 }
