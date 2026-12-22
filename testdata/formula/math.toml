@@ -2958,8 +2958,8 @@ note = "odd function"
 [[case]]
 formula = "COTH(134217728)"
 expected = "#NUM!"
-status = "verified"
-note = "|x| >= 2^27 => #NUM! (documented)"
+status = "unverified"
+note = "|x| >= 2^27 => #NUM! (documented); the 2^27 limit is documented for COT/CSC/SEC; for the hyperbolic ones it is assumed"
 
 [[case]]
 formula = "COTH(\"a\")"
@@ -3022,8 +3022,8 @@ note = "odd function"
 [[case]]
 formula = "CSCH(134217728)"
 expected = "#NUM!"
-status = "verified"
-note = "|x| >= 2^27 => #NUM! (documented)"
+status = "unverified"
+note = "|x| >= 2^27 => #NUM! (documented); the 2^27 limit is documented for COT/CSC/SEC; for the hyperbolic ones it is assumed"
 
 [[case]]
 formula = "CSCH(\"a\")"
@@ -3088,8 +3088,8 @@ note = "sech 0"
 [[case]]
 formula = "SECH(134217728)"
 expected = "#NUM!"
-status = "verified"
-note = "|x| >= 2^27 => #NUM! (documented)"
+status = "unverified"
+note = "|x| >= 2^27 => #NUM! (documented); the 2^27 limit is documented for COT/CSC/SEC; for the hyperbolic ones it is assumed"
 
 [[case]]
 formula = "SECH(\"a\")"

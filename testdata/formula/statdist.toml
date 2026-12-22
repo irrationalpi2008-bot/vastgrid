@@ -850,8 +850,8 @@ note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not ch
 [[case]]
 formula = "CHISQ.INV.RT(0,4)"
 expected = "#NUM!"
-status = "verified"
-note = "documented error condition"
+status = "unverified"
+note = "documented error condition; p at the boundary is not a documented error condition"
 
 [[case]]
 formula = "CHIINV(1.5,4)"
@@ -1021,8 +1021,8 @@ note = "documented error condition"
 [[case]]
 formula = "F.INV(1,6,4)"
 expected = "#NUM!"
-status = "verified"
-note = "documented error condition"
+status = "unverified"
+note = "documented error condition; p at the boundary is not a documented error condition"
 
 [[case]]
 formula = "F.INV(0.5,0,4)"

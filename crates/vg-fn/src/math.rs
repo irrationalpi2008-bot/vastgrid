@@ -766,6 +766,15 @@ fn f_aggregate(c: &CallCtx<'_>, a: &[Arg]) -> Value {
 /// Largest matrix (in cells) the matrix functions accept; bigger inputs => #VALUE!.
 const MAX_MATRIX_CELLS: u64 = 1 << 22;
 
+/// Most multiply-adds a matrix function may perform (keeps MMULT/MDETERM/MINVERSE of huge
+/// inputs from stalling a recalc); beyond it => #NUM!.
+const MAX_MATRIX_WORK: u64 = 1 << 31;
+
+/// True when `a * b * c` exceeds [`MAX_MATRIX_WORK`].
+fn too_much_work(a: usize, b: usize, c: usize) -> bool {
+    (a as u64).saturating_mul(b as u64).saturating_mul(c as u64) > MAX_MATRIX_WORK
+}
+
 /// A dense row-major matrix of numbers.
 struct Matrix {
     rows: usize,
@@ -820,6 +829,9 @@ fn f_mmult(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     if x.cols != y.rows {
         return Value::Error(ErrorKind::Value);
     }
+    if too_much_work(x.rows, x.cols, y.cols) {
+        return Value::Error(ErrorKind::Num);
+    }
     let mut out = vec![0.0; x.rows * y.cols];
     for i in 0..x.rows {
         for j in 0..y.cols {
@@ -870,6 +882,9 @@ fn f_mdeterm(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     let m = try_v!(matrix(c, &a[0]));
     if m.rows != m.cols {
         return Value::Error(ErrorKind::Value);
+    }
+    if too_much_work(m.rows, m.rows, m.rows) {
+        return Value::Error(ErrorKind::Num);
     }
     num(determinant(&m))
 }
@@ -924,6 +939,9 @@ fn f_minverse(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     let m = try_v!(matrix(c, &a[0]));
     if m.rows != m.cols {
         return Value::Error(ErrorKind::Value);
+    }
+    if too_much_work(m.rows, m.rows, m.rows) {
+        return Value::Error(ErrorKind::Num);
     }
     let inv = try_v!(inverse(&m));
     matrix_value(m.rows, m.cols, inv)
