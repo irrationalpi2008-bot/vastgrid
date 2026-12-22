@@ -294,7 +294,7 @@ impl XlsxBook {
     }
 }
 
-/// Cheap: reads [Content_Types].xml, workbook.xml and rels only (no sheet data).
+/// Cheap: reads `[Content_Types].xml`, `workbook.xml` and rels only (no sheet data).
 pub fn list_sheets(path: &Path) -> Result<Vec<SheetMeta>> {
     let mut pkg = Package::open(&Source::Path(path.to_path_buf()))?;
     let st = read_structure(&mut pkg)?;
