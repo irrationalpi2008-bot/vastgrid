@@ -6,7 +6,7 @@ use crate::datefmt::iso8601_to_serial;
 use crate::opc::{xml_err, xml_reader, Package};
 use crate::reader::BookShared;
 use crate::shift::{shared_formula_shift, strip_xlfn};
-use crate::store::{Cell, FormulaRef, SheetData, StringPool, CHUNK, EMPTY};
+use crate::store::{unkey, Cell, FormulaRef, SheetData, StringPool, CHUNK, EMPTY};
 use crate::util::{decode_text, parse_cell_ref, utf16_len};
 use parking_lot::{Condvar, Mutex, RwLock};
 use quick_xml::events::{BytesStart, Event};
@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use vg_core::{
-    col_name, Cancel, Col, ColType, CoreError, ErrorKind, Progress, Raw, Result, Row, StyleId,
-    TableInfo, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
+    col_name, ArrayFormula, Cancel, Col, ColType, CoreError, ErrorKind, Progress, Raw, Result, Row,
+    StyleId, TableInfo, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
 };
 
 /// `open_workbook` returns once this many rows of sheet 0 are readable (or the sheet is done).
@@ -414,6 +414,59 @@ impl TableSource for XlsxSheet {
         }
     }
 
+    fn array_formula(&self, row: Row, col: Col) -> Option<ArrayFormula> {
+        if row >= MAX_ROWS_XLSX || col >= MAX_COLS_XLSX {
+            return None;
+        }
+        let (lr, lc, dynamic) = self.data.read_recursive().array(row as u32, col)?;
+        Some(ArrayFormula {
+            first_row: row,
+            first_col: col,
+            last_row: lr as Row,
+            last_col: lc,
+            dynamic,
+        })
+    }
+
+    fn for_each_formula(
+        &self,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(Row, Col, &str),
+    ) -> Option<Result<()>> {
+        if !self.is_loaded() {
+            return None;
+        }
+        let d = self.data.read_recursive();
+        let keys = d.formula_positions();
+        for (i, k) in keys.into_iter().enumerate() {
+            if i % 4096 == 0 && cancel.is_cancelled() {
+                return Some(Err(CoreError::Cancelled));
+            }
+            let (row, col) = unkey(k);
+            match d.formula(row, col) {
+                Some(FormulaRef::Own(t)) => f(row as Row, col, t),
+                Some(FormulaRef::Shared {
+                    text,
+                    row: mr,
+                    col: mc,
+                }) => {
+                    if (mr, mc) == (row, col) {
+                        f(row as Row, col, text);
+                    } else {
+                        let t = shared_formula_shift(
+                            text,
+                            row as i64 - mr as i64,
+                            col as i64 - mc as i64,
+                        );
+                        f(row as Row, col, &t);
+                    }
+                }
+                None => {}
+            }
+        }
+        Some(Ok(()))
+    }
+
     fn style(&self, row: Row, col: Col) -> StyleId {
         if row >= MAX_ROWS_XLSX {
             return 0;
@@ -539,6 +592,10 @@ struct Parser<'a> {
     has_f: bool,
     f_kind: FKind,
     f_si: Option<u32>,
+    /// `ref` of the current `<f t="array">` (0-based, inclusive).
+    f_ref: Option<(u32, u32, u32, u32)>,
+    /// `cm` attribute of the current cell (0 = none).
+    c_cm: u32,
     cap: Cap,
     rph: u32,
     v: Vec<u8>,
@@ -547,6 +604,8 @@ struct Parser<'a> {
     // batching
     staged: Vec<Staged>,
     fstaged: Vec<(u32, u32, FStage)>,
+    /// Array-formula anchors of the staged batch: (row, col, last row, last col, dynamic).
+    astaged: Vec<(u32, u32, u32, u32, bool)>,
     si_map: FxHashMap<u32, u32>,
     batch_rows: u32,
     rows_seen: u32,
@@ -575,6 +634,20 @@ struct Parser<'a> {
     batch_reserved: usize,
     /// The budget refused a new string while parsing the current cell.
     pool_refused: bool,
+}
+
+/// `A1:B3` or `A1` -> (first row, first col, last row, last col), 0-based.
+fn parse_range_ref(v: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    let (a, b) = match v.iter().position(|&c| c == b':') {
+        Some(i) => (&v[..i], &v[i + 1..]),
+        None => (v, v),
+    };
+    let (r1, c1) = parse_cell_ref(a)?;
+    let (r2, c2) = parse_cell_ref(b)?;
+    if r1 >= MAX_ROWS_XLSX || r2 >= MAX_ROWS_XLSX || c1 >= MAX_COLS_XLSX || c2 >= MAX_COLS_XLSX {
+        return None;
+    }
+    Some((r1 as u32, c1, r2 as u32, c2))
 }
 
 fn attr_u32(v: &[u8]) -> Option<u32> {
@@ -610,6 +683,8 @@ impl<'a> Parser<'a> {
             has_f: false,
             f_kind: FKind::Normal,
             f_si: None,
+            f_ref: None,
+            c_cm: 0,
             cap: Cap::None,
             rph: 0,
             v: Vec::new(),
@@ -617,6 +692,7 @@ impl<'a> Parser<'a> {
             is: Vec::new(),
             staged: Vec::with_capacity(BATCH_CELLS),
             fstaged: Vec::new(),
+            astaged: Vec::new(),
             si_map: FxHashMap::default(),
             batch_rows: 0,
             rows_seen: 0,
@@ -944,6 +1020,7 @@ impl<'a> Parser<'a> {
         let mut bad_ref = false;
         self.c_t = CellT::N;
         self.c_style = 0;
+        self.c_cm = 0;
         for a in e.attributes().with_checks(false).flatten() {
             match a.key.local_name().as_ref() {
                 b"r" => match parse_cell_ref(&a.value) {
@@ -962,6 +1039,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 b"s" => self.c_style = attr_u32(&a.value).unwrap_or(0),
+                b"cm" => self.c_cm = attr_u32(&a.value).unwrap_or(0),
                 _ => {}
             }
         }
@@ -995,22 +1073,19 @@ impl<'a> Parser<'a> {
         self.f.clear();
         self.f_kind = FKind::Normal;
         self.f_si = None;
+        self.f_ref = None;
         for a in e.attributes().with_checks(false).flatten() {
             match a.key.local_name().as_ref() {
                 b"t" => {
                     self.f_kind = match a.value.as_ref() {
                         b"shared" => FKind::Shared,
-                        b"array" => {
-                            // The frozen TableSource/SheetFeed formula API carries only the text,
-                            // so the array range (`ref`) cannot round-trip yet.
-                            self.feature("array formulas (saved as ordinary formulas)");
-                            FKind::Array
-                        }
+                        b"array" => FKind::Array,
                         b"dataTable" => FKind::DataTable,
                         _ => FKind::Normal,
                     }
                 }
                 b"si" => self.f_si = attr_u32(&a.value),
+                b"ref" => self.f_ref = parse_range_ref(&a.value),
                 _ => {}
             }
         }
@@ -1128,6 +1203,21 @@ impl<'a> Parser<'a> {
                 _ if !text.is_empty() => Some(FStage::Own(text)),
                 _ => None,
             };
+            if let (FKind::Array, Some((_, _, r2, c2)), Some(FStage::Own(_))) =
+                (self.f_kind, self.f_ref, &stage)
+            {
+                // Only the anchor carries the text; Excel writes the anchor at the range's
+                // top-left, so the cell's own position is authoritative.
+                let dynamic = self.c_cm != 0
+                    && self
+                        .book
+                        .dynamic_cm
+                        .get(self.c_cm as usize - 1)
+                        .copied()
+                        .unwrap_or(false);
+                self.astaged
+                    .push((row, col, r2.max(row), c2.max(col), dynamic));
+            }
             if let Some(s) = stage {
                 has_formula = true;
                 self.batch_bytes += ESTIMATE_PER_FORMULA
@@ -1184,6 +1274,7 @@ impl<'a> Parser<'a> {
     fn discard(&mut self) {
         self.staged.clear();
         self.fstaged.clear();
+        self.astaged.clear();
         self.book.budget.settle(self.batch_reserved, 0);
         self.batch_bytes = 0;
         self.batch_reserved = 0;
@@ -1260,6 +1351,9 @@ impl<'a> Parser<'a> {
                         None => self.pending_deps.push((row, col, si)),
                     },
                 }
+            }
+            for (row, col, lr, lc, dynamic) in self.astaged.drain(..) {
+                d.set_array(row, col, lr, lc, dynamic);
             }
             grown = d.bytes() as isize - b0 as isize;
         }

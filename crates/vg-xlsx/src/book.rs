@@ -40,6 +40,7 @@ pub(crate) struct Structure {
     pub names: Vec<DefinedName>,
     pub sst_part: Option<String>,
     pub styles_part: Option<String>,
+    pub metadata_part: Option<String>,
 }
 
 /// Locates and parses the workbook part. Rejects macro-enabled and binary workbooks.
@@ -79,6 +80,10 @@ pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
         styles_part: rels
             .iter()
             .find(|r| r.is("styles") && !r.external)
+            .map(|r| r.target.clone()),
+        metadata_part: rels
+            .iter()
+            .find(|r| r.is("sheetMetadata") && !r.external)
             .map(|r| r.target.clone()),
     };
     let Some((r, _)) = pkg.open_part(&wb, None)? else {
@@ -561,6 +566,80 @@ pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool, budget: &Budget) ->
         buf.clear();
     }
     Ok(info)
+}
+
+/// Reads `xl/metadata.xml` minimally: which `cm` values (1-based `cellMetadata` block index)
+/// point at a dynamic-array record (`XLDAPR` type -> `futureMetadata` block whose
+/// `xda:dynamicArrayProperties` has `fDynamic="1"`). Index `cm - 1` of the result.
+pub(crate) fn read_dynamic_cm<R: std::io::Read>(r: R) -> Result<Vec<bool>> {
+    #[derive(PartialEq)]
+    enum Sec {
+        None,
+        Types,
+        Future(bool),
+        Cell,
+    }
+    let mut x = xml_reader(r);
+    let mut buf = Vec::new();
+    let mut types: Vec<String> = Vec::new();
+    // fDynamic flag per `bk` of the XLDAPR futureMetadata.
+    let mut fut: Vec<bool> = Vec::new();
+    let mut cells: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut sec = Sec::None;
+    loop {
+        let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+        match ev {
+            Event::Start(ref e) | Event::Empty(ref e) => match e.local_name().as_ref() {
+                b"metadataTypes" => sec = Sec::Types,
+                b"metadataType" if sec == Sec::Types => {
+                    types.push(attr(e, b"name").unwrap_or_default());
+                }
+                b"futureMetadata" => {
+                    sec = Sec::Future(attr(e, b"name").as_deref() == Some("XLDAPR"));
+                }
+                b"bk" => match sec {
+                    Sec::Future(true) => fut.push(false),
+                    Sec::Cell => cells.push(Vec::new()),
+                    _ => {}
+                },
+                b"dynamicArrayProperties" => {
+                    if let (Sec::Future(true), Some(l)) = (&sec, fut.last_mut()) {
+                        *l = truthy(attr(e, b"fDynamic"));
+                    }
+                }
+                b"cellMetadata" => sec = Sec::Cell,
+                b"rc" if sec == Sec::Cell => {
+                    let t = attr(e, b"t").and_then(|v| v.parse::<usize>().ok());
+                    let v = attr(e, b"v").and_then(|v| v.parse::<usize>().ok());
+                    if let (Some(t), Some(v), Some(b)) = (t, v, cells.last_mut()) {
+                        b.push((t, v));
+                    }
+                }
+                _ => {}
+            },
+            Event::End(ref e) => {
+                if matches!(
+                    e.local_name().as_ref(),
+                    b"metadataTypes" | b"futureMetadata" | b"cellMetadata"
+                ) {
+                    sec = Sec::None;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(cells
+        .iter()
+        .map(|b| {
+            b.iter().any(|&(t, v)| {
+                t >= 1
+                    && types.get(t - 1).is_some_and(|n| n == "XLDAPR")
+                    && fut.get(v).copied().unwrap_or(false)
+            })
+        })
+        .collect())
 }
 
 #[cfg(test)]

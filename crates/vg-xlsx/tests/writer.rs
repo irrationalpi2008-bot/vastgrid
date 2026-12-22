@@ -430,3 +430,140 @@ fn empty_book_and_overwrite() {
     assert_eq!(b.sheet(0).info().rows, 0);
     assert!(!dir.path().join("e.xlsx.tmp").exists());
 }
+
+fn array_feed(
+    rows: Vec<Vec<(Value, Option<String>, u32)>>,
+    arrays: Vec<(u64, u32, vg_core::ArrayFormula)>,
+) -> MemFeed {
+    let mut f = MemFeed::values("S", vec![]);
+    f.cols = rows.iter().map(Vec::len).max().unwrap_or(0) as u32;
+    f.rows = rows;
+    f.arrays = arrays;
+    f
+}
+
+fn write_one(f: &MemFeed) -> (tempfile::TempDir, std::path::PathBuf) {
+    let feeds: [&dyn SheetFeed; 1] = [f];
+    write(
+        &feeds,
+        &StyleSheet::default(),
+        &[],
+        &WriteOptions::default(),
+    )
+}
+
+#[test]
+fn dynamic_array_roundtrips_and_writes_metadata() {
+    let ext = vg_core::ArrayFormula {
+        first_row: 0,
+        first_col: 0,
+        last_row: 2,
+        last_col: 0,
+        dynamic: true,
+    };
+    let f = array_feed(
+        vec![
+            vec![(n(1.0), Some("=SEQUENCE(3)".into()), 0)],
+            vec![(n(2.0), None, 0)],
+            vec![(n(3.0), None, 0)],
+        ],
+        vec![(0, 0, ext)],
+    );
+    let (_d, p) = write_one(&f);
+    let bytes = std::fs::read(&p).unwrap();
+    let sheet = part(&bytes, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains(
+            r#"<c r="A1" cm="1"><f t="array" ref="A1:A3">_xlfn.SEQUENCE(3)</f><v>1</v></c>"#
+        ),
+        "{sheet}"
+    );
+    assert!(sheet.contains(r#"<c r="A2"><v>2</v></c>"#), "{sheet}");
+    let md = part(&bytes, "xl/metadata.xml");
+    assert!(md.contains(r#"<metadataType name="XLDAPR""#));
+    assert!(md.contains(r#"<futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}""#));
+    assert!(md.contains(
+        r#"<xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk>"#
+    ));
+    assert!(md.contains(r#"<cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata>"#));
+    let ct = part(&bytes, "[Content_Types].xml");
+    assert!(ct.contains(r#"PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml""#));
+    let rels = part(&bytes, "xl/_rels/workbook.xml.rels");
+    assert!(rels.contains("relationships/sheetMetadata\" Target=\"metadata.xml\""));
+
+    let b = open_all(bytes);
+    let t = sheet0(&b);
+    assert_eq!(t.formula(0, 0).as_deref(), Some("SEQUENCE(3)"));
+    assert_eq!(t.array_formula(0, 0), Some(ext));
+    assert_eq!(t.array_formula(1, 0), None);
+    assert_eq!(t.formula(1, 0), None);
+    assert_eq!(cell(&*t, 2, 0), n(3.0));
+    assert!(b.dropped_on_save().is_empty());
+}
+
+#[test]
+fn cse_array_roundtrips_without_metadata() {
+    let ext = vg_core::ArrayFormula {
+        first_row: 0,
+        first_col: 1,
+        last_row: 1,
+        last_col: 2,
+        dynamic: false,
+    };
+    let f = array_feed(
+        vec![
+            vec![
+                (n(1.0), None, 0),
+                (n(2.0), Some("A1:A2*2".into()), 0),
+                (n(2.0), None, 0),
+            ],
+            vec![(n(2.0), None, 0), (n(4.0), None, 0), (n(4.0), None, 0)],
+        ],
+        vec![(0, 1, ext)],
+    );
+    let (_d, p) = write_one(&f);
+    let bytes = std::fs::read(&p).unwrap();
+    let sheet = part(&bytes, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains(r#"<c r="B1"><f t="array" ref="B1:C2">A1:A2*2</f><v>2</v></c>"#),
+        "{sheet}"
+    );
+    let z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    assert!(!z.file_names().any(|n| n == "xl/metadata.xml"));
+    assert!(!part(&bytes, "[Content_Types].xml").contains("metadata"));
+    let b = open_all(bytes);
+    let t = sheet0(&b);
+    assert_eq!(t.array_formula(0, 1), Some(ext));
+    assert_eq!(t.formula(0, 1).as_deref(), Some("A1:A2*2"));
+    assert!(b.dropped_on_save().is_empty());
+}
+
+#[test]
+fn table_feed_roundtrips_arrays_read_from_a_file() {
+    let data = r#"<row r="1"><c r="A1" cm="1"><f t="array" ref="A1:A2">_xlfn.SEQUENCE(2)</f><v>1</v></c><c r="B1"><f t="array" ref="B1:B2">A1:A2</f><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>2</v></c></row>"#;
+    let mut book = Book::new().sheet("S", sheet_xml(data, ""));
+    book.extra_parts.push((
+        "xl/metadata.xml".into(),
+        br#"<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="x"><metadataTypes count="1"><metadataType name="XLDAPR"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#.to_vec(),
+    ));
+    book.extra_overrides.push_str(r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>"#);
+    book.sheet_rels.clear();
+    let mut bytes = book.build();
+    bytes = add_metadata_rel(bytes);
+    let b = open_all(bytes);
+    let t = b.sheet(0);
+    let tf = vg_xlsx::TableFeed::new(&*t, "S");
+    let feeds: [&dyn SheetFeed; 1] = [&tf];
+    let (_d, p) = write(
+        &feeds,
+        &StyleSheet::default(),
+        &[],
+        &WriteOptions::default(),
+    );
+    let b2 = open_all(std::fs::read(&p).unwrap());
+    let t2 = sheet0(&b2);
+    assert!(t2.array_formula(0, 0).unwrap().dynamic);
+    assert!(!t2.array_formula(0, 1).unwrap().dynamic);
+    assert_eq!(t2.array_formula(0, 1).unwrap().last_row, 1);
+    assert_eq!(t2.formula(0, 0).as_deref(), Some("SEQUENCE(2)"));
+}
