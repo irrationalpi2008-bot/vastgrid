@@ -389,12 +389,15 @@ enum Rule {
     Linear {
         y0: f64,
         step: f64,
+        /// Plain numbers are kept at 15 significant digits (dates/times stay exact).
+        round: bool,
     },
     /// Least-squares line through the seeds: `ym + slope * (x - xm)`.
     Trend {
         xm: f64,
         ym: f64,
         slope: f64,
+        round: bool,
     },
     /// Dates stepping by whole months from `base` (EDATE clamping), time part kept.
     Months {
@@ -504,10 +507,12 @@ fn num_rule(kind: NumKind, ys: &[f64], mode: FillMode, sys: DateSystem) -> Rule 
             (NumKind::Time, _) => Rule::Linear {
                 y0: ys[0],
                 step: 1.0 / 24.0,
+                round: false,
             },
             _ => Rule::Linear {
                 y0: ys[0],
                 step: 1.0,
+                round: kind == NumKind::Plain,
             },
         };
     }
@@ -523,25 +528,36 @@ fn num_rule(kind: NumKind, ys: &[f64], mode: FillMode, sys: DateSystem) -> Rule 
     }
     let (a, b, exact) = line_fit(ys);
     if exact {
-        Rule::Linear { y0: a, step: b }
+        Rule::Linear {
+            y0: a,
+            step: b,
+            round: kind == NumKind::Plain,
+        }
     } else {
         let (xm, ym) = trend_means(ys);
         Rule::Trend {
             xm,
             ym,
             slope: trend_slope(ys, xm, ym),
+            round: kind == NumKind::Plain,
         }
     }
 }
 
-fn number(v: f64) -> Value {
+fn number(v: f64, round: bool) -> Value {
     if !v.is_finite() {
         Value::Error(ErrorKind::Num)
     } else if v == 0.0 {
         Value::Number(0.0)
     } else {
-        Value::Number(v)
+        Value::Number(if round { round15(v) } else { v })
     }
+}
+
+/// Rounds to 15 significant digits, the precision Excel keeps for entered and generated
+/// numbers (so 0.1, 0.2 continue with 0.3, not 0.30000000000000004).
+fn round15(v: f64) -> f64 {
+    format!("{v:.14e}").parse::<f64>().unwrap_or(v)
 }
 
 impl Plan {
@@ -671,8 +687,13 @@ impl Plan {
         let xf = x as f64;
         match &run.rule {
             Rule::Copy => Gen::Copy(o),
-            Rule::Linear { y0, step } => Gen::Value(number(y0 + step * xf)),
-            Rule::Trend { xm, ym, slope } => Gen::Value(number(ym + slope * (xf - xm))),
+            Rule::Linear { y0, step, round } => Gen::Value(number(y0 + step * xf, *round)),
+            Rule::Trend {
+                xm,
+                ym,
+                slope,
+                round,
+            } => Gen::Value(number(ym + slope * (xf - xm), *round)),
             Rule::Months {
                 base,
                 months,
@@ -683,7 +704,7 @@ impl Plan {
                 let v = i32::try_from(m)
                     .ok()
                     .and_then(|m| add_months(*base, m, *sys))
-                    .map_or(Value::Error(ErrorKind::Num), |d| number(d + frac));
+                    .map_or(Value::Error(ErrorKind::Num), |d| number(d + frac, false));
                 Gen::Value(v)
             }
             Rule::Text { pat, a, b } => {

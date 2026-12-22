@@ -340,3 +340,49 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn decimal_steps_continue_at_15_digits() {
+    let seeds = [
+        FillSeed::new(Value::Number(0.1), NumKind::Plain),
+        FillSeed::new(Value::Number(0.2), NumKind::Plain),
+    ];
+    let out = series_preview(&seeds, 3, FillMode::Auto, false, DateSystem::default());
+    assert_eq!(
+        out,
+        vec![Value::Number(0.3), Value::Number(0.4), Value::Number(0.5)]
+    );
+}
+
+#[test]
+fn large_fill_from_inside_a_formula_block_keeps_the_formula() {
+    let n = BLOCK_MIN_ROWS + 50;
+    let src: Arc<dyn TableSource> = Arc::new(MemTable::synthetic(2 * n + 10, 2));
+    let mut doc = mock_from_table(src, noop());
+    doc.set_cell(S0, 0, 1, "=A1*2").unwrap();
+    // Becomes a virtual calculated column over rows 2..=n+1.
+    doc.fill_down(S0, rng(0, 1, n, 1)).unwrap();
+    assert!(!doc
+        .shared
+        .sheet(S0)
+        .unwrap()
+        .state
+        .read()
+        .unwrap()
+        .blocks
+        .is_empty());
+    // Ctrl+D from a cell inside the block, over more than BLOCK_MIN_ROWS rows.
+    let top = n / 2;
+    doc.fill_down(S0, rng(top, 1, top + n, 1)).unwrap();
+    assert_eq!(edit(&doc, top + n, 1), format!("=A{}*2", top + n + 1));
+    // The fill-handle path delegates to the same code.
+    doc.undo();
+    doc.fill_series(
+        S0,
+        rng(top, 1, top, 1),
+        rng(top, 1, top + n, 1),
+        FillMode::Auto,
+    )
+    .unwrap();
+    assert_eq!(edit(&doc, top + n, 1), format!("=A{}*2", top + n + 1));
+}

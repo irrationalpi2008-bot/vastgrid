@@ -729,7 +729,7 @@ impl Document {
             return Ok(());
         }
         let n = range.r1 - range.r0;
-        let (data, identity, top, rows) = {
+        let (data, identity, top, rows, blocks) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let identity = st.view.is_none();
             let top = st.logical_row(range.r0);
@@ -745,7 +745,7 @@ impl Document {
                     .map(|r| st.logical_row(r))
                     .collect()
             };
-            (st.data.clone(), identity, top, rows)
+            (st.data.clone(), identity, top, rows, st.blocks.clone())
         };
         let last_needed = if rows.is_empty() {
             top + n
@@ -757,7 +757,23 @@ impl Document {
                 let formula = match data.edit(top, c) {
                     Some(e) if e.formula => Some(e.input[1..].to_string()),
                     Some(_) => None,
-                    None => data.formula(top, c).map(|f| f.into_owned()),
+                    // A cell of a filled formula column: its template shifted to this cell.
+                    None => match blocks
+                        .iter()
+                        .rev()
+                        .find(|b| b.range.contains(CellRef { row: top, col: c }))
+                    {
+                        Some(b) => self
+                            .shared
+                            .backend
+                            .shift_formula(
+                                &b.anchor,
+                                top as i64 - b.range.r0 as i64,
+                                c as i64 - b.range.c0 as i64,
+                            )
+                            .ok(),
+                        None => data.formula(top, c).map(|f| f.into_owned()),
+                    },
                 };
                 let input = match data.edit(top, c) {
                     Some(e) => e.input.to_string(),
