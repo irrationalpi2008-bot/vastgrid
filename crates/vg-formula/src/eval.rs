@@ -32,6 +32,11 @@ pub(crate) trait Host {
     fn is_subtotal_cell(&self, _s: SheetId, _at: CellRef) -> bool {
         false
     }
+    /// Current spill range of the dynamic-array formula anchored at `at` (`A1#`); None when the
+    /// cell does not spill. May flag `ev` as aborted when the anchor is not computed yet.
+    fn spill_range(&self, _ev: &Ev<'_>, _s: SheetId, _at: CellRef) -> Option<CellRange> {
+        None
+    }
 }
 
 /// Host over a bare `CellProvider`.
@@ -474,13 +479,15 @@ impl<'a> Ev<'a> {
                 },
             );
         }
+        // Huge references (whole columns/rows) only materialise the part that can hold data,
+        // as `vg_fn::util::lift` does.
         let used = self.host.used_range(sr.sheet);
-        let r1 = if r.r1 >= crate::parse::MAX_ROW {
+        let r1 = if r.rows() > 65_536 {
             r.r1.min(used.r1.max(r.r0))
         } else {
             r.r1
         };
-        let c1 = if r.c1 >= MAX_COL as u32 {
+        let c1 = if r.cols() > 1024 {
             r.c1.min(used.c1.max(r.c0))
         } else {
             r.c1
@@ -930,6 +937,7 @@ impl<'a> Ev<'a> {
             "SWITCH" => return self.f_switch(args, sc),
             "LET" | "LAMBDA" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY"
             | "ISOMITTED" => return self.lambda_form(name, args, sc),
+            "ANCHORARRAY" => return self.f_anchorarray(args),
             "SINGLE" => {
                 if args.len() != 1 {
                     return R::V(verr(ErrorKind::Value));
@@ -1279,6 +1287,38 @@ impl<'a> Ev<'a> {
         };
         self.dep(sr);
         R::Ref(sr)
+    }
+
+    /// `A1#` (stored in files as `_xlfn.ANCHORARRAY(A1)`): the spill range of the dynamic-array
+    /// formula anchored at A1, as a reference; #REF! when A1 does not spill.
+    fn f_anchorarray(&self, args: &[Expr]) -> R {
+        if args.len() != 1 {
+            return R::V(verr(ErrorKind::Value));
+        }
+        let sr = match self.eval(&args[0], false, false) {
+            R::Ref(sr) => sr,
+            R::V(Value::Error(e)) => return R::V(verr(e)),
+            _ => return R::V(verr(ErrorKind::Value)),
+        };
+        let at = CellRef {
+            row: sr.range.r0,
+            col: sr.range.c0,
+        };
+        let range = self.host.spill_range(self, sr.sheet, at);
+        if self.aborted.get() {
+            return R::V(verr(ErrorKind::Calc));
+        }
+        match range {
+            Some(range) => {
+                let out = SheetRange {
+                    sheet: sr.sheet,
+                    range,
+                };
+                self.dep(out);
+                R::Ref(out)
+            }
+            None => R::V(verr(ErrorKind::Ref)),
+        }
     }
 
     fn f_indirect(&self, args: &[Expr]) -> R {
