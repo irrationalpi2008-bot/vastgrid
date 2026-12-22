@@ -1241,10 +1241,36 @@ impl Document {
         self.push_job(id, Kind::Summary, Work::Summary(h))
     }
 
+    /// Saves the document. Refused (the job fails with a message) when a sheet it writes stopped
+    /// loading short of its file (`done && !rows_exact`: a read error, or the XLSX memory
+    /// budget): the saved file would silently lack those rows. See
+    /// [`Self::save_allowing_row_loss`] for the explicit "save anyway".
     pub fn save(&mut self, path: &Path, format: SaveFormat, scope: SaveScope) -> JobId {
+        self.save_with(path, format, scope, false)
+    }
+
+    /// [`Self::save`] after the user confirmed that the rows a truncated sheet is missing
+    /// (listed by [`Self::dropped_on_save`]) will not be in the saved file. Writing over the
+    /// open file is still refused, so the original keeps every row: save to another name.
+    pub fn save_allowing_row_loss(
+        &mut self,
+        path: &Path,
+        format: SaveFormat,
+        scope: SaveScope,
+    ) -> JobId {
+        self.save_with(path, format, scope, true)
+    }
+
+    fn save_with(
+        &mut self,
+        path: &Path,
+        format: SaveFormat,
+        scope: SaveScope,
+        allow_row_loss: bool,
+    ) -> JobId {
         self.supersede(Kind::Save);
         let id = self.new_id();
-        match self.prepare_save(path, format, scope) {
+        match self.prepare_save(path, format, scope, allow_row_loss) {
             Ok(work) => self.push_job(id, Kind::Save, work),
             Err(msg) => self.push_job(id, Kind::Save, Work::Ready(JobResult::Failed(msg))),
         }
@@ -1255,6 +1281,7 @@ impl Document {
         path: &Path,
         format: SaveFormat,
         scope: SaveScope,
+        allow_row_loss: bool,
     ) -> Result<Work, String> {
         let sheets = self.shared.sheet_list();
         let same_path = self.path.as_deref().is_some_and(|p| same_file(p, path));
@@ -1320,7 +1347,15 @@ impl Document {
         };
         let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
         if let Some(msg) = incomplete_save(&sheets, &names, csv_sheet) {
-            return Err(msg);
+            if !allow_row_loss {
+                return Err(msg);
+            }
+            if same_path {
+                return Err(format!(
+                    "{msg}; writing over the original would lose them for good, \
+                     so save to another file name"
+                ));
+            }
         }
         if matches!(format, SaveFormat::Xlsx) && !self.xlsx_split {
             for s in &sheets {
@@ -1352,7 +1387,16 @@ impl Document {
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
             save_job(
-                &shared, ctl, &out, &format, scope, csv_sheet, &names, &defined, split,
+                &shared,
+                ctl,
+                &out,
+                &format,
+                scope,
+                csv_sheet,
+                &names,
+                &defined,
+                split,
+                allow_row_loss,
             )?;
             Ok(SaveDone {
                 target,
@@ -1983,6 +2027,7 @@ fn save_job(
     names: &[String],
     defined: &[DefinedName],
     split: bool,
+    allow_row_loss: bool,
 ) -> vg_core::Result<()> {
     // A whole-sheet save of a file that is still indexing waits for the rest of its rows
     // (the feeds read the row count once; writing early would truncate the file).
@@ -2002,8 +2047,10 @@ fn save_job(
     }
     // The source stopped growing but is missing rows of the file: refuse rather than
     // write a file that silently lacks them.
-    if let Some(msg) = incomplete_save(&shared.sheet_list(), names, csv_sheet) {
-        return Err(CoreError::Unsupported(msg));
+    if !allow_row_loss {
+        if let Some(msg) = incomplete_save(&shared.sheet_list(), names, csv_sheet) {
+            return Err(CoreError::Unsupported(msg));
+        }
     }
     // Bring every formula value up to date first (slices, so the UI keeps the engine).
     loop {

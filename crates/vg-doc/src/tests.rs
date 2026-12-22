@@ -1327,6 +1327,20 @@ fn stopped_short_source_ends_loading_but_refuses_to_save() {
         .dropped_on_save()
         .iter()
         .any(|m| m.contains("5 rows loaded; the file has more")));
+    // After the user confirms, "save anyway" to another file writes the rows that loaded.
+    let p = dir.path().join("anyway.csv");
+    let id = doc.save_allowing_row_loss(&p, csv(), SaveScope::WholeSheet);
+    assert!(
+        matches!(wait_job(&mut doc, id), JobResult::Saved(_)),
+        "save anyway"
+    );
+    let text = std::fs::read_to_string(&p).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines,
+        ["A", "0", "1", "2", "3", "4"],
+        "header + the 5 loaded rows"
+    );
 }
 
 /// A dynamic-array anchor is written as an array formula over its spill extent; the other
