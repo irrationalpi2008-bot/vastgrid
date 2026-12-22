@@ -414,6 +414,9 @@ impl VastgridApp {
                     }
                     ctx.copy_text(text);
                 }
+                HostEvent::Replaced(n) => {
+                    self.toast(format!("Replaced {n} cells"), false);
+                }
                 HostEvent::Saved(p) => {
                     self.toast(format!("Saved {}", p.display()), false);
                 }

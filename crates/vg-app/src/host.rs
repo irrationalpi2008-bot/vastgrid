@@ -36,10 +36,39 @@ pub enum HostEvent {
     },
     /// Clipboard text for a copy request.
     Copied(String),
+    /// A replace-all finished: cells changed.
+    Replaced(u64),
     Saved(PathBuf),
     /// Background indexing progress (0..=1) of a file still being opened.
     IndexProgress(f32),
     Error(String),
+}
+
+/// Optional editing operations a [`DocumentHost`] may support.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EditOp {
+    Replace,
+    FillDown,
+    FillRight,
+    /// Insert/delete entire rows and columns.
+    InsertDelete,
+}
+
+impl EditOp {
+    /// Menu-style name.
+    pub fn label(self) -> &'static str {
+        match self {
+            EditOp::Replace => "Replace",
+            EditOp::FillDown => "Fill down",
+            EditOp::FillRight => "Fill right",
+            EditOp::InsertDelete => "Insert/delete rows and columns",
+        }
+    }
+}
+
+/// The error for an operation this document does not support (yet).
+pub fn unsupported(op: EditOp) -> String {
+    format!("{} is not available for this document yet", op.label())
 }
 
 /// A running background job, for the status bar.
@@ -83,6 +112,55 @@ pub trait DocumentHost {
     fn save(&mut self, path: &Path, kind: SaveKind);
     /// Ctrl+Arrow target (Excel data-edge semantics).
     fn data_edge(&self, from: Cursor, key: NavKey) -> Cursor;
+    /// A fast model-specific Ctrl+Arrow search for `vg_grid::EdgeSeeker` (run on its thread);
+    /// `None` uses the generic `vg_grid::scan_edge` over the grid model.
+    fn edge_fn(&self) -> Option<vg_grid::EdgeFn> {
+        None
+    }
+    /// Which optional editing operations this document supports (menus grey out the rest).
+    fn supports(&self, _op: EditOp) -> bool {
+        false
+    }
+    /// Replaces `q`'s matches inside the cell at a view position; `Ok(false)` when the cell
+    /// does not match. One undo step.
+    fn replace_in_cell(
+        &mut self,
+        _row: u64,
+        _col: Col,
+        _q: &SearchQuery,
+        _with: &str,
+    ) -> Result<bool, String> {
+        Err(unsupported(EditOp::Replace))
+    }
+    /// Replaces every match of `q` in the background (answered by `HostEvent::Replaced`). One
+    /// undo step.
+    fn replace_all(&mut self, _q: SearchQuery, _with: String) -> Result<(), String> {
+        Err(unsupported(EditOp::Replace))
+    }
+    /// Ctrl+D: copies the top row of `range` into the rows below it. One undo step.
+    fn fill_down(&mut self, _range: CellRange) -> Result<(), String> {
+        Err(unsupported(EditOp::FillDown))
+    }
+    /// Ctrl+R: copies the left column of `range` into the columns right of it. One undo step.
+    fn fill_right(&mut self, _range: CellRange) -> Result<(), String> {
+        Err(unsupported(EditOp::FillRight))
+    }
+    /// Inserts `count` empty rows before view row `at`. One undo step.
+    fn insert_rows(&mut self, _at: u64, _count: u64) -> Result<(), String> {
+        Err(unsupported(EditOp::InsertDelete))
+    }
+    /// Deletes `count` rows starting at view row `at`. One undo step.
+    fn delete_rows(&mut self, _at: u64, _count: u64) -> Result<(), String> {
+        Err(unsupported(EditOp::InsertDelete))
+    }
+    /// Inserts `count` empty columns before `at`. One undo step.
+    fn insert_cols(&mut self, _at: Col, _count: Col) -> Result<(), String> {
+        Err(unsupported(EditOp::InsertDelete))
+    }
+    /// Deletes `count` columns starting at `at`. One undo step.
+    fn delete_cols(&mut self, _at: Col, _count: Col) -> Result<(), String> {
+        Err(unsupported(EditOp::InsertDelete))
+    }
     /// The most important running job, if any (shown with a progress bar and Cancel).
     fn job_status(&self) -> Option<JobStatus>;
     fn cancel_jobs(&mut self);

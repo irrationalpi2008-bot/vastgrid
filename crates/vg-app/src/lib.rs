@@ -28,12 +28,18 @@
 //!   multi-range Delete is one undo step per range.
 pub mod app;
 pub mod args;
+pub mod clipboard;
+pub mod clock;
 pub mod filter;
+pub mod find_replace;
 pub mod fmt;
 pub mod grid_view;
 pub mod host;
+pub mod insert_delete;
+pub mod keymap;
 pub mod notifier;
 pub mod settings;
+pub mod sort_dialog;
 pub mod stats_panel;
 
 pub use app::{AppOptions, VastgridApp};
