@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{
-    Cancel, CellProvider, CellRange, CellRef, Col, Registry, Row, SheetId, SheetRange, Value,
+    ArrayVal, Cancel, CellProvider, CellRange, CellRef, Col, ErrorKind, Registry, Row, SheetId,
+    SheetRange, Value,
 };
 
 type Key = (SheetId, CellRef);
@@ -39,6 +40,18 @@ struct FCell {
     /// Same-sheet single-cell precedents whose VALUE is always read (prefetched before
     /// evaluation; references only inspected for their address are left out).
     statics: SmallVec<[CellRef; 2]>,
+    /// Dynamic-array formula: evaluated in array context, a multi-cell result spills.
+    dynamic: bool,
+    /// Active spill (range includes the anchor itself; `value` holds the top-left element).
+    spill: Option<Spill>,
+    /// Range a multi-cell result could not spill into (the cell shows #SPILL!).
+    blocked: Option<CellRange>,
+}
+
+/// The cells a dynamic-array formula spills into.
+struct Spill {
+    range: CellRange,
+    data: Arc<ArrayVal>,
 }
 
 struct Block {
@@ -216,6 +229,12 @@ pub struct EngineImpl {
     /// cache cap); empty outside `compute`.
     scratch: RefCell<FxHashMap<Key, Value>>,
     block_cache_cap: usize,
+    /// Whether `set_formula` stores dynamic-array (spilling) formulas.
+    dynamic_default: bool,
+    /// Active spill ranges per sheet: (range, anchor).
+    spills: FxHashMap<SheetId, Vec<(CellRange, CellRef)>>,
+    /// Ranges blocked anchors tried to spill into (re-evaluated when a cell there changes).
+    spill_blocked: FxHashMap<SheetId, Vec<(CellRange, CellRef)>>,
     /// Fixed clock / random value (tests and golden runs).
     pub(crate) fixed_now: Option<f64>,
     pub(crate) fixed_rand: Option<f64>,
@@ -273,6 +292,19 @@ struct ParBuf {
     c0: Col,
     cols: u64,
     vals: Vec<Value>,
+}
+
+/// Element of a spill at absolute position `at` (inside its range).
+fn spill_elem(sp: &Spill, at: CellRef) -> Option<Value> {
+    let r = at.row.checked_sub(sp.range.r0)?;
+    let c = at.col.checked_sub(sp.range.c0)? as u64;
+    if r >= sp.data.rows as u64 || c >= sp.data.cols as u64 {
+        return None;
+    }
+    sp.data
+        .data
+        .get((r * sp.data.cols as u64 + c) as usize)
+        .cloned()
 }
 
 /// Bounding box of provider data and formula cells.
@@ -431,13 +463,17 @@ impl EHost<'_> {
     /// Evaluates the cells of `chunk` (inside block `b`) in parallel, row-major. None when a
     /// cell needs something only the sequential path can provide.
     fn par_eval(&self, ev: &Ev<'_>, b: &Block, chunk: CellRange) -> Option<Vec<Value>> {
-        let ranges: Vec<(SheetId, CellRange)> = self
+        // Block cells and spilled cells need the sequential path.
+        let mut ranges: Vec<(SheetId, CellRange)> = self
             .e
             .blocks
             .iter()
             .flatten()
             .map(|o| (o.sheet, o.range))
             .collect();
+        for (sheet, v) in &self.e.spills {
+            ranges.extend(v.iter().map(|(r, _)| (*sheet, *r)));
+        }
         let host = ParHost {
             cells: &self.e.cells,
             idx: &self.e.idx,
@@ -583,7 +619,28 @@ impl Host for EHost<'_> {
             }
             return self.inline_block(ev, b, at);
         }
+        if let Some(a) = self.e.spill_at(s, at) {
+            let ak = (s, a);
+            if let Some(fc) = self.e.cells.get(&ak) {
+                if self.visiting.contains(&ak) || fc.dirty || fc.value.is_none() {
+                    return self.miss(ev, ak);
+                }
+                if let Some(v) = fc.spill.as_ref().and_then(|sp| spill_elem(sp, at)) {
+                    return v;
+                }
+            }
+        }
         self.p.value(s, at)
+    }
+
+    fn spill_range(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Option<CellRange> {
+        let k = (s, at);
+        let fc = self.e.cells.get(&k)?;
+        if self.visiting.contains(&k) || fc.dirty || fc.value.is_none() {
+            self.miss(ev, k);
+            return None;
+        }
+        fc.spill.as_ref().map(|sp| sp.range)
     }
 
     fn scan(&self, ev: &Ev<'_>, sr: &SheetRange, f: &mut dyn FnMut(CellRef, &Value) -> bool) {
@@ -609,7 +666,15 @@ impl Host for EHost<'_> {
             let block = (big && self.par_eligible(b)).then_some(i as u32);
             regions.push(ParRegion { range: x, block });
         }
-        let blocks: Vec<CellRange> = regions.iter().map(|x| x.range).collect();
+        let mut blocks: Vec<CellRange> = regions.iter().map(|x| x.range).collect();
+        // Spilled cells are formula output too: enumerate them like block cells.
+        if let Some(v) = self.e.spills.get(&sr.sheet) {
+            for (sp, _) in v {
+                if let Some(x) = crate::util_intersect(*sp, r) {
+                    blocks.push(x);
+                }
+            }
+        }
         let regions = RefCell::new(regions);
         let buf: RefCell<Option<ParBuf>> = RefCell::new(None);
         let cancel = ev.cancel.cloned().unwrap_or_default();
@@ -820,6 +885,9 @@ impl EngineImpl {
             memo_version: Cell::new(0),
             scratch: RefCell::new(FxHashMap::default()),
             block_cache_cap: BLOCK_CACHE_CAP,
+            dynamic_default: false,
+            spills: FxHashMap::default(),
+            spill_blocked: FxHashMap::default(),
             fixed_now: None,
             fixed_rand: None,
         }
@@ -859,11 +927,25 @@ impl EngineImpl {
         Ev::new(p, host, &self.reg, s, at, self.now, rand)
     }
 
+    pub(crate) fn set_dynamic_arrays(&mut self, on: bool) {
+        self.dynamic_default = on;
+    }
+
     pub(crate) fn set_formula(
         &mut self,
         s: SheetId,
         at: CellRef,
         src: &str,
+    ) -> Result<(), ParseError> {
+        self.set_formula_mode(s, at, src, self.dynamic_default)
+    }
+
+    pub(crate) fn set_formula_mode(
+        &mut self,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        dynamic: bool,
     ) -> Result<(), ParseError> {
         let expr = parse_at(src, s)?;
         self.version += 1;
@@ -880,11 +962,17 @@ impl EngineImpl {
                 volatile: false,
                 gen,
                 statics,
+                dynamic,
+                spill: None,
+                blocked: None,
             },
         );
-        if old.is_some() {
+        if let Some(old) = old {
             self.forget_deps(Node::Cell(k));
+            self.release_spill(k, old.spill.map(|sp| sp.range), old.blocked);
         }
+        // A formula entered inside another formula's spill range blocks it.
+        self.wake_spills(s, cell_range(at), Some(at));
         self.volatile.remove(&k);
         self.circular.remove(&k);
         self.dirty.insert(k);
@@ -925,6 +1013,7 @@ impl EngineImpl {
         }));
         grow(&mut self.extent, s, range);
         self.changed.push((s, range));
+        self.wake_spills(s, range, None);
         self.propagate(s, range);
         Ok(())
     }
@@ -940,7 +1029,9 @@ impl EngineImpl {
         };
         for (row, col) in keys {
             let k = (s, CellRef { row, col });
-            self.cells.remove(&k);
+            if let Some(old) = self.cells.remove(&k) {
+                self.release_spill(k, old.spill.map(|sp| sp.range), old.blocked);
+            }
             self.forget_deps(Node::Cell(k));
             self.dirty.remove(&k);
             self.volatile.remove(&k);
@@ -1028,12 +1119,234 @@ impl EngineImpl {
         self.remove_stored(s, range);
         self.cut_blocks(s, range);
         self.changed.push((s, range));
+        self.wake_spills(s, range, None);
         self.propagate(s, range);
     }
 
     pub(crate) fn mark_changed(&mut self, s: SheetId, at: CellRef) {
         self.version += 1;
+        self.wake_spills(s, cell_range(at), None);
         self.propagate(s, cell_range(at));
+    }
+
+    /// Marks a stored formula cell dirty (and everything depending on it).
+    fn dirty_cell(&mut self, k: Key) {
+        if let Some(fc) = self.cells.get_mut(&k) {
+            if !fc.dirty {
+                fc.dirty = true;
+                self.dirty.insert(k);
+                self.propagate(k.0, cell_range(k.1));
+            }
+        }
+    }
+
+    /// Something changed inside `rect` (an input, a new formula, a cleared range): anchors that
+    /// spill over it (now blocked) or were blocked by it (maybe free now) are re-evaluated.
+    /// `except` is the cell that was itself just (re)defined.
+    fn wake_spills(&mut self, s: SheetId, rect: CellRange, except: Option<CellRef>) {
+        let mut hit: Vec<Key> = Vec::new();
+        for map in [&self.spills, &self.spill_blocked] {
+            if let Some(v) = map.get(&s) {
+                for (r, a) in v {
+                    if Some(*a) != except && crate::util_intersect(*r, rect).is_some() {
+                        hit.push((s, *a));
+                    }
+                }
+            }
+        }
+        for k in hit {
+            self.dirty_cell(k);
+        }
+    }
+
+    /// Forgets the spill state of anchor `k` (its formula was replaced or removed): dependents
+    /// of the spilled cells are dirtied and anchors it blocked are re-evaluated.
+    fn release_spill(&mut self, k: Key, spill: Option<CellRange>, blocked: Option<CellRange>) {
+        let (s, at) = k;
+        if let Some(v) = self.spill_blocked.get_mut(&s) {
+            v.retain(|(_, a)| *a != at);
+        }
+        let _ = blocked;
+        if let Some(r) = spill {
+            if let Some(v) = self.spills.get_mut(&s) {
+                v.retain(|(_, a)| *a != at);
+            }
+            self.changed.push((s, r));
+            self.propagate(s, r);
+            self.wake_blocked(s, r, at);
+        }
+    }
+
+    /// Re-evaluates anchors whose blocked spill range intersects `freed`.
+    fn wake_blocked(&mut self, s: SheetId, freed: CellRange, except: CellRef) {
+        let hit: Vec<Key> = match self.spill_blocked.get(&s) {
+            Some(v) => v
+                .iter()
+                .filter(|(r, a)| *a != except && crate::util_intersect(*r, freed).is_some())
+                .map(|(_, a)| (s, *a))
+                .collect(),
+            None => Vec::new(),
+        };
+        for k in hit {
+            self.dirty_cell(k);
+        }
+    }
+
+    /// The active spill whose range covers `at` (the anchor's own cell included).
+    fn spill_at(&self, s: SheetId, at: CellRef) -> Option<CellRef> {
+        self.spills
+            .get(&s)?
+            .iter()
+            .find(|(r, _)| r.contains(at))
+            .map(|(_, a)| *a)
+    }
+
+    /// True when spilling from anchor `k` into `range` is blocked by data, another formula, a
+    /// formula block or another spill.
+    fn spill_is_blocked(&self, p: &dyn CellProvider, k: Key, range: CellRange) -> bool {
+        let (s, anchor) = k;
+        if let Some(set) = self.idx.get(&s) {
+            let other = set
+                .range((range.r0, range.c0)..=(range.r1, range.c1))
+                .any(|&(r, c)| {
+                    c >= range.c0 && c <= range.c1 && (r, c) != (anchor.row, anchor.col)
+                });
+            if other {
+                return true;
+            }
+        }
+        if self
+            .blocks
+            .iter()
+            .flatten()
+            .any(|b| b.sheet == s && crate::util_intersect(b.range, range).is_some())
+        {
+            return true;
+        }
+        if let Some(v) = self.spills.get(&s) {
+            if v.iter()
+                .any(|(r, a)| *a != anchor && crate::util_intersect(*r, range).is_some())
+            {
+                return true;
+            }
+        }
+        let mut data = false;
+        let cancel = Cancel::new();
+        let _ = p.scan(s, range, &cancel, &mut |at, v| {
+            if at != anchor && !matches!(v, Value::Empty) {
+                data = true;
+                return false;
+            }
+            true
+        });
+        data
+    }
+
+    /// Range a dynamic-array result would spill into (None for scalars and legacy cells).
+    fn spill_target(&self, k: Key, v: &Value) -> Option<CellRange> {
+        let Value::Array(a) = v else { return None };
+        if !self.cells.get(&k)?.dynamic || a.rows == 0 || a.cols == 0 {
+            return None;
+        }
+        let r1 = k.1.row.checked_add(a.rows as u64 - 1)?;
+        let c1 = (k.1.col as u64).checked_add(a.cols as u64 - 1)?;
+        (r1 <= crate::parse::MAX_ROW && c1 <= crate::parse::MAX_COL).then_some(CellRange {
+            r0: k.1.row,
+            c0: k.1.col,
+            r1,
+            c1: c1 as u32,
+        })
+    }
+
+    /// Turns the result of a dynamic-array formula into the anchor's cell value, updating its
+    /// spill (or blocked) range; non-dynamic cells pass through.
+    fn settle(&mut self, p: &dyn CellProvider, k: Key, v: Value) -> Value {
+        let Some(fc) = self.cells.get(&k) else {
+            return v;
+        };
+        if !fc.dynamic {
+            return v;
+        }
+        let (s, at) = k;
+        let old_range = fc.spill.as_ref().map(|sp| sp.range);
+        let old_data = fc.spill.as_ref().map(|sp| sp.data.clone());
+        let (cell_value, new_spill, blocked) = match v {
+            Value::Array(a) if a.rows >= 1 && a.cols >= 1 && !a.data.is_empty() => {
+                let r1 = at.row.checked_add(a.rows as u64 - 1);
+                let c1 = (at.col as u64).checked_add(a.cols as u64 - 1);
+                match (r1, c1) {
+                    (Some(r1), Some(c1))
+                        if r1 <= crate::parse::MAX_ROW && c1 <= crate::parse::MAX_COL =>
+                    {
+                        let range = CellRange {
+                            r0: at.row,
+                            c0: at.col,
+                            r1,
+                            c1: c1 as u32,
+                        };
+                        if self.spill_is_blocked(p, k, range) {
+                            (Value::Error(ErrorKind::Spill), None, Some(range))
+                        } else {
+                            (a.data[0].clone(), Some(Spill { range, data: a }), None)
+                        }
+                    }
+                    // Off the grid: #SPILL! with nothing to wait for.
+                    _ => (Value::Error(ErrorKind::Spill), None, None),
+                }
+            }
+            v => (v, None, None),
+        };
+        let new_range = new_spill.as_ref().map(|sp| sp.range);
+        let data_changed = match (&old_data, &new_spill) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, &b.data) && **a != *b.data,
+            (None, None) => false,
+            _ => true,
+        };
+        if let Some(fc) = self.cells.get_mut(&k) {
+            fc.spill = new_spill;
+            fc.blocked = blocked;
+        }
+        // Index bookkeeping.
+        if let Some(list) = self.spill_blocked.get_mut(&s) {
+            list.retain(|(_, a)| *a != at);
+        }
+        if let Some(r) = blocked {
+            self.spill_blocked.entry(s).or_default().push((r, at));
+        }
+        if old_range != new_range {
+            if let Some(list) = self.spills.get_mut(&s) {
+                list.retain(|(_, a)| *a != at);
+            }
+            if let Some(r) = new_range {
+                self.spills.entry(s).or_default().push((r, at));
+                grow(&mut self.extent, s, r);
+            }
+        }
+        if old_range != new_range || data_changed {
+            for r in [old_range, new_range].into_iter().flatten() {
+                self.changed.push((s, r));
+                self.propagate_except(s, r, k);
+            }
+        }
+        if let Some(old) = old_range {
+            if new_range != Some(old) {
+                self.wake_blocked(s, old, at);
+            }
+        }
+        cell_value
+    }
+
+    /// `propagate` for a spill range: dirties dependents of the spilled cells but not the anchor
+    /// that is being stored right now.
+    fn propagate_except(&mut self, s: SheetId, rect: CellRange, anchor: Key) {
+        let was_dirty = self.cells.get(&anchor).map(|f| f.dirty);
+        self.propagate(s, rect);
+        if was_dirty == Some(false) {
+            if let Some(fc) = self.cells.get_mut(&anchor) {
+                fc.dirty = false;
+                self.dirty.remove(&anchor);
+            }
+        }
     }
 
     fn node_gen(&self, n: Node) -> Option<u32> {
@@ -1125,6 +1438,10 @@ impl EngineImpl {
                                 fc.dirty = true;
                                 self.dirty.insert(k);
                                 work.push((k.0, cell_range(k.1)));
+                                // Readers of the spilled cells depend on this anchor too.
+                                if let Some(sp) = &fc.spill {
+                                    work.push((k.0, sp.range));
+                                }
                             }
                         }
                     }
@@ -1227,8 +1544,8 @@ impl EngineImpl {
             cycle: Cell::new(None),
             depth: Cell::new(0),
         };
-        let (expr, shift) = if let Some(fc) = self.cells.get(&k) {
-            (fc.expr.clone(), (0, 0))
+        let (expr, shift, dynamic) = if let Some(fc) = self.cells.get(&k) {
+            (fc.expr.clone(), (0, 0), fc.dynamic)
         } else if let Some((_, b)) = self.block_at(k.0, k.1) {
             (
                 b.expr.clone(),
@@ -1236,12 +1553,14 @@ impl EngineImpl {
                     k.1.row as i64 - b.origin.row as i64,
                     k.1.col as i64 - b.origin.col as i64,
                 ),
+                false,
             )
         } else {
             return (Step::Done(p.value(k.0, k.1)), Vec::new(), false);
         };
         let mut ev = self.make_ev(p, &host, k.0, k.1);
         ev.shift = shift;
+        ev.dynamic = dynamic;
         ev.cancel = Some(cancel);
         let v = ev.eval_formula(&expr);
         let deps = ev.deps.take();
@@ -1510,7 +1829,21 @@ impl EngineImpl {
                     if is_cell {
                         self.register_deps(Node::Cell(k), &deps);
                     }
-                    self.store(k, v, false);
+                    // A spill over cells the formula itself reads is a circular reference.
+                    let (v, circ) = match self.spill_target(k, &v) {
+                        Some(r)
+                            if deps.iter().any(|d| {
+                                d.sheet == k.0
+                                    && crate::util_intersect(d.range, r)
+                                        .is_some_and(|x| x != cell_range(k.1))
+                            }) =>
+                        {
+                            (Value::Number(0.0), true)
+                        }
+                        _ => (v, false),
+                    };
+                    let v = self.settle(p, k, v);
+                    self.store(k, v, circ);
                     stack.pop();
                     visiting.remove(&k);
                 }
@@ -1528,7 +1861,8 @@ impl EngineImpl {
                         if is_cell {
                             self.register_deps(Node::Cell(k), &deps);
                         }
-                        self.store(k, Value::Number(0.0), true);
+                        let v = self.settle(p, k, Value::Number(0.0));
+                        self.store(k, v, true);
                         stack.pop();
                         visiting.remove(&k);
                     }
@@ -1555,6 +1889,7 @@ impl EngineImpl {
                         } else {
                             Value::Number(0.0)
                         };
+                        let seed = self.settle(p, *m, seed);
                         self.store(*m, seed, true);
                         visiting.remove(m);
                     }
@@ -1600,6 +1935,7 @@ impl EngineImpl {
                     if self.cells.contains_key(&k) {
                         self.register_deps(Node::Cell(k), &deps);
                     }
+                    let v = self.settle(p, k, v);
                     let old = self.cells.get(&k).and_then(|f| f.value.clone());
                     if let (Some(Value::Number(a)), Value::Number(b)) = (&old, &v) {
                         delta = delta.max((a - b).abs());
@@ -1631,9 +1967,26 @@ impl EngineImpl {
         if let Some(fc) = self.cells.get(&(s, at)) {
             return fc.value.clone();
         }
-        let (_, b) = self.block_at(s, at)?;
-        let v = b.cache.borrow().get(&at).cloned();
-        v
+        if let Some((_, b)) = self.block_at(s, at) {
+            let v = b.cache.borrow().get(&at).cloned();
+            return v;
+        }
+        self.spilled(s, at)
+    }
+
+    /// Value a spill puts into the non-anchor cell `at` (None when no spill covers it).
+    fn spilled(&self, s: SheetId, at: CellRef) -> Option<Value> {
+        let a = self.spill_at(s, at)?;
+        let sp = self.cells.get(&(s, a))?.spill.as_ref()?;
+        spill_elem(sp, at)
+    }
+
+    pub(crate) fn spill_range(&self, s: SheetId, at: CellRef) -> Option<CellRange> {
+        Some(self.cells.get(&(s, at))?.spill.as_ref()?.range)
+    }
+
+    pub(crate) fn spill_anchor(&self, s: SheetId, at: CellRef) -> Option<CellRef> {
+        self.spill_at(s, at)
     }
 
     pub(crate) fn value(&self, s: SheetId, at: CellRef) -> Option<Value> {
@@ -1644,6 +1997,16 @@ impl EngineImpl {
         let k = (s, at);
         let is_formula = self.cells.contains_key(&k) || self.block_at(s, at).is_some();
         if !is_formula {
+            // A cell inside a spill: bring the anchor up to date first.
+            if let Some(a) = self.spill_at(s, at) {
+                if !self.opts.manual && self.is_pending(&(s, a)) {
+                    let cancel = Cancel::new();
+                    self.compute(p, (s, a), None, &cancel);
+                }
+                if let Some(v) = self.spilled(s, at) {
+                    return v;
+                }
+            }
             return p.value(s, at);
         }
         if self.opts.manual {
