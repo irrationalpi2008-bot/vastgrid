@@ -441,18 +441,20 @@ mod tests {
         if t.is_empty() {
             return out;
         }
-        'outer: while from < cs.len() {
-            for i in from..cs.len() {
-                if let Some(j) = (i + 1..=cs.len())
+        while from < cs.len() {
+            let found = (from..cs.len()).find_map(|i| {
+                (i + 1..=cs.len())
                     .rev()
                     .find(|&j| naive_full(&t, &cs[i..j], case))
-                {
+                    .map(|j| (i, j))
+            });
+            match found {
+                Some((i, j)) => {
                     out.push((i, j));
                     from = j;
-                    continue 'outer;
                 }
+                None => break,
             }
-            break;
         }
         out
     }
