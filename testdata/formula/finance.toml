@@ -1343,20 +1343,20 @@ note = "settlement on a coupon date"
 [[case]]
 formula = "COUPNCD(DATE(2011,3,1),DATE(2011,8,31),2)"
 expected = 40786
-status = "verified"
-note = "end-of-month maturity: coupons on month ends (2011-08-31)"
+status = "unverified"
+note = "end-of-month maturity: coupons on month ends (2011-08-31) (unverified: Excel may apply the month-end coupon rule only for some bases)"
 
 [[case]]
 formula = "COUPPCD(DATE(2011,3,1),DATE(2011,8,31),2)"
 expected = 40602
-status = "verified"
-note = "end-of-month maturity: 2011-02-28"
+status = "unverified"
+note = "end-of-month maturity: 2011-02-28 (unverified: Excel may apply the month-end coupon rule only for some bases)"
 
 [[case]]
 formula = "COUPDAYS(DATE(2011,3,1),DATE(2011,8,31),2,1)"
 expected = 184
-status = "verified"
-note = "2011-02-28 to 2011-08-31"
+status = "unverified"
+note = "2011-02-28 to 2011-08-31 (unverified: Excel may apply the month-end coupon rule only for some bases)"
 
 [[case]]
 formula = 'COUPNUM("x",DATE(2011,11,15),2)'
@@ -1717,6 +1717,37 @@ formula = "YIELDMAT(DATE(2008,3,15),DATE(2008,11,3),DATE(2007,11,8),0.0625,100,6
 expected = "#NUM!"
 status = "verified"
 note = "bad basis"
+
+[[case]]
+formula = "CUMIPMT(0.01,1E12,1,1,1E12,0)"
+expected = "#NUM!"
+status = "unverified"
+note = "more than 1E6 periods: capped (Excel's practical limit) instead of looping"
+
+[[case]]
+formula = "CUMPRINC(0.01,1E12,1,1,1E12,0)"
+expected = "#NUM!"
+status = "unverified"
+note = "more than 1E6 periods: capped"
+
+[[case]]
+formula = "VDB(1,0,1E12,0,1E12)"
+expected = "#NUM!"
+status = "unverified"
+note = "more than 1E6 periods: capped"
+
+[[case]]
+formula = "VDB(1,0,1E12,0,1)"
+expected = 2e-12
+tol = 1e-16
+status = "unverified"
+note = "huge life, one period"
+
+[[case]]
+formula = "CUMIPMT(0.01,2E6,1,1,1E6+1,0)"
+expected = "#NUM!"
+status = "unverified"
+note = "just over the 1E6-period cap"
 
 [[case]]
 formula = "PMT({0,0.1},2,{100;200})"
