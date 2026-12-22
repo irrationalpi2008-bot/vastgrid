@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 vg-core.workspace = true
 vg-datetime.workspace = true
+ryu.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
