@@ -112,6 +112,7 @@ impl SheetFeed for Feed {
                     value: Raw::Text(Cow::Borrowed(s)),
                     formula: None,
                     style: 0,
+                    array: None,
                 })
                 .collect();
             f(r as Row, &cells);

@@ -150,6 +150,7 @@ impl SaveFeed<'_> {
                     value: Raw::Empty,
                     formula: None,
                     style,
+                    array: None,
                 });
                 continue;
             }
@@ -157,6 +158,7 @@ impl SaveFeed<'_> {
                 value: raw.clone(),
                 formula: self.data.formula_in(src_rows, r, c),
                 style,
+                array: None,
             });
         }
         for (k, v, text) in &owned {
@@ -164,6 +166,7 @@ impl SaveFeed<'_> {
                 value: Raw::from(v),
                 formula: Some(Cow::Borrowed(text.as_str())),
                 style: row[*k].style,
+                array: None,
             };
         }
         f(out_row, &row);

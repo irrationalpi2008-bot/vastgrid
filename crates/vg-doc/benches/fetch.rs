@@ -37,6 +37,7 @@ impl TableSource for Gen {
             has_header: true,
             date_system: DateSystem::Y1900,
             progress: Progress { done: 1, total: 1 },
+            done: true,
         }
     }
     fn header(&self, _col: Col) -> Cow<'_, str> {

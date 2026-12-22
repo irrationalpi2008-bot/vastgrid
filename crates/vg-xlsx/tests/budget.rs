@@ -167,6 +167,7 @@ fn budget_hit_mid_sheet_truncates_at_a_row_boundary() {
     assert_eq!(stop.budget, budget);
     assert_eq!(stop.sheet, "Data");
     assert!(!info.rows_exact, "the file has more rows than the table");
+    assert!(info.done, "a budget stop ends the load");
     assert!(info.progress.fraction() < 1.0, "{:?}", info.progress);
     // Batches are 256 rows first, then 2,048: the stop is on a batch (hence row) boundary.
     assert_eq!((info.rows - 256) % 2048, 0, "{}", info.rows);

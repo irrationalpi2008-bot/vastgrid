@@ -132,7 +132,7 @@ fn check_against_reference(data: &[u8], chunk: usize) {
     let (_d, p) = tmp_file(data, "csv");
     let t = open_plain(&p, chunk, false);
     let info = t.info();
-    assert!(info.rows_exact);
+    assert!(info.rows_exact && info.done);
     assert_eq!(info.rows as usize, refr.len(), "rows, chunk {chunk}");
     let width = refr.iter().map(Vec::len).max().unwrap_or(0);
     let cols = width as Col + 1;
@@ -779,7 +779,9 @@ fn hundred_k_rows_all_paths() {
         last = i.rows;
         let _ = t.anchor_to_row(t.row_to_anchor(i.rows / 2));
         assert!(t.estimated_rows() >= i.rows);
+        assert!(i.done || !i.rows_exact, "rows_exact implies done");
         if i.rows_exact {
+            assert!(i.done);
             break;
         }
         std::thread::yield_now();
@@ -788,6 +790,7 @@ fn hundred_k_rows_all_paths() {
     assert!(wakes.0.load(Ordering::Relaxed) >= 1);
     let info = t.info();
     assert_eq!(info.rows, N as u64);
+    assert!(info.done && info.rows_exact);
     assert_eq!(info.cols, 4);
     assert!(info.has_header);
     assert_eq!(info.progress.fraction(), 1.0);
@@ -980,6 +983,7 @@ impl SheetFeed for Feed {
                     value: v.clone(),
                     formula: Some("SUM(A1)".into()),
                     style: 0,
+                    array: None,
                 })
                 .collect();
             f(i as Row, &cells);

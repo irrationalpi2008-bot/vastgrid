@@ -251,6 +251,7 @@ impl SheetFeed for MemFeed {
                     value: Raw::from(v),
                     formula: fml.as_deref().map(Cow::Borrowed),
                     style: *s,
+                    array: None,
                 });
             }
             f(i as Row, &buf);
@@ -293,6 +294,7 @@ impl SheetFeed for GenFeed {
                     value: Raw::Number((r * self.cols as u64 + c as u64) as f64),
                     formula: None,
                     style: 0,
+                    array: None,
                 });
             }
             f(r, &buf);

@@ -57,6 +57,7 @@ impl SheetFeed for Feed {
                     },
                     formula: None,
                     style: 0,
+                    array: None,
                 })
                 .collect();
             f(r as Row, &cells);
