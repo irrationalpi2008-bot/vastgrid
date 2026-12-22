@@ -43,7 +43,6 @@ use shared::{Block, DocShared, Sheet};
 use undo::{Change, Command};
 
 // Temporary until the wave-2 feature modules land (they are placeholders for now).
-#[allow(unused_imports)]
 pub use clipboard::*;
 pub use fill::*;
 #[allow(unused_imports)]
