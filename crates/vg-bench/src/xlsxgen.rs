@@ -194,9 +194,14 @@ mod tests {
         let b = dir.path().join("b.xlsx");
         let ra = generate_xlsx(Profile::Numeric, 3000, 13, 5, &a).unwrap();
         let rb = generate_xlsx(Profile::Numeric, 3000, 13, 5, &b).unwrap();
-        assert_eq!(ra, rb);
-        // The package itself carries write timestamps (zip entry times, docProps/core.xml), so
-        // compare the parts that hold the data.
+        // The package carries write timestamps (zip entry times, docProps/core.xml), whose
+        // deflated size can differ by a byte between two writes, so the on-disk `bytes` may
+        // differ: compare the shape and the parts that hold the data.
+        assert_eq!(
+            (ra.rows, ra.cols, ra.sheet_xml_bytes),
+            (rb.rows, rb.cols, rb.sheet_xml_bytes)
+        );
+        assert!(ra.bytes.abs_diff(rb.bytes) < 64, "{ra:?} vs {rb:?}");
         for part in ["xl/worksheets/sheet1.xml", "xl/sharedStrings.xml"] {
             assert_eq!(part_bytes(&a, part), part_bytes(&b, part), "{part}");
         }
