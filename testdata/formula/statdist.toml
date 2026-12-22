@@ -1,0 +1,2820 @@
+# Statistical distributions, tests, regression (vg-fn statdist.rs). Microsoft documentation
+# examples are "verified" (tol from the documented rounding). "unverified" cases with a
+# numeric reference were computed with mpmath at 40 digits (or by formula) and assume Excel's
+# documented ~1e-9 accuracy; error cases without a documented rule are also unverified.
+
+[[case]]
+formula = "NORM.DIST(42,40,1.5,TRUE)"
+expected = 0.9087888
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORM.DIST(42,40,1.5,FALSE)"
+expected = 0.10934005
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORMDIST(42,40,1.5,TRUE)"
+expected = 0.9087888
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORMDIST(42,40,1.5,FALSE)"
+expected = 0.10934005
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORM.DIST(-3,1,2,TRUE)"
+expected = 0.02275013194817921
+tol = 2.275013194817921e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.DIST(10,0,1,TRUE)"
+expected = 1.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.DIST(-10,0,1,TRUE)"
+expected = 7.619853024160525e-24
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.DIST(1,0,0,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NORM.DIST(1,0,-1,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NORM.DIST(\"a\",0,1,TRUE)"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NORM.S.DIST(1.333333,TRUE)"
+expected = 0.908788726
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORM.S.DIST(1.333333,FALSE)"
+expected = 0.164010148
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORM.S.DIST(0,TRUE)"
+expected = 0.5
+tol = 5e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.S.DIST(-37,TRUE)"
+expected = 5.725571222524577e-300
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.S.DIST(\"x\",TRUE)"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NORMSDIST(1.333333)"
+expected = 0.908788726
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORMSDIST(0)"
+expected = 0.5
+tol = 5e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORMSDIST(-1.96)"
+expected = 0.024997895148220435
+tol = 2.4997895148220436e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORMSDIST(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NORMSDIST(5)"
+expected = 0.9999997133484281
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.INV(0.908789,40,1.5)"
+expected = 42.000002
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORMINV(0.908789,40,1.5)"
+expected = 42.000002
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORM.INV(0.5,3,2)"
+expected = 3.0
+tol = 3.0000000000000004e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.INV(0,0,1)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NORM.INV(1,0,1)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NORM.INV(0.5,0,0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NORM.S.INV(0.908789)"
+expected = 1.3333347
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORMSINV(0.908789)"
+expected = 1.3333347
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NORM.S.INV(0.975)"
+expected = 1.9599639845400538
+tol = 1.959963984540054e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.S.INV(1E-300)"
+expected = -37.0470962993612
+tol = 3.70470962993612e-08
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.S.INV(0.02)"
+expected = -2.053748910631823
+tol = 2.053748910631823e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NORM.S.INV(1.5)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NORMSINV(0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "STANDARDIZE(42,40,1.5)"
+expected = 1.33333333
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "STANDARDIZE(1,2,4)"
+expected = -0.25
+tol = 2.5e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "STANDARDIZE(1,2,0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "STANDARDIZE(1,2,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "STANDARDIZE(\"a\",2,1)"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "PHI(0.75)"
+expected = 0.301137432
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PHI(0)"
+expected = 0.3989422804014327
+tol = 3.989422804014327e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "PHI(-2)"
+expected = 0.05399096651318805
+tol = 5.3990966513188055e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "PHI(10)"
+expected = 7.694598626706419e-23
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "PHI(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAUSS(2)"
+expected = 0.47724987
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAUSS(0)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAUSS(-1)"
+expected = -0.3413447460685429
+tol = 3.4134474606854295e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAUSS(0.5)"
+expected = 0.1914624612740131
+tol = 1.914624612740131e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAUSS(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CONFIDENCE.NORM(0.05,2.5,50)"
+expected = 0.692951912
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CONFIDENCE(0.05,2.5,50)"
+expected = 0.692951912
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CONFIDENCE.NORM(0.1,1,1)"
+expected = 1.6448536269514726
+tol = 1.6448536269514728e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CONFIDENCE.NORM(0,1,10)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CONFIDENCE.NORM(1,1,10)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CONFIDENCE.NORM(0.05,0,10)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CONFIDENCE.NORM(0.05,1,0.5)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CONFIDENCE.T(0.05,1,50)"
+expected = 0.284196855
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CONFIDENCE.T(0.05,1,1)"
+expected = "#DIV/0!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CONFIDENCE.T(0,1,10)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CONFIDENCE.T(0.05,-1,10)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CONFIDENCE.T(0.05,1,2)"
+expected = 8.984643532093761
+tol = 8.984643532093762e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.DIST(60,1,TRUE)"
+expected = 0.99469533
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "T.DIST(8,3,FALSE)"
+expected = 0.00073691
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "T.DIST(-1.5,4,TRUE)"
+expected = 0.104
+tol = 1.04e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.DIST(0.3,30,FALSE)"
+expected = 0.37768275260924267
+tol = 3.776827526092427e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.DIST(2,2.9,TRUE)"
+expected = 0.908248290463863
+tol = 9.082482904638631e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.DIST(2,2.9,TRUE)"
+expected = 0.908248290463863
+tol = 1e-12
+status = "unverified"
+note = "deg_freedom truncated like TDIST (assumed for T.DIST)"
+
+[[case]]
+formula = "T.DIST(1,0,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "T.DIST.2T(1.959999998,60)"
+expected = 0.05464493
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "T.DIST.2T(0,5)"
+expected = 1.0
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.DIST.2T(3,10)"
+expected = 0.013343655022569572
+tol = 1.3343655022569574e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.DIST.2T(-1,5)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "T.DIST.2T(1,0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "T.DIST.RT(1.959999998,60)"
+expected = 0.027322465
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "T.DIST.RT(-1,1)"
+expected = 0.75
+tol = 7.500000000000001e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.DIST.RT(10,3)"
+expected = 0.0010641995292070751
+tol = 1.0641995292070751e-12
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.DIST.RT(1,0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "T.DIST.RT(\"a\",3)"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "TDIST(1.959999998,60,2)"
+expected = 0.05464493
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "TDIST(1.959999998,60,1)"
+expected = 0.027322465
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "TDIST(-1,60,1)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "TDIST(1,60,3)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "TDIST(1,0,1)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "T.INV(0.75,2)"
+expected = 0.8164966
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "T.INV(0.25,2)"
+expected = -0.816496580927726
+tol = 8.164965809277261e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.INV(0.9,1)"
+expected = 3.077683537175254
+tol = 3.077683537175254e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.INV(0.999,30)"
+expected = 3.385184866829305
+tol = 3.385184866829305e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.INV(0,2)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "T.INV(0.5,0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "T.INV.2T(0.546449,60)"
+expected = 0.606533
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "TINV(0.546449,60)"
+expected = 0.606533
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "T.INV.2T(1,5)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.INV.2T(0.05,10)"
+expected = 2.228138851986275
+tol = 2.228138851986275e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "T.INV.2T(0,5)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "T.INV.2T(1.5,5)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "TINV(0.5,0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "T.TEST(A1:A9,B1:B9,2,1)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 8.0, A5 = 9.0, A6 = 1.0, A7 = 2.0, A8 = 4.0, A9 = 5.0, B1 = 6.0, B2 = 19.0, B3 = 3.0, B4 = 2.0, B5 = 14.0, B6 = 4.0, B7 = 5.0, B8 = 17.0, B9 = 1.0 }
+expected = 0.196016
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "TTEST(A1:A9,B1:B9,2,1)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 8.0, A5 = 9.0, A6 = 1.0, A7 = 2.0, A8 = 4.0, A9 = 5.0, B1 = 6.0, B2 = 19.0, B3 = 3.0, B4 = 2.0, B5 = 14.0, B6 = 4.0, B7 = 5.0, B8 = 17.0, B9 = 1.0 }
+expected = 0.196016
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "T.TEST(A1:A9,B1:B9,1,2)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 8.0, A5 = 9.0, A6 = 1.0, A7 = 2.0, A8 = 4.0, A9 = 5.0, B1 = 6.0, B2 = 19.0, B3 = 3.0, B4 = 2.0, B5 = 14.0, B6 = 4.0, B7 = 5.0, B8 = 17.0, B9 = 1.0 }
+expected = 0.09599794338019811
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel); pooled two-sample"
+
+[[case]]
+formula = "T.TEST(A1:A9,B1:B9,2,3)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 8.0, A5 = 9.0, A6 = 1.0, A7 = 2.0, A8 = 4.0, A9 = 5.0, B1 = 6.0, B2 = 19.0, B3 = 3.0, B4 = 2.0, B5 = 14.0, B6 = 4.0, B7 = 5.0, B8 = 17.0, B9 = 1.0 }
+expected = 0.20229392336867788
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel); Welch with fractional df (assumed as R/LibreOffice)"
+
+[[case]]
+formula = "T.TEST(A1:A9,B1:B9,3,1)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 8.0, A5 = 9.0, A6 = 1.0, A7 = 2.0, A8 = 4.0, A9 = 5.0, B1 = 6.0, B2 = 19.0, B3 = 3.0, B4 = 2.0, B5 = 14.0, B6 = 4.0, B7 = 5.0, B8 = 17.0, B9 = 1.0 }
+expected = "#NUM!"
+status = "verified"
+note = "tails not 1 or 2"
+
+[[case]]
+formula = "T.TEST(A1:A9,B1:B9,2,4)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 8.0, A5 = 9.0, A6 = 1.0, A7 = 2.0, A8 = 4.0, A9 = 5.0, B1 = 6.0, B2 = 19.0, B3 = 3.0, B4 = 2.0, B5 = 14.0, B6 = 4.0, B7 = 5.0, B8 = 17.0, B9 = 1.0 }
+expected = "#NUM!"
+status = "verified"
+note = "type not 1, 2 or 3"
+
+[[case]]
+formula = "T.TEST(A1:A9,B1:B8,2,1)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 8.0, A5 = 9.0, A6 = 1.0, A7 = 2.0, A8 = 4.0, A9 = 5.0, B1 = 6.0, B2 = 19.0, B3 = 3.0, B4 = 2.0, B5 = 14.0, B6 = 4.0, B7 = 5.0, B8 = 17.0, B9 = 1.0 }
+expected = "#N/A"
+status = "verified"
+note = "paired arrays of different size"
+
+[[case]]
+formula = "CHISQ.DIST(0.5,1,TRUE)"
+expected = 0.52049988
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHISQ.DIST(2,3,FALSE)"
+expected = 0.20755375
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHISQ.DIST(10,4,TRUE)"
+expected = 0.9595723180054871
+tol = 9.595723180054872e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CHISQ.DIST(100,80,FALSE)"
+expected = 0.008599852478731192
+tol = 8.599852478731193e-12
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CHISQ.DIST(0,2,FALSE)"
+expected = 0.5
+tol = 5e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CHISQ.DIST(-1,2,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CHISQ.DIST(1,0,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CHISQ.DIST.RT(18.307,10)"
+expected = 0.0500006
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHIDIST(18.307,10)"
+expected = 0.0500006
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHISQ.DIST.RT(300,100)"
+expected = 7.412100857322876e-22
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CHISQ.DIST.RT(0,3)"
+expected = 1.0
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CHISQ.DIST.RT(-1,3)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CHIDIST(1,0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CHISQ.INV(0.93,1)"
+expected = 3.283020287
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHISQ.INV(0.6,2)"
+expected = 1.832581464
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHISQ.INV(0,3)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CHISQ.INV(0.01,50)"
+expected = 29.70668269884129
+tol = 2.9706682698841294e-08
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CHISQ.INV(-0.1,2)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CHISQ.INV(1.1,2)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CHISQ.INV(0.5,0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CHISQ.INV.RT(0.050001,10)"
+expected = 18.30697346
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHIINV(0.050001,10)"
+expected = 18.30697346
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHISQ.INV.RT(1,4)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CHISQ.INV.RT(1E-10,3)"
+expected = 49.542155927523666
+tol = 4.954215592752367e-08
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "CHISQ.INV.RT(0,4)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CHIINV(1.5,4)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CHISQ.TEST(A1:B3,C1:D3)"
+inputs = { A1 = 58.0, B1 = 35.0, A2 = 11.0, B2 = 25.0, A3 = 10.0, B3 = 23.0, C1 = 45.35, D1 = 47.65, C2 = 17.56, D2 = 18.44, C3 = 16.09, D3 = 16.91 }
+expected = 0.0003082
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHITEST(A1:B3,C1:D3)"
+inputs = { A1 = 58.0, B1 = 35.0, A2 = 11.0, B2 = 25.0, A3 = 10.0, B3 = 23.0, C1 = 45.35, D1 = 47.65, C2 = 17.56, D2 = 18.44, C3 = 16.09, D3 = 16.91 }
+expected = 0.0003082
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CHISQ.TEST(A1:B3,C1:D3)"
+inputs = { A1 = 58.0, B1 = 35.0, A2 = 11.0, B2 = 25.0, A3 = 10.0, B3 = 23.0, C1 = 45.35, D1 = 47.65, C2 = 17.56, D2 = 18.44, C3 = 16.09, D3 = 16.91 }
+expected = 0.00030819201700830936
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel), df=(r-1)(c-1)"
+
+[[case]]
+formula = "CHISQ.TEST(A1:B3,C1:D2)"
+inputs = { A1 = 58.0, B1 = 35.0, A2 = 11.0, B2 = 25.0, A3 = 10.0, B3 = 23.0, C1 = 45.35, D1 = 47.65, C2 = 17.56, D2 = 18.44, C3 = 16.09, D3 = 16.91 }
+expected = "#N/A"
+status = "verified"
+note = "different shapes"
+
+[[case]]
+formula = "CHISQ.TEST(A1:A3,C1:C3)"
+inputs = { A1 = 58.0, B1 = 35.0, A2 = 11.0, B2 = 25.0, A3 = 10.0, B3 = 23.0, C1 = 45.35, D1 = 47.65, C2 = 17.56, D2 = 18.44, C3 = 16.09, D3 = 16.91 }
+expected = 0.01588856044708738
+tol = 1e-12
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel); single column => df = rows-1"
+
+[[case]]
+formula = "CHISQ.TEST(A1,C1)"
+inputs = { A1 = 58.0, B1 = 35.0, A2 = 11.0, B2 = 25.0, A3 = 10.0, B3 = 23.0, C1 = 45.35, D1 = 47.65, C2 = 17.56, D2 = 18.44, C3 = 16.09, D3 = 16.91 }
+expected = "#N/A"
+status = "unverified"
+note = "1x1 => df 0 => #N/A (not checked in Excel)"
+
+[[case]]
+formula = "F.DIST(15.2069,6,4,TRUE)"
+expected = 0.99
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "F.DIST(15.2069,6,4,FALSE)"
+expected = 0.0012238
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "F.DIST(1,10,20,TRUE)"
+expected = 0.5244995315671082
+tol = 5.244995315671082e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "F.DIST(0.5,3,7,FALSE)"
+expected = 0.6123581302772129
+tol = 6.123581302772129e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "F.DIST(-1,6,4,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "F.DIST(1,0,4,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "F.DIST(1,6,0,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "F.DIST.RT(15.2068649,6,4)"
+expected = 0.01
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FDIST(15.2068649,6,4)"
+expected = 0.01
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "F.DIST.RT(3,5,50)"
+expected = 0.019127687725118404
+tol = 1.9127687725118405e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "F.DIST.RT(0,5,5)"
+expected = 1.0
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "F.DIST.RT(-1,5,5)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "FDIST(1,5,0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "F.INV(0.01,6,4)"
+expected = 0.109309914
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "F.INV(0.5,10,10)"
+expected = 1.0
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "F.INV(0.95,2,30)"
+expected = 3.315829501013522
+tol = 3.3158295010135224e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "F.INV(-0.1,6,4)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "F.INV(1,6,4)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "F.INV(0.5,0,4)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "F.INV.RT(0.01,6,4)"
+expected = 15.20686
+tol = 1e-05
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FINV(0.01,6,4)"
+expected = 15.20686
+tol = 1e-05
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "F.INV.RT(0.05,3,40)"
+expected = 2.838745398020643
+tol = 2.838745398020643e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "F.INV.RT(1,3,4)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "F.INV.RT(0,6,4)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "FINV(1.5,6,4)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "F.TEST(A1:A5,B1:B5)"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = 0.64831785
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FTEST(A1:A5,B1:B5)"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = 0.64831785
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "F.TEST(A1,B1:B5)"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = "#DIV/0!"
+status = "verified"
+note = "fewer than 2 points"
+
+[[case]]
+formula = "F.TEST({1,1,1},B1:B5)"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = "#DIV/0!"
+status = "verified"
+note = "zero variance"
+
+[[case]]
+formula = "F.TEST(B1:B5,A1:A5)"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = 0.64831785
+tol = 1e-08
+status = "unverified"
+note = "symmetric in its arguments"
+
+[[case]]
+formula = "BINOM.DIST(6,10,0.5,FALSE)"
+expected = 0.2050781
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BINOMDIST(6,10,0.5,FALSE)"
+expected = 0.2050781
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BINOM.DIST(6,10,0.5,TRUE)"
+expected = 0.828125
+tol = 8.281250000000001e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BINOM.DIST(6.9,10,0.5,TRUE)"
+expected = 0.828125
+tol = 8.281250000000001e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BINOM.DIST(300,1000,0.3,FALSE)"
+expected = 0.027521003821268385
+tol = 2.7521003821268387e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BINOM.DIST(280,1000,0.3,TRUE)"
+expected = 0.08857952260595005
+tol = 8.857952260595005e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BINOM.DIST(11,10,0.5,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BINOM.DIST(-1,10,0.5,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BINOM.DIST(1,10,1.5,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BINOM.INV(6,0.5,0.75)"
+expected = 4.0
+tol = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CRITBINOM(6,0.5,0.75)"
+expected = 4.0
+tol = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BINOM.INV(100,0.3,0.5)"
+expected = 30.0
+tol = 3.0000000000000004e-08
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BINOM.INV(10,0.5,0)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BINOM.INV(-1,0.5,0.5)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BINOM.INV(10,1.5,0.5)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "CRITBINOM(10,0.5,2)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BINOM.DIST.RANGE(60,0.75,48)"
+expected = 0.084
+tol = 0.0005
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BINOM.DIST.RANGE(60,0.75,45,50)"
+expected = 0.524
+tol = 0.0005
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BINOM.DIST.RANGE(60,0.75,48)"
+expected = 0.0839749674290475
+tol = 8.397496742904751e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BINOM.DIST.RANGE(60,0.75,45,50)"
+expected = 0.5236297934718872
+tol = 5.236297934718872e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BINOM.DIST.RANGE(60,0.75,61)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BINOM.DIST.RANGE(60,0.75,50,45)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BINOM.DIST.RANGE(60,1.2,45)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "POISSON.DIST(2,5,TRUE)"
+expected = 0.124652
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "POISSON.DIST(2,5,FALSE)"
+expected = 0.084224
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "POISSON(2,5,TRUE)"
+expected = 0.124652
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "POISSON.DIST(0,0,FALSE)"
+expected = 1.0
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "POISSON.DIST(1000,1000,FALSE)"
+expected = 0.012614611348721499
+tol = 1.26146113487215e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "POISSON.DIST(20,10,TRUE)"
+expected = 0.998411739338142
+tol = 9.98411739338142e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "POISSON.DIST(-1,5,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "POISSON.DIST(1,-5,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "HYPGEOM.DIST(1,4,8,20,TRUE)"
+expected = 0.4654
+tol = 0.0001
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HYPGEOM.DIST(1,4,8,20,FALSE)"
+expected = 0.3633
+tol = 0.0001
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HYPGEOMDIST(1,4,8,20)"
+expected = 0.3632610939112487
+tol = 3.6326109391124876e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "HYPGEOM.DIST(9,20,30,100,TRUE)"
+expected = 0.9693035706456633
+tol = 9.693035706456634e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "HYPGEOM.DIST(3,20,30,100,TRUE)"
+expected = 0.08235541736910462
+tol = 8.235541736910462e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "HYPGEOM.DIST(5,4,8,20,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "HYPGEOM.DIST(1,21,8,20,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "HYPGEOM.DIST(1,4,0,20,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "HYPGEOMDIST(0,15,8,20)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NEGBINOM.DIST(10,5,0.25,TRUE)"
+expected = 0.3135141
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NEGBINOM.DIST(10,5,0.25,FALSE)"
+expected = 0.0550487
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NEGBINOMDIST(10,5,0.25)"
+expected = 0.0550487
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "NEGBINOM.DIST(3,2,0.5,TRUE)"
+expected = 0.8125
+tol = 8.125e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "NEGBINOM.DIST(-1,5,0.25,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NEGBINOM.DIST(1,0,0.25,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "NEGBINOMDIST(1,5,1.25)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "EXPON.DIST(0.2,10,TRUE)"
+expected = 0.86466472
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "EXPON.DIST(0.2,10,FALSE)"
+expected = 1.35335283
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "EXPONDIST(0.2,10,TRUE)"
+expected = 0.86466472
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "EXPON.DIST(0,1,TRUE)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "EXPON.DIST(-1,1,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "EXPON.DIST(1,0,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMA.DIST(10.00001131,9,2,FALSE)"
+expected = 0.032639
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAMMA.DIST(10.00001131,9,2,TRUE)"
+expected = 0.068094
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAMMADIST(10.00001131,9,2,TRUE)"
+expected = 0.068094
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAMMA.DIST(3,0.5,1,TRUE)"
+expected = 0.9856941215645704
+tol = 9.856941215645704e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAMMA.DIST(50,40,1,FALSE)"
+expected = 0.017199704957462383
+tol = 1.7199704957462386e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAMMA.DIST(-1,9,2,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMA.DIST(1,0,2,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMA.DIST(1,9,0,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMA.INV(0.068094,9,2)"
+expected = 10.0000112
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAMMAINV(0.068094,9,2)"
+expected = 10.0000112
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAMMA.INV(0.5,1,1)"
+expected = 0.6931471805599453
+tol = 6.931471805599453e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAMMA.INV(0,3,2)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAMMA.INV(1,3,2)"
+expected = "#NUM!"
+status = "unverified"
+note = "error condition inferred, not checked in Excel"
+
+[[case]]
+formula = "GAMMA.INV(-0.5,3,2)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMA.INV(0.5,0,2)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BETA.DIST(2,8,10,TRUE,1,3)"
+expected = 0.6854706
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BETA.DIST(2,8,10,FALSE,1,3)"
+expected = 1.4837646
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BETADIST(2,8,10,1,3)"
+expected = 0.6854706
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BETA.DIST(0.3,2,3,TRUE)"
+expected = 0.3483
+tol = 3.4830000000000003e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BETA.DIST(0.3,2,3,FALSE)"
+expected = 1.7639999999999998
+tol = 1.764e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BETA.DIST(4,8,10,TRUE,1,3)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BETA.DIST(2,0,10,TRUE,1,3)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BETA.DIST(2,8,10,TRUE,3,3)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BETA.INV(0.685470581,8,10,1,3)"
+expected = 2.0
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BETAINV(0.685470581,8,10,1,3)"
+expected = 2.0
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BETA.INV(0.5,2,2)"
+expected = 0.5
+tol = 5e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BETA.INV(0.1,0.5,0.5)"
+expected = 0.024471741852423217
+tol = 2.447174185242322e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "BETA.INV(0,8,10)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BETA.INV(1.5,8,10)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "BETA.INV(0.5,-1,10)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "LOGNORM.DIST(4,3.5,1.2,TRUE)"
+expected = 0.0390836
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOGNORM.DIST(4,3.5,1.2,FALSE)"
+expected = 0.0176176
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOGNORMDIST(4,3.5,1.2)"
+expected = 0.0390836
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOGNORM.DIST(1,0,1,TRUE)"
+expected = 0.5
+tol = 5e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "LOGNORM.DIST(0,3.5,1.2,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "LOGNORM.DIST(4,3.5,0,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "LOGNORM.INV(0.039084,3.5,1.2)"
+expected = 4.0000252
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOGINV(0.039084,3.5,1.2)"
+expected = 4.0000252
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "LOGNORM.INV(0.5,0,1)"
+expected = 1.0
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "LOGNORM.INV(0,3.5,1.2)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "LOGNORM.INV(0.5,3.5,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "WEIBULL.DIST(105,20,100,TRUE)"
+expected = 0.929581
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "WEIBULL.DIST(105,20,100,FALSE)"
+expected = 0.035589
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "WEIBULL(105,20,100,TRUE)"
+expected = 0.929581
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "WEIBULL.DIST(1,1,1,TRUE)"
+expected = 0.6321205588285577
+tol = 6.321205588285577e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "WEIBULL.DIST(-1,20,100,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "WEIBULL.DIST(1,0,100,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "WEIBULL.DIST(1,20,0,TRUE)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMA(2.5)"
+expected = 1.329340388
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAMMA(-3.75)"
+expected = 0.267866129
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAMMA(0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMA(-2)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMA(10)"
+expected = 362880.0
+tol = 0.00036288000000000005
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAMMA(0.1)"
+expected = 9.51350769866873
+tol = 9.51350769866873e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAMMA(200)"
+expected = "#NUM!"
+status = "unverified"
+note = "overflow => #NUM! (inferred)"
+
+[[case]]
+formula = "GAMMALN(4)"
+expected = 1.791759469
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAMMALN.PRECISE(4)"
+expected = 1.791759469
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GAMMALN(0.5)"
+expected = 0.5723649429247001
+tol = 5.723649429247001e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAMMALN(1000)"
+expected = 5905.220423209181
+tol = 5.905220423209181e-11
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "GAMMALN(0)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMALN.PRECISE(-1)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "GAMMALN(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "ERF(0.745)"
+expected = 0.70792892
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ERF(1)"
+expected = 0.84270079
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ERF.PRECISE(0.745)"
+expected = 0.70792892
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ERF.PRECISE(1)"
+expected = 0.84270079
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ERF(-1)"
+expected = -0.8427007929497149
+tol = 8.427007929497149e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "ERF(0,1)"
+expected = 0.8427007929497149
+tol = 8.427007929497149e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "ERF(1,2)"
+expected = 0.15262147206923787
+tol = 1.526214720692379e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "ERF(2,1)"
+expected = -0.15262147206923787
+tol = 1.526214720692379e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "ERF(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "ERFC(1)"
+expected = 0.15729921
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ERFC.PRECISE(1)"
+expected = 0.15729921
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ERFC(-1)"
+expected = 1.8427007929497148
+tol = 1.842700792949715e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "ERFC(5)"
+expected = 1.537459794428035e-12
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "ERFC.PRECISE(0)"
+expected = 1.0
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "ERFC(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "FISHER(0.75)"
+expected = 0.972955
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FISHER(0)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "FISHER(-0.5)"
+expected = -0.5493061443340549
+tol = 5.493061443340549e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "FISHER(1)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "FISHER(-1)"
+expected = "#NUM!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "FISHERINV(0.972955)"
+expected = 0.75
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FISHERINV(0)"
+expected = 0.0
+tol = 1e-15
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "FISHERINV(-2)"
+expected = -0.9640275800758169
+tol = 9.64027580075817e-10
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "FISHERINV(100)"
+expected = 1.0
+tol = 1e-09
+status = "unverified"
+note = "mpmath 40-digit reference value; Excel assumed accurate to ~1e-9 (not checked in Excel)"
+
+[[case]]
+formula = "FISHERINV(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "documented error condition"
+
+[[case]]
+formula = "COVARIANCE.P(A1:A5,B1:B5)"
+inputs = { A1 = 3.0, A2 = 2.0, A3 = 4.0, A4 = 5.0, A5 = 6.0, B1 = 9.0, B2 = 7.0, B3 = 12.0, B4 = 15.0, B5 = 17.0 }
+expected = 5.2
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "COVAR(A1:A5,B1:B5)"
+inputs = { A1 = 3.0, A2 = 2.0, A3 = 4.0, A4 = 5.0, A5 = 6.0, B1 = 9.0, B2 = 7.0, B3 = 12.0, B4 = 15.0, B5 = 17.0 }
+expected = 5.2
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "COVARIANCE.S({2,4,8},{5,11,12})"
+expected = 9.666666667
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "COVARIANCE.S(A1:A5,B1:B5)"
+inputs = { A1 = 3.0, A2 = 2.0, A3 = 4.0, A4 = 5.0, A5 = 6.0, B1 = 9.0, B2 = 7.0, B3 = 12.0, B4 = 15.0, B5 = 17.0 }
+expected = 6.5
+tol = 1e-12
+status = "unverified"
+note = "n-1 divisor"
+
+[[case]]
+formula = "COVARIANCE.P(A1:A5,B1:B4)"
+inputs = { A1 = 3.0, A2 = 2.0, A3 = 4.0, A4 = 5.0, A5 = 6.0, B1 = 9.0, B2 = 7.0, B3 = 12.0, B4 = 15.0, B5 = 17.0 }
+expected = "#N/A"
+status = "verified"
+note = "different number of points"
+
+[[case]]
+formula = "COVARIANCE.P(C1:C3,D1:D3)"
+inputs = { A1 = 3.0, A2 = 2.0, A3 = 4.0, A4 = 5.0, A5 = 6.0, B1 = 9.0, B2 = 7.0, B3 = 12.0, B4 = 15.0, B5 = 17.0 }
+expected = "#DIV/0!"
+status = "verified"
+note = "empty arrays"
+
+[[case]]
+formula = "COVARIANCE.S(A1,B1)"
+inputs = { A1 = 3.0, A2 = 2.0, A3 = 4.0, A4 = 5.0, A5 = 6.0, B1 = 9.0, B2 = 7.0, B3 = 12.0, B4 = 15.0, B5 = 17.0 }
+expected = "#DIV/0!"
+status = "unverified"
+note = "one pair"
+
+[[case]]
+formula = "STEYX(A1:A7,B1:B7)"
+inputs = { A1 = 2.0, A2 = 3.0, A3 = 9.0, A4 = 1.0, A5 = 8.0, A6 = 7.0, A7 = 5.0, B1 = 6.0, B2 = 5.0, B3 = 11.0, B4 = 7.0, B5 = 5.0, B6 = 4.0, B7 = 4.0 }
+expected = 3.305719
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "STEYX(A1:A2,B1:B2)"
+inputs = { A1 = 2.0, A2 = 3.0, A3 = 9.0, A4 = 1.0, A5 = 8.0, A6 = 7.0, A7 = 5.0, B1 = 6.0, B2 = 5.0, B3 = 11.0, B4 = 7.0, B5 = 5.0, B6 = 4.0, B7 = 4.0 }
+expected = "#DIV/0!"
+status = "verified"
+note = "fewer than three points"
+
+[[case]]
+formula = "STEYX(A1:A7,B1:B6)"
+inputs = { A1 = 2.0, A2 = 3.0, A3 = 9.0, A4 = 1.0, A5 = 8.0, A6 = 7.0, A7 = 5.0, B1 = 6.0, B2 = 5.0, B3 = 11.0, B4 = 7.0, B5 = 5.0, B6 = 4.0, B7 = 4.0 }
+expected = "#N/A"
+status = "verified"
+note = "different sizes"
+
+[[case]]
+formula = "STEYX({1,2,3},{1,2,3})"
+expected = 0.0
+tol = 1e-12
+status = "unverified"
+note = "perfect fit"
+
+[[case]]
+formula = "STEYX({1,2,3},{1,1,1})"
+expected = "#DIV/0!"
+status = "unverified"
+note = "constant x"
+
+[[case]]
+formula = "SKEW(A1:A10)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 2.0, A5 = 3.0, A6 = 4.0, A7 = 5.0, A8 = 6.0, A9 = 4.0, A10 = 7.0 }
+expected = 0.359543
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SKEW.P(A1:A10)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 2.0, A5 = 3.0, A6 = 4.0, A7 = 5.0, A8 = 6.0, A9 = 4.0, A10 = 7.0 }
+expected = 0.303193
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "KURT(A1:A10)"
+inputs = { A1 = 3.0, A2 = 4.0, A3 = 5.0, A4 = 2.0, A5 = 3.0, A6 = 4.0, A7 = 5.0, A8 = 6.0, A9 = 4.0, A10 = 7.0 }
+expected = -0.151799637
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SKEW(1,2)"
+expected = "#DIV/0!"
+status = "verified"
+note = "fewer than 3 points"
+
+[[case]]
+formula = "SKEW(1,1,1)"
+expected = "#DIV/0!"
+status = "verified"
+note = "zero standard deviation"
+
+[[case]]
+formula = "SKEW(1,2,3)"
+expected = 0.0
+tol = 1e-12
+status = "unverified"
+note = "symmetric"
+
+[[case]]
+formula = "SKEW(1,2,10)"
+expected = 1.65231674033299
+tol = 1e-09
+status = "unverified"
+note = "mpmath reference"
+
+[[case]]
+formula = "SKEW.P(1,1)"
+expected = "#DIV/0!"
+status = "verified"
+note = "zero standard deviation"
+
+[[case]]
+formula = "SKEW.P(1,2,10)"
+expected = 0.674555484545766
+tol = 1e-09
+status = "unverified"
+note = "mpmath reference"
+
+[[case]]
+formula = "SKEW.P(\"a\")"
+expected = "#VALUE!"
+status = "unverified"
+note = "direct text"
+
+[[case]]
+formula = "SKEW.P(1,2,3)"
+expected = 0.0
+tol = 1e-12
+status = "unverified"
+note = "symmetric"
+
+[[case]]
+formula = "KURT(1,2,3)"
+expected = "#DIV/0!"
+status = "verified"
+note = "fewer than 4 points"
+
+[[case]]
+formula = "KURT(1,1,1,1)"
+expected = "#DIV/0!"
+status = "verified"
+note = "zero sd"
+
+[[case]]
+formula = "KURT(1,2,3,4)"
+expected = -1.2
+tol = 1e-12
+status = "unverified"
+note = "computed by formula"
+
+[[case]]
+formula = "KURT(1,2,3,10)"
+expected = 3.228
+tol = 1e-09
+status = "unverified"
+note = "mpmath reference"
+
+[[case]]
+formula = "KURT(1,2,3,#N/A)"
+expected = "#N/A"
+status = "unverified"
+note = "errors propagate"
+
+[[case]]
+formula = "PERCENTRANK.INC(A1:A10,2)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = 0.333
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERCENTRANK.INC(A1:A10,4)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = 0.555
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERCENTRANK.INC(A1:A10,8)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = 0.666
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERCENTRANK.INC(A1:A10,5)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = 0.583
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERCENTRANK(A1:A10,5)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = 0.583
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example (legacy name)"
+
+[[case]]
+formula = "PERCENTRANK.INC(A1:A10,5,5)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = 0.58333
+tol = 1e-12
+status = "unverified"
+note = "significance truncates"
+
+[[case]]
+formula = "PERCENTRANK.INC(A1:A10,14)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = "#N/A"
+status = "verified"
+note = "x outside data"
+
+[[case]]
+formula = "PERCENTRANK.INC(A1:A10,5,0)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = "#NUM!"
+status = "verified"
+note = "significance < 1"
+
+[[case]]
+formula = "PERCENTRANK.INC(A1:A10,13)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = 1.0
+tol = 1e-12
+status = "unverified"
+note = "max value"
+
+[[case]]
+formula = "PERCENTRANK.INC(A1:A10,1)"
+inputs = { A1 = 13.0, A2 = 12.0, A3 = 11.0, A4 = 8.0, A5 = 4.0, A6 = 3.0, A7 = 2.0, A8 = 1.0, A9 = 1.0, A10 = 1.0 }
+expected = 0.0
+tol = 1e-12
+status = "unverified"
+note = "min value"
+
+[[case]]
+formula = "PERCENTRANK.EXC(A1:A9,7)"
+inputs = { A1 = 1.0, A2 = 2.0, A3 = 3.0, A4 = 6.0, A5 = 6.0, A6 = 6.0, A7 = 7.0, A8 = 8.0, A9 = 9.0 }
+expected = 0.7
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERCENTRANK.EXC(A1:A9,5.43)"
+inputs = { A1 = 1.0, A2 = 2.0, A3 = 3.0, A4 = 6.0, A5 = 6.0, A6 = 6.0, A7 = 7.0, A8 = 8.0, A9 = 9.0 }
+expected = 0.381
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERCENTRANK.EXC(A1:A9,5.43,1)"
+inputs = { A1 = 1.0, A2 = 2.0, A3 = 3.0, A4 = 6.0, A5 = 6.0, A6 = 6.0, A7 = 7.0, A8 = 8.0, A9 = 9.0 }
+expected = 0.3
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERCENTRANK.EXC(A1:A9,10)"
+inputs = { A1 = 1.0, A2 = 2.0, A3 = 3.0, A4 = 6.0, A5 = 6.0, A6 = 6.0, A7 = 7.0, A8 = 8.0, A9 = 9.0 }
+expected = "#N/A"
+status = "verified"
+note = "x outside data"
+
+[[case]]
+formula = "PERCENTRANK.EXC(A1:A9,6)"
+inputs = { A1 = 1.0, A2 = 2.0, A3 = 3.0, A4 = 6.0, A5 = 6.0, A6 = 6.0, A7 = 7.0, A8 = 8.0, A9 = 9.0 }
+expected = 0.4
+tol = 1e-12
+status = "unverified"
+note = "duplicates rank at first occurrence"
+
+[[case]]
+formula = "PERCENTRANK.EXC(A1:A9,7,0)"
+inputs = { A1 = 1.0, A2 = 2.0, A3 = 3.0, A4 = 6.0, A5 = 6.0, A6 = 6.0, A7 = 7.0, A8 = 8.0, A9 = 9.0 }
+expected = "#NUM!"
+status = "verified"
+note = "significance < 1"
+
+[[case]]
+formula = "TRIMMEAN(A1:A11,0.2)"
+inputs = { A1 = 4.0, A2 = 5.0, A3 = 6.0, A4 = 7.0, A5 = 2.0, A6 = 3.0, A7 = 4.0, A8 = 5.0, A9 = 1.0, A10 = 2.0, A11 = 3.0 }
+expected = 3.777778
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "TRIMMEAN(A1:A11,0)"
+inputs = { A1 = 4.0, A2 = 5.0, A3 = 6.0, A4 = 7.0, A5 = 2.0, A6 = 3.0, A7 = 4.0, A8 = 5.0, A9 = 1.0, A10 = 2.0, A11 = 3.0 }
+expected = 3.8181818181818183
+tol = 1e-12
+status = "unverified"
+note = "no trimming"
+
+[[case]]
+formula = "TRIMMEAN(A1:A11,0.1)"
+inputs = { A1 = 4.0, A2 = 5.0, A3 = 6.0, A4 = 7.0, A5 = 2.0, A6 = 3.0, A7 = 4.0, A8 = 5.0, A9 = 1.0, A10 = 2.0, A11 = 3.0 }
+expected = 3.8181818181818183
+tol = 1e-12
+status = "unverified"
+note = "11*0.1=1.1 rounds down to 0 excluded"
+
+[[case]]
+formula = "TRIMMEAN(A1:A11,1)"
+inputs = { A1 = 4.0, A2 = 5.0, A3 = 6.0, A4 = 7.0, A5 = 2.0, A6 = 3.0, A7 = 4.0, A8 = 5.0, A9 = 1.0, A10 = 2.0, A11 = 3.0 }
+expected = "#NUM!"
+status = "verified"
+note = "percent >= 1"
+
+[[case]]
+formula = "TRIMMEAN(A1:A11,-0.1)"
+inputs = { A1 = 4.0, A2 = 5.0, A3 = 6.0, A4 = 7.0, A5 = 2.0, A6 = 3.0, A7 = 4.0, A8 = 5.0, A9 = 1.0, A10 = 2.0, A11 = 3.0 }
+expected = "#NUM!"
+status = "verified"
+note = "percent < 0"
+
+[[case]]
+formula = "TRIMMEAN(A1:A11,0.5)"
+inputs = { A1 = 4.0, A2 = 5.0, A3 = 6.0, A4 = 7.0, A5 = 2.0, A6 = 3.0, A7 = 4.0, A8 = 5.0, A9 = 1.0, A10 = 2.0, A11 = 3.0 }
+expected = 3.7142857142857144
+tol = 1e-12
+status = "unverified"
+note = "5.5 excluded rounds down to 4, 2 per side"
+
+[[case]]
+formula = "MODE.MULT(A1:A12)"
+inputs = { A1 = 1.0, A2 = 2.0, A3 = 3.0, A4 = 4.0, A5 = 3.0, A6 = 2.0, A7 = 1.0, A8 = 2.0, A9 = 3.0, A10 = 5.0, A11 = 6.0, A12 = 1.0 }
+array = "{1;2;3}"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MODE.MULT(1,2,3)"
+expected = "#N/A"
+status = "verified"
+note = "no repeated value"
+
+[[case]]
+formula = "MODE.MULT({1,1,2,2,2})"
+array = "2"
+status = "unverified"
+note = "single mode"
+
+[[case]]
+formula = "MODE.MULT({5,5,1,1})"
+array = "{5;1}"
+status = "unverified"
+note = "order of first occurrence"
+
+[[case]]
+formula = "MODE.MULT(1,#N/A)"
+expected = "#N/A"
+status = "unverified"
+note = "error propagates"
+
+[[case]]
+formula = "FREQUENCY(A1:A9,B1:B3)"
+inputs = { A1 = 79.0, A2 = 85.0, A3 = 78.0, A4 = 85.0, A5 = 50.0, A6 = 81.0, A7 = 95.0, A8 = 88.0, A9 = 97.0, B1 = 70.0, B2 = 79.0, B3 = 89.0 }
+array = "{1;2;4;2}"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FREQUENCY(A1:A9,{89,70,79})"
+inputs = { A1 = 79.0, A2 = 85.0, A3 = 78.0, A4 = 85.0, A5 = 50.0, A6 = 81.0, A7 = 95.0, A8 = 88.0, A9 = 97.0, B1 = 70.0, B2 = 79.0, B3 = 89.0 }
+array = "{4;1;2;2}"
+status = "unverified"
+note = "unsorted bins keep their positions"
+
+[[case]]
+formula = "FREQUENCY(A1:A9,C1)"
+inputs = { A1 = 79.0, A2 = 85.0, A3 = 78.0, A4 = 85.0, A5 = 50.0, A6 = 81.0, A7 = 95.0, A8 = 88.0, A9 = 97.0, B1 = 70.0, B2 = 79.0, B3 = 89.0 }
+array = "{9}"
+status = "unverified"
+note = "no bins => count of data"
+
+[[case]]
+formula = "FREQUENCY(A1:A9,100)"
+inputs = { A1 = 79.0, A2 = 85.0, A3 = 78.0, A4 = 85.0, A5 = 50.0, A6 = 81.0, A7 = 95.0, A8 = 88.0, A9 = 97.0, B1 = 70.0, B2 = 79.0, B3 = 89.0 }
+array = "{9;0}"
+status = "unverified"
+note = "single bin"
+
+[[case]]
+formula = "FREQUENCY({1,2,#N/A},1)"
+expected = "#N/A"
+status = "unverified"
+note = "error in data propagates"
+
+[[case]]
+formula = "PROB(A1:A4,B1:B4,2)"
+inputs = { A1 = 0.0, A2 = 1.0, A3 = 2.0, A4 = 3.0, B1 = 0.2, B2 = 0.3, B3 = 0.1, B4 = 0.4 }
+expected = 0.1
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PROB(A1:A4,B1:B4,1,3)"
+inputs = { A1 = 0.0, A2 = 1.0, A3 = 2.0, A4 = 3.0, B1 = 0.2, B2 = 0.3, B3 = 0.1, B4 = 0.4 }
+expected = 0.8
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PROB(A1:A4,B1:B3,1,3)"
+inputs = { A1 = 0.0, A2 = 1.0, A3 = 2.0, A4 = 3.0, B1 = 0.2, B2 = 0.3, B3 = 0.1, B4 = 0.4 }
+expected = "#N/A"
+status = "verified"
+note = "different sizes"
+
+[[case]]
+formula = "PROB(A1:A4,{0.2;0.3;0.1;0.5},1,3)"
+inputs = { A1 = 0.0, A2 = 1.0, A3 = 2.0, A4 = 3.0, B1 = 0.2, B2 = 0.3, B3 = 0.1, B4 = 0.4 }
+expected = "#NUM!"
+status = "verified"
+note = "probabilities do not sum to 1"
+
+[[case]]
+formula = "PROB(A1:A4,{0.2;0.3;1.1;-0.6},1,3)"
+inputs = { A1 = 0.0, A2 = 1.0, A3 = 2.0, A4 = 3.0, B1 = 0.2, B2 = 0.3, B3 = 0.1, B4 = 0.4 }
+expected = "#NUM!"
+status = "verified"
+note = "probability outside (0,1]"
+
+[[case]]
+formula = "PROB(A1:A4,B1:B4,5)"
+inputs = { A1 = 0.0, A2 = 1.0, A3 = 2.0, A4 = 3.0, B1 = 0.2, B2 = 0.3, B3 = 0.1, B4 = 0.4 }
+expected = 0.0
+tol = 1e-12
+status = "unverified"
+note = "no x in range"
+
+[[case]]
+formula = "FORECAST(30,A1:A5,B1:B5)"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = 10.607253
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FORECAST.LINEAR(30,A1:A5,B1:B5)"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = 10.607253
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FORECAST(30,A1:A5,B1:B4)"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = "#N/A"
+status = "verified"
+note = "different sizes"
+
+[[case]]
+formula = "FORECAST(30,A1:A5,{1;1;1;1;1})"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = "#DIV/0!"
+status = "verified"
+note = "zero variance of x"
+
+[[case]]
+formula = "FORECAST(\"a\",A1:A5,B1:B5)"
+inputs = { A1 = 6.0, A2 = 7.0, A3 = 9.0, A4 = 15.0, A5 = 21.0, B1 = 20.0, B2 = 28.0, B3 = 31.0, B4 = 38.0, B5 = 40.0 }
+expected = "#VALUE!"
+status = "verified"
+note = "non-numeric x"
+
+[[case]]
+formula = "LINEST(A1:A4,B1:B4)"
+inputs = { A1 = 1.0, A2 = 9.0, A3 = 5.0, A4 = 7.0, B1 = 0.0, B2 = 4.0, B3 = 2.0, B4 = 3.0 }
+array = "{2,1}"
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example 1"
+
+[[case]]
+formula = "LINEST(A1:A4,B1:B4,FALSE)"
+inputs = { A1 = 1.0, A2 = 9.0, A3 = 5.0, A4 = 7.0, B1 = 0.0, B2 = 4.0, B3 = 2.0, B4 = 3.0 }
+array = "{2.310344827586207,0}"
+tol = 1e-12
+status = "unverified"
+note = "no constant: slope = sum(xy)/sum(x^2)"
+
+[[case]]
+formula = "LINEST(A1:A6)"
+inputs = { A1 = 3100.0, A2 = 4500.0, A3 = 4400.0, A4 = 5400.0, A5 = 7500.0, A6 = 8100.0 }
+array = "{1000,2000}"
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example 2 (x omitted => 1..n)"
+
+[[case]]
+formula = "SUM(LINEST(A1:A6)*{9,1})"
+inputs = { A1 = 3100.0, A2 = 4500.0, A3 = 4400.0, A4 = 5400.0, A5 = 7500.0, A6 = 8100.0 }
+expected = 11000.0
+tol = 1e-08
+status = "verified"
+note = "Microsoft docs example 2 prediction"
+
+[[case]]
+formula = "TREND(A1:A6,,9)"
+inputs = { A1 = 3100.0, A2 = 4500.0, A3 = 4400.0, A4 = 5400.0, A5 = 7500.0, A6 = 8100.0 }
+array = "11000"
+tol = 1e-08
+status = "unverified"
+note = "TREND matches the LINEST prediction"
+
+[[case]]
+formula = "TREND(A1:A6,{1;2;3;4;5;6},{7;8})"
+inputs = { A1 = 3100.0, A2 = 4500.0, A3 = 4400.0, A4 = 5400.0, A5 = 7500.0, A6 = 8100.0 }
+array = "{9000;10000}"
+tol = 1e-08
+status = "unverified"
+note = "computed from slope 1000 / intercept 2000"
+
+[[case]]
+formula = "TREND(A1:A6,{1;2;3;4;5;6},{7,8})"
+inputs = { A1 = 3100.0, A2 = 4500.0, A3 = 4400.0, A4 = 5400.0, A5 = 7500.0, A6 = 8100.0 }
+array = "{9000,10000}"
+tol = 1e-08
+status = "unverified"
+note = "single variable: result has new_x shape"
+
+[[case]]
+formula = "TREND(A1:A6)"
+inputs = { A1 = 3100.0, A2 = 4500.0, A3 = 4400.0, A4 = 5400.0, A5 = 7500.0, A6 = 8100.0 }
+array = "{3000;4000;5000;6000;7000;8000}"
+tol = 1e-08
+status = "unverified"
+note = "fitted values"
+
+[[case]]
+formula = "TREND(A1:A6,{1;2;3})"
+inputs = { A1 = 3100.0, A2 = 4500.0, A3 = 4400.0, A4 = 5400.0, A5 = 7500.0, A6 = 8100.0 }
+expected = "#REF!"
+status = "unverified"
+note = "mismatched known_x size"
+
+[[case]]
+formula = "LINEST(A1:A6,{1;2;3})"
+inputs = { A1 = 3100.0, A2 = 4500.0, A3 = 4400.0, A4 = 5400.0, A5 = 7500.0, A6 = 8100.0 }
+expected = "#REF!"
+status = "unverified"
+note = "mismatched known_x size"
+
+[[case]]
+formula = "LINEST({1;\"a\";3})"
+expected = "#VALUE!"
+status = "unverified"
+note = "non-numeric known_y"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),1,1)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = -234.2371645
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),1,2)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 2553.21066
+tol = 1e-05
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),1,3)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 12529.76817
+tol = 1e-05
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),1,4)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 27.64138737
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),1,5)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 52317.83051
+tol = 1e-05
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),2,1)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 13.26801148
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),2,5)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 12237.3616
+tol = 0.0001
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),3,1)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 0.996747993
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),3,2)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 970.5784629
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),4,1)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 459.7536742
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),4,2)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 6.0
+tol = 0
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),5,1)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 1732393319.0
+tol = 1
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),5,2)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 5652135.316
+tol = 0.001
+status = "verified"
+note = "Microsoft docs LINEST example 4 (multiple regression)"
+
+[[case]]
+formula = "INDEX(LINEST(E1:E11,A1:D11,TRUE,TRUE),3,3)"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = "#N/A"
+status = "verified"
+note = "unused stats cells are #N/A"
+
+[[case]]
+formula = "SUM(LINEST(E1:E11,A1:D11)*{25,2,3,2500,1})"
+inputs = { A1 = 2310.0, B1 = 2.0, C1 = 2.0, D1 = 20.0, E1 = 142000.0, A2 = 2333.0, B2 = 2.0, C2 = 2.0, D2 = 12.0, E2 = 144000.0, A3 = 2356.0, B3 = 3.0, C3 = 1.5, D3 = 33.0, E3 = 151000.0, A4 = 2379.0, B4 = 3.0, C4 = 2.0, D4 = 43.0, E4 = 150000.0, A5 = 2402.0, B5 = 2.0, C5 = 3.0, D5 = 53.0, E5 = 139000.0, A6 = 2425.0, B6 = 4.0, C6 = 2.0, D6 = 23.0, E6 = 169000.0, A7 = 2448.0, B7 = 2.0, C7 = 1.5, D7 = 99.0, E7 = 126000.0, A8 = 2471.0, B8 = 2.0, C8 = 2.0, D8 = 34.0, E8 = 142900.0, A9 = 2494.0, B9 = 3.0, C9 = 3.0, D9 = 23.0, E9 = 163000.0, A10 = 2517.0, B10 = 4.0, C10 = 4.0, D10 = 55.0, E10 = 169000.0, A11 = 2540.0, B11 = 2.0, C11 = 3.0, D11 = 22.0, E11 = 149000.0 }
+expected = 158261.0
+tol = 1
+status = "verified"
+note = "Microsoft docs example 4 prediction (2500 sq ft, 3 offices, 2 entrances, 25 years)"
+
+[[case]]
+formula = "INDEX(LOGEST(A1:A6,B1:B6),1,1)"
+inputs = { A1 = 33100.0, A2 = 47300.0, A3 = 69000.0, A4 = 102000.0, A5 = 150000.0, A6 = 220000.0, B1 = 11.0, B2 = 12.0, B3 = 13.0, B4 = 14.0, B5 = 15.0, B6 = 16.0 }
+expected = 1.463275628
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs LOGEST example"
+
+[[case]]
+formula = "INDEX(LOGEST(A1:A6,B1:B6),1,2)"
+inputs = { A1 = 33100.0, A2 = 47300.0, A3 = 69000.0, A4 = 102000.0, A5 = 150000.0, A6 = 220000.0, B1 = 11.0, B2 = 12.0, B3 = 13.0, B4 = 14.0, B5 = 15.0, B6 = 16.0 }
+expected = 495.3047702
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs LOGEST example"
+
+[[case]]
+formula = "GROWTH(A1:A6,B1:B6,{17;18})"
+inputs = { A1 = 33100.0, A2 = 47300.0, A3 = 69000.0, A4 = 102000.0, A5 = 150000.0, A6 = 220000.0, B1 = 11.0, B2 = 12.0, B3 = 13.0, B4 = 14.0, B5 = 15.0, B6 = 16.0 }
+array = "{320196.7184;468536.054}"
+tol = 0.001
+status = "verified"
+note = "Microsoft docs GROWTH example"
+
+[[case]]
+formula = "INDEX(GROWTH(A1:A6,B1:B6),1,1)"
+inputs = { A1 = 33100.0, A2 = 47300.0, A3 = 69000.0, A4 = 102000.0, A5 = 150000.0, A6 = 220000.0, B1 = 11.0, B2 = 12.0, B3 = 13.0, B4 = 14.0, B5 = 15.0, B6 = 16.0 }
+expected = 32618.20377
+tol = 0.0001
+status = "verified"
+note = "Microsoft docs GROWTH example (fitted)"
+
+[[case]]
+formula = "GROWTH({1;-2;3})"
+expected = "#NUM!"
+status = "verified"
+note = "known_y <= 0"
+
+[[case]]
+formula = "LOGEST({1;0;3})"
+expected = "#NUM!"
+status = "verified"
+note = "known_y <= 0"
+
+[[case]]
+formula = "INDEX(LOGEST(A1:A6,B1:B6,FALSE),1,2)"
+inputs = { A1 = 33100.0, A2 = 47300.0, A3 = 69000.0, A4 = 102000.0, A5 = 150000.0, A6 = 220000.0, B1 = 11.0, B2 = 12.0, B3 = 13.0, B4 = 14.0, B5 = 15.0, B6 = 16.0 }
+expected = 1.0
+tol = 1e-12
+status = "unverified"
+note = "const FALSE => b = 1"
+
+[[case]]
+formula = "ROWS(LOGEST(A1:A6,B1:B6,TRUE,TRUE))"
+inputs = { A1 = 33100.0, A2 = 47300.0, A3 = 69000.0, A4 = 102000.0, A5 = 150000.0, A6 = 220000.0, B1 = 11.0, B2 = 12.0, B3 = 13.0, B4 = 14.0, B5 = 15.0, B6 = 16.0 }
+expected = 5.0
+status = "verified"
+note = "stats output has 5 rows"
+
+[[case]]
+formula = "INDEX(LINEST(A1:A4,B1:B4,FALSE,TRUE),2,2)"
+inputs = { A1 = 1.0, A2 = 9.0, A3 = 5.0, A4 = 7.0, B1 = 0.0, B2 = 4.0, B3 = 2.0, B4 = 3.0 }
+expected = "#N/A"
+status = "unverified"
+note = "se of b is #N/A without constant"
