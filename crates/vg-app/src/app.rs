@@ -29,8 +29,6 @@ use vg_grid::{Cursor, EdgeSeeker, NavKey, ViewportService};
 const TOAST_TIME: Duration = Duration::from_secs(5);
 /// A Ctrl+Arrow jump running longer than this shows "Searching for data edge…".
 const JUMP_STATUS_AFTER: Duration = Duration::from_millis(150);
-/// How long the frame that pushed a Ctrl+Arrow jump waits for it, so short jumps land at once.
-const JUMP_WAIT: Duration = Duration::from_millis(1);
 /// Copies larger than this (in bytes of TSV) go to the clipboard as plain text only: the HTML
 /// flavour would be several times larger and is built on the UI thread.
 const HTML_CLIPBOARD_LIMIT: usize = 4 << 20;
@@ -528,7 +526,7 @@ impl VastgridApp {
         self.process_open(ctx);
         self.poll(ctx);
         self.poll_recent();
-        self.drain_jumps(ctx, Duration::ZERO);
+        self.drain_jumps(ctx);
         self.global_shortcuts(ctx);
         self.dropped_files(ctx);
         self.close_guard(ctx);
@@ -605,7 +603,7 @@ impl VastgridApp {
         seeker.push(from, key, extend);
     }
 
-    /// Applies finished Ctrl+Arrow jumps, waiting at most `wait` for the first one. A jump
+    /// Applies finished Ctrl+Arrow jumps without waiting for running ones. A jump
     /// started on an older model epoch is cancelled (not while a file is still indexing, when
     /// the epoch moves constantly and the target stays meaningful; the epoch indexing ends on
     /// becomes the new baseline).
@@ -613,7 +611,7 @@ impl VastgridApp {
     /// Jumps and plain arrow keys are not ordered against each other: Ctrl+Down followed by
     /// Down in the same frame moves Down first and lands the jump when it finishes (the jump
     /// starts from where the selection was when Ctrl+Down was pressed).
-    fn drain_jumps(&mut self, ctx: &Context, wait: Duration) {
+    fn drain_jumps(&mut self, ctx: &Context) {
         let Some(svc) = &self.svc else {
             return;
         };
@@ -632,10 +630,9 @@ impl VastgridApp {
         if shape.rows_exact && epoch != self.jump_epoch {
             seeker.cancel();
         }
-        let mut wait = wait;
         let mut moved = false;
-        while let Some(m) = seeker.poll(wait) {
-            wait = Duration::ZERO;
+        // Never wait on the UI thread for a jump.
+        while let Some(m) = seeker.poll(Duration::ZERO) {
             self.grid.sel.jump_to(m.target, m.extend, shape);
             moved = true;
         }
@@ -2194,8 +2191,10 @@ impl VastgridApp {
         let shape = self.shape();
         self.grid.sel.clamp(shape);
         if jumped {
-            // Short jumps land in this frame.
-            self.drain_jumps(ctx, JUMP_WAIT);
+            // Take a jump that is already done without waiting: even a 1 ms timed wait costs a
+            // whole scheduler tick (about 15.6 ms) on Windows. Anything slower lands on the next
+            // frame, which the seeker's notifier wakes.
+            self.drain_jumps(ctx);
         }
         ctx.request_repaint();
     }
