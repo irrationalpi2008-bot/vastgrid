@@ -167,13 +167,29 @@ pub trait DocumentHost {
     fn poll(&mut self) -> Vec<HostEvent>;
 }
 
-/// One undoable cell change at a SOURCE row (survives sort/filter).
+/// One undoable cell change at a SOURCE row and SOURCE column id (survives sort/filter and
+/// row/column inserts and deletes).
 #[derive(Clone, Debug)]
 struct CellChange {
     src: u64,
     col: Col,
     before: Option<String>,
     after: Option<String>,
+}
+
+/// `DemoModel` row and column layouts (see `DemoModel::row_runs`).
+type Runs = (Vec<(u64, u64)>, Vec<(u64, u64)>);
+
+/// One undo step of the demo host.
+#[derive(Clone, Debug)]
+enum Step {
+    Cells(Vec<CellChange>),
+    /// Rows/columns inserted or deleted: the layouts before and after. Edits in deleted cells
+    /// stay in the model's overlay, so restoring `before` brings them back exactly.
+    Layout {
+        before: Runs,
+        after: Runs,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -184,6 +200,7 @@ enum JobKind {
     Summary,
     Copy,
     Save,
+    Replace,
 }
 
 impl JobKind {
@@ -195,6 +212,7 @@ impl JobKind {
             JobKind::Summary => "Summing selection",
             JobKind::Copy => "Copying",
             JobKind::Save => "Saving",
+            JobKind::Replace => "Replacing",
         }
     }
 
@@ -211,6 +229,8 @@ enum JobOut {
     Summary(RangeSummary),
     Text(String),
     Saved(PathBuf),
+    /// Replace-all plan: (source row, source column, edit text seen, replacement).
+    Replace(Vec<(u64, Col, String, String)>),
 }
 
 struct Running {
@@ -225,8 +245,11 @@ struct Running {
 pub const DEMO_SEARCH_LIMIT: usize = 10_000;
 /// Undo steps kept.
 const UNDO_LIMIT: usize = 1000;
-/// Largest paste the demo accepts, in cells.
+/// Largest paste (also fill and clear) the demo accepts, in cells.
 const PASTE_LIMIT: usize = 1_000_000;
+/// Most cells one demo replace-all changes; with more matches it fails without changing anything
+/// (the scan itself visits the whole view, cancellable, like a search).
+pub const DEMO_REPLACE_LIMIT: usize = PASTE_LIMIT;
 
 /// `DocumentHost` over the procedural `DemoModel` (`vastgrid --demo [ROWS] [COLS]`).
 pub struct DemoHost {
@@ -234,12 +257,17 @@ pub struct DemoHost {
     rows: u64,
     cols: Col,
     notify: Arc<dyn Notifier>,
-    undo: Vec<Vec<CellChange>>,
-    redo: Vec<Vec<CellChange>>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     dirty: bool,
     /// Bumped by every edit, undo and redo.
     edit_seq: u64,
+    /// `edit_seq` right after the row layout last changed: a sort/filter job started before
+    /// that computed its view over rows that no longer exist and is dropped in `poll`.
+    layout_seq: u64,
     jobs: Vec<Running>,
+    /// Events produced outside jobs (undo removing a view), delivered by the next `poll`.
+    pending: Vec<HostEvent>,
 }
 
 impl DemoHost {
@@ -253,7 +281,9 @@ impl DemoHost {
             redo: Vec::new(),
             dirty: false,
             edit_seq: 0,
+            layout_seq: 0,
             jobs: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -296,7 +326,11 @@ impl DemoHost {
             self.model
                 .restore_at_source(ch.src, ch.col, ch.after.as_deref());
         }
-        self.undo.push(changes);
+        self.push_step(Step::Cells(changes));
+    }
+
+    fn push_step(&mut self, step: Step) {
+        self.undo.push(step);
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
@@ -304,8 +338,100 @@ impl DemoHost {
         self.touched();
     }
 
+    fn runs(&self) -> Runs {
+        (self.model.row_runs(), self.model.col_runs())
+    }
+
+    /// Applies one side of a layout step (undo or redo).
+    fn restore_runs(&mut self, runs: &Runs) {
+        let had_view = self.model.has_view();
+        if self.model.set_runs(&runs.0, &runs.1) {
+            for j in self.jobs.iter().filter(|j| j.kind == JobKind::View) {
+                j.handle.cancel();
+            }
+            self.layout_seq = self.edit_seq + 1; // the value `touched` is about to set
+            if had_view {
+                self.pending.push(HostEvent::ViewChanged);
+            }
+        }
+    }
+
+    /// Runs a structural edit on the model and records it as one undo step.
+    fn structural(
+        &mut self,
+        rows: bool,
+        f: impl FnOnce(&DemoModel) -> vg_core::Result<()>,
+    ) -> Result<(), String> {
+        if rows && (self.model.has_view() || self.jobs.iter().any(|j| j.kind == JobKind::View)) {
+            return Err(
+                "Rows cannot be inserted or deleted while the table is sorted or filtered. \
+                 Clear the sort/filter first."
+                    .into(),
+            );
+        }
+        let before = self.runs();
+        f(&self.model).map_err(|e| e.to_string())?;
+        let after = self.runs();
+        if before != after {
+            let rows_changed = before.0 != after.0;
+            self.push_step(Step::Layout { before, after });
+            if rows_changed {
+                self.layout_seq = self.edit_seq;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill: `top_left` cells of each line are copied along it (down: per column; right: per
+    /// row). Values are copied as their edit text (the demo has no formulas to shift).
+    fn fill(&mut self, range: CellRange, down: bool) -> Result<(), String> {
+        let s = self.model.shape();
+        if s.rows == 0 || s.cols == 0 {
+            return Ok(());
+        }
+        if range.r0 >= s.rows || range.c0 >= s.cols || range.r1 < range.r0 || range.c1 < range.c0 {
+            return Err("That range is outside the table.".into());
+        }
+        let (r1, c1) = (range.r1.min(s.rows - 1), range.c1.min(s.cols - 1));
+        let (rows, cols) = (r1 - range.r0 + 1, (c1 - range.c0 + 1) as u64);
+        let cells = if down {
+            (rows - 1).saturating_mul(cols)
+        } else {
+            rows.saturating_mul(cols - 1)
+        };
+        if cells == 0 {
+            return Ok(());
+        }
+        if cells > PASTE_LIMIT as u64 {
+            return Err(format!(
+                "Filling {} cells is too large for the demo (limit {}).",
+                crate::fmt::group_digits(cells),
+                crate::fmt::group_digits(PASTE_LIMIT as u64)
+            ));
+        }
+        let mut changes = Vec::with_capacity(cells as usize);
+        if down {
+            for c in range.c0..=c1 {
+                let top = self.model.edit_text(range.r0, c);
+                for r in range.r0 + 1..=r1 {
+                    changes.push(self.change(r, c, Some(top.clone())));
+                }
+            }
+        } else {
+            for r in range.r0..=r1 {
+                let left = self.model.edit_text(r, range.c0);
+                for c in range.c0 + 1..=c1 {
+                    changes.push(self.change(r, c, Some(left.clone())));
+                }
+            }
+        }
+        self.apply(changes);
+        Ok(())
+    }
+
     fn change(&self, view_row: u64, col: Col, after: Option<String>) -> CellChange {
         let src = self.model.source_row(view_row);
+        let col = self.model.source_col(col);
         CellChange {
             src,
             col,
@@ -416,27 +542,37 @@ impl DocumentHost for DemoHost {
     }
 
     fn undo(&mut self) -> bool {
-        let Some(changes) = self.undo.pop() else {
+        let Some(step) = self.undo.pop() else {
             return false;
         };
-        for ch in changes.iter().rev() {
-            self.model
-                .restore_at_source(ch.src, ch.col, ch.before.as_deref());
+        match &step {
+            Step::Cells(changes) => {
+                for ch in changes.iter().rev() {
+                    self.model
+                        .restore_at_source(ch.src, ch.col, ch.before.as_deref());
+                }
+            }
+            Step::Layout { before, .. } => self.restore_runs(before),
         }
-        self.redo.push(changes);
+        self.redo.push(step);
         self.touched();
         true
     }
 
     fn redo(&mut self) -> bool {
-        let Some(changes) = self.redo.pop() else {
+        let Some(step) = self.redo.pop() else {
             return false;
         };
-        for ch in &changes {
-            self.model
-                .restore_at_source(ch.src, ch.col, ch.after.as_deref());
+        match &step {
+            Step::Cells(changes) => {
+                for ch in changes {
+                    self.model
+                        .restore_at_source(ch.src, ch.col, ch.after.as_deref());
+                }
+            }
+            Step::Layout { after, .. } => self.restore_runs(after),
         }
-        self.undo.push(changes);
+        self.undo.push(step);
         self.touched();
         true
     }
@@ -555,6 +691,81 @@ impl DocumentHost for DemoHost {
         self.model.data_edge(from, key)
     }
 
+    fn edge_fn(&self) -> Option<vg_grid::EdgeFn> {
+        let m = self.model.clone();
+        Some(Arc::new(move |from, key, cancel| {
+            m.data_edge_cancellable(from, key, cancel)
+        }))
+    }
+
+    fn supports(&self, _op: EditOp) -> bool {
+        true
+    }
+
+    fn replace_in_cell(
+        &mut self,
+        row: u64,
+        col: Col,
+        q: &SearchQuery,
+        with: &str,
+    ) -> Result<bool, String> {
+        if !self.in_table(row, col) {
+            return Err("That cell is outside the table.".into());
+        }
+        if q.col.is_some_and(|c| c != col) {
+            return Ok(false);
+        }
+        let text = self.model.edit_text(row, col);
+        match DemoModel::replace_text(&text, q, with) {
+            None => Ok(false),
+            Some(after) => {
+                let ch = self.change(row, col, Some(after));
+                self.apply(vec![ch]);
+                Ok(true)
+            }
+        }
+    }
+
+    fn replace_all(&mut self, q: SearchQuery, with: String) -> Result<(), String> {
+        if q.needle.is_empty() {
+            return Err("Type something to find first.".into());
+        }
+        let m = self.model.clone();
+        self.spawn(JobKind::Replace, move |ctl| {
+            Ok(JobOut::Replace(m.replace_scan(
+                &q,
+                &with,
+                DEMO_REPLACE_LIMIT,
+                ctl,
+            )?))
+        });
+        Ok(())
+    }
+
+    fn fill_down(&mut self, range: CellRange) -> Result<(), String> {
+        self.fill(range, true)
+    }
+
+    fn fill_right(&mut self, range: CellRange) -> Result<(), String> {
+        self.fill(range, false)
+    }
+
+    fn insert_rows(&mut self, at: u64, count: u64) -> Result<(), String> {
+        self.structural(true, |m| m.insert_rows(at, count))
+    }
+
+    fn delete_rows(&mut self, at: u64, count: u64) -> Result<(), String> {
+        self.structural(true, |m| m.delete_rows(at, count))
+    }
+
+    fn insert_cols(&mut self, at: Col, count: Col) -> Result<(), String> {
+        self.structural(false, |m| m.insert_cols(at, count))
+    }
+
+    fn delete_cols(&mut self, at: Col, count: Col) -> Result<(), String> {
+        self.structural(false, |m| m.delete_cols(at, count))
+    }
+
     fn job_status(&self) -> Option<JobStatus> {
         self.jobs
             .iter()
@@ -576,7 +787,7 @@ impl DocumentHost for DemoHost {
     }
 
     fn poll(&mut self) -> Vec<HostEvent> {
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.pending);
         let mut i = 0;
         while i < self.jobs.len() {
             match self.jobs[i].handle.try_take() {
@@ -584,7 +795,38 @@ impl DocumentHost for DemoHost {
                 Some(result) => {
                     let job = self.jobs.swap_remove(i);
                     match result {
-                        Ok(JobOut::View) => events.push(HostEvent::ViewChanged),
+                        Ok(JobOut::View) => {
+                            if job.seq < self.layout_seq {
+                                // Computed over a row layout that an undo/redo replaced.
+                                self.model.clear_view();
+                            }
+                            events.push(HostEvent::ViewChanged)
+                        }
+                        Ok(JobOut::Replace(_)) if job.seq < self.layout_seq => {
+                            events.push(HostEvent::Error(
+                                "Replace all was cancelled because rows were inserted or deleted \
+                                 while it ran; run it again."
+                                    .into(),
+                            ))
+                        }
+                        Ok(JobOut::Replace(plan)) => {
+                            // Skip cells edited since the scan saw them.
+                            let changes: Vec<CellChange> = plan
+                                .into_iter()
+                                .filter(|(src, col, seen, _)| {
+                                    self.model.edit_text_at_source(*src, *col) == *seen
+                                })
+                                .map(|(src, col, _, after)| CellChange {
+                                    src,
+                                    col,
+                                    before: self.model.edit_at_source(src, col),
+                                    after: Some(after),
+                                })
+                                .collect();
+                            let n = changes.len() as u64;
+                            self.apply(changes);
+                            events.push(HostEvent::Replaced(n));
+                        }
                         Ok(JobOut::Hits(hits)) => {
                             events.push(HostEvent::SearchHits { hits, done: true })
                         }
@@ -796,6 +1038,51 @@ pub mod doc {
             let id = self.doc.save(path, format, SaveScope::WholeSheet);
             self.track(id, JobKind::Save);
         }
+        // `edge_fn` stays `None`: the generic `vg_grid::scan_edge` over the grid model is used.
+        fn supports(&self, op: EditOp) -> bool {
+            // TODO(vg-doc): report Replace / FillRight / InsertDelete once vg-doc offers them.
+            matches!(op, EditOp::FillDown)
+        }
+        fn fill_down(&mut self, range: CellRange) -> Result<(), String> {
+            self.doc
+                .fill_down(self.sheet, range)
+                .map_err(|e| e.to_string())
+        }
+        fn fill_right(&mut self, _range: CellRange) -> Result<(), String> {
+            // TODO(vg-doc): wire `Document::fill_right(sheet, range)`.
+            Err(unsupported(EditOp::FillRight))
+        }
+        fn replace_in_cell(
+            &mut self,
+            _row: u64,
+            _col: Col,
+            _q: &SearchQuery,
+            _with: &str,
+        ) -> Result<bool, String> {
+            // TODO(vg-doc): wire `Document::replace_in_cell(sheet, row, col, &query, with)`.
+            Err(unsupported(EditOp::Replace))
+        }
+        fn replace_all(&mut self, _q: SearchQuery, _with: String) -> Result<(), String> {
+            // TODO(vg-doc): wire `Document::replace_all(sheet, query, with) -> JobId` (a job
+            // answered with `HostEvent::Replaced`).
+            Err(unsupported(EditOp::Replace))
+        }
+        fn insert_rows(&mut self, _at: u64, _count: u64) -> Result<(), String> {
+            // TODO(vg-doc): wire `Document::insert_rows(sheet, at, count)`.
+            Err(unsupported(EditOp::InsertDelete))
+        }
+        fn delete_rows(&mut self, _at: u64, _count: u64) -> Result<(), String> {
+            // TODO(vg-doc): wire `Document::delete_rows(sheet, at, count)`.
+            Err(unsupported(EditOp::InsertDelete))
+        }
+        fn insert_cols(&mut self, _at: Col, _count: Col) -> Result<(), String> {
+            // TODO(vg-doc): wire `Document::insert_cols(sheet, at, count)`.
+            Err(unsupported(EditOp::InsertDelete))
+        }
+        fn delete_cols(&mut self, _at: Col, _count: Col) -> Result<(), String> {
+            // TODO(vg-doc): wire `Document::delete_cols(sheet, at, count)`.
+            Err(unsupported(EditOp::InsertDelete))
+        }
         fn data_edge(&self, from: Cursor, key: NavKey) -> Cursor {
             let s = self.grid().shape();
             let last = Cursor::new(s.rows.saturating_sub(1), s.cols.saturating_sub(1));
@@ -990,6 +1277,50 @@ pub mod doc {
         }
 
         #[test]
+        fn fill_down_and_unsupported_ops() {
+            let (_dir, mut h) = open_csv("f.csv", "a,b\n1,x\n2,y\n3,z\n");
+            assert!(h.supports(EditOp::FillDown));
+            for op in [EditOp::FillRight, EditOp::Replace, EditOp::InsertDelete] {
+                assert!(!h.supports(op), "{op:?}");
+            }
+            assert!(h.edge_fn().is_none());
+            let g = h.grid();
+            let top = find_row(&h, 0, "1").unwrap();
+            h.fill_down(CellRange {
+                r0: top,
+                c0: 0,
+                r1: top + 2,
+                c1: 1,
+            })
+            .unwrap();
+            for r in top..=top + 2 {
+                assert_eq!(g.edit_text(r, 0), "1");
+                assert_eq!(g.edit_text(r, 1), "x");
+            }
+            assert!(h.undo());
+            assert_eq!(h.grid().edit_text(top + 1, 1), "y");
+            let r = CellRange {
+                r0: 0,
+                c0: 0,
+                r1: 1,
+                c1: 1,
+            };
+            let q = SearchQuery {
+                needle: "x".into(),
+                case_sensitive: false,
+                whole_cell: false,
+                col: None,
+            };
+            assert!(h.fill_right(r).is_err());
+            assert!(h.replace_in_cell(0, 0, &q, "y").is_err());
+            assert!(h.replace_all(q, "y".into()).is_err());
+            assert!(h.insert_rows(0, 1).is_err());
+            assert!(h.delete_rows(0, 1).is_err());
+            assert!(h.insert_cols(0, 1).is_err());
+            assert!(h.delete_cols(0, 1).is_err());
+        }
+
+        #[test]
         fn sort_and_filter_change_the_view() {
             let (_dir, mut h) = open_csv("v.csv", "n\n3\n1\n2\n");
             let rows = h.grid().shape().rows;
@@ -1174,5 +1505,254 @@ mod tests {
         assert!(h.is_dirty());
         assert!(!dir.join("big.csv").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn q(needle: &str, case_sensitive: bool, whole_cell: bool) -> SearchQuery {
+        SearchQuery {
+            needle: needle.into(),
+            case_sensitive,
+            whole_cell,
+            col: None,
+        }
+    }
+
+    fn range(r0: u64, c0: Col, r1: u64, c1: Col) -> CellRange {
+        CellRange { r0, c0, r1, c1 }
+    }
+
+    fn text(h: &DemoHost, r: u64, c: Col) -> String {
+        h.grid().edit_text(r, c)
+    }
+
+    #[test]
+    fn demo_supports_everything_and_edge_fn_matches() {
+        let mut h = host();
+        for op in [
+            EditOp::Replace,
+            EditOp::FillDown,
+            EditOp::FillRight,
+            EditOp::InsertDelete,
+        ] {
+            assert!(h.supports(op));
+        }
+        h.insert_rows(20, 5).unwrap();
+        let f = h.edge_fn().unwrap();
+        let cancel = vg_core::Cancel::new();
+        for row in [0, 1, 19, 20, 24, 50, 104] {
+            for col in 0..5 {
+                for key in [
+                    NavKey::CtrlUp,
+                    NavKey::CtrlDown,
+                    NavKey::CtrlLeft,
+                    NavKey::CtrlRight,
+                ] {
+                    let from = Cursor::new(row, col);
+                    assert_eq!(f(from, key, &cancel), Some(h.data_edge(from, key)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_down_and_right_undo_redo() {
+        let mut h = host();
+        h.set_cell(2, 0, "top").unwrap();
+        h.fill_down(range(2, 0, 5, 1)).unwrap();
+        for r in 2..=5 {
+            assert_eq!(text(&h, r, 0), "top");
+            assert_eq!(text(&h, r, 1), "2.75"); // row 2 col 1 = (2*5+1)/4
+        }
+        assert_eq!(text(&h, 6, 0), "7.5");
+        assert!(h.undo());
+        assert_eq!(text(&h, 3, 0), "3.75");
+        assert_eq!(text(&h, 3, 1), "4");
+        assert_eq!(text(&h, 2, 0), "top");
+        assert!(h.redo());
+        assert_eq!(text(&h, 5, 1), "2.75");
+
+        h.fill_right(range(7, 1, 8, 3)).unwrap();
+        assert_eq!(text(&h, 7, 2), "9");
+        assert_eq!(text(&h, 7, 3), "9");
+        assert_eq!(text(&h, 8, 3), "10.25");
+        assert_eq!(text(&h, 7, 4), ""); // untouched (synthetic blank)
+        assert!(h.undo());
+        assert_eq!(text(&h, 7, 3), "row 7 col 3");
+        // Blank tops fill blanks; a one-row fill down is a no-op; ranges are clipped.
+        h.fill_down(range(0, 0, 1, 0)).unwrap();
+        assert_eq!(text(&h, 1, 0), "");
+        let steps = h.undo.len();
+        h.fill_down(range(3, 0, 3, 4)).unwrap();
+        assert_eq!(h.undo.len(), steps);
+        h.fill_down(range(98, 0, 500, 0)).unwrap();
+        assert_eq!(text(&h, 99, 0), text(&h, 98, 0));
+        assert!(h.fill_down(range(100, 0, 101, 0)).is_err());
+        let mut big = DemoHost::new(3_000_000, 2, Arc::new(NoopNotifier));
+        assert!(big.fill_down(range(0, 0, 2_000_000, 0)).is_err());
+        assert!(big.fill_right(range(0, 0, 999_999, 1)).is_ok());
+        assert!(big.fill_right(range(0, 0, 1_000_000, 1)).is_err());
+    }
+
+    #[test]
+    fn replace_in_cell_and_undo() {
+        let mut h = host();
+        assert_eq!(
+            h.replace_in_cell(1, 3, &q("nope", false, false), "x"),
+            Ok(false)
+        );
+        assert_eq!(
+            h.replace_in_cell(1, 3, &q("COL", false, false), "c"),
+            Ok(true)
+        );
+        assert_eq!(text(&h, 1, 3), "row 1 c 3");
+        assert_eq!(
+            h.replace_in_cell(1, 3, &q("ROW", true, false), "x"),
+            Ok(false)
+        );
+        assert_eq!(
+            h.replace_in_cell(2, 3, &q("ROW 2 COL 3", false, true), "w"),
+            Ok(true)
+        );
+        assert_eq!(text(&h, 2, 3), "w");
+        assert_eq!(
+            h.replace_in_cell(4, 3, &q("row 4", false, true), "w"),
+            Ok(false)
+        );
+        let only0 = SearchQuery {
+            col: Some(0),
+            ..q("row", false, false)
+        };
+        assert_eq!(h.replace_in_cell(5, 3, &only0, "x"), Ok(false));
+        assert!(h.undo());
+        assert!(h.undo());
+        assert_eq!(text(&h, 1, 3), "row 1 col 3");
+        assert!(h
+            .replace_in_cell(500, 0, &q("1", false, false), "x")
+            .is_err());
+    }
+
+    #[test]
+    fn replace_all_runs_in_the_background_as_one_step() {
+        let mut h = host();
+        h.set_cell(0, 0, "Row zero").unwrap();
+        h.replace_all(q("ROW 1", false, false), "R1".into())
+            .unwrap();
+        let ev = wait(&mut h);
+        // "row 1 col 3", "row 10..19 col 3" (minus the blank row 19: (19+3)%11 == 0).
+        assert!(ev.contains(&HostEvent::Replaced(10)), "{ev:?}");
+        assert_eq!(text(&h, 1, 3), "R1 col 3");
+        assert_eq!(text(&h, 12, 3), "R12 col 3");
+        assert_eq!(text(&h, 0, 0), "Row zero");
+        assert!(h.undo());
+        assert_eq!(text(&h, 12, 3), "row 12 col 3");
+        assert!(h.redo());
+        assert_eq!(text(&h, 12, 3), "R12 col 3");
+        // Whole-cell, case-insensitive.
+        h.replace_all(q("ROW ZERO", false, true), "0".into())
+            .unwrap();
+        assert!(wait(&mut h).contains(&HostEvent::Replaced(1)));
+        assert_eq!(text(&h, 0, 0), "0");
+        // Case-sensitive miss.
+        h.replace_all(q("ROW", true, false), "x".into()).unwrap();
+        assert!(wait(&mut h).contains(&HostEvent::Replaced(0)));
+        assert!(h.replace_all(q("", false, false), "x".into()).is_err());
+    }
+
+    #[test]
+    fn insert_delete_rows_undo_redo() {
+        let mut h = host();
+        h.set_cell(10, 1, "ten").unwrap();
+        h.insert_rows(0, 3).unwrap();
+        assert_eq!(h.grid().shape().rows, 103);
+        assert_eq!(text(&h, 13, 1), "ten");
+        assert_eq!(text(&h, 1, 1), "");
+        // Edit an inserted row, then undo everything step by step.
+        h.set_cell(1, 1, "new").unwrap();
+        h.insert_rows(103, 2).unwrap(); // append
+        assert_eq!(h.grid().shape().rows, 105);
+        h.delete_rows(13, 1).unwrap();
+        assert_eq!(text(&h, 13, 1), "14"); // source row 11
+        h.delete_rows(100, 1000).unwrap(); // more than remain
+        assert_eq!(h.grid().shape().rows, 100);
+        assert!(h.delete_rows(100, 1).is_err());
+        assert!(h.insert_rows(101, 1).is_err());
+
+        assert!(h.undo());
+        assert_eq!(h.grid().shape().rows, 104);
+        assert!(h.undo());
+        assert_eq!(text(&h, 13, 1), "ten");
+        assert!(h.undo());
+        assert_eq!(h.grid().shape().rows, 103);
+        assert!(h.undo());
+        assert_eq!(text(&h, 1, 1), "");
+        assert!(h.undo());
+        assert_eq!(h.grid().shape().rows, 100);
+        assert_eq!(text(&h, 10, 1), "ten");
+        // Redo replays the same rows: the edit in the inserted row comes back too.
+        assert!(h.redo());
+        assert!(h.redo());
+        assert_eq!(text(&h, 1, 1), "new");
+        assert!(h.redo());
+        assert!(h.redo());
+        assert_eq!(text(&h, 13, 1), "14");
+        assert!(h.is_dirty());
+        // Count 0 is a no-op, not an undo step.
+        let steps = h.undo.len();
+        h.insert_rows(0, 0).unwrap();
+        assert_eq!(h.undo.len(), steps);
+    }
+
+    #[test]
+    fn insert_delete_cols_undo_redo() {
+        let mut h = host();
+        h.set_cell(1, 2, "c").unwrap();
+        h.insert_cols(0, 2).unwrap();
+        let g = h.grid();
+        assert_eq!(g.shape().cols, 7);
+        assert_eq!(g.col_header(0), "");
+        assert_eq!(g.col_header(2), "Col1");
+        assert_eq!(text(&h, 1, 4), "c");
+        h.set_cell(1, 0, "in new col").unwrap();
+        h.delete_cols(4, 1).unwrap();
+        assert_eq!(g.col_header(4), "Col4");
+        h.delete_cols(5, 9).unwrap();
+        assert_eq!(g.shape().cols, 5);
+        assert!(h.undo());
+        assert!(h.undo());
+        assert_eq!(text(&h, 1, 4), "c");
+        assert!(h.undo());
+        assert!(h.undo());
+        assert_eq!(g.shape().cols, 5);
+        assert_eq!(g.col_header(0), "Col1");
+        assert!(h.redo());
+        assert!(h.redo());
+        assert_eq!(text(&h, 1, 0), "in new col");
+    }
+
+    #[test]
+    fn structural_edits_and_views() {
+        let mut h = host();
+        h.filter(Pred::Cmp(0, CmpOp::Gt, Value::Number(50.0)));
+        wait(&mut h);
+        assert!(h.insert_rows(0, 1).is_err());
+        assert!(h.delete_rows(0, 1).is_err());
+        // Columns are fine under a view.
+        h.insert_cols(0, 1).unwrap();
+        assert!(h.view_active());
+        assert!(h.undo());
+        assert!(h.view_active());
+        h.clear_view();
+        h.insert_rows(0, 1).unwrap();
+        h.sort(vec![SortKey {
+            col: 0,
+            descending: true,
+            kind: SortKind::Auto,
+        }]);
+        wait(&mut h);
+        assert!(h.view_active());
+        // Undoing a row insert under a view removes the view and reports it.
+        assert!(h.undo());
+        assert!(!h.view_active());
+        assert_eq!(h.grid().shape().rows, 100);
+        assert!(h.poll().contains(&HostEvent::ViewChanged));
     }
 }
