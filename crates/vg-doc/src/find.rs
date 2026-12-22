@@ -45,13 +45,20 @@
 //! [`MAX_CELL_OP`] replacements fail the job with a message and change nothing. Like find,
 //! replace only touches rows of the current view.
 //!
+//! Memory: only the two newest jobs keep their hit lists; older finished jobs and superseded or
+//! cancelled jobs free them (`find_hits` returns nothing for them) but keep their counts in
+//! `find_status`. Formula-block evaluation and the initial recalculation hold the engine lock
+//! for a few milliseconds at a time and pause in between, so the grid keeps rendering.
+//!
 //! Limitations: the view (sort/filter) is captured when a job starts, so hits refer to that
-//! view; a filtered/sorted view of a file that is still loading is searched as it is (only an
+//! view; a backwards `find_next` on a file that is still being indexed (unsorted, unfiltered
+//! sheet) waits until indexing has finished, because the last rows are searched first; a
+//! filtered/sorted view of a file that is still loading is searched as it is (only an
 //! unfiltered, unsorted sheet follows the growing file). By-columns searches and searches over
 //! a sorted view read the whole sheet before reporting (no early exit for `find_next`).
 use crate::backend::Backend;
 use crate::grid::{display, plain_text, style_code};
-use crate::overlay::LogicalTable;
+use crate::overlay::{CellEdit, LogicalTable};
 use crate::shared::{Block, DocShared, Sheet};
 use crate::undo::{Change, Command};
 use crate::{
@@ -68,6 +75,7 @@ use vg_core::{
     Cancel, CellRange, CellRef, Col, CoreError, DateSystem, Raw, Row, RowMap, SheetId, StyleSheet,
     TableSource, Value,
 };
+use vg_numfmt::Entry;
 use vg_query::FindPattern;
 
 /// Most hits one find job keeps (further hits are dropped and the status says `truncated`).
@@ -76,8 +84,14 @@ pub const MAX_FIND_HITS: usize = MAX_CELL_OP as usize;
 const WAKE_EVERY: Duration = Duration::from_millis(33);
 const GROW_POLL: Duration = Duration::from_millis(15);
 const MAX_CHUNK_ROWS: u64 = 1 << 16;
-/// Retained finished jobs per document (for `find_hits` / `find_status`).
+/// Retained finished jobs per document (for `find_status`).
 const KEEP_JOBS: usize = 8;
+/// Newest jobs whose full hit lists are kept (older finished jobs keep only their counts).
+const KEEP_HITS: usize = 2;
+/// Engine-lock batch length for evaluating formula-block cells, and the pause after each
+/// batch so the grid's `try_lock` and UI-thread callers get the lock in between.
+const EVAL_BATCH: Duration = Duration::from_millis(2);
+const EVAL_YIELD: Duration = Duration::from_millis(3);
 
 /// What Find compares the pattern with (Excel's "Look in").
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -157,7 +171,7 @@ pub struct FindStatus {
     pub finished: bool,
     /// The job's result once finished.
     pub result: Option<JobResult>,
-    /// Hits found so far (`find_hits(id, 0).len()`).
+    /// Hits found so far (`find_hits(id, 0).len()` while the job still keeps its list).
     pub hits: usize,
     /// Cells changed by a replace.
     pub replaced: u64,
@@ -175,7 +189,20 @@ struct Cand {
     row: Row,
     col: Col,
     old: OldEdit,
-    new_text: Box<str>,
+    pre: PreEdit,
+}
+
+/// The new content of a replaced cell, prepared by the background scan (entry parsing and
+/// source reads happen there) so applying on the UI thread is O(1) per cell.
+///
+/// Mirrors `Document::make_edit`: the number format is resolved at apply time from the
+/// overlay as it is then (cheap hash lookups).
+#[derive(Clone, Debug)]
+enum PreEdit {
+    /// The replaced text is empty; whether the source cell underneath is empty.
+    Clear { src_empty: bool },
+    /// The new edit and, for numbers, the format Excel would auto-apply.
+    Edit(CellEdit, Option<Arc<str>>),
 }
 
 #[derive(Default)]
@@ -184,6 +211,10 @@ pub(crate) struct FindShared {
     /// Cancelled through the document (Document::cancel or superseded).
     cancelled: AtomicBool,
     hits: Mutex<Vec<FindHit>>,
+    /// Hits found (kept when the list itself is released).
+    hit_count: AtomicUsize,
+    /// The hit list / candidates were freed (superseded, cancelled or too old).
+    released: AtomicBool,
     /// Worker finished; its result.
     scanned: AtomicBool,
     scan: Mutex<Option<JobResult>>,
@@ -199,6 +230,22 @@ pub(crate) struct FindShared {
 }
 
 impl FindShared {
+    /// Frees the hit list and replace candidates (counts stay for `find_status`).
+    fn release(&self) {
+        // Under the hits lock, so `publish` cannot add to a released list.
+        if let Ok(mut h) = self.hits.lock() {
+            self.released.store(true, Ordering::Release);
+            *h = Vec::new();
+        }
+        if let Ok(mut c) = self.cands.lock() {
+            *c = Vec::new();
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.lock().map_or(true, |d| d.is_some())
+    }
+
     fn set_done(&self, r: JobResult) {
         if let Ok(mut d) = self.done.lock() {
             if d.is_none() {
@@ -220,6 +267,13 @@ impl Document {
             self.find_jobs.drain(..drop_n);
         }
         self.find_jobs.push((id, st));
+        // Only the newest jobs keep their (possibly millions of) hits.
+        let old = self.find_jobs.len().saturating_sub(KEEP_HITS);
+        for (_, st) in &self.find_jobs[..old] {
+            if st.is_done() {
+                st.release();
+            }
+        }
     }
 
     fn lookup_find(&self, id: JobId) -> Option<Arc<FindShared>> {
@@ -290,6 +344,7 @@ impl ExtJob for FindJob {
         self.st.cancel.cancel();
         self.st.cancelled.store(true, Ordering::Release);
         self.st.set_done(JobResult::Cancelled);
+        self.st.release();
     }
 
     fn fraction(&self) -> Option<f32> {
@@ -461,7 +516,7 @@ type OldEdit = Option<(Arc<str>, bool)>;
 #[derive(Clone, Debug)]
 struct Repl {
     old: OldEdit,
-    new_text: Box<str>,
+    pre: PreEdit,
 }
 
 enum PosMap {
@@ -630,6 +685,8 @@ impl Scanner {
             return true;
         }
         let complete = match self.st.hits.lock() {
+            // Cancelled or superseded: the list was freed; the scan stops at its next check.
+            Ok(_) if self.st.released.load(Ordering::Acquire) => return true,
             Ok(mut v) => {
                 let room = MAX_FIND_HITS.saturating_sub(v.len());
                 let take = hits.len().min(room);
@@ -638,6 +695,7 @@ impl Scanner {
                     row: h.pos,
                     col: h.col,
                 }));
+                self.st.hit_count.store(v.len(), Ordering::Relaxed);
                 take == hits.len()
             }
             Err(_) => false,
@@ -660,13 +718,13 @@ impl Scanner {
                 return Ok(());
             }
             let p = self.shared.provider();
-            if calc
-                .f
-                .recalc(&p, Duration::from_millis(20), &self.st.cancel)
-            {
+            if calc.f.recalc(&p, crate::calc::SLICE, &self.st.cancel) {
                 self.shared.write_back(&mut *calc.f);
                 return Ok(());
             }
+            drop(calc);
+            // Let the grid and the UI thread take the engine lock between slices.
+            std::thread::sleep(EVAL_YIELD);
         }
     }
 
@@ -743,12 +801,10 @@ impl Scanner {
                             }
                             let repl = match replacing {
                                 Some(with) if !virt => self.pat.replace(t, with).map(|n| {
-                                    let old =
-                                        cc.data.edit(r, col).map(|e| (e.input.clone(), e.formula));
-                                    Box::new(Repl {
-                                        old,
-                                        new_text: n.into_boxed_str(),
-                                    })
+                                    let edit = cc.data.edit(r, col);
+                                    let old = edit.map(|e| (e.input.clone(), e.formula));
+                                    let pre = self.pre_edit(cc.data, r, col, &n, edit.is_some());
+                                    Box::new(Repl { old, pre })
                                 }),
                                 _ => None,
                             };
@@ -855,10 +911,14 @@ impl Scanner {
                     };
                     vals.push((i, calc.f.ensure(&p, sheet, at)));
                     i += 1;
-                    if t0.elapsed() >= Duration::from_millis(4) {
+                    if t0.elapsed() >= EVAL_BATCH {
                         break;
                     }
                 }
+            }
+            if i < pend.len() {
+                // Back off so the grid's try_lock (and UI-thread lock() callers) get through.
+                std::thread::sleep(EVAL_YIELD);
             }
             for (k, v) in vals {
                 let (t, _, _) = display(&v, pend[k].code.as_deref(), cc.backend, cc.sys);
@@ -925,6 +985,9 @@ impl Scanner {
             let n = Self::view_len(plan, &data);
             let cr = self.chunk_rows(data.cols() as usize);
             let mut top = hi.map_or(n, |h| h.min(n));
+            self.st
+                .rows_total
+                .fetch_add(top.saturating_sub(lo), Ordering::Relaxed);
             while top > lo {
                 let bot = top.saturating_sub(cr).max(lo);
                 let hits = self.scan_units(plan, self.units(plan, bot..top))?;
@@ -1142,6 +1205,41 @@ impl Scanner {
         Ok(())
     }
 
+    /// Prepares the edit for `input` typed into logical cell (r, c) (Excel entry rules), doing
+    /// the parsing and any source read here, off the UI thread. `edited`: the cell has an
+    /// overlay edit (otherwise it matched, so its source cell is not empty).
+    fn pre_edit(&self, data: &LogicalTable, r: Row, c: Col, input: &str, edited: bool) -> PreEdit {
+        if input.is_empty() {
+            let src_empty =
+                edited && (r >= data.src_rows() || data.src_value(r, c) == Value::Empty);
+            return PreEdit::Clear { src_empty };
+        }
+        let (value, auto) = match self
+            .shared
+            .backend
+            .parse_entry(input, self.shared.date_system())
+        {
+            Entry::Formula(f) => {
+                let e = CellEdit {
+                    input: format!("={f}").into(),
+                    value: Value::Empty,
+                    formula: true,
+                };
+                return PreEdit::Edit(e, None);
+            }
+            Entry::Number(n, auto) => (Value::Number(n), auto.map(Arc::<str>::from)),
+            Entry::Bool(b) => (Value::Bool(b), None),
+            Entry::Error(e) => (Value::Error(e), None),
+            Entry::Text(t) => (Value::Text(t.into()), None),
+        };
+        let e = CellEdit {
+            input: input.into(),
+            value,
+            formula: false,
+        };
+        PreEdit::Edit(e, auto)
+    }
+
     fn run_replace(&self) -> Result<(), Stop> {
         let mut cands: Vec<Cand> = Vec::new();
         let mut skipped = 0u64;
@@ -1154,13 +1252,13 @@ impl Scanner {
                         continue;
                     }
                     if let Some(rep) = h.repl {
-                        let Repl { old, new_text } = *rep;
+                        let Repl { old, pre } = *rep;
                         cands.push(Cand {
                             sheet: plan.id,
                             row: h.row,
                             col: h.col,
                             old,
-                            new_text,
+                            pre,
                         });
                     }
                 }
@@ -1273,7 +1371,7 @@ impl Document {
         Some(FindStatus {
             finished: result.is_some(),
             result,
-            hits: st.hits.lock().map_or(0, |h| h.len()),
+            hits: st.hit_count.load(Ordering::Relaxed),
             replaced: st.replaced.load(Ordering::Relaxed),
             skipped: st.skipped.load(Ordering::Relaxed),
             truncated: st.truncated.load(Ordering::Relaxed),
@@ -1474,50 +1572,80 @@ impl Document {
                 Ok(s) => (s.data.clone(), s.blocks.clone()),
                 Err(_) => return JobResult::Failed(poisoned().to_string()),
             };
-            let mut changes = Vec::with_capacity(list.len());
+            // Pass 1 (no lock): O(1) re-validation and overlay lookups per cell.
+            let mut changes: Vec<Change> = Vec::with_capacity(list.len());
+            for c in list {
+                let key = (c.row, c.col);
+                let at = CellRef {
+                    row: c.row,
+                    col: c.col,
+                };
+                let cur = data.edit(c.row, c.col);
+                // Source cells never change, so an unchanged edit means unchanged text.
+                let same = match (cur, &c.old) {
+                    (None, None) => true,
+                    (Some(e), Some((input, formula))) => e.input == *input && e.formula == *formula,
+                    _ => false,
+                };
+                if !same {
+                    continue;
+                }
+                let in_block = blocks.iter().any(|b| b.range.contains(at));
+                if cur.is_none() && in_block {
+                    // Filled over since the scan: the cell is virtual now.
+                    skipped += 1;
+                    continue;
+                }
+                let old_fmt = data.overlay.fmt.get(&key).cloned();
+                let (new, new_fmt) = match c.pre {
+                    PreEdit::Clear { src_empty } => (
+                        (!src_empty || in_block).then(CellEdit::cleared),
+                        old_fmt.clone(),
+                    ),
+                    PreEdit::Edit(e, auto) => {
+                        let fmt = match (&old_fmt, auto) {
+                            (Some(o), _) => Some(o.clone()),
+                            (None, Some(a))
+                                if !e.formula && !data.overlay.col_fmt.contains_key(&c.col) =>
+                            {
+                                Some(a)
+                            }
+                            (None, _) => None,
+                        };
+                        (Some(e), fmt)
+                    }
+                };
+                changes.push(Change {
+                    key,
+                    old: cur.cloned(),
+                    new,
+                    old_fmt,
+                    new_fmt,
+                });
+            }
+            // Pass 2: register new formulas (the engine lock is held only for these calls);
+            // a result that is not a valid formula is dropped.
+            if changes
+                .iter()
+                .any(|ch| ch.new.as_ref().is_some_and(|e| e.formula))
             {
                 let Ok(mut calc) = self.shared.calc.lock() else {
                     return JobResult::Failed(poisoned().to_string());
                 };
-                for c in list {
-                    let key = (c.row, c.col);
-                    let at = CellRef {
-                        row: c.row,
-                        col: c.col,
-                    };
-                    let cur = data.edit(c.row, c.col);
-                    // Source cells never change, so an unchanged edit means unchanged text.
-                    let same = match (cur, &c.old) {
-                        (None, None) => true,
-                        (Some(e), Some((input, formula))) => {
-                            e.input == *input && e.formula == *formula
-                        }
-                        _ => false,
-                    };
-                    if !same {
-                        continue;
-                    }
-                    let in_block = blocks.iter().any(|b| b.range.contains(at));
-                    if cur.is_none() && in_block {
-                        // Filled over since the scan: the cell is virtual now.
-                        skipped += 1;
-                        continue;
-                    }
-                    let (new, new_fmt) = self.make_edit(&data, key, &c.new_text, in_block);
-                    if let Some(e) = new.as_ref().filter(|e| e.formula) {
-                        if calc.f.set_formula(sheet, at, &e.input[1..]).is_err() {
+                changes.retain(|ch| match ch.new.as_ref().filter(|e| e.formula) {
+                    Some(e) => {
+                        let at = CellRef {
+                            row: ch.key.0,
+                            col: ch.key.1,
+                        };
+                        let ok = calc.f.set_formula(sheet, at, &e.input[1..]).is_ok();
+                        if !ok {
                             skipped += 1;
-                            continue;
                         }
+                        ok
                     }
-                    changes.push(Change {
-                        key,
-                        old: cur.cloned(),
-                        new,
-                        old_fmt: data.overlay.fmt.get(&key).cloned(),
-                        new_fmt,
-                    });
-                }
+                    None => true,
+                });
             }
             if !changes.is_empty() {
                 replaced += changes.len() as u64;
