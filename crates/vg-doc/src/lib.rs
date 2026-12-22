@@ -28,7 +28,6 @@ mod fill;
 mod find;
 mod grid;
 mod overlay;
-#[allow(dead_code)] // Used once clipboard.rs and structure.rs land.
 mod refs;
 mod shared;
 mod structure;
@@ -933,6 +932,7 @@ impl Document {
         match self.undo.pop() {
             Some(cmd) => {
                 self.apply(&cmd, false);
+                self.after_apply(&cmd, false);
                 self.redo.push(cmd);
                 self.edit_gen += 1;
                 true
@@ -945,6 +945,7 @@ impl Document {
         match self.redo.pop() {
             Some(cmd) => {
                 self.apply(&cmd, true);
+                self.after_apply(&cmd, true);
                 self.undo.push(cmd);
                 self.edit_gen += 1;
                 true

@@ -54,11 +54,6 @@ impl AxisMap {
         self.segs.last().map_or(0, |s| s.start + s.len)
     }
 
-    /// True when the map covers nothing.
-    pub fn is_empty(&self) -> bool {
-        self.segs.is_empty()
-    }
-
     /// True when this is exactly `identity(n)`.
     pub fn is_identity(&self, n: u64) -> bool {
         match self.segs.as_slice() {
@@ -66,11 +61,6 @@ impl AxisMap {
             [s] => s.start == 0 && s.len == n && s.src == Some(0),
             _ => false,
         }
-    }
-
-    /// The segments, in logical order.
-    pub fn segs(&self) -> &[Seg] {
-        &self.segs
     }
 
     fn push(&mut self, len: u64, src: Option<u64>) {
@@ -175,7 +165,7 @@ impl Inverse {
     pub fn get(&self, src: u64) -> Option<u64> {
         let k = self.runs.partition_point(|r| r.0 + r.1 <= src);
         let &(x, len, start) = self.runs.get(k)?;
-        (x <= src && src < x + len).then_some(start + (src - x))
+        (x <= src && src < x + len).then(|| start + (src - x))
     }
 }
 
@@ -335,20 +325,6 @@ impl LogicalTable {
     /// Source cell of logical cell (r, c), if it is backed by the source.
     pub fn src_cell(&self, r: Row, c: Col) -> Option<(Row, Col)> {
         Some((self.src_row(r)?, self.src_col(c)?))
-    }
-
-    /// Logical cell of source cell (sr, sc), if it was not deleted. For many lookups use the
-    /// maps' [`AxisMap::inverse`] tables instead.
-    pub fn logical_cell(&self, sr: Row, sc: Col) -> Option<(Row, Col)> {
-        let r = match &self.overlay.rows_map {
-            Some(m) => m.inverse().get(sr)?,
-            None => sr,
-        };
-        let c = match &self.overlay.cols_map {
-            Some(m) => m.inverse().get(sc as u64)? as Col,
-            None => sc,
-        };
-        Some((r, c))
     }
 
     /// Value as seen by formulas and the feed (edits first, then the source).

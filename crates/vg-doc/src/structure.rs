@@ -53,7 +53,7 @@ use crate::undo::{Command, SheetSnap, StructureChange};
 use crate::{poisoned, DocError, Document, Kind, Work, MAX_CELL_OP};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use vg_core::{CellRange, CellRef, Col, DefinedName, Row, SheetId, TableSource, Value};
+use vg_core::{CellRange, CellRef, Col, DefinedName, Row, SheetId, Value};
 use vg_formula::{Axis, Expr, ParseCtx, RefKind};
 
 /// Largest source (rows x columns of one sheet) scanned for stored formulas before its first
