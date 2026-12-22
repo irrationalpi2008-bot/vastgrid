@@ -265,3 +265,35 @@ fn xlsx_source_formulas_across_sheets_are_rewritten() {
     assert!(!doc.is_dirty());
     assert!(!doc.undo());
 }
+
+/// Review finding: a ragged CSV only learns about its wider records while reading them; a
+/// column edit made before that must not hide or drop those columns.
+#[test]
+fn ragged_csv_columns_found_after_a_column_edit_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ragged.csv");
+    let mut s = String::from("a,b\n");
+    // Past the ~1 MB head that is parsed when the file opens.
+    for i in 0..300_000 {
+        s.push_str(&format!("{i},x\n"));
+    }
+    s.push_str("last,y,extra1,extra2\n");
+    std::fs::write(&path, s).unwrap();
+    let mut doc = Document::open(&path, noop()).unwrap();
+    let g = doc.grid(S0);
+    wait_indexed(&g);
+    let before = g.shape().cols;
+    assert_eq!(before, 2, "the wide record is not known yet");
+    doc.insert_cols(S0, 0, 1).unwrap();
+    // Reading the last record reveals its extra fields.
+    expect(&g, 300_000, 1, "last");
+    expect(&g, 300_000, 3, "extra1");
+    expect(&g, 300_000, 4, "extra2");
+    assert_eq!(g.shape().cols, 5);
+    let out = dir.path().join("ragged_out.csv");
+    let id = doc.save(&out, csv(), SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let text = std::fs::read_to_string(&out).unwrap();
+    let last = text.lines().last().unwrap();
+    assert_eq!(last, ",last,y,extra1,extra2");
+}

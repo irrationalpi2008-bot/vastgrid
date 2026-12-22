@@ -291,7 +291,7 @@ impl Document {
         &self,
         sheets: &[Arc<Sheet>],
         snaps: &[(Arc<LogicalTable>, Vec<Block>)],
-    ) -> Result<Vec<Arc<Vec<(Row, Col)>>>, DocError> {
+    ) -> Result<Vec<SourceCells>, DocError> {
         if matches!(self.kind, SourceKind::Csv { .. }) {
             return Ok(vec![Arc::default(); sheets.len()]);
         }
@@ -338,6 +338,9 @@ impl Document {
 
 // ------------------------------------------------------------------ source formula scan
 
+/// Source cells (SOURCE coordinates) that store a formula.
+pub type SourceCells = Arc<Vec<(Row, Col)>>;
+
 /// State of the background scan of one sheet's source for stored formulas. Every state names
 /// the source it is about by a weak pointer, so it never keeps a released (unmapped) file
 /// alive and a replaced source is scanned again.
@@ -351,7 +354,7 @@ pub enum FormulaScan {
     /// Source cells (SOURCE coordinates) that store a formula.
     Done {
         src: Weak<dyn TableSource>,
-        cells: Arc<Vec<(Row, Col)>>,
+        cells: SourceCells,
     },
     /// More than [`MAX_FORMULA_SCAN`] cells: not scanned.
     TooLarge {
