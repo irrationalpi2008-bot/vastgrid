@@ -22,10 +22,15 @@ use vg_numfmt::Entry;
 
 mod backend;
 mod calc;
+mod clipboard;
 mod feed;
+mod fill;
+mod find;
 mod grid;
 mod overlay;
+mod refs;
 mod shared;
+mod structure;
 #[doc(hidden)]
 pub mod testkit;
 mod undo;
@@ -35,6 +40,11 @@ use calc::{Calc, RecalcWorker};
 use overlay::{CellEdit, Key};
 use shared::{Block, DocShared, Sheet};
 use undo::{Change, Command};
+
+pub use clipboard::*;
+pub use fill::*;
+pub use find::*;
+pub use structure::*;
 
 /// Largest number of cells one paste/clear/fill/format operation may touch cell by cell.
 pub const MAX_CELL_OP: u64 = 4_000_000;
@@ -138,6 +148,28 @@ enum Kind {
     Stats,
     Summary,
     Save,
+    /// Find (all / next / previous) over a sheet or the workbook.
+    Find,
+    /// Replace-all scan (edits are applied on the UI thread when it finishes).
+    Replace,
+}
+
+/// What an extension job reports from [`ExtJob::poll`] when it has finished.
+pub(crate) enum ExtOutcome {
+    /// Finished with this result.
+    Done(JobResult),
+    /// Finished; the closure runs on the UI thread inside `poll` (to apply edits as one undo
+    /// step) and returns the job's result.
+    Apply(Box<dyn FnOnce(&mut Document) -> JobResult + Send>),
+}
+
+/// A background job implemented outside this file (find/replace). Polled on the UI thread.
+pub(crate) trait ExtJob: Send {
+    /// Pushes any events it has (e.g. `DocEvent::SearchHits`); `Some` when finished.
+    fn poll(&mut self, id: JobId, out: &mut Vec<DocEvent>) -> Option<ExtOutcome>;
+    fn cancel(&self);
+    /// Progress in 0..=1, if known.
+    fn fraction(&self) -> Option<f32>;
 }
 
 struct SaveDone {
@@ -170,6 +202,8 @@ enum Work {
     Stats(JobHandle<ColumnStats>),
     Summary(JobHandle<RangeSummary>),
     Save(JobHandle<SaveDone>),
+    /// Find/replace and other jobs implemented in their own modules.
+    Ext(Box<dyn ExtJob>),
     /// Already finished (result delivered at the next poll).
     Ready(JobResult),
 }
@@ -194,6 +228,7 @@ impl Job {
             Work::Stats(h) => h.cancel(),
             Work::Summary(h) => h.cancel(),
             Work::Save(h) => h.cancel(),
+            Work::Ext(e) => e.cancel(),
             Work::Ready(_) => {}
         }
     }
@@ -204,6 +239,7 @@ impl Job {
             Work::Stats(h) => h.ctl().progress(),
             Work::Summary(h) => h.ctl().progress(),
             Work::Save(h) => h.ctl().progress(),
+            Work::Ext(e) => return e.fraction(),
             Work::Ready(_) => return None,
         };
         Some(p.fraction())
@@ -1603,6 +1639,8 @@ impl Document {
         let mut keep = Vec::new();
         let mut restart: Vec<(JobId, SheetId, RowMap)> = Vec::new();
         let mut saves = Vec::new();
+        let mut applies: Vec<(JobId, Box<dyn FnOnce(&mut Document) -> JobResult + Send>)> =
+            Vec::new();
         for mut j in jobs.drain(..) {
             let mut done: Option<JobResult> = None;
             match &mut j.work {
@@ -1671,6 +1709,14 @@ impl Document {
                         done = Some(job_result(r, JobResult::Summary));
                     }
                 }
+                Work::Ext(e) => match e.poll(j.id, &mut out) {
+                    Some(ExtOutcome::Done(r)) => done = Some(r),
+                    Some(ExtOutcome::Apply(f)) => {
+                        applies.push((j.id, f));
+                        continue;
+                    }
+                    None => {}
+                },
                 Work::Save(h) => {
                     if let Some(r) = h.try_take() {
                         match r {
@@ -1727,6 +1773,10 @@ impl Document {
         }
         for (id, d) in saves {
             let result = self.finish_save(d);
+            out.push(DocEvent::JobDone { id, result });
+        }
+        for (id, f) in applies {
+            let result = f(self);
             out.push(DocEvent::JobDone { id, result });
         }
         // Events published while handling jobs (view changes, save re-open).
