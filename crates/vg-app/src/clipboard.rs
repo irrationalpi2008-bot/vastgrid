@@ -1,6 +1,7 @@
 //! Clipboard formats: the TSV that egui's text clipboard carries and the HTML table flavour
 //! that Excel, LibreOffice and browsers exchange for multi-cell copies, behind a small
-//! [`SystemClipboard`] trait (egui text today; arboard with HTML once issue #11 pins it).
+//! [`SystemClipboard`] trait: [`ArboardClipboard`] (the platform clipboard with the HTML flavour,
+//! installed by the `vastgrid` binary) or [`EguiClipboard`] (text only; tests and fallback).
 use vg_grid::{parse_tsv, push_tsv_field};
 
 /// HTML `<table>` document for clipboard TSV (Excel quoting as produced by
@@ -555,6 +556,45 @@ impl SystemClipboard for EguiClipboard {
     /// egui exposes no HTML flavour: always `None`.
     fn paste_html_as_tsv(&mut self) -> Option<String> {
         None
+    }
+}
+
+/// The platform clipboard through arboard: copies carry both the TSV text and the HTML table
+/// flavour, and pastes prefer an HTML table (from Excel, LibreOffice, Google Sheets or a web page)
+/// over the plain text.
+///
+/// Reading the HTML flavour asks the clipboard owner for it, which can take a moment on X11 when
+/// another application owns the clipboard; it happens only when the user pastes.
+pub struct ArboardClipboard {
+    inner: arboard::Clipboard,
+}
+
+impl ArboardClipboard {
+    /// Connects to the platform clipboard; `None` when there is none (headless session).
+    pub fn new() -> Option<Self> {
+        arboard::Clipboard::new()
+            .ok()
+            .map(|inner| ArboardClipboard { inner })
+    }
+}
+
+impl SystemClipboard for ArboardClipboard {
+    /// Stores `html` with `tsv` as its plain-text alternative, or just `tsv` when `html` is empty.
+    /// Falls back to egui's text clipboard if the platform refuses.
+    fn put(&mut self, ctx: &egui::Context, tsv: &str, html: &str) {
+        let stored = if html.is_empty() {
+            self.inner.set_text(tsv)
+        } else {
+            self.inner.set_html(html, Some(tsv))
+        };
+        if stored.is_err() {
+            ctx.copy_text(tsv.to_owned());
+        }
+    }
+
+    fn paste_html_as_tsv(&mut self) -> Option<String> {
+        let html = self.inner.get().html().ok()?;
+        html_to_tsv(&html)
     }
 }
 
