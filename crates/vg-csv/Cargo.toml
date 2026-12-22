@@ -28,3 +28,7 @@ tempfile.workspace = true
 [[bench]]
 name = "csv"
 harness = false
+
+[[bench]]
+name = "write"
+harness = false
