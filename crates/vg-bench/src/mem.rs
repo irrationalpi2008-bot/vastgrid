@@ -1,20 +1,22 @@
-//! Process memory probes. Linux reads `/proc/self/status` (VmHWM = peak resident set, which
+//! Process memory probes. All values are DECIMAL megabytes (1 MB = 10^6 bytes; the kernel's
+//! `kB` fields are KiB and are converted). Linux reads `/proc/self/status` (VmHWM = peak resident set, which
 //! includes resident pages of memory-mapped files; RssAnon = heap + stacks). Other platforms
 //! report `None` ("n/a" in reports): reading them would need FFI (`getrusage`,
 //! `GetProcessMemoryInfo`), which this dev-only crate avoids to stay free of `unsafe`.
 
-/// One `kB` field of `/proc/self/status`, in MB.
+/// One `kB` field of `/proc/self/status`, in decimal MB.
 #[cfg(target_os = "linux")]
 fn status_field_mb(key: &str) -> Option<f64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
     parse_kb_field(&s, key)
 }
 
-/// Parses `Key:   1234 kB` out of a `/proc/*/status` or `/proc/meminfo` text, in MB.
+/// Parses `Key:   1234 kB` out of a `/proc/*/status` or `/proc/meminfo` text and returns it
+/// in decimal MB (the kernel's `kB` is KiB: value * 1024 / 10^6).
 pub fn parse_kb_field(text: &str, key: &str) -> Option<f64> {
     let line = text.lines().find(|l| l.starts_with(key))?;
-    let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb / 1024.0)
+    let kib: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024.0 / 1e6)
 }
 
 /// Peak resident set size of this process in MB (`VmHWM`), if the platform exposes it.
@@ -87,9 +89,10 @@ mod tests {
 
     #[test]
     fn parses_kb_fields() {
-        let s = "Name:\tx\nVmHWM:\t  2048 kB\nRssAnon:\t1024 kB\n";
-        assert_eq!(parse_kb_field(s, "VmHWM:"), Some(2.0));
-        assert_eq!(parse_kb_field(s, "RssAnon:"), Some(1.0));
+        let s = "Name:\tx\nVmHWM:\t  1000000 kB\nRssAnon:\t1024 kB\n";
+        // KiB -> decimal MB.
+        assert_eq!(parse_kb_field(s, "VmHWM:"), Some(1024.0));
+        assert_eq!(parse_kb_field(s, "RssAnon:"), Some(1.048576));
         assert_eq!(parse_kb_field(s, "VmRSS:"), None);
     }
 

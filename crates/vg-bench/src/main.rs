@@ -4,12 +4,11 @@
 //! `vg-bench gen-xlsx ...`, `vg-bench suite ...`, `vg-bench report ...`: see `USAGE`.
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 use vg_bench::plan::{default_mem_budget_mb, parse_sizes, Format};
 use vg_bench::report::markdown;
 use vg_bench::scenario::{run_scenario, Scenario, ScenarioArgs, DEFAULT_RECALC_CELLS};
 use vg_bench::suite::{run_suite, SuiteOptions, SuiteResults};
-use vg_bench::{generate, run_csv, to_json, Profile};
+use vg_bench::{generate, parse_timeout, run_csv, to_json, Profile};
 
 const USAGE: &str = "usage:
   vg-bench gen --rows N --cols M --profile numeric|wide|quoted|ragged --seed S --out FILE
@@ -99,7 +98,7 @@ fn suite(args: &[String]) -> Result<(), String> {
     let formats = list(args, "--formats", "csv,xlsx", Format::parse)?;
     let all: Vec<&str> = Scenario::ALL.iter().map(|s| s.name()).collect();
     let scenarios = list(args, "--scenarios", &all.join(","), Scenario::parse)?;
-    let timeout: f64 = num(args, "--timeout", Some(1800.0))?;
+    let timeout = parse_timeout(flag(args, "--timeout").unwrap_or("1800"))?;
     let budget = match flag(args, "--mem-budget-mb") {
         Some(_) => Some(num::<f64>(args, "--mem-budget-mb", None)?),
         None => default_mem_budget_mb(),
@@ -111,7 +110,7 @@ fn suite(args: &[String]) -> Result<(), String> {
         scenarios,
         dir: dir.clone(),
         seed: num(args, "--seed", Some(1))?,
-        timeout: Duration::from_secs_f64(timeout.max(1.0)),
+        timeout,
         recalc_cells: num(args, "--recalc-cells", Some(DEFAULT_RECALC_CELLS))?,
         mem_budget_mb: budget,
         clean: args.iter().any(|a| a == "--clean"),
@@ -171,13 +170,13 @@ fn scenario(args: &[String]) -> Result<(), String> {
     let name = flag(args, "--name").ok_or("missing --name")?;
     let sc = Scenario::parse(name).ok_or_else(|| format!("unknown scenario {name}"))?;
     let out = PathBuf::from(flag(args, "--out").ok_or("missing --out")?);
-    let timeout: f64 = num(args, "--timeout", Some(1800.0))?;
+    let timeout = parse_timeout(flag(args, "--timeout").unwrap_or("1800"))?;
     let a = ScenarioArgs {
         file: flag(args, "--file").map(PathBuf::from),
         scratch: flag(args, "--scratch")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir),
-        timeout: Duration::from_secs_f64(timeout.max(0.001)),
+        timeout,
         recalc_cells: num(args, "--recalc-cells", Some(DEFAULT_RECALC_CELLS))?,
     };
     let o = run_scenario(sc, &a);

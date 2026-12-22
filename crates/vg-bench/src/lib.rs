@@ -288,6 +288,24 @@ pub fn generate(
     w.flush()
 }
 
+/// Longest accepted scenario timeout (7 days).
+pub const MAX_TIMEOUT_S: f64 = 7.0 * 24.0 * 3600.0;
+
+/// Parses a `--timeout` value in seconds: finite and > 0; values above [`MAX_TIMEOUT_S`] are
+/// clamped to it (so deadline arithmetic can never overflow).
+pub fn parse_timeout(s: &str) -> Result<Duration, String> {
+    let v: f64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("--timeout: not a number: {s}"))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!(
+            "--timeout: must be a finite number of seconds > 0, got {s}"
+        ));
+    }
+    Ok(Duration::from_secs_f64(v.min(MAX_TIMEOUT_S)))
+}
+
 /// One benchmark measurement in github-action-benchmark `customSmallerIsBetter` form.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Metric {
@@ -332,12 +350,14 @@ fn json_str(s: &str) -> String {
     o
 }
 
-/// Serialises metrics as a github-action-benchmark JSON array.
+/// Serialises metrics as a github-action-benchmark JSON array. Metrics whose value is not
+/// finite are left out (a 0 would look like a perfect result to the regression alert).
 pub fn to_json(metrics: &[Metric]) -> String {
     let items: Vec<String> = metrics
         .iter()
+        .filter(|m| m.value.is_finite())
         .map(|m| {
-            let v = if m.value.is_finite() { m.value } else { 0.0 };
+            let v = m.value;
             let mut s = format!(
                 "{{\"name\":{},\"unit\":{},\"value\":{}",
                 json_str(&m.name),
@@ -351,10 +371,13 @@ pub fn to_json(metrics: &[Metric]) -> String {
             s
         })
         .collect();
+    if items.is_empty() {
+        return "[]\n".into();
+    }
     format!("[\n  {}\n]\n", items.join(",\n  "))
 }
 
-/// Peak and anonymous resident memory in MB (Linux `/proc/self/status`; None elsewhere).
+/// Peak and anonymous resident memory in decimal MB (Linux `/proc/self/status`; None elsewhere).
 pub fn memory_mb() -> Option<(f64, f64)> {
     Some((mem::peak_rss_mb()?, mem::rss_anon_mb()?))
 }
@@ -583,11 +606,27 @@ mod tests {
     }
 
     #[test]
+    fn timeouts() {
+        assert_eq!(parse_timeout("1.5").unwrap(), Duration::from_millis(1500));
+        assert_eq!(
+            parse_timeout("1e300").unwrap(),
+            Duration::from_secs_f64(MAX_TIMEOUT_S)
+        );
+        for bad in ["inf", "-inf", "NaN", "0", "-1", "", "x"] {
+            assert!(parse_timeout(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn json_escaping() {
-        let m = vec![Metric::new("a\"b\n", "x", f64::NAN)];
+        let m = vec![
+            Metric::new("a\"b\n", "x", 1.5),
+            Metric::new("nan", "x", f64::NAN),
+            Metric::new("inf", "x", f64::INFINITY),
+        ];
         assert_eq!(
             to_json(&m),
-            "[\n  {\"name\":\"a\\\"b\\n\",\"unit\":\"x\",\"value\":0}\n]\n"
+            "[\n  {\"name\":\"a\\\"b\\n\",\"unit\":\"x\",\"value\":1.5}\n]\n"
         );
     }
 }

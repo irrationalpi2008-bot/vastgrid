@@ -24,10 +24,11 @@ pub fn fmt_time(s: f64) -> String {
     }
 }
 
-/// `456 MB`, `1.23 GB`, or `n/a`.
+/// Decimal megabytes: `0.3 MB`, `456 MB`, `1.23 GB`, or `n/a`.
 pub fn fmt_mb(mb: Option<f64>) -> String {
     match mb {
         Some(m) if m >= 1000.0 => format!("{:.2} GB", m / 1000.0),
+        Some(m) if m < 10.0 => format!("{m:.1} MB"),
         Some(m) => format!("{m:.0} MB"),
         None => "n/a".into(),
     }
@@ -150,6 +151,34 @@ fn file_table(r: &SuiteResults, out: &mut String) {
     }
 }
 
+/// One-sentence machine statement from a result file's `machine` object, e.g.
+/// `Machine: Intel Xeon @ 2.10GHz, 4 logical CPUs, 16.5 GB RAM, linux 6.18 x86_64.`
+pub fn machine_line(r: &SuiteResults) -> Option<String> {
+    if r.machine.is_empty() {
+        return None;
+    }
+    let get = |k: &str| r.machine.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+    let s = |k: &str| get(k).and_then(Json::as_str).map(str::to_string);
+    let n = |k: &str| get(k).and_then(Json::as_f64);
+    let mut parts = Vec::new();
+    parts.push(s("cpu_model").unwrap_or_else(|| "unknown CPU".into()));
+    if let Some(c) = n("cpus") {
+        parts.push(format!("{c:.0} logical CPUs"));
+    }
+    if let Some(m) = n("mem_total_mb") {
+        parts.push(format!("{} RAM", fmt_mb(Some(m))));
+    }
+    let os = [s("os"), s("kernel"), s("arch")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !os.is_empty() {
+        parts.push(os);
+    }
+    Some(format!("Machine: {}.", parts.join(", ")))
+}
+
 /// Markdown comparison table(s) for `r`, with deltas against `base` when given.
 pub fn markdown(r: &SuiteResults, base: Option<&SuiteResults>) -> String {
     let mut out = String::new();
@@ -168,9 +197,12 @@ pub fn markdown(r: &SuiteResults, base: Option<&SuiteResults>) -> String {
     }
     formats.sort();
     let order = scenario_order(r);
+    if let Some(m) = machine_line(r) {
+        let _ = writeln!(out, "{m}\n");
+    }
     let _ = writeln!(
         out,
-        "Cells: time of the measured operation · peak RSS of its process ({} page cache){}.",
+        "Cells: time of the measured operation · peak RSS of its process (decimal MB/GB; {} page cache){}.",
         r.cache,
         if base.is_some() {
             "; (±%) = change against the base run"
@@ -329,6 +361,7 @@ mod tests {
         assert_eq!(fmt_time(f64::NAN), "n/a");
         assert_eq!(fmt_mb(Some(456.4)), "456 MB");
         assert_eq!(fmt_mb(Some(1234.0)), "1.23 GB");
+        assert_eq!(fmt_mb(Some(0.31)), "0.3 MB");
         assert_eq!(fmt_mb(None), "n/a");
         assert_eq!(delta(Some(2.0), Some(1.0)).unwrap(), "-50%");
         assert_eq!(delta(Some(100.0), Some(103.0)).unwrap(), "+3.0%");
@@ -377,6 +410,24 @@ mod tests {
         );
         assert!(md.contains("| recalc | 1000000 | 400 ms (-50%) |"), "{md}");
         assert!(md.contains("change against the base run"));
+    }
+
+    #[test]
+    fn machine_statement() {
+        let mut r = sample(1.0);
+        assert_eq!(machine_line(&r), None);
+        assert!(!markdown(&r, None).contains("Machine:"));
+        r.machine = vec![
+            ("os".into(), Json::str("linux")),
+            ("arch".into(), Json::str("x86_64")),
+            ("cpus".into(), Json::Num(4.0)),
+            ("cpu_model".into(), Json::str("Xeon")),
+            ("mem_total_mb".into(), Json::Num(16473.0)),
+            ("kernel".into(), Json::str("6.18")),
+        ];
+        let line = "Machine: Xeon, 4 logical CPUs, 16.47 GB RAM, linux 6.18 x86_64.";
+        assert_eq!(machine_line(&r).unwrap(), line);
+        assert!(markdown(&r, None).starts_with(line));
     }
 
     #[test]

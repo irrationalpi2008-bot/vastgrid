@@ -178,6 +178,15 @@ mod tests {
         out
     }
 
+    fn part_bytes(path: &Path, part: &str) -> Vec<u8> {
+        use std::io::Read;
+        let mut z = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let mut v = Vec::new();
+        z.by_name(part).unwrap().read_to_end(&mut v).unwrap();
+        assert!(!v.is_empty());
+        v
+    }
+
     #[test]
     fn xlsx_is_deterministic_and_readable() {
         let dir = tempfile::tempdir().unwrap();
@@ -186,7 +195,11 @@ mod tests {
         let ra = generate_xlsx(Profile::Numeric, 3000, 13, 5, &a).unwrap();
         let rb = generate_xlsx(Profile::Numeric, 3000, 13, 5, &b).unwrap();
         assert_eq!(ra, rb);
-        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        // The package itself carries write timestamps (zip entry times, docProps/core.xml), so
+        // compare the parts that hold the data.
+        for part in ["xl/worksheets/sheet1.xml", "xl/sharedStrings.xml"] {
+            assert_eq!(part_bytes(&a, part), part_bytes(&b, part), "{part}");
+        }
         assert!(ra.sheet_xml_bytes.unwrap() > ra.bytes);
         let book = vg_xlsx::open_workbook(
             &a,

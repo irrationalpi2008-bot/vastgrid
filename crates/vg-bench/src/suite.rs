@@ -299,6 +299,26 @@ fn file_json(f: &FileInfo) -> Json {
     ])
 }
 
+/// Deletes save output left in `scratch` by the child `pid` (None: by any earlier run).
+/// Save scenarios write `vgb-save-<pid>.<ext>` (plus the writers' `<name>.tmp`).
+pub fn remove_save_leftovers(scratch: &Path, pid: Option<u32>) {
+    let prefix = match pid {
+        Some(p) => format!("vgb-save-{p}."),
+        None => "vgb-save-".to_string(),
+    };
+    let Ok(rd) = std::fs::read_dir(scratch) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let stale_result = pid.is_none() && name.starts_with("vgb-result-");
+        if name.starts_with(&prefix) || stale_result {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Runs one scenario in a child process with a deadline; kills it after [`KILL_GRACE`].
 pub fn run_child(
     exe: &Path,
@@ -339,17 +359,32 @@ pub fn run_child(
         Ok(c) => c,
         Err(e) => return Outcome::other(Status::Failed, format!("spawn {}: {e}", exe.display())),
     };
-    let kill_at = Instant::now() + timeout + KILL_GRACE;
+    let pid = child.id();
+    let kill_at = Instant::now() + timeout.saturating_add(KILL_GRACE);
     let status = loop {
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
+            Ok(Some(s)) => break Ok(Some(s)),
             Ok(None) if Instant::now() > kill_at => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                break Ok(None);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Outcome::other(Status::Failed, format!("wait: {e}")),
+            Err(e) => {
+                // Never leave an unsupervised child running.
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(e);
+            }
+        }
+    };
+    // A killed or crashed save leaves its output (and the writer's temp file) behind.
+    remove_save_leftovers(scratch, Some(pid));
+    let status = match status {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out);
+            return Outcome::other(Status::Failed, format!("wait: {e}"));
         }
     };
     let Some(status) = status else {
@@ -375,6 +410,10 @@ pub fn run_child(
 
 /// Runs the suite. `log` receives one line per step (progress on stderr in the CLI).
 pub fn run_suite(opts: &SuiteOptions, log: &mut dyn FnMut(&str)) -> Result<SuiteResults, String> {
+    if opts.cold {
+        // Fail up front rather than label warm numbers "cold".
+        drop_caches().map_err(|e| format!("--cold: {e}"))?;
+    }
     let mut res = SuiteResults {
         machine: machine_info(),
         cache: if opts.cold { "cold" } else { "warm" }.into(),
@@ -383,6 +422,9 @@ pub fn run_suite(opts: &SuiteOptions, log: &mut dyn FnMut(&str)) -> Result<Suite
         results: Vec::new(),
     };
     let scratch = opts.dir.join("scratch");
+    // Output of earlier runs that were killed or crashed mid-save.
+    remove_save_leftovers(&scratch, None);
+    let mut drop_failed = false;
     let file_scenarios: Vec<Scenario> = opts
         .scenarios
         .iter()
@@ -448,7 +490,8 @@ pub fn run_suite(opts: &SuiteOptions, log: &mut dyn FnMut(&str)) -> Result<Suite
                 let mut cache_note = None;
                 if opts.cold {
                     if let Err(e) = drop_caches() {
-                        cache_note = Some(e);
+                        drop_failed = true;
+                        cache_note = Some(format!("page cache NOT dropped: {e}"));
                     }
                 } else if let Err(e) = warm_file(&info.path) {
                     cache_note = Some(format!("warm-up read failed: {e}"));
@@ -492,6 +535,9 @@ pub fn run_suite(opts: &SuiteOptions, log: &mut dyn FnMut(&str)) -> Result<Suite
             size: "-".into(),
             outcome: o,
         });
+    }
+    if drop_failed {
+        res.cache = "warm (cold requested, drop failed)".into();
     }
     let _ = std::fs::remove_dir(&scratch);
     Ok(res)
@@ -540,6 +586,35 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn save_leftovers_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [
+            "vgb-save-12.csv",
+            "vgb-save-12.csv.tmp",
+            "vgb-save-34.xlsx",
+            "vgb-result-1-load.json",
+            "keep.txt",
+        ] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        let names = || {
+            let mut v: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        remove_save_leftovers(dir.path(), Some(12));
+        assert_eq!(
+            names(),
+            ["keep.txt", "vgb-result-1-load.json", "vgb-save-34.xlsx"]
+        );
+        remove_save_leftovers(dir.path(), None);
+        assert_eq!(names(), ["keep.txt"]);
     }
 
     #[test]

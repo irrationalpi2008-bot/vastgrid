@@ -245,8 +245,12 @@ pub fn run_scenario(sc: Scenario, args: &ScenarioArgs) -> Outcome {
         Ok(o) => o,
         Err(s) => s.into_outcome(),
     };
+    // VmHWM is a high-water mark, so reading it after teardown is exact. Anonymous memory is
+    // sampled by the scenario itself while its data is still alive; this is only a fallback.
     out.peak_rss_mb = mem::peak_rss_mb();
-    out.rss_anon_mb = mem::rss_anon_mb();
+    if out.rss_anon_mb.is_none() {
+        out.rss_anon_mb = mem::rss_anon_mb();
+    }
     out
 }
 
@@ -407,11 +411,13 @@ fn doc_scenario(
     let mut o = open_doc(path, deadline)?;
     let first = o.first_rows;
     if sc == Scenario::FirstRows {
-        return Ok(ok(
+        let mut out = ok(
             first,
             vec![("file_bytes".into(), bytes as f64)],
             String::new(),
-        ));
+        );
+        out.rss_anon_mb = mem::rss_anon_mb();
+        return Ok(out);
     }
     let load = wait_loaded(&mut o, deadline)?;
     let shape = o.grid.shape();
@@ -466,7 +472,17 @@ fn doc_scenario(
             );
             wait_job(&mut o, id, deadline, "filter")?;
             let d = t.elapsed();
-            metrics.push(("rows_after".into(), o.grid.shape().rows as f64));
+            let after = o.grid.shape().rows as f64;
+            metrics.push(("rows_after".into(), after));
+            // c2 is uniform in 0..100000, so about half the rows pass.
+            let frac = after / (shape.rows as f64).max(1.0);
+            if shape.rows >= 1000 && !(0.4..=0.6).contains(&frac) {
+                note = format!(
+                    "WARNING: filter kept {after} of {} rows ({:.1}%), expected ~50%",
+                    shape.rows,
+                    frac * 100.0
+                );
+            }
             d
         }
         Scenario::Stats => {
@@ -480,6 +496,15 @@ fn doc_scenario(
                     metrics.push(("mean".into(), m));
                 }
                 metrics.push(("distinct".into(), s.distinct as f64));
+                // Every data row of c3 is a number (an XLSX header row adds one text cell).
+                if s.numeric == 0 || (s.numeric as f64) < shape.rows as f64 * 0.99 {
+                    note = format!(
+                        "WARNING: stats saw {} numeric cells in {} rows",
+                        s.numeric, shape.rows
+                    );
+                }
+            } else {
+                note = "WARNING: stats job returned no statistics".into();
             }
             d
         }
@@ -511,6 +536,7 @@ fn doc_scenario(
             let r = wait_job(&mut o, id, deadline, "save");
             let d = t.elapsed();
             let out_bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            let anon = mem::rss_anon_mb();
             drop(o);
             let _ = std::fs::remove_file(&out);
             r?;
@@ -519,13 +545,17 @@ fn doc_scenario(
                 "out_mb_per_s".into(),
                 out_bytes as f64 / 1e6 / d.as_secs_f64().max(1e-9),
             ));
-            return Ok(ok(d, metrics, note));
+            let mut out = ok(d, metrics, note);
+            out.rss_anon_mb = anon;
+            return Ok(out);
         }
         Scenario::Recalc | Scenario::RecalcChain => {
             return Err(Stop::Error("not a file scenario".into()))
         }
     };
-    Ok(ok(time, metrics, note))
+    let mut out = ok(time, metrics, note);
+    out.rss_anon_mb = mem::rss_anon_mb();
+    Ok(out)
 }
 
 /// Columns A and B as plain numbers: the inputs of the recalc scenarios.
@@ -612,9 +642,53 @@ fn recalc_all(
     }
 }
 
+/// Expected value of formula row `i` for the current inputs.
+fn expected(p: &Inputs, chain: bool, i: usize, prefix: &mut Vec<f64>) -> f64 {
+    if chain {
+        if prefix.len() != p.a.len() {
+            prefix.clear();
+            let mut acc = 0.0;
+            for v in &p.a {
+                acc += v;
+                prefix.push(acc);
+            }
+        }
+        prefix[i]
+    } else {
+        p.a[i] * 2.0 + p.b[i]
+    }
+}
+
+/// Compares a spread of formula cells (first, last, middle and 13 pseudo-random rows) with
+/// their expected values; returns a WARNING text for the first mismatch.
+fn verify(
+    eng: &vg_formula::Engine,
+    p: &Inputs,
+    chain: bool,
+    col: Col,
+    when: &str,
+) -> Option<String> {
+    let n = p.a.len();
+    let mut rows = vec![0, n - 1, n / 2];
+    let mut rng = crate::Rng::new(n as u64);
+    rows.extend((0..13).map(|_| rng.below(n as u64) as usize));
+    let mut prefix = Vec::new();
+    for i in rows {
+        let want = expected(p, chain, i, &mut prefix);
+        let got = eng.value(SHEET, CellRef { row: i as u64, col });
+        if got != Some(Value::Number(want)) {
+            return Some(format!(
+                "WARNING: {when}: row {} = {got:?}, expected {want}",
+                i + 1
+            ));
+        }
+    }
+    None
+}
+
 fn recalc(n: u64, chain: bool, deadline: Instant) -> Result<Outcome, Stop> {
     let n = n.max(2);
-    let p = Inputs {
+    let mut p = Inputs {
         a: (0..n).map(|i| (i % 1000) as f64).collect(),
         b: (0..n).map(|i| i as f64 * 0.5).collect(),
     };
@@ -641,34 +715,35 @@ fn recalc(n: u64, chain: bool, deadline: Instant) -> Result<Outcome, Stop> {
     }
     let setup = t.elapsed();
     let full = recalc_all(&mut eng, &p, deadline)?;
-    // Verify the last cell.
-    let last = CellRef { row: n - 1, col };
-    let want = if chain {
-        p.a.iter().sum::<f64>()
-    } else {
-        p.a[(n - 1) as usize] * 2.0 + p.b[(n - 1) as usize]
-    };
-    let got = eng.value(SHEET, last);
-    let mut note = String::new();
-    if got != Some(Value::Number(want)) {
-        note = format!("WARNING: last cell = {got:?}, expected {want}");
-    }
-    // Incremental: change A1 (one dependent, or the whole chain) and recalc.
+    let mut notes: Vec<String> = verify(&eng, &p, chain, col, "full recalc")
+        .into_iter()
+        .collect();
+    // Edit: A1 gets a new value (one dependent, or the whole chain). Timed from the edit
+    // notification (dirty propagation) until every dependent value is recomputed.
+    p.a[0] = 5000.0;
+    let t = Instant::now();
     eng.mark_changed(SHEET, CellRef { row: 0, col: 0 });
-    let inc = recalc_all(&mut eng, &p, deadline)?;
-    Ok(ok(
+    let propagate = t.elapsed();
+    recalc_all(&mut eng, &p, deadline)?;
+    let edit = t.elapsed();
+    notes.extend(verify(&eng, &p, chain, col, "after editing A1"));
+    let anon = mem::rss_anon_mb();
+    let mut o = ok(
         full,
         vec![
             ("cells".into(), n as f64),
             ("setup_s".into(), setup.as_secs_f64()),
-            ("edit_recalc_s".into(), inc.as_secs_f64()),
+            ("edit_recalc_s".into(), edit.as_secs_f64()),
+            ("edit_propagate_s".into(), propagate.as_secs_f64()),
             (
                 "cells_per_s".into(),
                 n as f64 / full.as_secs_f64().max(1e-9),
             ),
         ],
-        note,
-    ))
+        notes.join("; "),
+    );
+    o.rss_anon_mb = anon;
+    Ok(o)
 }
 
 #[cfg(test)]
