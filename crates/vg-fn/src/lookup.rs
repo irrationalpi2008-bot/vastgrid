@@ -82,7 +82,12 @@ pub fn register(r: &mut Registry) {
 // ---------------------------------------------------------------------------------------------
 
 /// Calls `f` with the lookup value (argument 0). An inline/computed array lookup value is lifted:
-/// `f` runs once per element and the results form an array of the same shape.
+/// `f` runs once per element and the results form an array of the same shape; an element whose
+/// result is itself an array (XLOOKUP with a 2-D return_array) keeps its top-left value, as
+/// Excel does for nested arrays (unverified). A multi-cell *reference* lookup value is
+/// implicitly intersected (legacy semantics): this function cannot tell a spilling formula from
+/// a legacy one, so lifting `XLOOKUP(D1:D2,..)` in a spilling formula needs the evaluator to pass
+/// such references as arrays.
 fn lift_first(
     c: &CallCtx<'_>,
     args: &[Arg],

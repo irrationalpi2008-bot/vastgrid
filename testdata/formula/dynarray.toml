@@ -1,0 +1,789 @@
+# Golden cases for the Excel 365 dynamic-array functions (crates/vg-fn/src/dynarray.rs).
+# `array` cases are evaluated with dynamic-array (spill) semantics; `expected` cases with legacy
+# semantics (errors are the same in both). Inputs: A1:C6 is a small name/amount/region table.
+
+[[case]]
+formula = "FILTER(A1:A6,C1:C6=\"East\")"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple";"Cherry";"Fig"}'
+status = "verified"
+note = "FILTER by a condition (doc pattern)"
+
+[[case]]
+formula = "FILTER(A1:B6,B1:B6>15)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple",30;"Cherry",20;"apple",30}'
+status = "verified"
+note = "whole rows of a 2-column array"
+
+[[case]]
+formula = "FILTER(A1:B6,(C1:C6=\"East\")*(B1:B6>15))"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple",30;"Cherry",20}'
+status = "verified"
+note = "AND of conditions by multiplication (doc pattern)"
+
+[[case]]
+formula = "FILTER(A1:A6,(C1:C6=\"North\")+(B1:B6=10))"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"banana";"Date"}'
+status = "verified"
+note = "OR of conditions by addition (doc pattern)"
+
+[[case]]
+formula = "FILTER(A1:A6,C1:C6=\"South\")"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+expected = "#CALC!"
+status = "verified"
+note = "no match and no if_empty is #CALC!"
+
+[[case]]
+formula = "FILTER(A1:A6,C1:C6=\"South\",\"none\")"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '"none"'
+status = "verified"
+note = "if_empty"
+
+[[case]]
+formula = "FILTER(A1:A6,C1:C6=\"South\",\"\")"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '""'
+status = "verified"
+note = "if_empty empty text (doc pattern)"
+
+[[case]]
+formula = "FILTER(A1:A6,B1:B3>0)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+expected = "#VALUE!"
+status = "verified"
+note = "include height differs from array"
+
+[[case]]
+formula = "FILTER({1,2,3},{TRUE,FALSE,TRUE})"
+array = '{1,3}'
+status = "verified"
+note = "horizontal include filters columns"
+
+[[case]]
+formula = "FILTER({1;2;3},{1;1;0}/{1;1;0})"
+expected = "#DIV/0!"
+status = "verified"
+note = "an error in include propagates"
+
+[[case]]
+formula = "FILTER(A1:A3,{1;0;1})"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple";"Cherry"}'
+status = "verified"
+note = "numeric include: non-zero is TRUE"
+
+[[case]]
+formula = "FILTER(E1:E3,{TRUE;TRUE;FALSE})"
+inputs = { E1 = 1, E3 = 3 }
+array = '{1;0}'
+status = "verified"
+note = "blank source cell spills as 0"
+
+[[case]]
+formula = "FILTER({1;2},{TRUE;\"x\"})"
+expected = "#VALUE!"
+status = "unverified"
+note = "text in include assumed #VALUE!"
+
+[[case]]
+formula = "SORT(B1:B6)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{5;10;15;20;30;30}'
+status = "verified"
+note = "ascending default"
+
+[[case]]
+formula = "SORT(B1:B6,,-1)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{30;30;20;15;10;5}'
+status = "verified"
+note = "descending"
+
+[[case]]
+formula = "SORT(A1:B6,2,-1)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple",30;"apple",30;"Cherry",20;"Fig",15;"banana",10;"Date",5}'
+status = "verified"
+note = "sort by second column, stable on ties"
+
+[[case]]
+formula = "SORT(A1:A6)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple";"apple";"banana";"Cherry";"Date";"Fig"}'
+status = "verified"
+note = "text is case-insensitive, ties keep source order"
+
+[[case]]
+formula = "SORT(A1:B6,{2,1},{-1,1})"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple",30;"apple",30;"Cherry",20;"Fig",15;"banana",10;"Date",5}'
+status = "verified"
+note = "multi-level sort with array sort_index/sort_order"
+
+[[case]]
+formula = "SORT({3,1,2},,,TRUE)"
+array = '{1,2,3}'
+status = "verified"
+note = "by_col"
+
+[[case]]
+formula = "SORT({3,1;1,2;2,3},1,1,FALSE)"
+array = '{1,2;2,3;3,1}'
+status = "verified"
+note = "explicit arguments"
+
+[[case]]
+formula = "SORT(B1:B6,2)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+expected = "#VALUE!"
+status = "verified"
+note = "sort_index beyond the column count"
+
+[[case]]
+formula = "SORT(B1:B6,1,0)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+expected = "#VALUE!"
+status = "verified"
+note = "sort_order must be 1 or -1"
+
+[[case]]
+formula = "SORT({\"b\";1;TRUE;\"a\";#N/A})"
+array = '{1;"a";"b";TRUE;#N/A}'
+status = "unverified"
+note = "mixed types: numbers < text < logicals < errors (Data>Sort order; unverified for SORT)"
+
+[[case]]
+formula = "SORT(E1:E4)"
+inputs = { E1 = 3, E3 = 1, E4 = 2 }
+array = '{1;2;3;0}'
+status = "unverified"
+note = "blank cells sort last (spill as 0)"
+
+[[case]]
+formula = "SORT(E1:E4,,-1)"
+inputs = { E1 = 3, E3 = 1, E4 = 2 }
+array = '{3;2;1;0}'
+status = "unverified"
+note = "blank cells sort last also when descending"
+
+[[case]]
+formula = "SORTBY(A1:A6,B1:B6)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Date";"banana";"Fig";"Cherry";"Apple";"apple"}'
+status = "verified"
+note = "sort by another column, stable"
+
+[[case]]
+formula = "SORTBY(A1:A6,C1:C6,1,B1:B6,-1)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple";"Cherry";"Fig";"Date";"apple";"banana"}'
+status = "verified"
+note = "two levels (doc pattern: region then sales descending)"
+
+[[case]]
+formula = "SORTBY({\"a\",\"b\",\"c\"},{3,1,2})"
+array = '{"b","c","a"}'
+status = "verified"
+note = "horizontal by_array sorts columns"
+
+[[case]]
+formula = "SORTBY(A1:A3,{2;1;3},-1)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Cherry";"Apple";"banana"}'
+status = "verified"
+note = "descending"
+
+[[case]]
+formula = "SORTBY(A1:A6,B1:B5)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+expected = "#VALUE!"
+status = "verified"
+note = "by_array size mismatch"
+
+[[case]]
+formula = "SORTBY(A1:A6,B1:B6,2)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+expected = "#VALUE!"
+status = "verified"
+note = "sort_order must be 1 or -1"
+
+[[case]]
+formula = "SORTBY(A1:A6,B1:C6)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+expected = "#VALUE!"
+status = "verified"
+note = "by_array must be a single row or column"
+
+[[case]]
+formula = "UNIQUE(C1:C6)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"East";"West";"North"}'
+status = "verified"
+note = "distinct values in first-seen order"
+
+[[case]]
+formula = "UNIQUE(A1:A6)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple";"banana";"Cherry";"Date";"Fig"}'
+status = "verified"
+note = "case-insensitive comparison keeps the first spelling"
+
+[[case]]
+formula = "UNIQUE(C1:C6,,TRUE)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '"North"'
+status = "verified"
+note = "exactly_once"
+
+[[case]]
+formula = "UNIQUE({1,1,2},TRUE)"
+array = '{1,2}'
+status = "verified"
+note = "by_col"
+
+[[case]]
+formula = "UNIQUE({1;1},,TRUE)"
+expected = "#CALC!"
+status = "verified"
+note = "nothing occurs exactly once"
+
+[[case]]
+formula = "UNIQUE(B1:B6)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{30;10;20;5;15}'
+status = "verified"
+note = "numbers"
+
+[[case]]
+formula = "UNIQUE({1,2;1,2;3,4})"
+array = '{1,2;3,4}'
+status = "verified"
+note = "whole rows compared"
+
+[[case]]
+formula = "UNIQUE(A1:B6)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple",30;"banana",10;"Cherry",20;"Date",5;"Fig",15}'
+status = "verified"
+note = "row ('apple',30) duplicates ('Apple',30) case-insensitively"
+
+[[case]]
+formula = "UNIQUE({1;\"1\";TRUE;1})"
+array = '{1;"1";TRUE}'
+status = "unverified"
+note = "types never compare equal"
+
+[[case]]
+formula = "SEQUENCE(4,5)"
+array = '{1,2,3,4,5;6,7,8,9,10;11,12,13,14,15;16,17,18,19,20}'
+status = "verified"
+note = "Microsoft SEQUENCE doc example"
+
+[[case]]
+formula = "SEQUENCE(3)"
+array = '{1;2;3}'
+status = "verified"
+note = "one column by default"
+
+[[case]]
+formula = "SEQUENCE(2,2,0,10)"
+array = '{0,10;20,30}'
+status = "verified"
+note = "start and step"
+
+[[case]]
+formula = "SEQUENCE(1,3,5,-1)"
+array = '{5,4,3}'
+status = "verified"
+note = "negative step"
+
+[[case]]
+formula = "SEQUENCE(3,,0.5,0.25)"
+array = '{0.5;0.75;1}'
+status = "verified"
+note = "fractional step, omitted columns"
+
+[[case]]
+formula = "SEQUENCE(0)"
+expected = "#CALC!"
+status = "verified"
+note = "zero rows is an empty array"
+
+[[case]]
+formula = "SEQUENCE(-1)"
+expected = "#CALC!"
+status = "unverified"
+note = "negative rows assumed #CALC! like 0"
+
+[[case]]
+formula = "SEQUENCE(1048577)"
+expected = "#NUM!"
+status = "unverified"
+note = "more rows than the sheet"
+
+[[case]]
+formula = "SEQUENCE(2.9)"
+array = '{1;2}'
+status = "unverified"
+note = "counts truncate"
+
+[[case]]
+formula = "SEQUENCE(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "non-numeric rows"
+
+[[case]]
+formula = "RANDARRAY(2,2)"
+array = '{0.5,0.5;0.5,0.5}'
+status = "unverified"
+note = "harness rand() is 0.5; checks shape and default range 0..1"
+
+[[case]]
+formula = "RANDARRAY(1,1,10,20)"
+array = '15'
+status = "unverified"
+note = "harness rand() is 0.5: min + r*(max-min)"
+
+[[case]]
+formula = "RANDARRAY(1,1,1,10,TRUE)"
+array = '6'
+status = "unverified"
+note = "harness rand() is 0.5: whole numbers min + INT(r*(max-min+1))"
+
+[[case]]
+formula = "RANDARRAY(1,1,5,1)"
+expected = "#VALUE!"
+status = "verified"
+note = "min greater than max (Microsoft doc)"
+
+[[case]]
+formula = "RANDARRAY(0)"
+expected = "#CALC!"
+status = "unverified"
+note = "zero rows assumed #CALC! like SEQUENCE"
+
+[[case]]
+formula = "ROWS(RANDARRAY(3,2))"
+expected = 3
+status = "verified"
+note = "shape"
+
+[[case]]
+formula = "COLUMNS(RANDARRAY(3,2))"
+expected = 2
+status = "verified"
+note = "shape"
+
+[[case]]
+formula = "RANDARRAY(1,1,0.5,2,TRUE)"
+expected = "#VALUE!"
+status = "unverified"
+note = "whole numbers with a fractional bound"
+
+[[case]]
+formula = "VSTACK({1,2;3,4},{5,6})"
+array = '{1,2;3,4;5,6}'
+status = "verified"
+note = "append rows"
+
+[[case]]
+formula = "VSTACK({1,2},{3})"
+array = '{1,2;3,#N/A}'
+status = "verified"
+note = "narrower arrays padded with #N/A (Microsoft doc)"
+
+[[case]]
+formula = "VSTACK(A1:A2,B1:B2)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple";"banana";30;10}'
+status = "verified"
+note = "ranges"
+
+[[case]]
+formula = "VSTACK(1,\"a\",TRUE)"
+array = '{1;"a";TRUE}'
+status = "verified"
+note = "scalars act as 1x1 arrays"
+
+[[case]]
+formula = "VSTACK(E1:E2,1)"
+inputs = { F1 = 1 }
+array = '{0;0;1}'
+status = "verified"
+note = "blank cells spill as 0"
+
+[[case]]
+formula = "HSTACK({1,2},{3,4})"
+array = '{1,2,3,4}'
+status = "verified"
+note = "append columns"
+
+[[case]]
+formula = "HSTACK({1;2},{3})"
+array = '{1,3;2,#N/A}'
+status = "verified"
+note = "shorter arrays padded with #N/A"
+
+[[case]]
+formula = "HSTACK(A1:A2,B1:B2)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple",30;"banana",10}'
+status = "verified"
+note = "ranges"
+
+[[case]]
+formula = "HSTACK(1,2)"
+array = '{1,2}'
+status = "verified"
+note = "scalars"
+
+[[case]]
+formula = "HSTACK({1;2;3},{4;5})"
+array = '{1,4;2,5;3,#N/A}'
+status = "verified"
+note = "padding"
+
+[[case]]
+formula = "TAKE({1,2,3;4,5,6;7,8,9;10,11,12},2)"
+array = '{1,2,3;4,5,6}'
+status = "verified"
+note = "first rows (Microsoft doc example data)"
+
+[[case]]
+formula = "TAKE({1,2,3;4,5,6;7,8,9;10,11,12},,2)"
+array = '{1,2;4,5;7,8;10,11}'
+status = "verified"
+note = "first columns"
+
+[[case]]
+formula = "TAKE({1,2,3;4,5,6;7,8,9;10,11,12},-2)"
+array = '{7,8,9;10,11,12}'
+status = "verified"
+note = "last rows"
+
+[[case]]
+formula = "TAKE({1,2,3;4,5,6;7,8,9;10,11,12},2,-1)"
+array = '{3;6}'
+status = "verified"
+note = "rows and columns from the end"
+
+[[case]]
+formula = "TAKE({1,2,3;4,5,6;7,8,9;10,11,12},0)"
+expected = "#CALC!"
+status = "verified"
+note = "zero rows is an empty array"
+
+[[case]]
+formula = "TAKE({1,2,3;4,5,6;7,8,9;10,11,12},10)"
+array = '{1,2,3;4,5,6;7,8,9;10,11,12}'
+status = "verified"
+note = "counts beyond the size take everything"
+
+[[case]]
+formula = "TAKE(A1:B6,1)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"Apple",30}'
+status = "verified"
+note = "reference"
+
+[[case]]
+formula = "DROP({1,2,3;4,5,6;7,8,9;10,11,12},2)"
+array = '{7,8,9;10,11,12}'
+status = "verified"
+note = "drop first rows"
+
+[[case]]
+formula = "DROP({1,2,3;4,5,6;7,8,9;10,11,12},,2)"
+array = '{3;6;9;12}'
+status = "verified"
+note = "drop first columns"
+
+[[case]]
+formula = "DROP({1,2,3;4,5,6;7,8,9;10,11,12},-2)"
+array = '{1,2,3;4,5,6}'
+status = "verified"
+note = "drop last rows"
+
+[[case]]
+formula = "DROP({1,2,3;4,5,6;7,8,9;10,11,12},2,2)"
+array = '{9;12}'
+status = "verified"
+note = "drop rows and columns"
+
+[[case]]
+formula = "DROP({1,2,3;4,5,6;7,8,9;10,11,12},4)"
+expected = "#CALC!"
+status = "verified"
+note = "dropping everything is an empty array"
+
+[[case]]
+formula = "DROP({1,2,3;4,5,6;7,8,9;10,11,12},0)"
+array = '{1,2,3;4,5,6;7,8,9;10,11,12}'
+status = "verified"
+note = "dropping nothing"
+
+[[case]]
+formula = "CHOOSECOLS({1,2,3;4,5,6;7,8,9;10,11,12},1,3)"
+array = '{1,3;4,6;7,9;10,12}'
+status = "verified"
+note = "pick columns"
+
+[[case]]
+formula = "CHOOSECOLS({1,2,3;4,5,6;7,8,9;10,11,12},-1,-2)"
+array = '{3,2;6,5;9,8;12,11}'
+status = "verified"
+note = "negative from the end"
+
+[[case]]
+formula = "CHOOSECOLS({1,2,3;4,5,6;7,8,9;10,11,12},4)"
+expected = "#VALUE!"
+status = "verified"
+note = "out of range"
+
+[[case]]
+formula = "CHOOSECOLS({1,2,3;4,5,6;7,8,9;10,11,12},0)"
+expected = "#VALUE!"
+status = "verified"
+note = "zero index"
+
+[[case]]
+formula = "CHOOSECOLS({1,2,3;4,5,6;7,8,9;10,11,12},{1,1})"
+array = '{1,1;4,4;7,7;10,10}'
+status = "verified"
+note = "array of indices, repeats allowed"
+
+[[case]]
+formula = "CHOOSEROWS({1,2,3;4,5,6;7,8,9;10,11,12},1,3)"
+array = '{1,2,3;7,8,9}'
+status = "verified"
+note = "pick rows"
+
+[[case]]
+formula = "CHOOSEROWS({1,2,3;4,5,6;7,8,9;10,11,12},-1)"
+array = '{10,11,12}'
+status = "verified"
+note = "last row"
+
+[[case]]
+formula = "CHOOSEROWS({1,2,3;4,5,6;7,8,9;10,11,12},5)"
+expected = "#VALUE!"
+status = "verified"
+note = "out of range"
+
+[[case]]
+formula = "CHOOSEROWS({1,2,3;4,5,6;7,8,9;10,11,12},0)"
+expected = "#VALUE!"
+status = "verified"
+note = "zero index"
+
+[[case]]
+formula = "CHOOSEROWS({1,2,3;4,5,6;7,8,9;10,11,12},{4,1})"
+array = '{10,11,12;1,2,3}'
+status = "verified"
+note = "array of indices"
+
+[[case]]
+formula = "CHOOSEROWS(A1:B6,2)"
+inputs = { A1 = "Apple", A2 = "banana", A3 = "Cherry", A4 = "apple", A5 = "Date", A6 = "Fig", B1 = 30, B2 = 10, B3 = 20, B4 = 30, B5 = 5, B6 = 15, C1 = "East", C2 = "West", C3 = "East", C4 = "West", C5 = "North", C6 = "East" }
+array = '{"banana",10}'
+status = "verified"
+note = "reference"
+
+[[case]]
+formula = "TOCOL({1,2;3,4})"
+array = '{1;2;3;4}'
+status = "verified"
+note = "scan by row"
+
+[[case]]
+formula = "TOCOL({1,2;3,4},,TRUE)"
+array = '{1;3;2;4}'
+status = "verified"
+note = "scan by column"
+
+[[case]]
+formula = "TOCOL(G1:H2)"
+inputs = { G1 = 1, H1 = "x", H2 = 2, G4 = "#N/A", H4 = 3 }
+array = '{1;"x";0;2}'
+status = "verified"
+note = "blank kept (spills 0)"
+
+[[case]]
+formula = "TOCOL(G1:H2,1)"
+inputs = { G1 = 1, H1 = "x", H2 = 2, G4 = "#N/A", H4 = 3 }
+array = '{1;"x";2}'
+status = "verified"
+note = "ignore blanks"
+
+[[case]]
+formula = "TOCOL(G3:H4,2)"
+inputs = { G1 = 1, H1 = "x", H2 = 2, G4 = "#N/A", H4 = 3 }
+array = '{0;0;3}'
+status = "verified"
+note = "ignore errors keeps blanks"
+
+[[case]]
+formula = "TOCOL(G3:H4,3)"
+inputs = { G1 = 1, H1 = "x", H2 = 2, G4 = "#N/A", H4 = 3 }
+array = '3'
+status = "verified"
+note = "ignore blanks and errors"
+
+[[case]]
+formula = "TOCOL({1,2},4)"
+expected = "#VALUE!"
+status = "verified"
+note = "ignore out of range"
+
+[[case]]
+formula = "TOCOL(G5:G6,1)"
+inputs = { G1 = 1, H1 = "x", H2 = 2, G4 = "#N/A", H4 = 3 }
+expected = "#CALC!"
+status = "verified"
+note = "nothing left"
+
+[[case]]
+formula = "TOROW({1,2;3,4})"
+array = '{1,2,3,4}'
+status = "verified"
+note = "scan by row"
+
+[[case]]
+formula = "TOROW({1,2;3,4},0,TRUE)"
+array = '{1,3,2,4}'
+status = "verified"
+note = "scan by column"
+
+[[case]]
+formula = "TOROW(G1:H2,1,TRUE)"
+inputs = { G1 = 1, H1 = "x", H2 = 2, G4 = "#N/A", H4 = 3 }
+array = '{1,"x",2}'
+status = "verified"
+note = "ignore blanks, by column"
+
+[[case]]
+formula = "TOROW({1,2},-1)"
+expected = "#VALUE!"
+status = "verified"
+note = "ignore out of range"
+
+[[case]]
+formula = "TOROW(G3:H4,3)"
+inputs = { G1 = 1, H1 = "x", H2 = 2, G4 = "#N/A", H4 = 3 }
+array = '3'
+status = "verified"
+note = "ignore blanks and errors"
+
+[[case]]
+formula = "WRAPROWS({1,2,3,4,5,6,7},3)"
+array = '{1,2,3;4,5,6;7,#N/A,#N/A}'
+status = "verified"
+note = "Microsoft doc pattern: pad with #N/A"
+
+[[case]]
+formula = "WRAPROWS({1,2,3,4,5,6,7},3,\"x\")"
+array = '{1,2,3;4,5,6;7,"x","x"}'
+status = "verified"
+note = "pad_with"
+
+[[case]]
+formula = "WRAPROWS({1;2;3;4},2)"
+array = '{1,2;3,4}'
+status = "verified"
+note = "column vector"
+
+[[case]]
+formula = "WRAPROWS({1,2;3,4},2)"
+expected = "#VALUE!"
+status = "verified"
+note = "2-D input"
+
+[[case]]
+formula = "WRAPROWS({1,2,3},0)"
+expected = "#NUM!"
+status = "verified"
+note = "wrap_count < 1"
+
+[[case]]
+formula = "WRAPROWS({1,2,3},5)"
+array = '{1,2,3,#N/A,#N/A}'
+status = "unverified"
+note = "wrap_count larger than the vector"
+
+[[case]]
+formula = "WRAPCOLS({1,2,3,4,5,6,7},3)"
+array = '{1,4,7;2,5,#N/A;3,6,#N/A}'
+status = "verified"
+note = "Microsoft doc pattern"
+
+[[case]]
+formula = "WRAPCOLS({1,2,3,4,5,6,7},3,0)"
+array = '{1,4,7;2,5,0;3,6,0}'
+status = "verified"
+note = "pad_with"
+
+[[case]]
+formula = "WRAPCOLS({1,2;3,4},2)"
+expected = "#VALUE!"
+status = "verified"
+note = "2-D input"
+
+[[case]]
+formula = "WRAPCOLS({1,2},0)"
+expected = "#NUM!"
+status = "verified"
+note = "wrap_count < 1"
+
+[[case]]
+formula = "WRAPCOLS({1,2,3,4},2)"
+array = '{1,3;2,4}'
+status = "verified"
+note = "exact fit"
+
+[[case]]
+formula = "EXPAND({1,2;3,4},3,3)"
+array = '{1,2,#N/A;3,4,#N/A;#N/A,#N/A,#N/A}'
+status = "verified"
+note = "Microsoft doc pattern: pad with #N/A"
+
+[[case]]
+formula = "EXPAND({1,2;3,4},3,3,\"-\")"
+array = '{1,2,"-";3,4,"-";"-","-","-"}'
+status = "verified"
+note = "pad_with"
+
+[[case]]
+formula = "EXPAND({1,2;3,4},1)"
+expected = "#VALUE!"
+status = "verified"
+note = "smaller than the array"
+
+[[case]]
+formula = "EXPAND({1,2},,3)"
+array = '{1,2,#N/A}'
+status = "verified"
+note = "omitted rows keep the array height"
+
+[[case]]
+formula = "EXPAND(1,2)"
+array = '{1;#N/A}'
+status = "verified"
+note = "scalar input"
+
+[[case]]
+formula = "EXPAND({1,2},1048577)"
+expected = "#NUM!"
+status = "unverified"
+note = "larger than the sheet"
+
+[[case]]
+formula = "EXPAND({1,2},1,1)"
+expected = "#VALUE!"
+status = "verified"
+note = "fewer columns than the array"

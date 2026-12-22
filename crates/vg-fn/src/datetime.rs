@@ -303,27 +303,18 @@ fn f_timevalue(c: &CallCtx<'_>, args: &[Arg]) -> Value {
 // ---------------------------------------------------------------------------------------------
 // Month arithmetic and differences
 
-/// EDATE on 1900 day numbers (day clamped to the target month's length).
-///
-/// Day 0 (1900-01-00) stays "day 0 of the month" (EDATE(0,0) = 0, EDATE(0,1) = 31), matching
-/// [`eomonth`]; `vg_datetime::add_months` treats it as 1899-12-31, which makes EDATE(0,0)
-/// #NUM!. Unverified against Excel either way.
+/// EDATE on 1900 day numbers (day clamped to the target month's length), via
+/// `vg_datetime::add_months`. Day 0 (1900-01-00) is "day 0 of the month", so EDATE(0,0) = 0
+/// and EDATE(0,1) = 31 (unverified against Excel).
 fn edate(n: i64, months: i64) -> R<i64> {
-    if n == 0 {
-        let (y, m) = split_months(1900 * 12 + months);
-        if !(1900..=9999).contains(&y) {
-            return Err(ErrorKind::Num);
-        }
-        return Ok(day_num(y, m, 0));
-    }
     let months = i32::try_from(months).map_err(|_| ErrorKind::Num)?;
     vg_datetime::add_months(n as f64, months, DateSystem::Y1900)
         .map(|s| s as i64)
         .ok_or(ErrorKind::Num)
 }
 
-/// EOMONTH on 1900 day numbers. Day 0 (1900-01-00) counts as January 1900 here, so
-/// EOMONTH(0,0) is 1900-01-31 (`vg_datetime::add_months` treats day 0 as 1899-12-31).
+/// EOMONTH on 1900 day numbers (vg-datetime civil calendar with Excel's 1900 leap year).
+/// Day 0 (1900-01-00) counts as January 1900, so EOMONTH(0,0) is 1900-01-31.
 fn eomonth(n: i64, months: i64) -> R<i64> {
     let c = ymd(n)?;
     let (y, m) = split_months(i64::from(c.y) * 12 + i64::from(c.m) - 1 + months);

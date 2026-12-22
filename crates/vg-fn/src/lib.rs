@@ -6,13 +6,18 @@ use vg_core::Registry;
 
 pub mod util;
 
+pub mod database;
 pub mod datetime;
+pub mod dynarray;
+pub mod engineering;
+pub mod finance;
 pub mod fmt;
 pub mod info;
 pub mod logical;
 pub mod lookup;
 pub mod math;
 pub mod stat;
+pub mod statdist;
 pub mod text;
 
 #[cfg(test)]
@@ -27,6 +32,11 @@ pub fn default_registry() -> Registry {
     info::register(&mut r);
     datetime::register(&mut r);
     lookup::register(&mut r);
+    dynarray::register(&mut r);
+    finance::register(&mut r);
+    engineering::register(&mut r);
+    database::register(&mut r);
+    statdist::register(&mut r);
     r
 }
 

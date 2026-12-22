@@ -210,6 +210,9 @@ def main():
         with open(args.report, "w", encoding="utf-8") as rep:
             rep.write("id\tfile\tline\tstatus\tformula\texpected\tlibreoffice\tknown\n")
             for case in rows:
+                if case["expected_kind"] == "array":
+                    # Spilled results need a dynamic-array sheet; not compared yet.
+                    continue
                 path = os.path.join(work, f"c{case['id']}.xlsx")
                 try:
                     write_case(path, case)

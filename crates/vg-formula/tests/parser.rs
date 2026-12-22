@@ -248,15 +248,11 @@ fn space_before_paren_after_cell_is_intersection() {
 
 #[test]
 fn xlfn_prefix_kept_for_unknown_functions() {
-    for s in [
-        "_xlfn._xlws.FILTER(A1:A9,B1:B9)",
-        "_xlfn._xlws.SORT(A1:A9)",
-        "_xlfn.LET(_xlpm.x,1,_xlpm.x)",
-        "_xlfn.LAMBDA(1)",
-    ] {
+    for s in ["_xlfn.IMAGE(A1:A9,B1:B9)", "_xlfn._xlws.PY(A1:A9)"] {
         assert_eq!(rt(s), s);
     }
-    assert_eq!(rt("_XLFN.filter(A1)"), "_xlfn.FILTER(A1)");
+    assert_eq!(rt("_XLFN.image(A1)"), "_xlfn.IMAGE(A1)");
+    assert_eq!(rt("_xlfn._xlws.FILTER(A1:A9,B1:B9)"), "FILTER(A1:A9,B1:B9)");
     assert_eq!(rt("_xlfn.XLOOKUP(1,A:A,B:B)"), "XLOOKUP(1,A:A,B:B)");
     assert_eq!(rt("_xlfn.IFS(TRUE,1)"), "IFS(TRUE,1)");
     assert_eq!(rt("_xlfn.SINGLE(A1:A3)"), "SINGLE(A1:A3)");
@@ -270,4 +266,150 @@ fn xlfn_prefix_stripped_for_every_registered_file_name() {
         let Some(f) = s.file_name else { continue };
         assert_eq!(rt(&format!("{f}(1)")), format!("{}(1)", s.name), "{f}");
     }
+}
+
+#[test]
+fn lambda_forms_lose_the_xlfn_prefix() {
+    assert_eq!(
+        rt("_xlfn.LET(_xlpm.x,1,_xlpm.x+1)"),
+        "LET(_xlpm.x,1,_xlpm.x+1)"
+    );
+    assert_eq!(rt("_xlfn.LAMBDA(1)"), "LAMBDA(1)");
+    for f in [
+        "LET",
+        "LAMBDA",
+        "MAP",
+        "REDUCE",
+        "SCAN",
+        "BYROW",
+        "BYCOL",
+        "MAKEARRAY",
+        "ISOMITTED",
+    ] {
+        assert_eq!(rt(&format!("_xlfn.{f}(1)")), format!("{f}(1)"));
+        assert_eq!(
+            rt(&format!("_XLFN._xlws.{}(1)", f.to_lowercase())),
+            format!("{f}(1)")
+        );
+    }
+    // A call of a bound name keeps its parameter prefix in canonical lower case.
+    assert_eq!(rt("_XLPM.f(2)"), "_xlpm.F(2)");
+    assert_eq!(rt("_xlpm.ifs(2)"), "_xlpm.IFS(2)");
+    assert!(parse("_xlpm.()", &ctx()).is_err());
+    assert_eq!(
+        p("LET(x,1,x)"),
+        Expr::Call {
+            name: "LET".into(),
+            args: vec![
+                Expr::Name("x".into()),
+                Expr::Num(1.0),
+                Expr::Name("x".into())
+            ],
+        }
+    );
+}
+
+#[test]
+fn invocation() {
+    let inv = p("LAMBDA(x,x+1)(5)");
+    let Expr::Invoke(f, args) = &inv else {
+        panic!("{inv:?}")
+    };
+    assert!(matches!(&**f, Expr::Call { name, .. } if name == "LAMBDA"));
+    assert_eq!(args, &vec![Expr::Num(5.0)]);
+    for s in [
+        "LAMBDA(x,x+1)(5)",
+        "LAMBDA(x,LAMBDA(y,x+y))(1)(2)",
+        "F(1)(2,,3)",
+        "F(1)()",
+        "LAMBDA(a,b,a+b)(1,)",
+        "-LAMBDA(x,x)(1)%",
+        "1+LAMBDA(x,x)(2)*3",
+        "(x)(1)",
+        "(A1:B2)(1)",
+        "((A1,B1))(1)",
+        "(1+2)(3)",
+        "SUM(LAMBDA(x,x)(A1:A3))",
+    ] {
+        assert_eq!(rt(s), s);
+    }
+    assert_eq!(rt("(LAMBDA(x,x))(1)"), "LAMBDA(x,x)(1)");
+    // Precedence: the invocation binds tighter than the unary minus and percent.
+    assert!(matches!(p("-F(1)(2)"), Expr::Unary(_, ref x) if matches!(**x, Expr::Invoke(..))));
+    // Whitespace before '(' is the intersection operator / an error, never an invocation.
+    assert_eq!(rt("(A1) (B1)"), "A1 B1");
+    assert!(parse("F(1) (2)", &ctx()).is_err());
+    // Only calls and parenthesised expressions can be invoked.
+    assert!(parse("1(2)", &ctx()).is_err());
+    assert!(parse("\"a\"(2)", &ctx()).is_err());
+    assert!(parse("F(1)(2", &ctx()).is_err());
+    // Long invocation chains are limited by the tree depth.
+    let deep = format!("F(1){}", "(1)".repeat(2000));
+    assert!(parse(&deep, &ctx()).is_err());
+}
+
+#[test]
+fn invocation_shift_precedents_volatile() {
+    let e = p("LAMBDA(x,x+A1)(B2)");
+    assert_eq!(print(&shift_expr(&e, 1, 1)), "LAMBDA(x,x+B2)(C3)");
+    assert_eq!(
+        shift_formula("LAMBDA(x,x+A1)(B2)", 1, 1).unwrap(),
+        "LAMBDA(x,x+B2)(C3)"
+    );
+    let pr: Vec<String> = precedents(&e)
+        .iter()
+        .map(|r| print(&Expr::Ref(r.clone())))
+        .collect();
+    assert_eq!(pr, vec!["A1".to_string(), "B2".to_string()]);
+    let reg = vg_fn::default_registry();
+    assert!(is_volatile(&p("LAMBDA(x,x)(RAND())"), &reg));
+    assert!(is_volatile(&p("LAMBDA(x,NOW())(1)"), &reg));
+    assert!(!is_volatile(&p("LAMBDA(x,x)(1)"), &reg));
+}
+
+#[test]
+fn spill_range_operator() {
+    for (src, want) in [
+        ("A1#", "ANCHORARRAY(A1)"),
+        ("SUM($B$2#)", "SUM(ANCHORARRAY($B$2))"),
+        ("-Sheet2!A1#*2", "-ANCHORARRAY(Sheet2!A1)*2"),
+        ("_xlfn.ANCHORARRAY(C3)", "ANCHORARRAY(C3)"),
+    ] {
+        assert_eq!(rt(src), want, "{src}");
+    }
+    for bad in ["A1:B2#", "1#", "A1 #", "#", "SUM(A1)#"] {
+        assert!(vg_formula::parse(bad, &ctx()).is_err(), "{bad}");
+    }
+    assert!(matches!(p("#N/A"), Expr::Err(_)));
+}
+
+#[test]
+fn optional_lambda_parameters() {
+    assert_eq!(
+        p("LAMBDA(x,[y],x)"),
+        Expr::Call {
+            name: "LAMBDA".into(),
+            args: vec![
+                Expr::Name("x".into()),
+                Expr::Name("[y]".into()),
+                Expr::Name("x".into())
+            ],
+        }
+    );
+    for s in [
+        "LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))",
+        "LAMBDA([_xlpm.y],1)",
+        "LAMBDA(x,[y],[z],x)(1)",
+    ] {
+        assert_eq!(rt(s), s);
+    }
+    assert_eq!(rt("LAMBDA(x, [y] , x)"), "LAMBDA(x,[y],x)");
+    for bad in ["[", "[]", "[y", "[a b]", "[$A]", "[y](1)", "LAMBDA([y)"] {
+        assert!(parse(bad, &ctx()).is_err(), "{bad}");
+    }
+    // Shifting leaves bracketed names alone.
+    assert_eq!(
+        shift_formula("LAMBDA([A1],A1)", 1, 1).unwrap(),
+        "LAMBDA([A1],B2)"
+    );
 }

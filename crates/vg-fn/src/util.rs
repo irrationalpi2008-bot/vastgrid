@@ -76,42 +76,11 @@ pub fn err(e: ErrorKind) -> Value {
     Value::Error(e)
 }
 
-/// Excel "General" text for a number as used by concatenation and text functions:
-/// 15 significant digits, scientific notation for magnitudes >= 1E15 or < 1E-5 (unverified
-/// thresholds). Will be replaced by `vg_numfmt::format_general` once WP3 lands.
+/// Excel's number-to-text conversion as used by concatenation and text functions
+/// (`vg_numfmt::number_to_text`, en-US): 15 significant digits, scientific notation for
+/// magnitudes >= 1E15 or < 1E-5.
 pub fn general_text(x: f64) -> String {
-    if x == 0.0 || !x.is_finite() {
-        return "0".into();
-    }
-    // 15 significant digits, round half away from zero via the shortest repr of the rounding.
-    let s = format!("{:.14e}", x);
-    let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let neg = mant.starts_with('-');
-    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
-    let digits = digits.trim_end_matches('0');
-    let digits = if digits.is_empty() { "0" } else { digits };
-    let sign = if neg { "-" } else { "" };
-    if !(-5..15).contains(&exp) {
-        let (first, rest) = digits.split_at(1);
-        let m = if rest.is_empty() {
-            first.to_string()
-        } else {
-            format!("{first}.{rest}")
-        };
-        let esign = if exp < 0 { '-' } else { '+' };
-        return format!("{sign}{m}E{esign}{:02}", exp.abs());
-    }
-    if exp >= 0 {
-        let int_len = exp as usize + 1;
-        if digits.len() <= int_len {
-            format!("{sign}{digits}{}", "0".repeat(int_len - digits.len()))
-        } else {
-            format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
-        }
-    } else {
-        format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
-    }
+    vg_numfmt::number_to_text(x, loc())
 }
 
 /// Coerces a scalar to text the way Excel does for text arguments.

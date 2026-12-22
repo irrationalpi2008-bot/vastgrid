@@ -1,0 +1,51 @@
+# Dynamic-array (spill) semantics of the evaluator itself: references, operators and array
+# constants evaluated in array context (vg-formula eval.rs). `array` cases are evaluated with
+# `eval_dynamic` and compared with the whole result.
+
+[[case]]
+formula = "A1:B2"
+inputs = { A1 = 1, B1 = "x", B2 = true }
+array = '{1,"x";0,TRUE}'
+status = "verified"
+note = "a reference spills its cells; a blank cell spills as 0"
+
+[[case]]
+formula = "A1:A3*10"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+array = "{10;20;30}"
+status = "verified"
+note = "operators lift over a range in array context"
+
+[[case]]
+formula = "{1,2,3}+{10;20}"
+array = "{11,12,13;21,22,23}"
+status = "verified"
+note = "row by column broadcasting"
+
+[[case]]
+formula = "{1,2}+{1,2,3}"
+array = "{2,4,#N/A}"
+status = "verified"
+note = "mismatched sizes pad with #N/A"
+
+[[case]]
+formula = "ABS(A1:A2)"
+inputs = { A1 = -1, A2 = -2 }
+array = "{1;2}"
+status = "verified"
+note = "scalar functions lift over a range in array context"
+
+[[case]]
+formula = "A1:A2"
+inputs = { A1 = 5, A2 = 6 }
+cell = "C1"
+expected = 5
+status = "verified"
+note = "legacy (non-dynamic) evaluation intersects implicitly"
+
+[[case]]
+formula = "SUM(A1:A3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+array = "6"
+status = "verified"
+note = "a 1x1 result is a scalar"

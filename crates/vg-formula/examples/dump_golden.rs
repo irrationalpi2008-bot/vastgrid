@@ -3,7 +3,7 @@
 //!
 //! Usage: `cargo run -p vg-formula --example dump_golden [out.tsv]` (default: stdout).
 //! Columns: id, file, line, status, cell, formula, expected_kind, expected, inputs.
-//! `expected_kind` is num | text | bool | error; inputs are `KEY=kind:value` joined by U+001F.
+//! `expected_kind` is num | text | bool | error | array (an Excel array constant); inputs are `KEY=kind:value` joined by U+001F.
 #[path = "../tests/common/mod.rs"]
 mod common;
 use common::{load_all, to_value};
@@ -35,7 +35,10 @@ fn main() -> std::io::Result<()> {
         "id\tfile\tline\tstatus\tcell\tformula\texpected_kind\texpected\tinputs"
     )?;
     for (i, c) in load_all().iter().enumerate() {
-        let (k, e) = enc(&to_value(&c.expected));
+        let (k, e) = match &c.array {
+            Some(a) => ("array", a.clone()),
+            None => enc(&to_value(&c.expected)),
+        };
         let inputs: Vec<String> = c
             .inputs
             .iter()
