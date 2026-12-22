@@ -1,0 +1,74 @@
+# Excel fill-handle (AutoFill) series rules, checked by crates/vg-doc/tests/fill.rs with the
+# real backends. One case per line:
+#   status | dir | mode | seeds | expected
+# status:   docs       = matches the example table of Microsoft's support article
+#                        "Fill data automatically in worksheet cells" / "Enter a series of
+#                        numbers, dates, or other items" (recalled; the page could not be
+#                        re-fetched from the build sandbox, so treat as documented-not-retested)
+#           unverified = our best understanding of Excel, not confirmed against Excel
+#                        (AGENTS.md rule 8)
+# dir:      down | up | right | left
+# mode:     auto (plain drag) | series (Fill Series / Ctrl-drag of one number) | copy (Copy Cells)
+# seeds:    typed entries separated by ';' (Excel data entry: "1/31/2024" is a date, "'007" text)
+# expected: displayed text of the filled cells in sheet order (top to bottom, left to right),
+#           seeds excluded, separated by ';'. An empty item is a blank cell.
+
+# Numbers
+unverified | down | auto   | 5 | 5;5;5
+docs       | down | series | 5 | 6;7;8
+unverified | up   | series | 5 | 2;3;4
+docs       | down | auto   | 1;2 | 3;4;5
+docs       | down | auto   | 1;3 | 5;7
+unverified | up   | auto   | 1;3 | -3;-1
+docs       | down | auto   | 1;3;4 | 5.666666667;7.166666667;8.666666667
+unverified | down | auto   | 1;2;4 | 5.333333333;6.833333333
+unverified | right | auto  | 10;20 | 30;40
+unverified | left  | auto  | 10;20 | -10;0
+docs       | down | auto   | 2007;2008 | 2009;2010;2011
+unverified | down | copy   | 1;3 | 1;3;1;3
+
+# Dates and times
+unverified | down | auto   | 1/31/2024 | 2/1/2024;2/2/2024
+unverified | up   | auto   | 3/1/2024 | 2/28/2024;2/29/2024
+docs       | down | auto   | 1/15/2024;4/15/2024 | 7/15/2024;10/15/2024;1/15/2025
+docs       | down | auto   | 1/1/2024;3/1/2024 | 5/1/2024;7/1/2024;9/1/2024
+unverified | down | auto   | 1/31/2024;3/31/2024 | 5/31/2024;7/31/2024;9/30/2024;11/30/2024
+unverified | down | auto   | 2/29/2024;2/28/2025 | 2/28/2026
+unverified | down | auto   | 1/1/2024;1/1/2025 | 1/1/2026;1/1/2027
+unverified | down | auto   | 1/1/2024;1/8/2024 | 1/15/2024;1/22/2024
+docs       | down | auto   | 9:00 | 10:00;11:00;12:00
+unverified | down | auto   | 9:00;9:30 | 10:00;10:30
+unverified | down | copy   | 1/31/2024 | 1/31/2024;1/31/2024
+
+# Text with a number
+docs       | down | auto   | Product 1 | Product 2;Product 3
+docs       | down | auto   | Item1 | Item2;Item3
+unverified | down | auto   | Q1 | Q2;Q3;Q4;Q1
+docs       | down | auto   | Qtr3 | Qtr4;Qtr1;Qtr2
+docs       | down | auto   | Quarter3 | Quarter4;Quarter1;Quarter2
+unverified | down | auto   | Product-007 | Product-008;Product-009
+unverified | down | auto   | a1;a3 | a5;a7
+docs       | down | auto   | 1st Period | 2nd Period;3rd Period
+unverified | down | auto   | 11th | 12th;13th;14th
+unverified | down | auto   | '007 | 008;009
+unverified | up   | auto   | Item 1 | Item 1;Item 0
+unverified | down | auto   | a1b | a1b;a1b
+unverified | down | copy   | Item 1 | Item 1;Item 1
+
+# Built-in lists
+docs       | down | auto   | Mon | Tue;Wed;Thu
+docs       | down | auto   | Monday | Tuesday;Wednesday;Thursday
+docs       | down | auto   | Jan | Feb;Mar;Apr
+docs       | down | auto   | Jan;Apr | Jul;Oct;Jan
+unverified | down | auto   | sat | sun;mon
+unverified | down | auto   | MONDAY | TUESDAY
+unverified | up   | auto   | Mon | Sat;Sun
+unverified | down | auto   | Mon;Wed | Fri;Sun
+
+# Copied values and patterns
+unverified | down | auto   | TRUE | TRUE;TRUE
+unverified | down | auto   | #N/A | #N/A
+unverified | down | auto   | abc;def | abc;def;abc
+docs       | down | auto   | text1;textA | text2;textA;text3;textA
+unverified | down | auto   | 1;2;a;b | 3;4;a;b
+unverified | down | auto   | 1;;3 | 1;;3

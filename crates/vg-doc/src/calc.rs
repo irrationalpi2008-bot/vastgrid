@@ -5,6 +5,8 @@ use crate::backend::Formulas;
 use crate::overlay::LogicalTable;
 use crate::shared::DocShared;
 use crate::DocEvent;
+use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -112,24 +114,60 @@ impl CellProvider for Provider {
 /// Background recalculation: woken after edits, runs slices until the engine reports done.
 pub struct RecalcWorker {
     tx: mpsc::Sender<()>,
+    progress: Arc<RecalcProgress>,
+}
+
+/// Request/completion counters shared with the worker thread.
+#[derive(Default)]
+struct RecalcProgress {
+    /// Bumped by every `kick`.
+    requested: AtomicU64,
+    /// Value of `requested` covered by the last completed run.
+    covered: AtomicU64,
+    /// Completed runs that covered every request made before they started.
+    generation: AtomicU64,
 }
 
 impl RecalcWorker {
     pub fn start(shared: Weak<DocShared>) -> RecalcWorker {
         let (tx, rx) = mpsc::channel::<()>();
+        let progress = Arc::new(RecalcProgress::default());
+        let p = progress.clone();
         let _ = std::thread::Builder::new()
             .name("vg-recalc".into())
             .spawn(move || {
                 while rx.recv().is_ok() {
                     while rx.try_recv().is_ok() {}
                     let Some(doc) = shared.upgrade() else { return };
+                    // Every request made up to here is covered by this run.
+                    let upto = p.requested.load(Ordering::Acquire);
                     run_to_completion(&doc);
+                    p.covered.store(upto, Ordering::Release);
+                    if upto == p.requested.load(Ordering::Acquire) {
+                        p.generation.fetch_add(1, Ordering::AcqRel);
+                        // Lets the UI observe `is_recalculating() == false` promptly.
+                        doc.notify.wake();
+                    }
                 }
             });
-        RecalcWorker { tx }
+        RecalcWorker { tx, progress }
     }
     pub fn kick(&self) {
-        let _ = self.tx.send(());
+        self.progress.requested.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(()).is_err() {
+            // No worker thread: nothing will ever run, so nothing is pending.
+            let r = self.progress.requested.load(Ordering::Acquire);
+            self.progress.covered.store(r, Ordering::Release);
+        }
+    }
+    /// True while an edit's recalculation has not finished yet.
+    pub fn busy(&self) -> bool {
+        self.progress.covered.load(Ordering::Acquire)
+            < self.progress.requested.load(Ordering::Acquire)
+    }
+    /// Number of completed recalculation runs that left nothing pending.
+    pub fn generation(&self) -> u64 {
+        self.progress.generation.load(Ordering::Acquire)
     }
 }
 
@@ -147,12 +185,13 @@ pub fn run_to_completion(doc: &DocShared) {
             let p = doc.provider();
             let done = calc.f.recalc(&p, SLICE, &cancel);
             let changed = calc.f.drain_changed();
+            let mut sheets: Vec<SheetId> = changed.iter().map(|c| c.0).collect();
             if done {
-                doc.write_back(&mut *calc.f);
+                sheets.extend(doc.write_back(&mut *calc.f, Some(&changed)));
             }
-            (done, changed)
+            (done, sheets)
         };
-        let mut sheets: Vec<SheetId> = changed.iter().map(|c| c.0).collect();
+        let mut sheets = changed;
         sheets.sort_unstable();
         sheets.dedup();
         for s in sheets {
@@ -167,24 +206,89 @@ pub fn run_to_completion(doc: &DocShared) {
 }
 
 impl DocShared {
-    /// Copies computed formula results into the overlays (new snapshots).
-    pub fn write_back(&self, f: &mut dyn Formulas) {
+    /// Copies computed formula results into the overlays (new snapshots): the value of every
+    /// formula cell, and the spill cells of every dynamic-array formula (the overlay's derived
+    /// `spill` map, so a spill that shrank or got blocked loses its cells).
+    ///
+    /// `changed` (the engine's `drain_changed` result) limits the spill rebuild to the sheets
+    /// and anchors it touches; `None` rebuilds everything (save, find). Returns the sheets whose
+    /// spill cells changed (to invalidate their views).
+    ///
+    /// While a sheet's source is still loading, spill cells past the loaded rows are not
+    /// shown (they could hide data that has not arrived yet); `Document::poll` re-registers the
+    /// formulas once the source is complete so blocking is checked against the full data.
+    pub fn write_back(
+        &self,
+        f: &mut dyn Formulas,
+        changed: Option<&[(SheetId, CellRange)]>,
+    ) -> Vec<SheetId> {
+        let mut spill_changed = Vec::new();
         for sheet in self.sheet_list() {
-            let Ok(mut st) = sheet.state.write() else {
-                continue;
-            };
+            let data = sheet.data();
             let mut updates = Vec::new();
-            for (&(r, c), e) in &st.data.overlay.cells {
-                if e.formula {
-                    if let Some(v) = f.value(sheet.id, CellRef { row: r, col: c }) {
-                        if v != e.value {
-                            updates.push(((r, c), v));
+            let old = &data.overlay.spill;
+            let ranges: Vec<CellRange> = changed
+                .map(|c| c.iter().filter(|x| x.0 == sheet.id).map(|x| x.1).collect())
+                .unwrap_or_default();
+            let rebuild = changed.is_none() || !ranges.is_empty() || old.stale;
+            let loaded = data.src.info().rows_exact;
+            let src_rows = data.src_rows();
+            let mut spill: FxHashMap<(u64, u32), Value> = FxHashMap::default();
+            for (&(r, c), e) in &data.overlay.cells {
+                if !e.formula {
+                    continue;
+                }
+                let at = CellRef { row: r, col: c };
+                if let Some(v) = f.value(sheet.id, at) {
+                    if v != e.value {
+                        updates.push(((r, c), v));
+                    }
+                }
+                if !rebuild {
+                    continue;
+                }
+                let Some(range) = f.spill_range(sheet.id, at) else {
+                    continue;
+                };
+                let last = (range.r1, range.c1);
+                // An anchor no change touched keeps its (already computed) cells.
+                let untouched = !old.stale
+                    && changed.is_some()
+                    && old.map.contains_key(&last)
+                    && !ranges.iter().any(|x| {
+                        x.r0 <= range.r1 && range.r0 <= x.r1 && x.c0 <= range.c1 && range.c0 <= x.c1
+                    });
+                for row in range.r0..=range.r1 {
+                    if !loaded && row >= src_rows {
+                        break;
+                    }
+                    for col in range.c0..=range.c1 {
+                        if (row, col) == (r, c) {
+                            continue;
+                        }
+                        let v = if untouched {
+                            old.map.get(&(row, col)).cloned()
+                        } else {
+                            f.value(sheet.id, CellRef { row, col })
+                        };
+                        match v {
+                            Some(Value::Empty) | None => {}
+                            Some(v) => {
+                                spill.insert((row, col), v);
+                            }
                         }
                     }
                 }
             }
-            if updates.is_empty() {
+            let same_spill = !rebuild || (!old.stale && old.map == spill);
+            if updates.is_empty() && same_spill {
                 continue;
+            }
+            let Ok(mut st) = sheet.state.write() else {
+                continue;
+            };
+            if !same_spill {
+                spill_changed.push(sheet.id);
             }
             st.update_overlay(|o| {
                 for (k, v) in updates {
@@ -192,8 +296,12 @@ impl DocShared {
                         e.value = v;
                     }
                 }
+                if !same_spill {
+                    o.set_spill(spill);
+                }
             });
         }
+        spill_changed
     }
 
     pub fn push_event(&self, e: Option<DocEvent>) {
