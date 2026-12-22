@@ -467,22 +467,64 @@ pub(crate) struct StringPool {
 const NONE: u32 = u32::MAX;
 
 impl StringPool {
+    #[cfg(test)]
     pub fn intern(&mut self, s: &str) -> u32 {
+        self.intern_checked(s, |_, _| true).unwrap_or(0)
+    }
+
+    /// Like [`StringPool::intern`], but a string that is not in the pool yet is only added if
+    /// `admit(pool, bound)` agrees, where `bound` is an upper bound of the bytes it will add to
+    /// [`StringPool::bytes`] (text plus any index reallocation). `None` when refused.
+    pub fn intern_checked(
+        &mut self,
+        s: &str,
+        admit: impl FnOnce(&mut StringPool, usize) -> bool,
+    ) -> Option<u32> {
         let h = FxBuildHasher.hash_one(s);
         let mut cur = self.heads.get(&h).copied().unwrap_or(NONE);
         let head = cur;
         while cur != NONE {
             if &*self.strs[cur as usize] == s {
-                return cur;
+                return Some(cur);
             }
             cur = self.next[cur as usize];
+        }
+        let bound = self.growth_bound(s.len());
+        if !admit(self, bound) {
+            return None;
         }
         let id = self.strs.len() as u32;
         self.strs.push(s.into());
         self.next.push(head);
         self.heads.insert(h, id);
         self.bytes += s.len();
-        id
+        Some(id)
+    }
+
+    /// Upper bound of the growth of [`StringPool::bytes`] when a new string of `len` bytes is
+    /// added: its text plus the reallocation of any index structure that is full.
+    fn growth_bound(&self, len: usize) -> usize {
+        fn vec_growth(len: usize, cap: usize, elem: usize) -> usize {
+            if len < cap {
+                0
+            } else {
+                ((cap * 2).max(cap + 1).max(4) - cap) * elem
+            }
+        }
+        let map = if self.heads.len() >= self.heads.capacity() {
+            // hashbrown at most doubles its buckets: new capacity <= 2 * cap + 3.
+            (self.heads.capacity() + 8) * 16
+        } else {
+            0
+        };
+        len + vec_growth(self.strs.len(), self.strs.capacity(), size_of::<Box<str>>())
+            + vec_growth(self.next.len(), self.next.capacity(), 4)
+            + map
+    }
+
+    /// Growth of [`StringPool::bytes`] not charged to the memory budget yet.
+    pub fn uncharged(&self) -> usize {
+        self.bytes().saturating_sub(self.charged)
     }
 
     #[inline]
@@ -587,10 +629,17 @@ mod tests {
         let mut p = StringPool::default();
         let a = p.intern("x");
         let b = p.intern("y");
+        for i in 0..1000 {
+            let before = p.bytes();
+            let t = format!("s{i}");
+            let bound = p.growth_bound(t.len());
+            p.intern(&t);
+            assert!(p.bytes() - before <= bound, "string {i}");
+        }
         assert_eq!(p.intern("x"), a);
         assert_ne!(a, b);
         assert_eq!(p.get(b), "y");
-        assert_eq!(p.len(), 2);
+        assert_eq!(p.len(), 1002);
     }
 
     #[test]

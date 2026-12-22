@@ -19,6 +19,8 @@ pub(crate) struct BookShared {
     pub src: Source,
     pub pool: RwLock<StringPool>,
     pub sst: Vec<u32>,
+    /// False when the memory budget stopped reading sharedStrings.xml.
+    pub sst_complete: bool,
     pub styles: Styles,
     pub date_system: DateSystem,
     pub max_cells: Option<u64>,
@@ -141,13 +143,24 @@ impl XlsxBook {
             None => Styles::empty(),
         };
         let mut pool = StringPool::default();
+        let budget = Budget::new(opts.memory_budget);
+        let mut sst_complete = true;
         let mut warnings = Vec::new();
         let mut pkg_features = package_features(&pkg);
         pkg_features.extend(styles.features.iter().cloned());
         let sst = match &st.sst_part {
             Some(p) => match pkg.open_part(p, None)? {
                 Some((r, _)) => {
-                    let info = read_sst(r, &mut pool)?;
+                    let info = read_sst(r, &mut pool, &budget)?;
+                    if info.budget_stopped {
+                        sst_complete = false;
+                        warnings.push(format!(
+                            "shared strings: stopped after {} strings because the workbook \
+                             memory budget ({}) was reached; no sheet rows can be loaded",
+                            crate::budget::fmt_count(info.ids.len() as u64),
+                            crate::budget::fmt_bytes(budget.limit().unwrap_or(0))
+                        ));
+                    }
                     if info.too_long > 0 {
                         warnings.push(format!(
                             "{} shared strings are longer than 32,767 characters (kept; Excel truncates them)",
@@ -187,12 +200,12 @@ impl XlsxBook {
             }
             rel_features.push(f);
         }
-        let budget = Budget::new(opts.memory_budget);
         budget.charge_pool(&mut pool);
         let shared = Arc::new(BookShared {
             src,
             pool: RwLock::new(pool),
             sst,
+            sst_complete,
             styles,
             date_system: st.props.date_system,
             max_cells: opts.max_cells,
@@ -255,10 +268,11 @@ impl XlsxBook {
         Ok(())
     }
 
-    /// Approximate heap bytes held by the workbook: the string pool plus every sheet started so
-    /// far.
+    /// Approximate heap bytes held by the workbook: the string pool and shared-string table plus
+    /// every sheet started so far.
     pub fn memory_bytes(&self) -> usize {
         self.shared.pool.read().bytes()
+            + self.shared.sst.capacity() * 4
             + self
                 .tables
                 .iter()

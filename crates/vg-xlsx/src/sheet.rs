@@ -1,7 +1,7 @@
 //! One worksheet: the streaming loader (quick-xml pull parser into the columnar store) and the
 //! `TableSource` implementation over the store.
 use crate::book::MAX_TEXT_BYTES;
-use crate::budget::{BudgetStop, ESTIMATE_PER_CELL, ESTIMATE_PER_FORMULA};
+use crate::budget::{BudgetStop, ESTIMATE_PER_CELL, ESTIMATE_PER_FORMULA, RESERVE_STEP};
 use crate::datefmt::iso8601_to_serial;
 use crate::opc::{xml_err, xml_reader, Package};
 use crate::reader::BookShared;
@@ -27,6 +27,9 @@ pub(crate) const FIRST_ROWS: u32 = 256;
 const BATCH_ROWS: u32 = 2048;
 const BATCH_CELLS: usize = 1 << 16;
 const WAKE_EVERY: Duration = Duration::from_millis(33);
+/// Once the memory budget is exhausted, sheet parts at least this big are not read at all;
+/// smaller ones are parsed (cheap) so that an empty sheet is not reported as lost.
+const TINY_PART: u64 = 2048;
 
 /// Error kept by a finished load (CoreError is not Clone).
 #[derive(Clone, Debug)]
@@ -130,12 +133,17 @@ impl XlsxSheet {
             self.progress_done
                 .store(done.min(total - 1), Ordering::Relaxed);
         }
-        self.book.warnings.lock().push(stop.message());
-        self.book.budget.record_stop(&stop);
-        let _ = self.truncated.set(stop);
+        self.note_budget_stop(stop);
         *self.state.lock() = LoadState::Done(None);
         self.cv.notify_all();
         self.book.notify.wake();
+    }
+
+    /// Records a budget stop (warning, book-level first stop, `truncated()`).
+    fn note_budget_stop(&self, stop: BudgetStop) {
+        self.book.warnings.lock().push(stop.message());
+        self.book.budget.record_stop(&stop);
+        let _ = self.truncated.set(stop);
     }
 
     /// `Some` when `ReadOptions::memory_budget` stopped this sheet's load: the sheet holds only
@@ -432,8 +440,14 @@ fn load(sheet: &Arc<XlsxSheet>, part: &str) -> Result<Option<BudgetStop>> {
     if book.cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
-    if book.budget.is_exhausted() {
-        // Another sheet used up the budget: do not even open the part.
+    let mut pkg = Package::open(&book.src)?;
+    let (r, size) = pkg
+        .open_part(part, Some(sheet.progress_done.clone()))?
+        .ok_or_else(|| CoreError::Parse(format!("worksheet part '{part}' is missing")))?;
+    sheet.progress_total.store(size.max(1), Ordering::Relaxed);
+    if book.budget.is_exhausted() && size >= TINY_PART {
+        // Another sheet used up the budget: do not read the part. (A tiny part is parsed: if it
+        // holds no cells the sheet loads completely, otherwise its first batch is refused.)
         return Ok(Some(BudgetStop {
             sheet: sheet.name.clone(),
             rows_loaded: 0,
@@ -441,11 +455,6 @@ fn load(sheet: &Arc<XlsxSheet>, part: &str) -> Result<Option<BudgetStop>> {
             budget: book.budget.limit().unwrap_or(0),
         }));
     }
-    let mut pkg = Package::open(&book.src)?;
-    let (r, size) = pkg
-        .open_part(part, Some(sheet.progress_done.clone()))?
-        .ok_or_else(|| CoreError::Parse(format!("worksheet part '{part}' is missing")))?;
-    sheet.progress_total.store(size.max(1), Ordering::Relaxed);
     let mut p = Parser::new(sheet);
     p.run(r)
 }
@@ -552,6 +561,13 @@ struct Parser<'a> {
     features: Vec<&'static str>,
     /// Last row (1-based) of the `<dimension>` element, for the budget-stop estimate.
     dim_rows: Option<u64>,
+    /// Admission estimate of the staged batch ([`ESTIMATE_PER_CELL`] per cell plus formulas).
+    batch_bytes: usize,
+    /// Part of `batch_bytes` already reserved against the budget (reserved every
+    /// [`RESERVE_STEP`], so a batch never holds much unaccounted memory).
+    batch_reserved: usize,
+    /// The budget refused a new string while parsing the current cell.
+    pool_refused: bool,
 }
 
 fn attr_u32(v: &[u8]) -> Option<u32> {
@@ -609,6 +625,9 @@ impl<'a> Parser<'a> {
             pending_deps: Vec::new(),
             features: Vec::new(),
             dim_rows: None,
+            batch_bytes: 0,
+            batch_reserved: 0,
+            pool_refused: false,
         }
     }
 
@@ -627,13 +646,16 @@ impl<'a> Parser<'a> {
         let res = match self.parse(r).and_then(|()| self.commit()) {
             Ok(()) => Ok(None),
             Err(Stop::Budget) => {
-                self.staged.clear();
-                self.fstaged.clear();
+                self.discard();
                 Ok(Some(self.budget_stop()))
             }
             Err(Stop::Core(e)) => {
-                if !matches!(e, CoreError::Cancelled | CoreError::Unsupported(_)) {
-                    self.apply_if_admitted();
+                if matches!(e, CoreError::Cancelled | CoreError::Unsupported(_)) {
+                    self.discard();
+                } else if !self.apply_if_admitted() {
+                    // The rows staged before the error do not fit: say so, as for a clean stop.
+                    let stop = self.budget_stop();
+                    self.sheet.note_budget_stop(stop);
                 }
                 Err(e)
             }
@@ -756,7 +778,8 @@ impl<'a> Parser<'a> {
                 MAX_TEXT_BYTES >> 20
             ));
         }
-        if self.bad_sst > 0 {
+        // With an incomplete shared-string table (budget) the missing ids are expected.
+        if self.bad_sst > 0 && self.book.sst_complete {
             w.push(format!(
                 "sheet '{}': {} cells reference missing shared strings",
                 self.sheet.name, self.bad_sst
@@ -989,15 +1012,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn intern(&self, s: &str) -> u32 {
-        self.book.pool.write().intern(s)
-    }
-
+    /// Interns a cell's text within the memory budget. When the budget refuses it, the cell is
+    /// left empty and `end_cell` stops the load (the batch is discarded).
     fn text_cell(&mut self, s: String) -> Cell {
-        if utf16_len(&s) > MAX_CELL_CHARS {
-            self.too_long += 1;
+        let id = self.book.budget.intern(&mut self.book.pool.write(), &s);
+        match id {
+            Some(id) => {
+                if utf16_len(&s) > MAX_CELL_CHARS {
+                    self.too_long += 1;
+                }
+                Cell::Text(id)
+            }
+            None => {
+                self.pool_refused = true;
+                Cell::Empty
+            }
         }
-        Cell::Text(self.intern(&s))
     }
 
     fn number_cell(&mut self) -> Cell {
@@ -1093,8 +1123,16 @@ impl<'a> Parser<'a> {
             };
             if let Some(s) = stage {
                 has_formula = true;
+                self.batch_bytes += ESTIMATE_PER_FORMULA
+                    + match &s {
+                        FStage::Own(t) | FStage::Master(_, t) => t.len(),
+                        FStage::Dep(_) => 0,
+                    };
                 self.fstaged.push((row, col, s));
             }
+        }
+        if self.pool_refused {
+            return Err(Stop::Budget);
         }
         let style = self.book.styles.map(self.c_style);
         if cell != Cell::Empty || style != 0 || has_formula {
@@ -1104,46 +1142,54 @@ impl<'a> Parser<'a> {
                 val: cell.encode(),
                 style,
             });
+            self.batch_bytes += ESTIMATE_PER_CELL;
             self.max_row = self.max_row.max(row as u64 + 1);
             self.max_col = self.max_col.max(col + 1);
+        }
+        if self.batch_bytes - self.batch_reserved >= RESERVE_STEP && !self.admit() {
+            return Err(Stop::Budget);
         }
         Ok(())
     }
 
-    /// Admission estimate of the staged batch for the memory budget (0 = nothing staged).
-    fn estimate(&self) -> usize {
-        self.staged.len() * ESTIMATE_PER_CELL
-            + self
-                .fstaged
-                .iter()
-                .map(|(_, _, f)| {
-                    ESTIMATE_PER_FORMULA
-                        + match f {
-                            FStage::Own(t) | FStage::Master(_, t) => t.len(),
-                            FStage::Dep(_) => 0,
-                        }
-                })
-                .sum::<usize>()
+    /// Reserves the unreserved part of the staged batch against the memory budget (one CAS).
+    /// Nothing to reserve (an empty batch) always succeeds, so a sheet whose remaining rows are
+    /// empty is not reported truncated.
+    fn admit(&mut self) -> bool {
+        let need = self.batch_bytes - self.batch_reserved;
+        if need == 0 || self.book.budget.try_reserve(need) {
+            self.batch_reserved = self.batch_bytes;
+            true
+        } else {
+            false
+        }
     }
 
-    /// Reserves the staged batch against the memory budget (one CAS per batch). An empty batch
-    /// is always admitted, so a sheet whose remaining rows are empty is not reported truncated.
-    fn admit(&self) -> Option<usize> {
-        let est = self.estimate();
-        (est == 0 || self.book.budget.try_reserve(est)).then_some(est)
+    /// Applies the (fully reserved) staged batch and settles its reservation exactly.
+    fn apply_reserved(&mut self) {
+        let actual = self.apply();
+        self.book.budget.settle(self.batch_reserved, actual);
+        self.batch_bytes = 0;
+        self.batch_reserved = 0;
     }
 
-    /// Error path: commits the staged rows if the budget admits them, else drops them.
-    fn apply_if_admitted(&mut self) {
-        match self.admit() {
-            Some(est) => {
-                let actual = self.apply();
-                self.book.budget.settle(est, actual);
-            }
-            None => {
-                self.staged.clear();
-                self.fstaged.clear();
-            }
+    /// Drops the staged batch and releases its reservation.
+    fn discard(&mut self) {
+        self.staged.clear();
+        self.fstaged.clear();
+        self.book.budget.settle(self.batch_reserved, 0);
+        self.batch_bytes = 0;
+        self.batch_reserved = 0;
+    }
+
+    /// Error path: commits the staged rows if the budget admits them, else drops them (false).
+    fn apply_if_admitted(&mut self) -> bool {
+        if self.admit() {
+            self.apply_reserved();
+            true
+        } else {
+            self.discard();
+            false
         }
     }
 
@@ -1162,14 +1208,13 @@ impl<'a> Parser<'a> {
                 .into());
             }
         }
-        // Memory budget, per batch: charge the strings interned while parsing it, then admit
-        // the batch on an estimate and settle the exact store growth once applied.
+        // Memory budget: charge the strings interned since the last step, reserve the rest of
+        // the batch's estimate and settle the exact store growth once applied.
         self.book.budget.charge_pool(&mut self.book.pool.write());
-        let Some(est) = self.admit() else {
+        if !self.admit() {
             return Err(Stop::Budget);
-        };
-        let actual = self.apply();
-        self.book.budget.settle(est, actual);
+        }
+        self.apply_reserved();
         if !self.first_done {
             self.first_done = true;
             self.sheet.mark_first_rows();

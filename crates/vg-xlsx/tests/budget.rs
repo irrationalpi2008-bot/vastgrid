@@ -101,12 +101,18 @@ fn assert_consistent(b: &XlsxBook) {
 }
 
 #[test]
-fn default_budget_is_two_gib() {
-    assert_eq!(
-        ReadOptions::default().memory_budget,
-        Some(vg_xlsx::DEFAULT_MEMORY_BUDGET)
-    );
+fn budget_is_opt_in_with_a_recommended_value() {
+    assert_eq!(ReadOptions::default().memory_budget, None);
     assert_eq!(vg_xlsx::DEFAULT_MEMORY_BUDGET, 2 << 30);
+    // Without a budget nothing is ever truncated, but bytes are still tracked.
+    let b = open_with(
+        Book::new().sheet("S", sheet(3000, true, false)).build(),
+        None,
+    );
+    b.wait_all().unwrap();
+    assert!(b.budget_exceeded().is_none());
+    assert!(b.sheet_table(0).info().rows_exact);
+    assert_consistent(&b);
 }
 
 #[test]
@@ -439,17 +445,127 @@ fn max_cells_still_errors_and_is_independent() {
 }
 
 #[test]
-fn sheets_opened_after_exhaustion_are_reported_even_if_empty() {
-    // Sheet C has no cells, but it is opened after A exhausted the budget, so it is not read
-    // and the reader cannot know it is empty: it is reported as not loaded.
+fn tiny_sheets_after_exhaustion_are_parsed() {
+    // After A exhausted the budget, the tiny empty sheet C is still read (it loses nothing and
+    // is complete); the tiny sheet D has cells, which the budget refuses.
     let bytes = Book::new()
         .sheet("A", sheet(20_000, false, false))
         .sheet("C", sheet_xml("", ""))
+        .sheet("D", sheet(3, false, false))
         .build();
     let b = open_with(bytes, Some(200_000));
     b.wait_all().unwrap();
     assert!(b.sheet_table(0).truncated().is_some());
-    assert_eq!(b.sheet_table(1).truncated().map(|s| s.rows_loaded), Some(0));
+    let c = b.sheet_table(1);
+    assert!(c.truncated().is_none(), "{:?}", c.truncated());
+    assert!(c.info().rows_exact);
+    let d = b.sheet_table(2);
+    assert_eq!(d.truncated().map(|s| s.rows_loaded), Some(0));
+    assert_eq!(d.info().rows, 0);
+    assert!(!b.dropped_on_save().iter().any(|x| x.contains(" C ")));
+    assert_consistent(&b);
+}
+
+#[test]
+fn large_unique_inline_strings_respect_the_cap() {
+    // 4 KB unique strings: the pool is charged as it grows, not only per batch.
+    let mut d = String::new();
+    for r in 1..=4000u32 {
+        let t = format!("{r:06}{}", "s".repeat(4090));
+        d.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>{t}</t></is></c></row>"#
+        ));
+    }
+    let bytes = Book::new().sheet("S", sheet_xml(&d, "")).build();
+    for budget in [100_000, 1 << 20, 4 << 20] {
+        let b = open_with(bytes.clone(), Some(budget));
+        let t = b.sheet_table(0);
+        let mut peak = b.budget_used().max(b.memory_bytes());
+        let t0 = Instant::now();
+        while !t.is_loaded() {
+            peak = peak.max(b.budget_used());
+            assert!(t0.elapsed() < Duration::from_secs(60));
+            std::thread::yield_now();
+        }
+        peak = peak.max(b.budget_used()).max(b.memory_bytes());
+        assert!(peak <= budget + SLACK, "peak {peak} > {budget} + slack");
+        let stop = t.truncated().expect("truncated");
+        assert_eq!(stop.rows_loaded, t.info().rows);
+        assert!(t.info().rows < 4000);
+        // Loaded rows are complete.
+        let rows = t.info().rows;
+        if rows > 0 {
+            let v = cell(&*t, rows - 1, 0);
+            assert!(
+                matches!(&v, Value::Text(x) if x.starts_with(&format!("{rows:06}"))),
+                "{v:?}"
+            );
+        }
+        assert_consistent(&b);
+    }
+}
+
+#[test]
+fn big_shared_strings_part_respects_the_cap() {
+    let items: Vec<String> = (0..4000)
+        .map(|i| format!("<si><t>{i:06}{}</t></si>", "q".repeat(4090)))
+        .collect();
+    let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+    let mut d = String::new();
+    for r in 1..=4000u32 {
+        d.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}" t="s"><v>{}</v></c></row>"#,
+            r - 1
+        ));
+    }
+    let bytes = Book::new().sst(&refs).sheet("S", sheet_xml(&d, "")).build();
+    let budget = 2 << 20;
+    let b = open_with(bytes.clone(), Some(budget));
+    assert!(b.memory_bytes() <= budget + SLACK, "{}", b.memory_bytes());
+    let t = b.sheet_table(0);
+    t.wait_loaded().unwrap();
+    assert_eq!(t.info().rows, 0);
+    assert!(t.truncated().is_some());
+    let w = b.warnings();
+    assert!(
+        w.iter()
+            .any(|x| x.starts_with("shared strings: stopped after ")),
+        "{w:?}"
+    );
+    assert!(
+        !w.iter().any(|x| x.contains("missing shared strings")),
+        "{w:?}"
+    );
+    assert_consistent(&b);
+    // A budget that fits loads everything.
+    let b = open_with(bytes, Some(64 << 20));
+    b.wait_all().unwrap();
+    assert!(b.warnings().is_empty(), "{:?}", b.warnings());
+    assert_eq!(b.sheet_table(0).info().rows, 4000);
+    assert_consistent(&b);
+}
+
+#[test]
+fn refused_rows_before_a_parse_error_are_reported() {
+    // 200 rows (within the first batch), then broken XML; the budget refuses the staged rows.
+    let mut d = String::new();
+    for r in 1..=200u32 {
+        d.push_str(&format!(r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#));
+    }
+    d.push_str("<!-- unterminated");
+    let bytes = Book::new().sheet("S", sheet_xml(&d, "")).build();
+    let b = open_with(bytes, Some(100));
+    let t = b.sheet_table(0);
+    assert!(matches!(t.wait_loaded(), Err(CoreError::Parse(_))));
+    let stop = t.truncated().expect("the refusal is not silent");
+    assert_eq!(stop.rows_loaded, 0);
+    assert!(b.warnings().iter().any(|w| w == &stop.message()));
+    let dropped = b.dropped_on_save();
+    assert!(
+        dropped.iter().any(|x| x.starts_with("all rows of S (")),
+        "{dropped:?}"
+    );
+    assert_consistent(&b);
 }
 
 #[test]

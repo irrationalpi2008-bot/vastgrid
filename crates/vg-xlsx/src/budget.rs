@@ -1,13 +1,17 @@
 //! Workbook-wide memory budget shared by every sheet loader of one [`crate::XlsxBook`].
 //!
-//! Accounting is per row batch, never per cell: before a loader moves a batch of staged rows
-//! into its sheet's store it reserves an estimate ([`ESTIMATE_PER_CELL`] per cell plus the
-//! formula texts) with one compare-and-swap; after applying it replaces the estimate with the
-//! store's exact growth (tracked incrementally by `SheetData`). New shared/inline strings are
-//! charged when the batch is committed. Because admission happens before the batch is applied,
-//! concurrent loaders cannot jointly overshoot the cap except by how much a batch outgrows its
-//! estimate (container capacity doublings, a sparse chunk turning dense), see
-//! [`crate::ReadOptions::memory_budget`].
+//! Accounting is per step, never per cell:
+//! * Row batches: a loader adds [`ESTIMATE_PER_CELL`] per staged cell (plus formula texts) to a
+//!   plain counter and reserves it against the budget with one compare-and-swap every
+//!   [`RESERVE_STEP`] bytes and at commit; after applying the batch it replaces the reservation
+//!   by the store's exact growth (tracked incrementally by `SheetData`).
+//! * Strings: interning a new string that would bring the pool's not-yet-charged growth to
+//!   [`RESERVE_STEP`] first charges that growth and reserves an upper bound of the new string's
+//!   cost (text plus any index reallocation), then settles it exactly. Shared strings read at open
+//!   go through the same path.
+//!
+//! Admission happens before memory is used, so concurrent loaders cannot jointly overshoot the
+//! cap except by the documented slack (see [`crate::ReadOptions::memory_budget`]).
 use crate::store::StringPool;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -17,6 +21,8 @@ use std::sync::OnceLock;
 pub(crate) const ESTIMATE_PER_CELL: usize = 32;
 /// Admission estimate per formula beyond its text (map entry, text box, shared group).
 pub(crate) const ESTIMATE_PER_FORMULA: usize = 64;
+/// Unreserved bytes a loader (or the string pool) may accumulate before it must reserve them.
+pub(crate) const RESERVE_STEP: usize = 256 << 10;
 
 /// Where and why the memory budget stopped a sheet's load (see
 /// [`crate::ReadOptions::memory_budget`]). Returned by [`crate::XlsxSheet::truncated`] and
@@ -166,8 +172,41 @@ impl Budget {
         }
     }
 
-    /// Admits a batch estimated at `est` bytes. False (and the budget becomes exhausted) when
-    /// it does not fit or the budget was already exhausted.
+    /// Interns `s` within the budget: `None` (nothing added) when the budget refuses it. Small
+    /// growth accumulates uncharged up to [`RESERVE_STEP`]; beyond that the pending growth is
+    /// charged and an upper bound of the new string's cost is reserved, then settled.
+    pub fn intern(&self, pool: &mut StringPool, s: &str) -> Option<u32> {
+        let mut reserved = 0;
+        let id = pool.intern_checked(s, |p, need| {
+            if self.limit.is_some() && self.is_exhausted() {
+                return false;
+            }
+            if p.uncharged() + need < RESERVE_STEP {
+                return true;
+            }
+            self.charge_pool(p);
+            if self.try_reserve(need) {
+                reserved = need;
+                true
+            } else {
+                false
+            }
+        })?;
+        if reserved > 0 {
+            let actual = pool.take_uncharged();
+            self.settle(reserved, actual as isize);
+        }
+        Some(id)
+    }
+
+    /// Reserves `est` bytes. False (and the budget becomes exhausted for good) when it does not
+    /// fit or the budget was already exhausted. Every successful reservation must be settled.
+    ///
+    /// The decision counts reservations of other loaders that are not settled yet (their
+    /// estimates, usually above their real cost), so with several sheets loading at once the
+    /// exact stop row can vary from run to run by up to one batch. Waiting for those to settle
+    /// instead is not safe: loaders hold step reservations for a whole batch and could wait on
+    /// each other.
     pub fn try_reserve(&self, est: usize) -> bool {
         if self.is_exhausted() {
             return false;
@@ -194,7 +233,7 @@ impl Budget {
         }
     }
 
-    /// Replaces a reservation of `est` bytes by the batch's real growth `actual`.
+    /// Replaces a reservation of `est` bytes by the real growth `actual`.
     pub fn settle(&self, est: usize, actual: isize) {
         self.charge(actual - est as isize);
     }
@@ -288,6 +327,27 @@ mod tests {
             .collect();
         let total: usize = hs.into_iter().map(|h| h.join().unwrap()).sum();
         assert_eq!(total, b.used());
-        assert!(b.used() <= 100_000 && b.used() > 100_000 - 7 * 4);
+        assert!(b.used() <= 100_000 && b.used() > 100_000 - 7);
+    }
+
+    #[test]
+    fn interning_charges_in_steps_and_refuses_over_budget() {
+        let b = Budget::new(Some(RESERVE_STEP * 4));
+        let mut pool = StringPool::default();
+        let big = "y".repeat(RESERVE_STEP / 2);
+        let mut n = 0;
+        while b.intern(&mut pool, &format!("{n}{big}")).is_some() {
+            n += 1;
+            assert!(n < 100);
+        }
+        assert!(b.is_exhausted());
+        assert!((5..=8).contains(&n), "{n}");
+        // Everything added is charged or below one step, and the cap holds.
+        assert!(pool.bytes() <= b.used() + RESERVE_STEP);
+        assert!(b.used() <= RESERVE_STEP * 4);
+        // Known strings are still found (no growth).
+        assert_eq!(b.intern(&mut pool, &format!("0{big}")), Some(0));
+        b.charge_pool(&mut pool);
+        assert_eq!(b.used(), pool.bytes());
     }
 }
