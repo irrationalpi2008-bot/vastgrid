@@ -23,3 +23,5 @@ Tiny hand-made files exercised by `crates/vg-csv/src/tests.rs`.
 user can override), and lenient stray-quote
 handling (stray_quote.csv: `"x"y` reads `xy`) follow common spreadsheet behaviour but have not
 been checked against an Excel-authored fixture.
+
+Fuzzing findings that are spec ambiguities rather than bugs are listed in `UNVERIFIED.md`.

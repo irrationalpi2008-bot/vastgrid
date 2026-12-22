@@ -36,6 +36,19 @@ pub(crate) fn push_field(out: &mut Vec<u8>, s: &[u8], delim: u8) {
     }
 }
 
+/// Quotes the first field of a file written without a BOM when it starts with U+FEFF: readers
+/// (Excel included) would otherwise take its UTF-8 bytes for a byte-order mark and drop them.
+/// `line` is the complete first line; its first field is unquoted iff the line starts with the
+/// BOM bytes, and then contains no delimiter, quote or line break.
+fn quote_leading_bom(line: &mut Vec<u8>, delim: u8, eol_len: usize) {
+    if !line.starts_with(b"\xEF\xBB\xBF") {
+        return;
+    }
+    let end = memchr::memchr(delim, line).unwrap_or(line.len() - eol_len);
+    line.insert(end, b'"');
+    line.insert(0, b'"');
+}
+
 /// Shortest round-trip text of a number: integers without `.0`, exponents as `E+NN` / `E-NN`.
 /// Non-finite values (which never reach a cell in Excel) are written as `#NUM!`.
 pub fn format_number(v: f64, out: &mut Vec<u8>) {
@@ -162,7 +175,8 @@ fn write_body(
     if opts.bom {
         w.write_all(b"\xEF\xBB\xBF")?;
     }
-    if let Some(h) = feed.header() {
+    let header = feed.header();
+    if let Some(h) = &header {
         for (i, s) in h.iter().enumerate() {
             if i > 0 {
                 line.push(delim);
@@ -170,8 +184,12 @@ fn write_body(
             push_field(&mut line, s.as_bytes(), delim);
         }
         line.extend_from_slice(eol);
+        if !opts.bom {
+            quote_leading_bom(&mut line, delim, eol.len());
+        }
         w.write_all(&line)?;
     }
+    let mut first_line = header.is_none() && !opts.bom;
     let total = feed.rows().max(1) as f32;
     // The feed only stops through its cancel token: forward user cancellation and IO errors.
     let inner_cancel = Cancel::new();
@@ -189,6 +207,10 @@ fn write_body(
             push_cell(&mut line, c, delim);
         }
         line.extend_from_slice(eol);
+        if first_line {
+            quote_leading_bom(&mut line, delim, eol.len());
+            first_line = false;
+        }
         if let Err(e) = w.write_all(&line) {
             io_err = Some(e);
             inner_cancel.cancel();
