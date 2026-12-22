@@ -1066,6 +1066,7 @@ impl TableSource for CsvTable {
             name: i.name.clone(),
             rows: i.data_rows(),
             rows_exact: done,
+            done,
             cols: i.cols.load(Ordering::Relaxed),
             has_header: i.h == 1,
             date_system: DateSystem::Y1900,

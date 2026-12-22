@@ -77,6 +77,7 @@ impl SheetFeed for GenFeed {
                 value: Self::cell(r, c),
                 formula: None,
                 style: 0,
+                array: None,
             }));
             f(r, &cells);
         }
@@ -123,6 +124,7 @@ impl SheetFeed for TableFeed {
                         value: v.clone(),
                         formula: None,
                         style: 0,
+                        array: None,
                     })
                     .collect();
                 f(r, &cells);

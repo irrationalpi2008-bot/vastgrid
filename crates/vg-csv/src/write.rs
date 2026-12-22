@@ -632,6 +632,7 @@ mod tests {
                     value,
                     formula: None,
                     style: 0,
+                    array: None,
                 };
                 f(
                     r,
@@ -678,6 +679,7 @@ mod tests {
                     value: Raw::Text("some cell text".into()),
                     formula: None,
                     style: 0,
+                    array: None,
                 })
                 .collect();
             for r in 0..self.rows() {

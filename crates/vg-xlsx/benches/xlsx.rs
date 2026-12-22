@@ -36,6 +36,7 @@ impl SheetFeed for Gen {
                     value: Raw::Number(if c % 2 == 0 { x } else { x / 8.0 }),
                     formula: None,
                     style: 0,
+                    array: None,
                 });
             }
             f(r, &buf);
