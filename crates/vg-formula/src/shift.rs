@@ -66,6 +66,10 @@ pub(crate) fn shift_expr(e: &Expr, dr: i64, dc: i64) -> Expr {
                 .map(|r| r.iter().map(|x| shift_expr(x, dr, dc)).collect())
                 .collect(),
         ),
+        Expr::Invoke(f, args) => Expr::Invoke(
+            Box::new(shift_expr(f, dr, dc)),
+            args.iter().map(|a| shift_expr(a, dr, dc)).collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -177,6 +181,10 @@ pub(crate) fn precedents(e: &Expr) -> Vec<RefExpr> {
                 st.push(a);
             }
             Expr::Call { args, .. } => st.extend(args.iter().rev()),
+            Expr::Invoke(f, args) => {
+                st.extend(args.iter().rev());
+                st.push(f);
+            }
             Expr::Array(rows) => st.extend(rows.iter().flatten()),
             _ => {}
         }
@@ -206,6 +214,10 @@ pub(crate) fn is_volatile(e: &Expr, reg: &Registry) -> bool {
             Expr::Binary(_, a, b) => {
                 st.push(a);
                 st.push(b);
+            }
+            Expr::Invoke(f, args) => {
+                st.push(f);
+                st.extend(args.iter());
             }
             Expr::Array(rows) => st.extend(rows.iter().flatten()),
             _ => {}
