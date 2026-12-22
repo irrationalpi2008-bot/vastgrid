@@ -31,6 +31,7 @@ use crate::{poisoned, Change, Command, DocError, Document, MAX_CELL_OP};
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use vg_core::TableSource as _;
 use vg_core::{CellRange, CellRef, Col, Row, SheetId, Value};
 
 /// Last column index a paste may reach (Excel's XFD).

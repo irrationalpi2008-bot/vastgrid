@@ -48,12 +48,12 @@ fn name_char(b: u8) -> bool {
 }
 
 /// Splits HTML into tags and text. Comments, doctypes and processing instructions are dropped.
-pub fn tokenize(s: &str) -> Vec<Tok<'_>> {
+pub fn tokenize<'a>(s: &'a str) -> Vec<Tok<'a>> {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     let mut text_start = 0;
-    let flush = |out: &mut Vec<Tok<'_>>, a: usize, z: usize| {
+    let flush = |out: &mut Vec<Tok<'a>>, a: usize, z: usize| {
         if z > a {
             out.push(Tok::Text(&s[a..z]));
         }
@@ -706,7 +706,8 @@ impl OpenCell {
                 self.pending_space = true;
                 continue;
             }
-            if self.pending_space && !self.text.is_empty() && !self.text.ends_with('\n') {
+            let last = self.raw.chars().last().or_else(|| self.text.chars().last());
+            if self.pending_space && last.is_some_and(|l| l != '\n') {
                 self.raw.push(' ');
             }
             self.pending_space = false;
