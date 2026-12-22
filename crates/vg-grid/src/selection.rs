@@ -220,6 +220,137 @@ impl Selection {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Shift+Space: every row spanned by the primary range (and by each extra range) becomes a
+    /// full-width row selection.
+    ///
+    /// The active cell keeps its row. Because the primary range always spans `anchor..active`,
+    /// the active cell moves to an edge column: the last column when it was right of the anchor,
+    /// otherwise column 0 (so a following Shift+Arrow still grows the range the same way).
+    pub fn select_entire_rows(&mut self, shape: Shape) {
+        if shape.rows == 0 || shape.cols == 0 {
+            *self = Selection::default();
+            return;
+        }
+        self.clamp(shape);
+        let last_col = shape.cols - 1;
+        let widen = |anchor: &mut Cursor, active: &mut Cursor| {
+            let (a, b) = if active.col > anchor.col {
+                (0, last_col)
+            } else {
+                (last_col, 0)
+            };
+            anchor.col = a;
+            active.col = b;
+        };
+        widen(&mut self.anchor, &mut self.active);
+        for (a, b) in &mut self.extra {
+            widen(a, b);
+        }
+    }
+
+    /// Ctrl+Space: every column spanned by the primary range (and by each extra range) becomes
+    /// a full-height column selection. The active cell keeps its column and moves to the last
+    /// row when it was below the anchor, otherwise to row 0 (see [`Self::select_entire_rows`]).
+    pub fn select_entire_cols(&mut self, shape: Shape) {
+        if shape.rows == 0 || shape.cols == 0 {
+            *self = Selection::default();
+            return;
+        }
+        self.clamp(shape);
+        let last_row = shape.rows - 1;
+        let heighten = |anchor: &mut Cursor, active: &mut Cursor| {
+            let (a, b) = if active.row > anchor.row {
+                (0, last_row)
+            } else {
+                (last_row, 0)
+            };
+            anchor.row = a;
+            active.row = b;
+        };
+        heighten(&mut self.anchor, &mut self.active);
+        for (a, b) in &mut self.extra {
+            heighten(a, b);
+        }
+    }
+
+    /// Applies a finished jump (an `EdgeMove` from the background seeker): the active cell moves
+    /// to `target` (clamped). Without `extend` the selection collapses to it and extra ranges
+    /// are dropped; with `extend` the anchor stays, as in [`Self::handle_key`].
+    pub fn jump_to(&mut self, target: Cursor, extend: bool, shape: Shape) {
+        if shape.rows == 0 || shape.cols == 0 {
+            *self = Selection::default();
+            return;
+        }
+        let next = clamp_to(target, shape);
+        self.active = next;
+        if extend {
+            self.anchor = clamp_to(self.anchor, shape);
+        } else {
+            self.anchor = next;
+            self.extra.clear();
+        }
+    }
+
+    /// Enter / Shift+Enter (`drow = +-1`) and Tab / Shift+Tab (`dcol = +-1`).
+    ///
+    /// With a single-cell selection the active cell just moves by `(drow, dcol)`, clamped to
+    /// the table, and the selection collapses to it.
+    ///
+    /// Inside a multi-cell primary range the active cell walks *within* that range and the
+    /// range stays selected, as in Excel: Tab moves row-major and Enter column-major, wrapping
+    /// at the range edges (past the bottom-right corner back to the top-left). Because the
+    /// primary range is always `anchor..active`, the walked range is kept as the last entry of
+    /// [`Self::extra`] and the primary range becomes the single active cell inside it; further
+    /// calls keep walking that range while the active cell stays inside it.
+    pub fn advance(&mut self, drow: i64, dcol: i64, shape: Shape) {
+        if shape.rows == 0 || shape.cols == 0 {
+            *self = Selection::default();
+            return;
+        }
+        self.clamp(shape);
+        let walk = if self.anchor != self.active {
+            let pair = (self.anchor, self.active);
+            self.extra.push(pair);
+            Some(normalise(pair.0, pair.1))
+        } else {
+            self.extra
+                .last()
+                .map(|&(a, b)| normalise(a, b))
+                .filter(|&(a, b)| {
+                    a != b
+                        && (a.row..=b.row).contains(&self.active.row)
+                        && (a.col..=b.col).contains(&self.active.col)
+                })
+        };
+        let next = match walk {
+            Some((tl, br)) => {
+                let h = (br.row - tl.row) as i128 + 1;
+                let w = (br.col - tl.col) as i128 + 1;
+                let mut r = (self.active.row - tl.row) as i128;
+                let mut c = (self.active.col - tl.col) as i128;
+                if dcol != 0 {
+                    let idx = (r * w + c + dcol as i128).rem_euclid(h * w);
+                    r = idx / w;
+                    c = idx % w;
+                }
+                if drow != 0 {
+                    let idx = (c * h + r + drow as i128).rem_euclid(h * w);
+                    c = idx / h;
+                    r = idx % h;
+                }
+                Cursor::new(tl.row + r as u64, tl.col + c as Col)
+            }
+            None => {
+                self.extra.clear();
+                let r = (self.active.row as i128 + drow as i128).clamp(0, shape.rows as i128 - 1);
+                let c = (self.active.col as i128 + dcol as i128).clamp(0, shape.cols as i128 - 1);
+                Cursor::new(r as u64, c as Col)
+            }
+        };
+        self.active = next;
+        self.anchor = next;
+    }
+
     /// Clamps every cursor to the table (after a filter shrinks it).
     pub fn clamp(&mut self, shape: Shape) {
         self.active = clamp_to(self.active, shape);
@@ -343,5 +474,104 @@ mod tests {
         });
         assert_eq!(s.active, Cursor::new(9, 2));
         assert_eq!(s.extra[0].1, Cursor::new(9, 1));
+    }
+
+    #[test]
+    fn entire_rows_and_cols() {
+        let sh = shape();
+        let mut s = Selection::cell(5, 3);
+        s.select_entire_rows(sh);
+        assert_eq!(s.active, Cursor::new(5, 0));
+        assert_eq!(s.bounds(), (Cursor::new(5, 0), Cursor::new(5, 9)));
+        assert!(s.is_full_row(5, sh) && !s.is_full_row(6, sh));
+
+        // Range dragged down-right: active keeps its row and lands on the last column.
+        let mut s = Selection::cell(2, 1);
+        s.click(4, 6, true, false);
+        s.extra.push((Cursor::new(20, 2), Cursor::new(21, 2)));
+        s.select_entire_rows(sh);
+        assert_eq!(s.active, Cursor::new(4, 9));
+        assert_eq!(s.anchor, Cursor::new(2, 0));
+        assert!(s.is_full_row(3, sh) && s.is_full_row(21, sh) && !s.is_full_row(5, sh));
+
+        let mut s = Selection::cell(7, 4);
+        s.click(3, 4, true, false);
+        s.select_entire_cols(sh);
+        assert_eq!(s.active, Cursor::new(0, 4));
+        assert_eq!(s.bounds(), (Cursor::new(0, 4), Cursor::new(99, 4)));
+        assert!(s.is_full_col(4, sh) && !s.is_full_col(5, sh));
+
+        let mut s = Selection::cell(1, 1);
+        s.select_entire_cols(Shape::default());
+        assert_eq!(s, Selection::default());
+    }
+
+    #[test]
+    fn jump_to_moves_or_extends() {
+        let sh = shape();
+        let mut s = Selection::cell(5, 5);
+        s.extra.push((Cursor::new(1, 1), Cursor::new(2, 2)));
+        s.jump_to(Cursor::new(40, 5), true, sh);
+        assert_eq!(
+            (s.anchor, s.active),
+            (Cursor::new(5, 5), Cursor::new(40, 5))
+        );
+        assert_eq!(s.extra.len(), 1);
+        s.jump_to(Cursor::new(1_000, 50), false, sh);
+        assert_eq!(s, Selection::cell(99, 9));
+        s.jump_to(Cursor::new(1, 1), false, Shape::default());
+        assert_eq!(s, Selection::default());
+    }
+
+    #[test]
+    fn advance_single_cell_moves_and_clamps() {
+        let sh = shape();
+        let mut s = Selection::cell(5, 5);
+        s.advance(1, 0, sh);
+        assert_eq!(s, Selection::cell(6, 5));
+        s.advance(0, -1, sh);
+        assert_eq!(s, Selection::cell(6, 4));
+        let mut s = Selection::cell(99, 9);
+        s.advance(1, 1, sh);
+        assert_eq!(s, Selection::cell(99, 9));
+        let mut s = Selection::cell(0, 0);
+        s.advance(-1, -1, sh);
+        assert_eq!(s, Selection::cell(0, 0));
+    }
+
+    #[test]
+    fn advance_walks_inside_range() {
+        let sh = shape();
+        // 2x2 range B2:C3 (rows 1..=2, cols 1..=2), active at the top-left.
+        let range = |s: &Selection| s.ranges().next();
+        let mut s = Selection::cell(2, 2);
+        s.click(1, 1, true, false);
+        assert_eq!(s.active, Cursor::new(1, 1));
+        // Tab is row-major: (1,1) (1,2) (2,1) (2,2) (1,1).
+        let mut tabs = Vec::new();
+        for _ in 0..4 {
+            s.advance(0, 1, sh);
+            tabs.push((s.active.row, s.active.col));
+            assert_eq!(range(&s), Some((Cursor::new(1, 1), Cursor::new(2, 2))));
+            assert!(s.contains(1, 1) && s.contains(2, 2) && !s.contains(3, 3));
+        }
+        assert_eq!(tabs, [(1, 2), (2, 1), (2, 2), (1, 1)]);
+        // Enter is column-major: (1,1) -> (2,1) -> (1,2) -> (2,2) -> (1,1).
+        let mut enters = Vec::new();
+        for _ in 0..4 {
+            s.advance(1, 0, sh);
+            enters.push((s.active.row, s.active.col));
+        }
+        assert_eq!(enters, [(2, 1), (1, 2), (2, 2), (1, 1)]);
+        // Shift+Enter / Shift+Tab wrap backwards.
+        s.advance(-1, 0, sh);
+        assert_eq!(s.active, Cursor::new(2, 2));
+        s.advance(0, -1, sh);
+        assert_eq!(s.active, Cursor::new(2, 1));
+        assert_eq!(s.extra.len(), 1);
+        // A plain click ends the walk.
+        s.click(50, 5, false, false);
+        s.advance(1, 0, sh);
+        assert_eq!(s, Selection::cell(51, 5));
     }
 }
