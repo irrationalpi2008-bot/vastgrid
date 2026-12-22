@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>                <string>vastgrid</string>
+  <key>CFBundleDisplayName</key>         <string>vastgrid</string>
+  <key>CFBundleIdentifier</key>          <string>io.github.irrationalpi2008-bot.vastgrid</string>
+  <key>CFBundleExecutable</key>          <string>vastgrid</string>
+  <key>CFBundleIconFile</key>            <string>vastgrid.icns</string>
+  <key>CFBundlePackageType</key>         <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key>  <string>@VERSION@</string>
+  <key>CFBundleVersion</key>             <string>@VERSION@</string>
+  <key>LSApplicationCategoryType</key>   <string>public.app-category.productivity</string>
+  <key>LSMinimumSystemVersion</key>      <string>11.0</string>
+  <key>NSHighResolutionCapable</key>     <true/>
+  <key>NSHumanReadableCopyright</key>    <string>vastgrid contributors. MIT OR Apache-2.0.</string>
+</dict>
+</plist>
