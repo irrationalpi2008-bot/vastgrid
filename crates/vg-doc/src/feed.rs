@@ -6,7 +6,6 @@ use crate::shared::Block;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
-use vg_core::TableSource as _;
 use vg_core::{
     Cancel, CellRef, CellXf, Col, CoreError, OutCell, Raw, Result, Row, RowMap, SheetFeed, SheetId,
     StyleId, StyleSheet, Value,
@@ -124,14 +123,15 @@ impl SaveFeed<'_> {
     ) {
         let mut row: Vec<OutCell<'_>> = Vec::with_capacity(cells.len());
         let mut owned: Vec<(usize, Value, String)> = Vec::new();
+        let src_rows = self.data.src_rows();
         for (k, raw) in cells.iter().enumerate() {
             let c = k as Col;
             let style = match (self.styles, self.data.fmt_override(r, c)) {
                 (Some(s), Some(code)) => s.get(code).unwrap_or(0),
-                _ => self.data.style(r, c),
+                _ => self.data.style_in(src_rows, r, c),
             };
             let at = CellRef { row: r, col: c };
-            let block = if self.data.edit(r, c).is_none() {
+            let block = if !self.blocks.is_empty() && self.data.edit(r, c).is_none() {
                 self.blocks.iter().rev().find(|b| b.range.contains(at))
             } else {
                 None
@@ -155,7 +155,7 @@ impl SaveFeed<'_> {
             }
             row.push(OutCell {
                 value: raw.clone(),
-                formula: self.data.formula(r, c),
+                formula: self.data.formula_in(src_rows, r, c),
                 style,
             });
         }

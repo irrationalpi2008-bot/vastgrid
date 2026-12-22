@@ -540,6 +540,9 @@ impl LogicalTable {
 
     /// The user's edit of a cell (spill cells are not edits).
     pub fn edit(&self, r: Row, c: Col) -> Option<&CellEdit> {
+        if self.overlay.cells.is_empty() {
+            return None;
+        }
         self.overlay.cells.get(&(r, c))
     }
 
@@ -583,6 +586,42 @@ impl LogicalTable {
         Some((self.src_row(r)?, self.src_col(c)?))
     }
 
+    /// [`Self::src_cell`] for a caller that already knows `src_rows()` (`TableSource::info` is
+    /// not free, so per-cell loops read the row count once).
+    pub fn src_cell_in(&self, src_rows: u64, r: Row, c: Col) -> Option<(Row, Col)> {
+        let sr = match &self.overlay.rows_map {
+            Some(m) => m.get(r)?,
+            None => (r < src_rows).then_some(r)?,
+        };
+        Some((sr, self.src_col(c)?))
+    }
+
+    /// [`TableSource::style`] given `src_rows()` (see [`Self::src_cell_in`]).
+    pub fn style_in(&self, src_rows: u64, row: Row, col: Col) -> StyleId {
+        if row >= src_rows {
+            return 0;
+        }
+        match self.src_cell_in(src_rows, row, col) {
+            Some((sr, sc)) => self.src.style(sr, sc),
+            None => 0,
+        }
+    }
+
+    /// [`TableSource::formula`] given `src_rows()` (see [`Self::src_cell_in`]).
+    pub fn formula_in(&self, src_rows: u64, row: Row, col: Col) -> Option<Cow<'_, str>> {
+        match self.edit(row, col) {
+            Some(e) if e.formula => {
+                Some(Cow::Borrowed(e.input.strip_prefix('=').unwrap_or(&e.input)))
+            }
+            Some(_) => None,
+            None if row < src_rows => {
+                let (sr, sc) = self.src_cell_in(src_rows, row, col)?;
+                self.src.formula(sr, sc)
+            }
+            None => None,
+        }
+    }
+
     /// Value as seen by formulas and the feed (edits first, then the source).
     pub fn value(&self, r: Row, c: Col) -> Value {
         match self.cell_raw(r, c) {
@@ -607,6 +646,9 @@ impl LogicalTable {
 
     /// Number-format code that applies to a cell, if any override exists.
     pub fn fmt_override(&self, r: Row, c: Col) -> Option<&Arc<str>> {
+        if self.overlay.fmt.is_empty() && self.overlay.col_fmt.is_empty() {
+            return None;
+        }
         self.overlay
             .fmt
             .get(&(r, c))
@@ -912,26 +954,10 @@ impl TableSource for LogicalTable {
         }
     }
     fn formula(&self, row: Row, col: Col) -> Option<Cow<'_, str>> {
-        match self.edit(row, col) {
-            Some(e) if e.formula => {
-                Some(Cow::Borrowed(e.input.strip_prefix('=').unwrap_or(&e.input)))
-            }
-            Some(_) => None,
-            None if row < self.src_rows() => {
-                let (sr, sc) = self.src_cell(row, col)?;
-                self.src.formula(sr, sc)
-            }
-            None => None,
-        }
+        self.formula_in(self.src_rows(), row, col)
     }
     fn style(&self, row: Row, col: Col) -> StyleId {
-        if row >= self.src_rows() {
-            return 0;
-        }
-        match self.src_cell(row, col) {
-            Some((sr, sc)) => self.src.style(sr, sc),
-            None => 0,
-        }
+        self.style_in(self.src_rows(), row, col)
     }
     fn byte_search(
         &self,
