@@ -21,7 +21,7 @@
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="vastgrid">
-        <Component Id="MainExecutable" Bitness="always64">
+        <Component Id="MainExecutable" Guid="000F5D2B-7DB7-4D88-BD68-5BCCD9FF378D" Bitness="always64">
           <File Id="vastgrid.exe" Source="$(BinDir)\vastgrid.exe" KeyPath="yes">
             <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="vastgrid"
                       Description="Fast spreadsheet for huge CSV, TSV and XLSX files"
@@ -30,9 +30,8 @@
           <!-- Adds the install folder to the system PATH so "vastgrid FILE" works from a shell. -->
           <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no"
                        Part="last" Action="set" System="yes" />
-        </Component>
-        <Component Id="Docs" Bitness="always64">
-          <File Id="README.md" Source="$(RootDir)\README.md" KeyPath="yes" />
+          <!-- Docs live in the same component (fixed Guid above: never change it, the exe has no version resource). -->
+          <File Id="README.md" Source="$(RootDir)\README.md" />
           <File Id="CHANGELOG.md" Source="$(RootDir)\CHANGELOG.md" />
           <File Id="LICENSE_MIT" Name="LICENSE-MIT.txt" Source="$(RootDir)\LICENSE-MIT" />
           <File Id="LICENSE_APACHE" Name="LICENSE-APACHE.txt" Source="$(RootDir)\LICENSE-APACHE" />
@@ -43,7 +42,6 @@
 
     <Feature Id="Main" Title="vastgrid" Level="1">
       <ComponentRef Id="MainExecutable" />
-      <ComponentRef Id="Docs" />
     </Feature>
   </Package>
 </Wix>
