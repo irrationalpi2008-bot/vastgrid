@@ -18,6 +18,13 @@ Tiny hand-made files exercised by `crates/vg-csv/src/tests.rs`.
 | unterminated.csv | quoted field that runs to EOF (warns) |
 | empty.csv / header_only.csv / no_trailing_newline.csv | degenerate shapes |
 | leading_zero_ids.csv | leading-zero strings stay text (col_hint) |
+| enc_utf8_nobom.csv | UTF-8 without BOM: accented letters, euro sign, CJK, an emoji, no trailing newline |
+| enc_utf16le_bom_crlf.csv / enc_utf16be_bom_crlf.csv | UTF-16 with BOM, CRLF, quoted CRLF inside a field, surrogate pair, doubled quotes |
+| enc_cp1252_smart.csv | windows-1252 bytes 0x80 (euro), 0x93/0x94 (smart quotes), 0xE9, 0x85, 0x96 and a quoted field |
+
+The `enc_*` files and every other fixture are also exercised by
+`crates/vg-csv/tests/save_roundtrip.rs` (open -> save -> reopen; saves are always UTF-8).
+`.gitattributes` marks the directory `-text` so line endings stay byte-exact on Windows checkouts.
 
 `unverified`: all-text files get no header row (text_header.csv; Excel never promotes one, the
 user can override), and lenient stray-quote

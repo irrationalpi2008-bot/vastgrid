@@ -9,7 +9,8 @@ use proptest::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vg_core::{
-    Cancel, Col, CoreError, Eol, ErrorKind, NoopNotifier, OutCell, Raw, Row, SheetFeed, TableSource,
+    Cancel, Col, ColType, CoreError, Eol, ErrorKind, NoopNotifier, OutCell, Raw, Row, SheetFeed,
+    TableSource,
 };
 use vg_csv::{write_csv, CsvOptions, CsvTable, CsvWriteOptions};
 
@@ -435,6 +436,10 @@ fn lossless_text_round_trip() {
         &[" \t", "TRUE", "#N/A"],
     ]);
     assert_eq!(grid(&t), want);
+    // Leading zeros and >15-digit strings are not numbers; formula-like text is text.
+    assert_eq!(t.col_hint(0), ColType::Text);
+    assert!(!vg_csv::is_number("007") && !vg_csv::is_number("12345678901234567890"));
+    assert_ne!(vg_csv::classify("=1+2"), ColType::Number);
     let bytes = save_bytes(&TableFeed(&t), &wopts(b',', Eol::Lf, false));
     // Only the leading-space cell gains quotes.
     assert_eq!(

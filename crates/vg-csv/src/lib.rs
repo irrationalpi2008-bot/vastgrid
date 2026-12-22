@@ -160,8 +160,9 @@ pub fn index_records_reference(buf: &[u8], delim: u8, quote: u8) -> Vec<u64> {
 
 #[derive(Clone, Debug)]
 pub struct CsvWriteOptions {
+    /// Field separator; must not be `"`, CR or LF.
     pub delimiter: u8,
-    /// UTF-8 BOM (Excel needs it to detect UTF-8).
+    /// UTF-8 BOM (Excel needs it to detect UTF-8). The writer only emits UTF-8.
     pub bom: bool,
     pub eol: Eol,
     /// Reserved: "as displayed" text is produced by the SheetFeed provider (vg-doc); the writer only serialises Raw cells.
@@ -170,12 +171,22 @@ pub struct CsvWriteOptions {
 
 /// Streams `feed` to `<out>.tmp` then atomically renames over `out`. Quotes a field iff it contains
 /// the delimiter, a quote, CR/LF, or leading/trailing space (Excel rules). Cells whose text starts
-/// with = + - @ are written verbatim (CSV is data, not formulas).
+/// with = + - @ are written verbatim, without quotes or an apostrophe, as Excel does (CSV is
+/// data, not formulas; formula-injection mitigation is not the writer's job).
 ///
 /// Numbers use the shortest round-trip text ([`format_number`]), booleans `TRUE`/`FALSE`,
-/// errors their `#...` text; formulas are ignored (the cached value is written). The caller must
-/// drop any [`CsvTable`] mapping `out` first (Windows cannot replace a mapped file). On error or
-/// cancellation the temporary file is removed and `out` is untouched.
+/// errors their `#...` text; formulas are ignored (the cached value is written). Rows are
+/// written as wide as the feed yields them (ragged rows stay ragged).
+///
+/// The output is always UTF-8, with a BOM when [`CsvWriteOptions::bom`] is set: UTF-16 and
+/// legacy code-page inputs are saved as UTF-8. Two cases are quoted beyond the Excel rule so
+/// that [`CsvTable::open`] reads the file back exactly: a first field of the file that starts
+/// with U+FEFF (it would be taken for a BOM), and a number / boolean / error whose text
+/// contains an unusual delimiter (such as `-`, `.`, a digit or a letter).
+///
+/// Serialisation goes into ~1 MB buffers written by a helper thread, then the file is synced.
+/// The caller must drop any [`CsvTable`] mapping `out` first (Windows cannot replace a mapped
+/// file). On error or cancellation the temporary file is removed and `out` is untouched.
 pub fn write_csv(
     feed: &dyn SheetFeed,
     out: &Path,
