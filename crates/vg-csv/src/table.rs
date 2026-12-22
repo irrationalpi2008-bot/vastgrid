@@ -575,7 +575,7 @@ impl CsvTable {
         let header = OnceLock::new();
         if !dg.has_header {
             let _ = header.set(Vec::new());
-        } else if !head_mode || skip_record_from(buf, data_start, d) < n {
+        } else if !head_mode || record_terminated(buf, data_start, d) {
             let _ = header.set(header_record(buf, data_start, d));
         }
         let sample_end = n.min(data_start + HEAD_BYTES);
@@ -654,7 +654,10 @@ impl CsvTable {
     /// indexed on background threads, calling `notify.wake()` as `info().rows` grows.
     ///
     /// Non-UTF-8 input is first transcoded to a temporary UTF-8 file, which takes time
-    /// proportional to the file size.
+    /// proportional to the file size. Only the head is transcoded inside `open`: if the header
+    /// record does not fit in it, `header()` returns column letters until the rest is
+    /// transcoded and then, once, the real names (announced by a `notify.wake()`). `info().cols`
+    /// never shrinks; it may grow at that point and as wider rows are read.
     pub fn open(path: &Path, opts: CsvOptions, notify: Arc<dyn Notifier>) -> Result<Arc<CsvTable>> {
         Self::open_impl(path, opts, notify, DEFAULT_CHUNK, HEAD_BYTES)
     }
@@ -741,6 +744,8 @@ fn background_index(
                 notify.wake();
             }
             Ok(None) => {
+                // Stopped because the table is being dropped: the only case in which a header
+                // deferred by `open` (cut by the transcoded head) is never filled in.
                 inner.idx.finish();
                 return;
             }
@@ -756,9 +761,23 @@ fn background_index(
             }
         }
     }
+    // Workers are spawned with joinable handles: dropping a rayon pool only signals its threads,
+    // so they are joined below to be fully gone (TLS torn down) before indexing reports done.
+    let workers = Mutex::new(Vec::new());
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("vg-csv-{i}"))
+        .spawn_handler(|t| {
+            let mut b = std::thread::Builder::new();
+            if let Some(name) = t.name() {
+                b = b.name(name.to_owned());
+            }
+            if let Some(size) = t.stack_size() {
+                b = b.stack_size(size);
+            }
+            workers.lock().push(b.spawn(|| t.run())?);
+            Ok(())
+        })
         .build()
         .ok();
     let buf = inner.buf();
@@ -785,11 +804,28 @@ fn background_index(
         }
         !inner.stop.load(Ordering::Relaxed)
     });
+    drop(pool);
+    for w in workers.into_inner() {
+        let _ = w.join();
+    }
     if st.completed {
         b.borrow_mut().publish(buf.len() as u64);
     }
     inner.idx.finish_run(&st);
     notify.wake();
+}
+
+/// Does the record starting at `start` end with a line break inside `buf` (even as its last
+/// byte)? A record that runs to the end of `buf` unterminated may continue beyond it.
+fn record_terminated(buf: &[u8], start: usize, d: Dialect) -> bool {
+    let base = buf.as_ptr() as usize;
+    let mut last_end = buf.len();
+    let (next, _) = for_each_field(buf, start, d, |_, raw| {
+        last_end = raw.as_ptr() as usize - base + raw.len();
+        true
+    });
+    // The last field stops before its terminator; unterminated it runs to the end.
+    next < buf.len() || last_end < buf.len()
 }
 
 /// Decoded fields of the header record starting at `start`.
@@ -1037,6 +1073,10 @@ impl TableSource for CsvTable {
         }
     }
 
+    /// Header text, or the column letters when there is no header. For a transcoded file whose
+    /// header record is longer than the transcoded head, letters are returned until the
+    /// background transcode finished; the real names then replace them once (see
+    /// [`CsvTable::open`]).
     fn header(&self, col: Col) -> Cow<'_, str> {
         match self.inner.header.get().and_then(|h| h.get(col as usize)) {
             Some(s) => Cow::Borrowed(s.as_str()),
