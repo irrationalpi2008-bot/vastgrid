@@ -66,6 +66,34 @@ pub enum BinOp {
     Union,
 }
 
+/// A construct of a formula the engine cannot calculate ([`Engine::unsupported`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Unsupported {
+    /// The text does not parse (structured table references `Table1[Col]`, external workbook
+    /// references `[1]Sheet!A1`, ...).
+    Syntax,
+    /// A workbook defined name (only LET/LAMBDA names are supported).
+    DefinedName,
+    /// A function that is neither built in nor a special form (add-in, cube, web, pivot and
+    /// other unimplemented functions).
+    Function,
+    /// A 3D reference (`Sheet1:Sheet3!A1`, `Sheet1!A1:Sheet2!B2`) or a reference to a sheet
+    /// the workbook does not have.
+    Reference,
+}
+
+impl Unsupported {
+    /// Short description for messages ("defined names", ...).
+    pub fn describe(self) -> &'static str {
+        match self {
+            Unsupported::Syntax => "structured, external or other unsupported references",
+            Unsupported::DefinedName => "defined names",
+            Unsupported::Function => "unsupported functions",
+            Unsupported::Reference => "3D or unresolvable sheet references",
+        }
+    }
+}
+
 /// One coordinate of a reference with its `$` marker. `idx` is 0-based.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Axis {
@@ -352,10 +380,39 @@ impl Engine {
     pub fn formulas_in(&self, s: SheetId, range: CellRange) -> Vec<CellRef> {
         self.inner.formulas_in(s, range)
     }
+    /// Registers a formula stored in a file at `at`: with its `cached` result like
+    /// [`Engine::set_formula_cached`] (nothing evaluated), or dirty when `cached` is None
+    /// (computed by the next recalculation). A formula the engine cannot calculate
+    /// ([`Engine::unsupported`]) is not stored: the reason comes back and the cell is left
+    /// to show its cached value.
+    pub fn set_formula_stored(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: ArrayMode,
+        cached: Option<Value>,
+    ) -> Result<(), Unsupported> {
+        self.inner.set_formula_stored(p, s, at, src, mode, cached)
+    }
+    /// What in the formula `src` (file dialect, without '=') this engine cannot calculate, if
+    /// anything: it would show `#NAME?`/`#REF!` where Excel computes a value. Formulas stored
+    /// in a file with such a construct are best left showing the value the file cached.
+    pub fn unsupported(&self, p: &dyn CellProvider, src: &str) -> Option<Unsupported> {
+        self.inner.unsupported(p, src)
+    }
     /// Input cells of `range` changed: dirty their dependents (like [`Engine::mark_changed`]
     /// for every cell of the range, in one step).
     pub fn mark_range_changed(&mut self, s: SheetId, range: CellRange) {
         self.inner.mark_range_changed(s, range)
+    }
+    /// The contents of `range` moved (rows or columns were inserted or deleted there): dirty
+    /// the formulas that read a RANGE intersecting it (whole columns and rows included),
+    /// transitively. Readers of single cells there are not touched: their references follow
+    /// the cells they read.
+    pub fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
+        self.inner.mark_range_readers_changed(s, range)
     }
     /// The range a dynamic-array formula at `at` currently spills into (anchor included); None
     /// when it holds no formula, does not spill, or is blocked (`#SPILL!`).

@@ -95,6 +95,34 @@ pub trait Formulas: Send {
     ) -> std::result::Result<(), String> {
         Err("cached formulas are not supported".into())
     }
+    /// Registers a formula stored in the source: with its cached result (nothing evaluated)
+    /// or dirty when `cached` is None, unless the engine cannot calculate it (see
+    /// `vg_formula::Engine::set_formula_stored`); then nothing is stored and the reason is
+    /// returned.
+    fn set_formula_stored(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: vg_formula::ArrayMode,
+        cached: Option<Value>,
+    ) -> std::result::Result<(), vg_formula::Unsupported> {
+        match cached {
+            Some(v) => self.set_formula_cached(p, s, at, src, mode, v),
+            None => self.set_formula_mode(s, at, src, mode),
+        }
+        .map_err(|_| vg_formula::Unsupported::Syntax)
+    }
+    /// What in `src` the engine cannot calculate, if anything (see
+    /// `vg_formula::Engine::unsupported`).
+    fn unsupported(
+        &mut self,
+        _p: &dyn CellProvider,
+        _src: &str,
+    ) -> Option<vg_formula::Unsupported> {
+        None
+    }
     /// Array semantics of the formula stored at `at` (None: no stored formula there).
     fn array_mode(&self, _s: SheetId, _at: CellRef) -> Option<vg_formula::ArrayMode> {
         None
@@ -115,6 +143,11 @@ pub trait Formulas: Send {
                 self.mark_changed(s, CellRef { row, col });
             }
         }
+    }
+    /// The contents of `range` moved (an insert or delete): dirty the formulas that read a
+    /// range intersecting it.
+    fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
+        self.mark_range_changed(s, range);
     }
 }
 
@@ -480,6 +513,21 @@ impl Formulas for EngineFormulas {
             .set_formula_cached(p, s, at, src, mode, cached)
             .map_err(|e| e.to_string())
     }
+    fn set_formula_stored(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: vg_formula::ArrayMode,
+        cached: Option<Value>,
+    ) -> std::result::Result<(), vg_formula::Unsupported> {
+        self.engine()
+            .set_formula_stored(p, s, at, src, mode, cached)
+    }
+    fn unsupported(&mut self, p: &dyn CellProvider, src: &str) -> Option<vg_formula::Unsupported> {
+        self.engine().unsupported(p, src)
+    }
     fn array_mode(&self, s: SheetId, at: CellRef) -> Option<vg_formula::ArrayMode> {
         self.engine.as_ref().and_then(|e| e.array_mode(s, at))
     }
@@ -495,6 +543,11 @@ impl Formulas for EngineFormulas {
     fn mark_range_changed(&mut self, s: SheetId, range: CellRange) {
         if let Some(e) = &mut self.engine {
             e.mark_range_changed(s, range);
+        }
+    }
+    fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
+        if let Some(e) = &mut self.engine {
+            e.mark_range_readers_changed(s, range);
         }
     }
 }

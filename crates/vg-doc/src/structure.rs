@@ -68,7 +68,7 @@ use crate::backend::SourceKind;
 use crate::overlay::{AxisMap, CellEdit, Key, LogicalTable, Overlay};
 use crate::refs::{adjust_formula, RefCtx, RefEdit};
 use crate::shared::{Block, DocShared, Sheet};
-use crate::source::SrcFormula;
+use crate::source::{Skipped, SrcFormula};
 use crate::undo::{resync, Command};
 use crate::{poisoned, DocError, Document, JobResult, Kind, Work, MAX_CELL_OP};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -272,9 +272,10 @@ impl Document {
                 total: cells,
             });
             let weak = Arc::downgrade(&sh);
+            let epoch = self.shared.calc_epoch.load(Ordering::Acquire);
             let spawned = std::thread::Builder::new()
                 .name("vg-formula-scan".into())
-                .spawn(move || scan_thread(weak, src, done, cells));
+                .spawn(move || scan_thread(weak, src, done, cells, epoch));
             if spawned.is_err() {
                 *state = None;
             }
@@ -305,6 +306,47 @@ impl Document {
         })
     }
 
+    /// Formulas stored in the workbook that this version cannot calculate (workbook defined
+    /// names, functions it does not implement, 3D, structured or external references): they
+    /// keep showing the values saved in the file and are not recalculated when their inputs
+    /// change. One message per sheet and reason, e.g. "Sheet1: 3 formulas use defined names
+    /// ...". Known once [`Document::source_formulas_ready`] (empty before).
+    pub fn formulas_not_recalculated(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, sh) in self.shared.sheet_list().iter().enumerate() {
+            let src = sh.data().src.clone();
+            let Ok(st) = sh.src_formulas.lock() else {
+                continue;
+            };
+            let skipped = match st.as_ref() {
+                Some(
+                    FormulaScan::Done {
+                        src: w, skipped, ..
+                    }
+                    | FormulaScan::TooLarge {
+                        src: w, skipped, ..
+                    },
+                ) if same_src(w, &src) => skipped,
+                _ => continue,
+            };
+            let name = self.meta.get(i).map_or("", |m| m.name.as_str());
+            for &(why, n) in skipped.counts() {
+                let what = if n == 1 {
+                    "formula uses"
+                } else {
+                    "formulas use"
+                };
+                out.push(format!(
+                    "{name}: {n} {what} {} and keep{} the value saved in the file (not \
+                     recalculated)",
+                    why.describe(),
+                    if n == 1 { "s" } else { "" }
+                ));
+            }
+        }
+        out
+    }
+
     /// Source cells holding formulas (SOURCE coordinates) of every sheet, from the background
     /// scans (waiting up to [`SCAN_WAIT`] for running ones).
     fn source_formulas(
@@ -330,7 +372,7 @@ impl Document {
                 }
                 let state = sh.src_formulas.lock().map_err(|_| poisoned())?;
                 match state.as_ref() {
-                    Some(FormulaScan::Done { src: w, cells }) if same_src(w, src) => {
+                    Some(FormulaScan::Done { src: w, cells, .. }) if same_src(w, src) => {
                         out.push(cells.clone())
                     }
                     Some(FormulaScan::TooLarge { src: w, cells, .. }) if same_src(w, src) => {
@@ -375,6 +417,8 @@ pub enum FormulaScan {
     Done {
         src: Weak<dyn TableSource>,
         cells: SourceCells,
+        /// Formulas left unregistered (the engine cannot calculate them).
+        skipped: Skipped,
     },
     /// More than [`MAX_FORMULA_SCAN`] cells: not scanned for structural edits. The formulas
     /// were still registered with the engine when the source could enumerate them cheaply
@@ -383,6 +427,8 @@ pub enum FormulaScan {
         src: Weak<dyn TableSource>,
         cells: u64,
         registered: Option<SourceCells>,
+        /// Formulas left unregistered (the engine cannot calculate them).
+        skipped: Skipped,
     },
 }
 
@@ -414,7 +460,15 @@ fn same_src(w: &Weak<dyn TableSource>, src: &Arc<dyn TableSource>) -> bool {
 /// over, released before a replace). Once the formulas are known they are registered with
 /// the formula engine (`crate::source::register`) before the scan reports `Done`, so a
 /// structural edit (which waits for `Done`) always finds them registered.
-fn scan_thread(sheet: Weak<Sheet>, src: Arc<dyn TableSource>, done: Arc<AtomicU64>, cells: u64) {
+/// Scans (and registers with the engine of epoch `epoch`, see `DocShared::calc_epoch`) the
+/// formulas of `src`.
+fn scan_thread(
+    sheet: Weak<Sheet>,
+    src: Arc<dyn TableSource>,
+    done: Arc<AtomicU64>,
+    cells: u64,
+    epoch: u64,
+) {
     let alive = || {
         sheet
             .upgrade()
@@ -423,9 +477,9 @@ fn scan_thread(sheet: Weak<Sheet>, src: Arc<dyn TableSource>, done: Arc<AtomicU6
     let too_large = cells > MAX_FORMULA_SCAN;
     let found = scan_source_formulas(&*src, &alive, &done, too_large);
     let Some(sh) = sheet.upgrade() else { return };
-    let registered = match (&found, sh.doc.upgrade()) {
-        (Some(list), Some(doc)) => crate::source::register(&doc, &sh, &src, list),
-        _ => false,
+    let (registered, skipped) = match (&found, sh.doc.upgrade()) {
+        (Some(list), Some(doc)) => crate::source::register(&doc, &sh, &src, list, epoch),
+        _ => (false, Skipped::default()),
     };
     let Ok(mut state) = sh.src_formulas.lock() else {
         return;
@@ -442,10 +496,12 @@ fn scan_thread(sheet: Weak<Sheet>, src: Arc<dyn TableSource>, done: Arc<AtomicU6
             src: Arc::downgrade(&src),
             cells,
             registered: p.filter(|_| registered),
+            skipped,
         }),
         (false, Some(cells)) => Some(FormulaScan::Done {
             src: Arc::downgrade(&src),
             cells,
+            skipped,
         }),
         (false, None) => None,
     };
@@ -542,6 +598,25 @@ pub struct AxisEdit {
 }
 
 impl AxisEdit {
+    /// The cells whose contents move (or go): every row (column) from the edit on.
+    fn band(self) -> CellRange {
+        if self.rows {
+            CellRange {
+                r0: self.at.min(vg_formula::MAX_ROW),
+                c0: 0,
+                r1: vg_formula::MAX_ROW,
+                c1: vg_formula::MAX_COL as Col,
+            }
+        } else {
+            CellRange {
+                r0: 0,
+                c0: self.at.min(vg_formula::MAX_COL) as Col,
+                r1: vg_formula::MAX_ROW,
+                c1: vg_formula::MAX_COL as Col,
+            }
+        }
+    }
+
     fn of(e: &RefEdit) -> Option<AxisEdit> {
         let (rows, insert, at, n) = match *e {
             RefEdit::InsertRows { at, n } => (true, true, at, n),
@@ -798,6 +873,12 @@ pub(crate) fn apply_change(doc: &DocShared, ch: &StructureChange, forward: bool)
                     &blocks,
                     src_cells.as_deref().map(|v| v.as_slice()),
                 );
+                if let Some(ax) = d.shift {
+                    // Formulas whose text did not change but that read a range whose contents
+                    // moved (a whole column or row, a range ending past the edit), here or on
+                    // another sheet, were registered with their old results: recalculate them.
+                    calc.f.mark_range_readers_changed(d.sheet, ax.band());
+                }
                 continue;
             }
             for (k, old, new) in &d.cells {
@@ -813,7 +894,9 @@ pub(crate) fn apply_change(doc: &DocShared, ch: &StructureChange, forward: bool)
                         calc.f.mark_changed(d.sheet, at);
                         if target.is_none() {
                             // A rewritten source formula is undone: the source's shows again.
-                            crate::source::restore(&mut calc, d.sheet, &st.data, &st.blocks, *k);
+                            crate::source::restore(
+                                doc, &mut calc, d.sheet, &st.data, &st.blocks, *k,
+                            );
                         }
                     }
                 }

@@ -386,3 +386,64 @@ fn mark_range_changed_dirties_readers_of_any_cell_in_it() {
     assert_eq!(e.value(S, at("A1")), Some(n(2.0)));
     assert_eq!(e.value(S, at("A2")), Some(n(4.0)));
 }
+
+#[test]
+fn mark_range_readers_changed_dirties_range_readers_only() {
+    let p = Prov::default();
+    p.set("B1", n(1.0));
+    p.set("B5", n(4.0));
+    let mut e = eng();
+    // Deliberately stale cached values.
+    cached(&mut e, &p, "A1", "SUM(B:B)", n(99.0));
+    cached(&mut e, &p, "A2", "B5*2", n(99.0));
+    cached(&mut e, &p, "A3", "A1+1", n(99.0));
+    cached(&mut e, &p, "A4", "SUM(B1:B2)", n(99.0));
+    // Rows from 3 on moved.
+    e.mark_range_readers_changed(S, rng("A3", "XFD1048576"));
+    recalc(&mut e, &p);
+    assert_eq!(e.value(S, at("A1")), Some(n(5.0)), "whole column reader");
+    assert_eq!(e.value(S, at("A3")), Some(n(6.0)), "its dependents too");
+    assert_eq!(
+        e.value(S, at("A2")),
+        Some(n(99.0)),
+        "single-cell readers untouched"
+    );
+    assert_eq!(
+        e.value(S, at("A4")),
+        Some(n(99.0)),
+        "ranges outside untouched"
+    );
+}
+
+#[test]
+fn unsupported_constructs_are_reported() {
+    use vg_formula::Unsupported as U;
+    let p = Prov::default();
+    let e = eng();
+    let cases: &[(&str, Option<U>)] = &[
+        ("B1*2", None),
+        ("SUM(Sheet2!A:A)", None),
+        ("_xlfn.XLOOKUP(B1,B1:B3,C1:C3)", None),
+        ("_xlfn.LET(_xlpm.x,B1,_xlpm.x*2)", None),
+        ("LET(f,LAMBDA(v,v*2),f(3))", None),
+        ("_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1)(2)", None),
+        ("MAP(B1:B2,LAMBDA(v,v*2))", None),
+        ("IF(B1,INDIRECT(\"A1\"),0)", None),
+        ("_xlfn.SINGLE(B1)*2", None),
+        ("B1*Rate", Some(U::DefinedName)),
+        ("LET(x,1,x+Rate)", Some(U::DefinedName)),
+        ("LEN(HYPERLINK(\"http://x/\",\"go\"))", Some(U::Function)),
+        ("GETPIVOTDATA(\"x\",A1)", Some(U::Function)),
+        ("CUBEVALUE(\"x\")", Some(U::Function)),
+        ("_xll.MYUDF(B1)", Some(U::Function)),
+        ("SUM(Sheet1:Sheet2!C1)+B1", Some(U::Reference)),
+        ("SUM(Sheet1!A1:Sheet2!B2)", Some(U::Reference)),
+        ("Missing!A1+1", Some(U::Reference)),
+        ("Table1[Col]+B1", Some(U::Syntax)),
+        ("[1]Other!A1+B1", Some(U::Syntax)),
+    ];
+    for (src, want) in cases {
+        assert_eq!(e.unsupported(&p, src), *want, "{src}");
+    }
+    assert_eq!(U::DefinedName.describe(), "defined names");
+}

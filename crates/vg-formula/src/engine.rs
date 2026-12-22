@@ -198,6 +198,56 @@ impl RangeIndex {
     }
 }
 
+/// Nodes that read one cell, each with the generation it had when it registered (a node
+/// whose generation moved on no longer depends on the cell). Small lists stay inline; a cell
+/// many formulas read (a shared constant like `$C$1`) switches to a map, so registering and
+/// re-registering a reader is O(1) rather than a scan of every other reader.
+enum Dependents {
+    Few(SmallVec<[(Node, u32); 2]>),
+    Many(FxHashMap<Node, u32>),
+}
+
+/// Readers above this count are kept in a map.
+const FEW_DEPENDENTS: usize = 16;
+
+impl Default for Dependents {
+    fn default() -> Self {
+        Dependents::Few(SmallVec::new())
+    }
+}
+
+impl Dependents {
+    /// Records (or refreshes) `n` at generation `gen`.
+    fn set(&mut self, n: Node, gen: u32) {
+        match self {
+            Dependents::Few(v) => {
+                if let Some(e) = v.iter_mut().find(|(m, _)| *m == n) {
+                    e.1 = gen;
+                    return;
+                }
+                if v.len() < FEW_DEPENDENTS {
+                    v.push((n, gen));
+                    return;
+                }
+                let mut m: FxHashMap<Node, u32> = v.iter().copied().collect();
+                m.insert(n, gen);
+                *self = Dependents::Many(m);
+            }
+            Dependents::Many(m) => {
+                m.insert(n, gen);
+            }
+        }
+    }
+
+    /// Appends every (node, generation) to `out`.
+    fn extend_into(&self, out: &mut Vec<(Node, u32)>) {
+        match self {
+            Dependents::Few(v) => out.extend(v.iter().copied()),
+            Dependents::Many(m) => out.extend(m.iter().map(|(n, g)| (*n, *g))),
+        }
+    }
+}
+
 /// Range dependencies currently registered for a node.
 struct NodeDeps {
     epoch: u64,
@@ -212,7 +262,7 @@ pub struct EngineImpl {
     /// Row-major index of stored formula cells per sheet.
     idx: FxHashMap<SheetId, BTreeSet<(Row, Col)>>,
     blocks: Vec<Option<Block>>,
-    point_deps: FxHashMap<Key, SmallVec<[(Node, u32); 2]>>,
+    point_deps: FxHashMap<Key, Dependents>,
     range_deps: FxHashMap<SheetId, RangeIndex>,
     /// Range dependencies currently registered per node (epoch-tagged in `range_deps`).
     node_deps: FxHashMap<Node, NodeDeps>,
@@ -1095,6 +1145,40 @@ impl EngineImpl {
         cached: Option<(&dyn CellProvider, Value)>,
     ) -> Result<(), ParseError> {
         let expr = parse_at(src, s)?;
+        self.define_expr(s, at, src, expr, mode, cached);
+        Ok(())
+    }
+
+    /// A formula stored in a file: registered like [`Self::set_formula_cached`] (with its
+    /// cached result) or dirty (`cached` None), unless the engine cannot calculate it
+    /// ([`Self::unsupported`]); then nothing is stored and the reason is returned.
+    pub(crate) fn set_formula_stored(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: crate::ArrayMode,
+        cached: Option<Value>,
+    ) -> Result<(), crate::Unsupported> {
+        let expr = parse_at(src, s).map_err(|_| crate::Unsupported::Syntax)?;
+        if let Some(u) = self.unsupported_expr(p, &expr) {
+            return Err(u);
+        }
+        self.define_expr(s, at, src, expr, mode, cached.map(|v| (p, v)));
+        Ok(())
+    }
+
+    /// [`Self::define`] of a parsed formula.
+    fn define_expr(
+        &mut self,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        expr: Expr,
+        mode: crate::ArrayMode,
+        cached: Option<(&dyn CellProvider, Value)>,
+    ) {
         self.version += 1;
         let gen = self.next_gen();
         let statics = static_cells(&expr);
@@ -1158,7 +1242,7 @@ impl EngineImpl {
                 self.changed.push((s, cell_range(at)));
                 self.propagate_except(s, spill_range.unwrap_or(cell_range(at)), k);
             }
-            return Ok(());
+            return;
         }
         // A formula entered inside another formula's spill range blocks it.
         self.wake_spills(s, cell_range(at), Some(at));
@@ -1166,7 +1250,28 @@ impl EngineImpl {
         self.dirty.insert(k);
         self.changed.push((s, cell_range(at)));
         self.propagate(s, cell_range(at));
-        Ok(())
+    }
+
+    /// The first construct of the formula `src` the evaluator cannot calculate (None: it can).
+    pub(crate) fn unsupported(
+        &self,
+        p: &dyn CellProvider,
+        src: &str,
+    ) -> Option<crate::Unsupported> {
+        let Ok(expr) = parse_at(src, SheetId(0)) else {
+            return Some(crate::Unsupported::Syntax);
+        };
+        self.unsupported_expr(p, &expr)
+    }
+
+    fn unsupported_expr(&self, p: &dyn CellProvider, expr: &Expr) -> Option<crate::Unsupported> {
+        if let Some(u) = crate::lambda::unsupported_in(expr, &self.reg) {
+            return Some(u);
+        }
+        let missing_sheet = crate::shift::precedents(expr)
+            .iter()
+            .any(|r| r.sheet.as_deref().is_some_and(|n| p.sheet_id(n).is_none()));
+        missing_sheet.then_some(crate::Unsupported::Reference)
     }
 
     /// Precedents of `expr` (written at sheet `s`) as ranges, resolved without evaluating:
@@ -1646,7 +1751,7 @@ impl EngineImpl {
                         col: rect.c0,
                     },
                 )) {
-                    found.extend(v.iter().copied());
+                    v.extend_into(&mut found);
                 }
                 if let Some(ri) = self.range_deps.get(&s) {
                     ri.query_point(
@@ -1663,14 +1768,14 @@ impl EngineImpl {
                     for r in rect.r0..=rect.r1 {
                         for c in rect.c0..=rect.c1 {
                             if let Some(v) = self.point_deps.get(&(s, CellRef { row: r, col: c })) {
-                                found.extend(v.iter().copied());
+                                v.extend_into(&mut found);
                             }
                         }
                     }
                 } else {
                     for ((ps, at), v) in &self.point_deps {
                         if *ps == s && rect.contains(*at) {
-                            found.extend(v.iter().copied());
+                            v.extend_into(&mut found);
                         }
                     }
                 }
@@ -1734,9 +1839,7 @@ impl EngineImpl {
                         col: r.c0,
                     },
                 );
-                let v = self.point_deps.entry(k).or_default();
-                v.retain(|(m, _)| *m != n);
-                v.push((n, gen));
+                self.point_deps.entry(k).or_default().set(n, gen);
             } else {
                 ranges.push(*d);
             }
@@ -2286,6 +2389,54 @@ impl EngineImpl {
         self.version += 1;
         self.wake_spills(s, range, None);
         self.propagate(s, range);
+    }
+
+    /// Dirties (transitively) the nodes with a RANGE dependency intersecting `range`; readers
+    /// of single cells there are left alone.
+    pub(crate) fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
+        let mut ranged: Vec<(Node, u64)> = Vec::new();
+        if let Some(ri) = self.range_deps.get(&s) {
+            ri.query_rect(range, &mut ranged);
+        }
+        if ranged.is_empty() {
+            return;
+        }
+        self.version += 1;
+        for (n, e) in ranged {
+            if !self.range_entry_live(n, e) {
+                continue;
+            }
+            match n {
+                Node::Cell(k) => {
+                    let Some(fc) = self.cells.get_mut(&k) else {
+                        continue;
+                    };
+                    if fc.dirty {
+                        continue;
+                    }
+                    fc.dirty = true;
+                    let spill = fc.spill.as_ref().map(|sp| sp.range);
+                    self.dirty.insert(k);
+                    self.propagate(k.0, cell_range(k.1));
+                    if let Some(r) = spill {
+                        self.propagate(k.0, r);
+                    }
+                }
+                Node::Block(i) => {
+                    let Some(Some(b)) = self.blocks.get(i as usize) else {
+                        continue;
+                    };
+                    if b.stale.get() {
+                        continue;
+                    }
+                    b.stale.set(true);
+                    b.cache.borrow_mut().clear();
+                    let (bs, br) = (b.sheet, b.range);
+                    self.changed.push((bs, br));
+                    self.propagate(bs, br);
+                }
+            }
+        }
     }
 
     pub(crate) fn ensure(&mut self, p: &dyn CellProvider, s: SheetId, at: CellRef) -> Value {

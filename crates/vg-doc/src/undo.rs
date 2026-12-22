@@ -197,7 +197,7 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
                     });
                     // Source formulas the block covered show again.
                     let (data, blocks) = (st.data.clone(), st.blocks.clone());
-                    crate::source::restore_range(&mut calc, &sh, &data, &blocks, block.range);
+                    crate::source::restore_range(doc, &mut calc, &sh, &data, &blocks, block.range);
                     for c in removed {
                         if let Some(e) = c.old.as_ref().filter(|e| e.formula) {
                             let _ = calc.f.set_formula(*sheet, cell(c.key), &e.input[1..]);
@@ -278,7 +278,7 @@ pub fn set_cells(
                     calc.f.mark_changed(sheet, cell(*k));
                     if e.is_none() && tracks {
                         // Back to the source: a formula stored there shows (and counts) again.
-                        crate::source::restore(&mut calc, sheet, &st.data, &st.blocks, *k);
+                        crate::source::restore(doc, &mut calc, sheet, &st.data, &st.blocks, *k);
                     }
                 }
             }

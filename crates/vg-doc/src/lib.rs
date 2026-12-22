@@ -390,6 +390,7 @@ impl Document {
                 events: Mutex::new(Vec::new()),
                 notify,
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
+                calc_epoch: std::sync::atomic::AtomicU64::new(0),
             }
         });
         let n = opened.sheets.len();
@@ -1603,6 +1604,7 @@ impl Document {
             None => (None, None),
         };
         if let Ok(mut calc) = self.shared.calc.lock() {
+            self.shared.calc_epoch.fetch_add(1, Ordering::AcqRel);
             let old = std::mem::replace(
                 &mut *calc,
                 Calc::new(self.shared.backend.new_formulas(&opened.props)),

@@ -28,6 +28,16 @@
 //! overlay's spill map) or nothing, and the anchor is never blocked by its own cached cells.
 //! A re-spill that shrinks leaves the cells it no longer covers empty, as in Excel.
 //!
+//! Formulas the engine cannot calculate (workbook defined names, functions it does not
+//! implement, 3D / structured / external references: `vg_formula::Engine::unsupported`) are
+//! not registered: they keep the value the file cached instead of turning into `#NAME?` on
+//! the first edit of a precedent, and are counted per sheet ([`Skipped`],
+//! `Document::formulas_not_recalculated`).
+//!
+//! Registration belongs to one engine: a scan records `DocShared::calc_epoch` when it starts
+//! and every slice checks it under the engine lock, so a document re-targeted at another
+//! file (which replaces the engine) never receives formulas of the previous file.
+//!
 //! Recalculated values are published by the write-back (`DocShared::write_back`) in
 //! `SpillCells::calc`, which every reader (grid, jobs, provider, save feed) sees.
 use crate::calc::Calc;
@@ -39,7 +49,7 @@ use std::sync::Arc;
 use vg_core::{
     ArrayFormula, ArrayVal, CellRange, CellRef, Col, ErrorKind, Row, SheetId, TableSource, Value,
 };
-use vg_formula::ArrayMode;
+use vg_formula::{ArrayMode, Unsupported};
 
 /// Formulas registered per engine-lock acquisition.
 pub const SLICE_FORMULAS: usize = 2048;
@@ -49,6 +59,34 @@ pub struct SrcFormula {
     pub row: Row,
     pub col: Col,
     pub text: Box<str>,
+}
+
+/// Source formulas of a sheet left unregistered because the engine cannot calculate them
+/// (`vg_formula::Engine::unsupported`): they keep showing the value the file cached, so an
+/// edit never turns a correct value into `#NAME?`. Counted per reason.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Skipped {
+    counts: Vec<(Unsupported, u64)>,
+}
+
+impl Skipped {
+    /// Counts one formula skipped for `why`.
+    pub fn add(&mut self, why: Unsupported) {
+        match self.counts.iter_mut().find(|(u, _)| *u == why) {
+            Some((_, n)) => *n += 1,
+            None => self.counts.push((why, 1)),
+        }
+    }
+
+    /// Total number of skipped formulas.
+    pub fn total(&self) -> u64 {
+        self.counts.iter().map(|(_, n)| n).sum()
+    }
+
+    /// Number skipped per reason.
+    pub fn counts(&self) -> &[(Unsupported, u64)] {
+        &self.counts
+    }
 }
 
 /// Array semantics of the source formula whose array info is `af`, anchored at logical `at`.
@@ -113,23 +151,49 @@ fn shows(sh: &Sheet, src: &Arc<dyn TableSource>) -> bool {
     std::ptr::addr_eq(Arc::as_ptr(&sh.data().src), Arc::as_ptr(src))
 }
 
-/// Registers the formulas `list` stored in `src` (the source of `sh`) with the engine, then
-/// replays earlier edits (see the module docs). Returns false when the sheet stopped showing
-/// `src` midway (nothing more to do).
+/// Registers the formulas `list` stored in `src` (the source of `sh`) with the engine of
+/// epoch `epoch` (`DocShared::calc_epoch`), then replays earlier edits (see the module docs).
+/// Returns false when the sheet stopped showing `src`, or the engine was replaced, midway
+/// (nothing more to do), and the formulas left unregistered because the engine cannot
+/// calculate them.
 pub fn register(
     doc: &DocShared,
     sh: &Sheet,
     src: &Arc<dyn TableSource>,
     list: &[SrcFormula],
-) -> bool {
+    epoch: u64,
+) -> (bool, Skipped) {
     let sheet = sh.id;
+    let mut skipped = Skipped::default();
+    // Checked under the engine lock: the engine is still the one this scan started for.
+    let current = || doc.calc_epoch.load(Ordering::Acquire) == epoch;
     if list.is_empty() || !doc.calc.lock().is_ok_and(|c| c.f.tracks_source()) {
-        return true;
+        return (true, skipped);
     }
+    // Array formulas the engine cannot calculate stay plain cells with their cached values
+    // (and are counted below, when the engine refuses them).
+    let names = doc.names_provider();
+    let array_anchors: Vec<&SrcFormula> = list
+        .iter()
+        .filter(|f| src.array_formula(f.row, f.col).is_some())
+        .collect();
+    let unsupported: FxHashSet<(Row, Col)> = if array_anchors.is_empty() {
+        FxHashSet::default()
+    } else {
+        let Ok(mut calc) = doc.calc.lock() else {
+            return (false, skipped);
+        };
+        array_anchors
+            .iter()
+            .filter(|f| calc.f.unsupported(&names, &f.text).is_some())
+            .map(|f| (f.row, f.col))
+            .collect()
+    };
     // The arrays first: from now on their cached cells are formula output (masked) and
     // published as spill cells, so nothing can be blocked by them.
     let arrays: Vec<(SrcArray, ArrayFormula)> = list
         .iter()
+        .filter(|f| !unsupported.contains(&(f.row, f.col)))
         .filter_map(|f| {
             let a = src.array_formula(f.row, f.col)?;
             Some((
@@ -144,13 +208,16 @@ pub fn register(
         .collect();
     if !arrays.is_empty() {
         let Ok(_calc) = doc.calc.lock() else {
-            return false;
+            return (false, skipped);
         };
+        if !current() {
+            return (false, skipped);
+        }
         let Ok(mut st) = sh.state.write() else {
-            return false;
+            return (false, skipped);
         };
         if !std::ptr::addr_eq(Arc::as_ptr(&st.data.src), Arc::as_ptr(src)) {
-            return false;
+            return (false, skipped);
         }
         st.update_overlay(|o| {
             o.src_arrays = Arc::new(arrays.iter().map(|(a, _)| a.clone()).collect());
@@ -202,14 +269,14 @@ pub fn register(
     let mut dirty = false;
     for chunk in list.chunks(SLICE_FORMULAS) {
         let Ok(mut calc) = doc.calc.lock() else {
-            return false;
+            return (false, skipped);
         };
-        if !shows(sh, src) {
-            return false;
+        if !current() || !shows(sh, src) {
+            return (false, skipped);
         }
         let (data, blocks) = match sh.state.read() {
             Ok(st) => (st.data.clone(), st.blocks.clone()),
-            Err(_) => return false,
+            Err(_) => return (false, skipped),
         };
         let p = doc.provider();
         let inv = data.overlay.src_inverse();
@@ -233,15 +300,17 @@ pub fn register(
             let af = src.array_formula(f.row, f.col);
             let mode = mode_of(af, at);
             let cached = cached_of(&**src, f.row, f.col, af);
-            let ok = if needs_eval(&cached, mode) {
-                dirty = true;
-                calc.f.set_formula_mode(sheet, at, &f.text, mode).is_ok()
-            } else {
-                calc.f
-                    .set_formula_cached(&p, sheet, at, &f.text, mode, cached)
-                    .is_ok()
-            };
-            any |= ok;
+            let eval = needs_eval(&cached, mode);
+            match calc
+                .f
+                .set_formula_stored(&p, sheet, at, &f.text, mode, (!eval).then_some(cached))
+            {
+                Ok(()) => {
+                    dirty |= eval;
+                    any = true;
+                }
+                Err(why) => skipped.add(why),
+            }
         }
         if any {
             calc.any = true;
@@ -251,15 +320,18 @@ pub fn register(
     }
     // Replay the edits made before these formulas were in the engine.
     let Ok(mut calc) = doc.calc.lock() else {
-        return false;
+        return (false, skipped);
     };
+    if !current() {
+        return (false, skipped);
+    }
     let replayed = replay_edits(doc, &mut calc);
     drop(calc);
     if dirty || replayed {
         doc.recalc_wanted.store(true, Ordering::Release);
         doc.notify.wake();
     }
-    true
+    (true, skipped)
 }
 
 /// Marks every cell the user changed (edits, formula blocks, spills of entered formulas) as
@@ -292,6 +364,7 @@ fn replay_edits(doc: &DocShared, calc: &mut Calc) -> bool {
 /// The source formula at logical `key` shows again (an edit over it was undone, a block over
 /// it removed): registers it with the engine, dirty (its inputs may have changed meanwhile).
 pub fn restore(
+    doc: &DocShared,
     calc: &mut Calc,
     sheet: SheetId,
     data: &LogicalTable,
@@ -315,7 +388,12 @@ pub fn restore(
         return;
     };
     let mode = mode_of(data.src.array_formula(sr, sc), at);
-    if calc.f.set_formula_mode(sheet, at, &text, mode).is_ok() {
+    let names = doc.names_provider();
+    if calc
+        .f
+        .set_formula_stored(&names, sheet, at, &text, mode, None)
+        .is_ok()
+    {
         calc.any = true;
     }
 }
@@ -335,6 +413,7 @@ pub fn scanned(sh: &Sheet) -> Option<Arc<Vec<(Row, Col)>>> {
 
 /// [`restore`] for every source formula inside `range` (logical).
 pub fn restore_range(
+    doc: &DocShared,
     calc: &mut Calc,
     sh: &Sheet,
     data: &LogicalTable,
@@ -349,7 +428,7 @@ pub fn restore_range(
     for &(sr, sc) in cells.iter() {
         if let Some(k) = data.overlay.logical_of(&inv, sr, sc) {
             if range.contains(CellRef { row: k.0, col: k.1 }) {
-                restore(calc, sh.id, data, blocks, k);
+                restore(doc, calc, sh.id, data, blocks, k);
             }
         }
     }
@@ -390,14 +469,16 @@ pub fn reregister(
         };
         let mode = mode_of(data.src.array_formula(*sr, *sc), at);
         let moved = *old_key != Some(key);
-        let ok = match value {
-            Some(v) if !(moved && position_dependent(&text)) => calc
-                .f
-                .set_formula_cached(p, sheet, at, &text, mode, v.clone())
-                .is_ok(),
-            _ => calc.f.set_formula_mode(sheet, at, &text, mode).is_ok(),
+        let cached = match value {
+            Some(v) if !(moved && position_dependent(&text)) => Some(v.clone()),
+            _ => None,
         };
-        if ok {
+        // Formulas the engine cannot calculate stay unregistered (cached values).
+        if calc
+            .f
+            .set_formula_stored(p, sheet, at, &text, mode, cached)
+            .is_ok()
+        {
             calc.any = true;
         }
     }
@@ -407,4 +488,106 @@ pub fn reregister(
 fn position_dependent(text: &str) -> bool {
     let t = text.to_ascii_uppercase();
     ["ROW(", "COLUMN(", "CELL("].iter().any(|f| t.contains(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DocEvent, Document, JobResult, SaveFormat, SaveScope};
+    use std::time::{Duration, Instant};
+    use vg_core::{Cancel, NoopNotifier};
+
+    const S0: SheetId = SheetId(0);
+
+    /// A workbook whose A1:A3 hold `=B{n}*2` (saved with cached values), opened and loaded
+    /// but never polled (so no registration has started).
+    fn opened(dir: &std::path::Path) -> Document {
+        let mut doc = Document::new_empty(Arc::new(NoopNotifier));
+        for r in 0..3u64 {
+            doc.set_cell(S0, r, 1, &(r + 1).to_string()).unwrap();
+            doc.set_cell(S0, r, 0, &format!("=B{}*2", r + 1)).unwrap();
+        }
+        let path = dir.join("f.xlsx");
+        let id = doc.save(&path, SaveFormat::Xlsx, SaveScope::WholeSheet);
+        let start = Instant::now();
+        'wait: loop {
+            for e in doc.poll() {
+                if let DocEvent::JobDone { id: i, result } = e {
+                    assert!(i == id && matches!(result, JobResult::Saved(_)));
+                    break 'wait;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let doc = Document::open(&path, Arc::new(NoopNotifier)).unwrap();
+        let sh = doc.shared.sheet(S0).unwrap();
+        let start = Instant::now();
+        while !sh.data().src.info().done {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        doc
+    }
+
+    fn formulas(src: &dyn TableSource) -> Vec<SrcFormula> {
+        let mut out = Vec::new();
+        src.for_each_formula(&Cancel::new(), &mut |row, col, text| {
+            out.push(SrcFormula {
+                row,
+                col,
+                text: text.into(),
+            });
+        })
+        .unwrap()
+        .unwrap();
+        out
+    }
+
+    fn registered(doc: &Document) -> usize {
+        let calc = doc.shared.calc.lock().unwrap();
+        (0..3u64)
+            .filter(|&row| calc.f.array_mode(S0, CellRef { row, col: 0 }).is_some())
+            .count()
+    }
+
+    #[test]
+    fn registration_for_a_replaced_engine_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = opened(dir.path());
+        let sh = doc.shared.sheet(S0).unwrap();
+        let src = sh.data().src.clone();
+        let list = formulas(&*src);
+        assert_eq!(list.len(), 3);
+        // The scan started for epoch 0; the engine was replaced since (save-as re-target),
+        // while the sheet still shows the old source (the window before its data is swapped).
+        let stale = doc.shared.calc_epoch.load(Ordering::Acquire);
+        doc.shared.calc_epoch.fetch_add(1, Ordering::AcqRel);
+        let (done, _) = register(&doc.shared, &sh, &src, &list, stale);
+        assert!(!done);
+        assert_eq!(
+            registered(&doc),
+            0,
+            "nothing registered into the new engine"
+        );
+        // The current epoch registers them.
+        let now = doc.shared.calc_epoch.load(Ordering::Acquire);
+        let (done, skipped) = register(&doc.shared, &sh, &src, &list, now);
+        assert!(done);
+        assert_eq!(skipped.total(), 0);
+        assert_eq!(registered(&doc), 3);
+    }
+
+    #[test]
+    fn skipped_counts_per_reason() {
+        let mut s = Skipped::default();
+        s.add(Unsupported::DefinedName);
+        s.add(Unsupported::Function);
+        s.add(Unsupported::DefinedName);
+        assert_eq!(s.total(), 3);
+        assert_eq!(
+            s.counts(),
+            &[(Unsupported::DefinedName, 2), (Unsupported::Function, 1)]
+        );
+    }
 }

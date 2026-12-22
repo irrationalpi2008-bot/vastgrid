@@ -190,6 +190,15 @@ impl SheetFeed for Feed {
 }
 
 fn write(path: &Path, sheets: Vec<(&str, Vec<Vec<Option<C>>>)>) {
+    write_named(path, sheets, &[]);
+}
+
+/// [`write`] with workbook defined names.
+fn write_named(
+    path: &Path,
+    sheets: Vec<(&str, Vec<Vec<Option<C>>>)>,
+    names: &[vg_core::DefinedName],
+) {
     let feeds: Vec<Feed> = sheets
         .into_iter()
         .map(|(n, rows)| Feed {
@@ -204,7 +213,7 @@ fn write(path: &Path, sheets: Vec<(&str, Vec<Vec<Option<C>>>)>) {
         &vg_xlsx::WriteBook {
             sheets: &refs,
             styles: &styles,
-            names: &[],
+            names,
         },
         &vg_xlsx::WriteOptions {
             full_calc_on_load: false,
@@ -655,4 +664,264 @@ fn save_right_after_an_edit_writes_every_recalculated_value() {
         assert_eq!(*l, (1001 + i).to_string(), "row {i}");
     }
     expect(&mut doc, S0, N as u64 - 1, 0, &(1000 + N).to_string());
+}
+
+// ------------------------------------------------------------------ structural edits and
+// formulas whose text does not change but whose ranges' contents move
+
+#[test]
+fn whole_column_readers_recalculate_after_deleting_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wc.xlsx");
+    write(
+        &path,
+        vec![
+            (
+                "S",
+                vec![
+                    vec![Some(C::Num(1.0)), Some(C::F("SUM(A:A)", Some(7.0)))],
+                    vec![Some(C::Num(2.0)), Some(C::F("INDEX(A:A,2)", Some(2.0)))],
+                    vec![Some(C::Num(4.0))],
+                ],
+            ),
+            ("T", vec![vec![Some(C::F("SUM(S!A:A)", Some(7.0)))]]),
+        ],
+    );
+    let mut doc = open_ready(&path);
+    doc.delete_rows(S0, 1, 1).unwrap();
+    expect(&mut doc, S0, 0, 1, "5");
+    expect(&mut doc, S1, 0, 0, "5");
+    // Undo brings the row (and the old sums) back; redo deletes it again.
+    assert!(doc.undo());
+    expect(&mut doc, S0, 0, 1, "7");
+    expect(&mut doc, S1, 0, 0, "7");
+    expect(&mut doc, S0, 1, 1, "2");
+    assert!(doc.redo());
+    expect(&mut doc, S0, 0, 1, "5");
+    expect(&mut doc, S1, 0, 0, "5");
+    // B2 (INDEX) was deleted with its row; a fresh reader of the moved column.
+    set(&mut doc, S0, 3, 1, "=INDEX(A:A,2)");
+    expect(&mut doc, S0, 3, 1, "4");
+    // The saved file carries the recalculated values, not the old cached ones.
+    let out = dir.path().join("wc2.xlsx");
+    save_xlsx(&mut doc, &out);
+    let d2 = open(&out);
+    wait_loaded(&d2);
+    // Cached values only (the reopened document is never polled, so nothing is evaluated);
+    // a stale 7 would never turn into 5.
+    let start = Instant::now();
+    while text(&d2, S0, 0, 1) != "5" || text(&d2, S1, 0, 0) != "5" {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "saved values: {:?} {:?}",
+            text(&d2, S0, 0, 1),
+            text(&d2, S1, 0, 0)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn index_over_a_whole_column_after_inserting_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ix.xlsx");
+    write(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![Some(C::Num(1.0)), Some(C::F("INDEX(A:A,2)", Some(2.0)))],
+                vec![Some(C::Num(2.0))],
+                vec![Some(C::Num(4.0))],
+            ],
+        )],
+    );
+    let mut doc = open_ready(&path);
+    doc.insert_rows(S0, 1, 1).unwrap();
+    // A2 is the new empty row.
+    expect(&mut doc, S0, 0, 1, "0");
+    set(&mut doc, S0, 1, 0, "10");
+    expect(&mut doc, S0, 0, 1, "10");
+}
+
+#[test]
+fn whole_row_readers_recalculate_after_deleting_a_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wr.xlsx");
+    write(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![Some(C::Num(1.0)), Some(C::Num(2.0)), Some(C::Num(4.0))],
+                vec![Some(C::F("SUM(1:1)", Some(7.0)))],
+            ],
+        )],
+    );
+    let mut doc = open_ready(&path);
+    doc.delete_cols(S0, 1, 1).unwrap();
+    expect(&mut doc, S0, 1, 0, "5");
+}
+
+// ------------------------------------------------------------------ formulas the engine
+// cannot calculate keep their cached values
+
+/// Waits for a recalculation the last edit may have started, then for it to finish.
+fn settle(doc: &mut Document) {
+    for _ in 0..10 {
+        doc.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    wait(doc, "settled", |_| true);
+}
+
+#[test]
+fn unsupported_stored_formulas_keep_their_cached_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unsupported.xlsx");
+    let names = [vg_core::DefinedName {
+        name: "Rate".into(),
+        refers_to: "S!$C$1".into(),
+        scope: None,
+    }];
+    write_named(
+        &path,
+        vec![
+            (
+                "S",
+                vec![
+                    vec![
+                        Some(C::F("B1*Rate", Some(30.0))),
+                        Some(C::Num(3.0)),
+                        Some(C::Num(10.0)),
+                    ],
+                    vec![Some(C::F(
+                        "LEN(HYPERLINK(\"http://x/\"&B1,\"go\"))+B1",
+                        Some(5.0),
+                    ))],
+                    vec![Some(C::F("SUM(S:T!C1)+B1", Some(16.0)))],
+                    vec![Some(C::F("GETPIVOTDATA(\"x\",B1)", Some(7.0)))],
+                    // Supported: LET names are not defined names.
+                    vec![Some(C::F("_xlfn.LET(_xlpm.x,B1,_xlpm.x*2)", Some(6.0)))],
+                    // No cached value and unsupported: stays empty, not #NAME?.
+                    vec![Some(C::F("B1*Rate", None))],
+                    // A dynamic array with a defined name keeps its cached spill.
+                    vec![Some(C::A("B1*{1;2}*Rate", 30.0, (7, 0), true))],
+                    vec![Some(C::Num(60.0))],
+                ],
+            ),
+            ("T", vec![vec![None, None, Some(C::Num(3.0))]]),
+        ],
+        &names,
+    );
+    let mut doc = open_ready(&path);
+    let col_a = |d: &Document| -> Vec<String> { (0..8).map(|r| text(d, S0, r, 0)).collect() };
+    let before = ["30", "5", "16", "7", "6", "", "30", "60"];
+    assert_eq!(col_a(&doc), before);
+    set(&mut doc, S0, 0, 1, "4");
+    expect(&mut doc, S0, 4, 0, "8");
+    settle(&mut doc);
+    let mut after = before;
+    after[4] = "8";
+    assert_eq!(col_a(&doc), after);
+    let msgs = doc.formulas_not_recalculated();
+    let joined = msgs.join("\n");
+    assert!(
+        joined.contains("S: 3 formulas use defined names"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("S: 2 formulas use unsupported functions"),
+        "{joined}"
+    );
+    assert!(joined.contains("S: 1 formula uses 3D"), "{joined}");
+    // Editing a cell they read does not change them either (no #NAME?).
+    set(&mut doc, S0, 0, 2, "20");
+    settle(&mut doc);
+    assert_eq!(col_a(&doc), after);
+}
+
+#[test]
+fn unsupported_stored_formulas_survive_structural_edits_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unsupported2.xlsx");
+    let names = [vg_core::DefinedName {
+        name: "Rate".into(),
+        refers_to: "S!$C$1".into(),
+        scope: None,
+    }];
+    write_named(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None, Some(C::Num(3.0)), Some(C::Num(10.0))],
+                vec![Some(C::F("$B$1*Rate", Some(30.0)))],
+            ],
+        )],
+        &names,
+    );
+    let mut doc = open_ready(&path);
+    // A column inserted far right: the formula's text does not change.
+    doc.insert_cols(S0, 10, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 1, 0), "30");
+    // Typed over and undone: the stored formula shows its cached value again.
+    set(&mut doc, S0, 1, 0, "1");
+    expect(&mut doc, S0, 1, 0, "1");
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 1, 0), "30");
+    set(&mut doc, S0, 0, 1, "4");
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 1, 0), "30");
+}
+
+#[test]
+fn registration_never_feeds_the_engine_of_a_retargeted_document() {
+    // Save-as CSV while the stored formulas are still being registered: the document now
+    // shows the CSV (no formulas). The registration of the XLSX must stop rather than put
+    // its formulas into the new engine (they would recalculate CSV cells on edits).
+    const N: usize = 60_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.xlsx");
+    let rows: Vec<Vec<Option<C>>> = (0..N)
+        .map(|r| {
+            let t: &'static str = Box::leak(format!("A{}*2", r + 1).into_boxed_str());
+            vec![Some(C::Num(r as f64)), Some(C::F(t, Some(2.0 * r as f64)))]
+        })
+        .collect();
+    write(&path, vec![("S", rows)]);
+    let mut doc = open(&path);
+    wait_loaded(&doc);
+    doc.poll(); // starts the registration
+    let out = dir.path().join("big.csv");
+    let id = doc.save(
+        &out,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let g = doc.grid(S0);
+    let start = Instant::now();
+    while !g.shape().rows_exact {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Give a stale registration every chance to run.
+    for _ in 0..100 {
+        doc.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for r in [0u64, 1, 2047, 2048, 30_000, (N - 1) as u64] {
+        set(&mut doc, S0, r, 0, "1000");
+    }
+    settle(&mut doc);
+    for r in [0u64, 1, 2047, 2048, 30_000, (N - 1) as u64] {
+        assert_eq!(text(&doc, S0, r, 1), (2 * r).to_string(), "B{}", r + 1);
+        assert_eq!(doc.grid(S0).edit_text(r, 1), (2 * r).to_string());
+    }
 }

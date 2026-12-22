@@ -121,6 +121,11 @@ pub struct DocShared {
     /// Set by background work (source formula registration) that needs a recalculation;
     /// `Document::poll` starts it.
     pub recalc_wanted: std::sync::atomic::AtomicBool,
+    /// Bumped (under the `calc` lock) whenever the engine is replaced (the document is
+    /// re-targeted at another file): background registration started for the previous
+    /// engine checks it under the lock and stops, so it never feeds the new engine formulas
+    /// of the old file.
+    pub calc_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl DocShared {
@@ -146,6 +151,15 @@ impl DocShared {
                 .iter()
                 .map(|s| s.data().hiding_spill())
                 .collect(),
+            names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
+            sys: self.date_system(),
+        }
+    }
+    /// A provider that only resolves sheet names (no cell data): enough to check and to
+    /// register a formula dirty, and safe to build while a sheet's state is locked.
+    pub fn names_provider(&self) -> Provider {
+        Provider {
+            sheets: Vec::new(),
             names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
             sys: self.date_system(),
         }
