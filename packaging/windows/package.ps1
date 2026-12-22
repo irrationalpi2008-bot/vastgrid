@@ -47,6 +47,7 @@ $msi = Join-Path $out "vastgrid-$Version-x86_64.msi"
 wix build (Join-Path $root 'packaging\windows\vastgrid.wxs') -arch x64 `
   -d "Version=$msiVersion" -d "BinDir=$bin" -d "RootDir=$root" -o $msi
 if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($msi, '.wixpdb'))
 Sign-File $msi
 
 Remove-Item -Recurse -Force $work

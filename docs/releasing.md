@@ -21,7 +21,9 @@ Every platform job smoke-tests what it built before uploading: `--version` from 
 (the tarball, the AppImage, the installed `.deb`; the `.zip` and the mounted `.dmg`, including the
 x86_64 slice through Rosetta; the portable `.zip` and an `msiexec` install/uninstall), the macOS
 code signature and universal slices, and a GUI launch that opens a small CSV and must still be
-running 8 seconds later (Linux under Xvfb).
+running 8 seconds later (Linux under Xvfb; on Windows, whose CI runners have no OpenGL 3.3
+driver, the native attempt is logged and the check falls back to Mesa's llvmpipe software
+`opengl32.dll`, pinned by hash, placed next to a copy of the exe; Mesa is never shipped).
 
 All binaries are built with the workspace release profile (`lto = "fat"`, `codegen-units = 1`,
 `panic = "abort"`, stripped) and `--locked`.

@@ -39,12 +39,42 @@ if ($p.ExitCode -ne 0) { throw "msiexec /x failed: $($p.ExitCode)" }
 if (Test-Path $installed) { throw "uninstall left $installed behind" }
 Write-Host "ok  msi: uninstalled cleanly"
 
-# GUI launch with a small CSV: must still be running after 8 s.
+# GUI launch with a small CSV: must still be running after 8 s. vastgrid needs OpenGL 3.3;
+# GPU-less machines such as GitHub's Windows runners only have GDI's OpenGL 1.1. The native
+# attempt is reported; if it fails, the same exe is launched again next to Mesa's llvmpipe
+# software opengl32.dll (pinned by hash), and that launch must stay up.
 $csv = Join-Path $work 'smoke.csv'
 "id,name,amount`n1,alpha,3.5`n2,beta,4`n3,`"gamma, delta`",=1+1`n" | Set-Content -NoNewline -Path $csv
-$app = Start-Process $exe -ArgumentList "`"$csv`"" -PassThru
-Start-Sleep -Seconds 8
-if ($app.HasExited) { throw "GUI launch: vastgrid exited with code $($app.ExitCode) before 8 s" }
-Stop-Process -Id $app.Id -Force
-Write-Host "ok  GUI launch: window stayed up for 8 s with smoke.csv"
+
+function Launch([string]$exePath, [string]$label) {
+  $err = Join-Path $work "$label.stderr.txt"
+  $app = Start-Process $exePath -ArgumentList "`"$csv`"" -PassThru -RedirectStandardError $err
+  Start-Sleep -Seconds 8
+  if ($app.HasExited) {
+    Write-Host "    ${label}: exited with code $($app.ExitCode): $((Get-Content $err -Raw) -replace '\s+', ' ')"
+    return $false
+  }
+  Stop-Process -Id $app.Id -Force
+  Write-Host "ok  GUI launch (${label}): window stayed up for 8 s with smoke.csv"
+  return $true
+}
+
+if (-not (Launch $exe 'native OpenGL')) {
+  $mesaVersion = '25.3.1'
+  $mesaSha256 = 'f9b13c94fc80e2ceeca8325441d0ea3859af4ad36182993e1fa96fe9740edf80'
+  $archive = Join-Path $work 'mesa.7z'
+  Invoke-WebRequest -Uri "https://github.com/pal1000/mesa-dist-win/releases/download/$mesaVersion/mesa3d-$mesaVersion-release-msvc.7z" -OutFile $archive
+  $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+  if ($hash -ne $mesaSha256) { throw "Mesa archive hash mismatch: $hash" }
+  $mesa = Join-Path $work 'mesa'
+  & 7z x -y "-o$mesa" $archive 'x64\opengl32.dll' 'x64\libgallium_wgl.dll' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw '7z failed to extract Mesa' }
+  $soft = Join-Path $work 'soft'
+  New-Item -ItemType Directory -Force -Path $soft | Out-Null
+  Copy-Item $exe, (Join-Path $mesa 'x64\opengl32.dll'), (Join-Path $mesa 'x64\libgallium_wgl.dll') $soft
+  $env:GALLIUM_DRIVER = 'llvmpipe'
+  if (-not (Launch (Join-Path $soft 'vastgrid.exe') 'Mesa llvmpipe')) {
+    throw 'GUI launch failed with native OpenGL and with Mesa llvmpipe'
+  }
+}
 Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
