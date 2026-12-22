@@ -465,7 +465,7 @@ impl P<'_> {
 /// (vg-fn registry entries with a prefixed `file_name`, plus the evaluator's special forms).
 /// Only these lose the prefix when parsed; any other prefixed name (FILTER, LET, LAMBDA, ...)
 /// keeps it so the formula prints back unchanged.
-const KNOWN_PREFIXED: [&str; 57] = [
+const KNOWN_PREFIXED: [&str; 59] = [
     "AGGREGATE",
     "ANCHORARRAY",
     "ARRAYTOTEXT",
@@ -487,6 +487,7 @@ const KNOWN_PREFIXED: [&str; 57] = [
     "MODE.SNGL",
     "NETWORKDAYS.INTL",
     "NUMBERVALUE",
+    "PDURATION",
     "PERCENTILE.EXC",
     "PERCENTILE.INC",
     "QUARTILE.EXC",
@@ -494,6 +495,7 @@ const KNOWN_PREFIXED: [&str; 57] = [
     "RANDARRAY",
     "RANK.AVG",
     "RANK.EQ",
+    "RRI",
     "SEQUENCE",
     "SHEET",
     "SHEETS",
