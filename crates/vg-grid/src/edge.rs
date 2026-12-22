@@ -15,6 +15,7 @@
 use crate::{Cursor, NavKey};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -323,10 +324,13 @@ fn worker_loop(
             st.running = Some((st.gen, cancel.clone()));
             (job, st.gen, from, cancel)
         };
-        let target = match fast {
+        // A panicking model or fast path must not kill the worker (that would leave `running`
+        // set: `busy()` true forever and long `poll`s hanging). Treat it as "no movement".
+        let scan = std::panic::catch_unwind(AssertUnwindSafe(|| match fast {
             Some(f) => f(from, job.key, &cancel),
             None => scan_edge_with(model, from, job.key, &cancel, &mut win),
-        };
+        }));
+        let target = scan.unwrap_or(Some(from));
         let published = {
             let mut st = shared.state.lock();
             if st.running.as_ref().is_some_and(|(g, _)| *g == gen) {

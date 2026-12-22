@@ -229,6 +229,87 @@ fn sort_duplicate_blocks_ok_and_move_delete() {
     assert_eq!(take(&mut h), vec![SortOutcome::Cancel]);
 }
 
+#[test]
+fn sort_esc_in_open_picker_only_closes_it() {
+    let mut h = sort_harness();
+    h.get_all_by_role(Role::ComboBox)
+        .next()
+        .expect("combo box")
+        .click();
+    h.run_steps(2);
+    assert!(h.query_by_label("City").is_some(), "picker open");
+    h.press_key(Key::Escape);
+    h.run_steps(2);
+    assert!(
+        take(&mut h).is_empty(),
+        "Esc closed the picker, not the dialog"
+    );
+    assert!(h.query_by_label("City").is_none(), "picker closed");
+    // With no picker open, Esc cancels.
+    h.press_key(Key::Escape);
+    h.run_steps(2);
+    assert_eq!(take(&mut h), vec![SortOutcome::Cancel]);
+}
+
+#[test]
+fn sort_enter_in_open_picker_only_picks() {
+    let mut h = sort_harness();
+    h.get_all_by_role(Role::ComboBox)
+        .next()
+        .expect("combo box")
+        .click();
+    h.run_steps(2);
+    h.get_by_label("City").focus();
+    h.run_steps(1);
+    h.press_key(Key::Enter);
+    h.run_steps(2);
+    assert!(
+        take(&mut h).is_empty(),
+        "Enter picked an item, it did not apply"
+    );
+    assert_eq!(h.state().w.levels()[0].col, 2);
+}
+
+#[test]
+fn sort_enter_on_focused_button_only_presses_it() {
+    let mut h = sort_harness();
+    h.get_by_label("Add level").focus();
+    h.run_steps(1);
+    h.press_key(Key::Enter);
+    h.run_steps(2);
+    assert!(
+        take(&mut h).is_empty(),
+        "Enter pressed Add level, it did not apply"
+    );
+    assert_eq!(h.state().w.levels().len(), 2);
+
+    // A focused (closed) picker: Enter opens it rather than applying.
+    let mut h = sort_harness();
+    h.get_all_by_role(Role::ComboBox)
+        .next()
+        .expect("combo box")
+        .focus();
+    h.run_steps(1);
+    h.press_key(Key::Enter);
+    h.run_steps(2);
+    assert!(take(&mut h).is_empty());
+}
+
+#[test]
+fn sort_enter_without_focus_applies() {
+    let mut h = sort_harness();
+    h.press_key(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(
+        take(&mut h),
+        vec![SortOutcome::Apply(vec![SortKey {
+            col: 0,
+            descending: false,
+            kind: SortKind::Auto
+        }])]
+    );
+}
+
 fn insdel_harness(kind: InsDelKind) -> Harness<'static, St<InsDelDialog, InsDelOutcome>> {
     let range = CellRange::new(CellRef { row: 3, col: 1 }, CellRef { row: 4, col: 3 });
     harness(
@@ -255,8 +336,30 @@ fn insert_entire_column() {
 }
 
 #[test]
+fn delete_needs_explicit_choice() {
+    let mut h = insdel_harness(InsDelKind::Delete);
+    // Ctrl+- then Enter must not delete entire rows by default.
+    h.press_key(Key::Enter);
+    h.run_steps(2);
+    h.get_by_label("OK").click();
+    h.run_steps(2);
+    assert!(take(&mut h).is_empty(), "nothing applied before a choice");
+    assert!(!h.state().w.chosen);
+
+    // Keyboard choice: Enter on the focused radio picks it but does not apply yet.
+    h.get_by_label("Entire column").focus();
+    h.run_steps(1);
+    h.press_key(Key::Enter);
+    h.run_steps(2);
+    assert!(take(&mut h).is_empty());
+    assert!(h.state().w.chosen && !h.state().w.rows);
+}
+
+#[test]
 fn delete_rows_with_enter_and_cancel_with_esc() {
     let mut h = insdel_harness(InsDelKind::Delete);
+    h.get_by_label("Entire row").click();
+    h.run_steps(2);
     h.press_key(Key::Enter);
     h.run_steps(2);
     assert_eq!(
@@ -269,4 +372,18 @@ fn delete_rows_with_enter_and_cancel_with_esc() {
     h.press_key(Key::Escape);
     h.run_steps(2);
     assert_eq!(take(&mut h), vec![InsDelOutcome::Cancel]);
+}
+
+#[test]
+fn insert_defaults_to_rows_on_enter() {
+    let mut h = insdel_harness(InsDelKind::Insert);
+    h.press_key(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(
+        take(&mut h),
+        vec![InsDelOutcome::Apply(InsDelOp::InsertRows {
+            at: 3,
+            count: 2
+        })]
+    );
 }

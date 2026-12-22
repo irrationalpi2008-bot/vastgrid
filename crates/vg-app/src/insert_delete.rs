@@ -63,21 +63,27 @@ fn cols_op(kind: InsDelKind, r: CellRange) -> InsDelOp {
 pub struct InsDelDialog {
     pub kind: InsDelKind,
     pub range: CellRange,
-    /// true = entire rows, false = entire columns.
+    /// true = entire rows, false = entire columns (only meaningful once `chosen`).
     pub rows: bool,
+    /// Whether a choice has been made. OK and Enter do nothing until it is: Excel's Delete
+    /// dialog defaults to shifting cells, which is not supported, so a Delete dialog starts
+    /// with nothing selected rather than silently deleting entire rows.
+    pub chosen: bool,
 }
 
 impl InsDelDialog {
-    /// A dialog for `range`, starting on "Entire row".
+    /// A dialog for `range`. Insert starts on "Entire row"; Delete starts with no choice made
+    /// (see [`InsDelDialog::chosen`]).
     pub fn new(kind: InsDelKind, range: CellRange) -> Self {
         InsDelDialog {
             kind,
             range,
             rows: true,
+            chosen: kind == InsDelKind::Insert,
         }
     }
 
-    /// The op for the current choice.
+    /// The op for the current choice (entire rows while nothing is `chosen`).
     pub fn op(&self) -> InsDelOp {
         if self.rows {
             rows_op(self.kind, self.range)
@@ -86,23 +92,38 @@ impl InsDelDialog {
         }
     }
 
-    /// Draws the dialog body (the app wraps it in an `egui::Window`). Enter = OK, Esc = Cancel.
+    /// Draws the dialog body (the app wraps it in an `egui::Window`).
+    ///
+    /// Enter = OK once a choice has been made (and no dialog widget has keyboard focus, as egui
+    /// presses a focused widget itself); OK is disabled until then. Esc = Cancel.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> InsDelOutcome {
         let verb = match self.kind {
             InsDelKind::Insert => "Insert",
             InsDelKind::Delete => "Delete",
         };
+        // As of the start of the frame: an Enter that makes the choice must not also apply it.
+        let chosen = self.chosen;
         ui.label(verb);
-        ui.radio_value(&mut self.rows, true, "Entire row");
-        ui.radio_value(&mut self.rows, false, "Entire column");
+        let mut focused = false;
+        for (rows, label) in [(true, "Entire row"), (false, "Entire column")] {
+            let r = ui.radio(self.chosen && self.rows == rows, label);
+            focused |= r.has_focus();
+            if r.clicked() {
+                self.rows = rows;
+                self.chosen = true;
+            }
+        }
         ui.add_space(6.0);
         let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
         let mut out = InsDelOutcome::None;
         ui.horizontal(|ui| {
-            if ui.button("OK").clicked() || enter {
+            let ok = ui.add_enabled(self.chosen, egui::Button::new("OK"));
+            let cancel = ui.button("Cancel");
+            focused |= ok.has_focus() || cancel.has_focus();
+            if ok.clicked() || (enter && chosen && !focused) {
                 out = InsDelOutcome::Apply(self.op());
             }
-            if ui.button("Cancel").clicked() || esc {
+            if cancel.clicked() || esc {
                 out = InsDelOutcome::Cancel;
             }
         });
@@ -140,6 +161,14 @@ mod tests {
             Some(InsDelOp::DeleteCols { at: 2, count: 2 })
         );
         assert_eq!(direct_op(Delete, r, false, false), None);
+    }
+
+    #[test]
+    fn delete_starts_unchosen_insert_on_rows() {
+        let d = InsDelDialog::new(InsDelKind::Delete, range(9, 0, 9, 0));
+        assert!(!d.chosen);
+        let d = InsDelDialog::new(InsDelKind::Insert, range(9, 0, 9, 0));
+        assert!(d.chosen && d.rows);
     }
 
     #[test]

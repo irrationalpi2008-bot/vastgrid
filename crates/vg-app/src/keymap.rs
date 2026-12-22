@@ -52,7 +52,7 @@ pub enum Command {
     Find,
     /// Ctrl+H.
     Replace,
-    /// Ctrl+G / F5.
+    /// Ctrl+G / F5 (Control+G / F5 on macOS, where Cmd+G is Excel's Find Next).
     GoTo,
     /// Ctrl+Shift+L.
     ToggleFilter,
@@ -163,7 +163,7 @@ fn date_time(key: Key, c: Chord, mac: bool) -> Option<bool> {
 
 /// Grid-mode command for a pressed key. `mac` selects macOS conventions (Cmd+Shift+Z / Cmd+Y
 /// redo, Cmd+Shift+H replace since Cmd+H hides the app, Cmd+Shift+F as an extra filter
-/// toggle, Control+U to edit, Control+; date vs Cmd+; time).
+/// toggle, Control+U to edit, Control+G / F5 for Go To, Control+; date vs Cmd+; time).
 ///
 /// A chord with modifiers beyond the ones listed for a shortcut never matches (Ctrl+Alt+D is
 /// not Fill Down), and plain text keys return `None` so typing can start an edit.
@@ -218,7 +218,9 @@ pub fn grid_command(key: Key, mods: Modifiers, mac: bool) -> Option<Command> {
         Key::F if mac && cmd_shift => ToggleFilter,
         Key::H if !mac && cmd => Replace,
         Key::H if mac && (cmd_shift || c.mac_ctrl_only()) => Replace,
-        Key::G if cmd => GoTo,
+        Key::G if !mac && cmd => GoTo,
+        // Excel for Mac: Control+G is Go To; Cmd+G is Find Next, which has no command here.
+        Key::G if mac && c.mac_ctrl_only() => GoTo,
         Key::F5 if c.none() => GoTo,
         Key::L if cmd_shift => ToggleFilter,
         Key::O if cmd => Open,
@@ -307,7 +309,7 @@ pub fn shortcut_label(cmd: Command, mac: bool) -> Option<&'static str> {
         DeleteCells => ("Ctrl+-", "Cmd+-"),
         Find => ("Ctrl+F", "Cmd+F"),
         Replace => ("Ctrl+H", "Cmd+Shift+H"),
-        GoTo => ("Ctrl+G", "Cmd+G"),
+        GoTo => ("Ctrl+G", "Ctrl+G"),
         ToggleFilter => ("Ctrl+Shift+L", "Cmd+Shift+L"),
         Open => ("Ctrl+O", "Cmd+O"),
         Save => ("Ctrl+S", "Cmd+S"),
@@ -417,7 +419,6 @@ mod tests {
                 (Key::Minus, p, Some(DeleteCells)),
                 (Key::Minus, NONE, None),
                 (Key::F, p, Some(Find)),
-                (Key::G, p, Some(GoTo)),
                 (Key::F5, NONE, Some(GoTo)),
                 (Key::L, p | SHIFT, Some(ToggleFilter)),
                 (Key::L, p, None),
@@ -441,6 +442,8 @@ mod tests {
     fn grid_windows_table() {
         let table: &[(Key, u8, Option<Command>)] = &[
             (Key::Space, CTRL, Some(SelectColumns)),
+            (Key::G, CTRL, Some(GoTo)),
+            (Key::G, CTRL | SHIFT, None),
             (Key::H, CTRL, Some(Replace)),
             (Key::H, CTRL | SHIFT, None),
             (Key::F, CTRL | SHIFT, None),
@@ -470,6 +473,11 @@ mod tests {
             (Key::Space, CTRL | SHIFT, Some(SelectAll)),
             (Key::H, CMD, None),
             (Key::H, CMD | SHIFT, Some(Replace)),
+            // Excel for Mac: Control+G / F5 = Go To; Cmd+G is Find Next (unmapped).
+            (Key::G, CTRL, Some(GoTo)),
+            (Key::G, CMD, None),
+            (Key::G, CTRL | SHIFT, None),
+            (Key::G, CTRL | CMD, None),
             (Key::H, CTRL, Some(Replace)),
             (Key::F, CMD | SHIFT, Some(ToggleFilter)),
             (Key::U, CTRL, Some(EditCell)),
@@ -688,5 +696,8 @@ mod tests {
         assert_eq!(shortcut_label(FillDown, true), Some("Cmd+D"));
         assert_eq!(shortcut_label(ToggleFilter, false), Some("Ctrl+Shift+L"));
         assert_eq!(shortcut_label(InsertDate, false), Some("Ctrl+;"));
+        assert_eq!(shortcut_label(GoTo, false), Some("Ctrl+G"));
+        // Excel for Mac uses Control+G (Cmd+G is Find Next there).
+        assert_eq!(shortcut_label(GoTo, true), Some("Ctrl+G"));
     }
 }
