@@ -297,10 +297,11 @@ fn search_range(
     let (tx, rx) = mpsc::channel::<(usize, Vec<(Row, Col)>)>();
     let mut cancelled = false;
     std::thread::scope(|s| {
+        let mut workers = Vec::with_capacity(threads.min(nchunks));
         for _ in 0..threads.min(nchunks) {
             let tx = tx.clone();
             let (next, stop, bounds) = (&next, &stop, &bounds);
-            s.spawn(move || loop {
+            workers.push(s.spawn(move || loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 if k >= nchunks || stop.load(Ordering::Relaxed) {
                     break;
@@ -310,7 +311,7 @@ fn search_range(
                 if tx.send((k, hits)).is_err() {
                     break;
                 }
-            });
+            }));
         }
         drop(tx);
         // Deliver in file order, de-duplicating cells split across chunk borders.
@@ -332,6 +333,13 @@ fn search_range(
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        // Join explicitly: the scope alone only waits for the closures, not for the threads to
+        // exit, so their thread-local state would outlive the search.
+        for w in workers {
+            if let Err(p) = w.join() {
+                std::panic::resume_unwind(p);
             }
         }
     });

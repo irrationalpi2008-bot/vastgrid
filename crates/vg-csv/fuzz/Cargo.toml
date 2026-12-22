@@ -11,6 +11,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 vg-core = { path = "../../vg-core" }
 vg-csv = { path = ".." }
+encoding_rs = "0.8"
+memchr = "2"
 
 # Standalone workspace: never part of the main build.
 [workspace]
@@ -26,6 +28,20 @@ bench = false
 [[bin]]
 name = "csv_read"
 path = "fuzz_targets/csv_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "table_diff"
+path = "fuzz_targets/table_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
 test = false
 doc = false
 bench = false

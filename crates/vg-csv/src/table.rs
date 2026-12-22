@@ -235,7 +235,9 @@ pub(crate) struct Inner {
     pub(crate) d: Dialect,
     pub(crate) data_start: usize,
     pub(crate) h: u64,
-    header: Vec<String>,
+    /// Header texts; unset only while a header cut by the transcoded head waits for the full
+    /// data.
+    header: OnceLock<Vec<String>>,
     cols: AtomicU32,
     /// Most common field count in the head sample (resync heuristic).
     schema_cols: u32,
@@ -536,7 +538,9 @@ impl CsvTable {
         let mut st = RunState::at(data_start);
         {
             let mut b = Builder::new(&idx);
-            if data_start < n {
+            // In head mode the full data is never empty (non-empty input always decodes to
+            // some UTF-8), even when the transcoded head still is.
+            if data_start < n || head_mode {
                 b.push(data_start as u64);
             }
             let run = IndexRun {
@@ -566,13 +570,14 @@ impl CsvTable {
         };
 
         // Header text, and column width from field counts of a head sample (no allocation).
-        let header: Vec<String> = if dg.has_header {
-            sample_records(&buf[data_start..n], d, 1, true)
-                .pop()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        // In head mode a header record that reaches the end of the transcoded head may be cut:
+        // it is then read once the whole file is available (see `Inner::complete_header`).
+        let header = OnceLock::new();
+        if !dg.has_header {
+            let _ = header.set(Vec::new());
+        } else if !head_mode || record_terminated(buf, data_start, d) {
+            let _ = header.set(header_record(buf, data_start, d));
+        }
         let sample_end = n.min(data_start + HEAD_BYTES);
         let mut counts: Vec<u32> = Vec::new();
         let mut p = data_start;
@@ -649,7 +654,10 @@ impl CsvTable {
     /// indexed on background threads, calling `notify.wake()` as `info().rows` grows.
     ///
     /// Non-UTF-8 input is first transcoded to a temporary UTF-8 file, which takes time
-    /// proportional to the file size.
+    /// proportional to the file size. Only the head is transcoded inside `open`: if the header
+    /// record does not fit in it, `header()` returns column letters until the rest is
+    /// transcoded and then, once, the real names (announced by a `notify.wake()`). `info().cols`
+    /// never shrinks; it may grow at that point and as wider rows are read.
     pub fn open(path: &Path, opts: CsvOptions, notify: Arc<dyn Notifier>) -> Result<Arc<CsvTable>> {
         Self::open_impl(path, opts, notify, DEFAULT_CHUNK, HEAD_BYTES)
     }
@@ -732,9 +740,12 @@ fn background_index(
             Ok(Some((backing, guard))) => {
                 let _ = inner.temp.set(guard);
                 let _ = inner.full.set(backing);
+                inner.complete_header();
                 notify.wake();
             }
             Ok(None) => {
+                // Stopped because the table is being dropped: the only case in which a header
+                // deferred by `open` (cut by the transcoded head) is never filled in.
                 inner.idx.finish();
                 return;
             }
@@ -743,15 +754,30 @@ fn background_index(
                     "could not transcode to UTF-8 in {}: {e}; only the first rows are available",
                     transcode_dir().display()
                 ));
+                inner.complete_header();
                 inner.idx.finish();
                 notify.wake();
                 return;
             }
         }
     }
+    // Workers are spawned with joinable handles: dropping a rayon pool only signals its threads,
+    // so they are joined below to be fully gone (TLS torn down) before indexing reports done.
+    let workers = Mutex::new(Vec::new());
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("vg-csv-{i}"))
+        .spawn_handler(|t| {
+            let mut b = std::thread::Builder::new();
+            if let Some(name) = t.name() {
+                b = b.name(name.to_owned());
+            }
+            if let Some(size) = t.stack_size() {
+                b = b.stack_size(size);
+            }
+            workers.lock().push(b.spawn(|| t.run())?);
+            Ok(())
+        })
         .build()
         .ok();
     let buf = inner.buf();
@@ -778,6 +804,10 @@ fn background_index(
         }
         !inner.stop.load(Ordering::Relaxed)
     });
+    drop(pool);
+    for w in workers.into_inner() {
+        let _ = w.join();
+    }
     if st.completed {
         b.borrow_mut().publish(buf.len() as u64);
     }
@@ -785,7 +815,38 @@ fn background_index(
     notify.wake();
 }
 
+/// Does the record starting at `start` end with a line break inside `buf` (even as its last
+/// byte)? A record that runs to the end of `buf` unterminated may continue beyond it.
+fn record_terminated(buf: &[u8], start: usize, d: Dialect) -> bool {
+    let base = buf.as_ptr() as usize;
+    let mut last_end = buf.len();
+    let (next, _) = for_each_field(buf, start, d, |_, raw| {
+        last_end = raw.as_ptr() as usize - base + raw.len();
+        true
+    });
+    // The last field stops before its terminator; unterminated it runs to the end.
+    next < buf.len() || last_end < buf.len()
+}
+
+/// Decoded fields of the header record starting at `start`.
+fn header_record(buf: &[u8], start: usize, d: Dialect) -> Vec<String> {
+    sample_records(&buf[start..], d, 1, true)
+        .pop()
+        .unwrap_or_default()
+}
+
 impl Inner {
+    /// Reads a header that was cut by the transcoded head, once the full data is available
+    /// (or, if transcoding failed, the part of it in the head).
+    fn complete_header(&self) {
+        if self.header.get().is_none() {
+            let h = header_record(self.buf(), self.data_start, self.d);
+            // The head sample that set the initial width saw only part of this record.
+            self.widen(h.len() as u32);
+            let _ = self.header.set(h);
+        }
+    }
+
     /// The readable UTF-8 bytes: the whole file, or only the transcoded head while a
     /// background transcode runs. Call [`Inner::records`] (or `data_rows`) *before* this: a
     /// record count taken while only the head existed is always valid for either buffer.
@@ -1012,8 +1073,12 @@ impl TableSource for CsvTable {
         }
     }
 
+    /// Header text, or the column letters when there is no header. For a transcoded file whose
+    /// header record is longer than the transcoded head, letters are returned until the
+    /// background transcode finished; the real names then replace them once (see
+    /// [`CsvTable::open`]).
     fn header(&self, col: Col) -> Cow<'_, str> {
-        match self.inner.header.get(col as usize) {
+        match self.inner.header.get().and_then(|h| h.get(col as usize)) {
             Some(s) => Cow::Borrowed(s.as_str()),
             None => Cow::Owned(col_name(col)),
         }

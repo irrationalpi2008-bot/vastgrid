@@ -228,9 +228,10 @@ pub(crate) fn guess_header(records: &[Vec<String>]) -> bool {
         return false;
     }
     let first = &records[0];
+    // A decimal-comma number (`1,5`) classifies as text but is data, not a column name.
     if first
         .iter()
-        .any(|s| !matches!(classify(s), ColType::Text | ColType::Empty))
+        .any(|s| is_decimal_comma(s) || !matches!(classify(s), ColType::Text | ColType::Empty))
     {
         return false;
     }
@@ -358,6 +359,9 @@ mod tests {
         assert!(!guess_header(&r(&[&["x", "x"], &["a", "b"]])));
         assert!(!guess_header(&r(&[&["a", "b"], &["a", "c"]])));
         assert!(!guess_header(&r(&[&["a", ""], &["b", "c"]])));
+        // Headerless European data: the first row is decimal-comma numbers, not names.
+        assert!(!guess_header(&r(&[&["1,5", "2,75"], &["3,0", "-4,125"]])));
+        assert!(guess_header(&r(&[&["Preis", "Menge"], &["1,5", "2,75"]])));
     }
 
     #[test]
