@@ -8,8 +8,10 @@ use vg_core::{Cancel, CellProvider, CellRange, CellRef, ErrorKind, Registry, She
 
 mod engine;
 mod eval;
+mod lambda;
 mod lexer;
 mod parse;
+mod scalar_params;
 mod shift;
 
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
@@ -281,8 +283,27 @@ pub struct EvalEnv {
 }
 
 /// Parse + evaluate one formula at a given position with no dependency tracking. Parse errors
-/// evaluate to `#NAME?` (Excel would refuse the entry).
+/// evaluate to `#NAME?` (Excel would refuse the entry). Legacy (non-spilling) semantics: a
+/// multi-cell result is implicitly intersected with the formula's cell.
 pub fn eval_with(src: &str, p: &dyn CellProvider, reg: &Registry, env: &EvalEnv) -> Value {
+    eval_mode(src, p, reg, env, false)
+}
+
+/// Like [`eval_with`] with Excel 365 dynamic-array semantics: the formula is evaluated in array
+/// context and a multi-cell result is returned whole as `Value::Array` (what would spill from
+/// `env.at`). A 1x1 result is returned as a scalar, empty elements read as 0 and an empty
+/// result is `#CALC!`. Spill blocking is the engine's business and is not checked here.
+pub fn eval_dynamic(src: &str, p: &dyn CellProvider, reg: &Registry, env: &EvalEnv) -> Value {
+    eval_mode(src, p, reg, env, true)
+}
+
+fn eval_mode(
+    src: &str,
+    p: &dyn CellProvider,
+    reg: &Registry,
+    env: &EvalEnv,
+    dynamic: bool,
+) -> Value {
     let e = match parse(
         src,
         &ParseCtx {
@@ -298,7 +319,7 @@ pub fn eval_with(src: &str, p: &dyn CellProvider, reg: &Registry, env: &EvalEnv)
         Some(x) => eval::Rand::Fixed(x),
         None => eval::Rand::Xor(std::cell::Cell::new(eval::seed())),
     };
-    let ev = eval::Ev::new(
+    let mut ev = eval::Ev::new(
         p,
         &host,
         reg,
@@ -307,5 +328,6 @@ pub fn eval_with(src: &str, p: &dyn CellProvider, reg: &Registry, env: &EvalEnv)
         env.now.unwrap_or_else(eval::now_serial_utc),
         rand,
     );
+    ev.dynamic = dynamic;
     ev.eval_formula(&e)
 }
