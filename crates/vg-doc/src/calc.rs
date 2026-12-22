@@ -187,7 +187,7 @@ pub fn run_to_completion(doc: &DocShared) {
             let changed = calc.f.drain_changed();
             let mut sheets: Vec<SheetId> = changed.iter().map(|c| c.0).collect();
             if done {
-                sheets.extend(doc.write_back(&mut *calc.f));
+                sheets.extend(doc.write_back(&mut *calc.f, Some(&changed)));
             }
             (done, sheets)
         };
@@ -208,17 +208,33 @@ pub fn run_to_completion(doc: &DocShared) {
 impl DocShared {
     /// Copies computed formula results into the overlays (new snapshots): the value of every
     /// formula cell, and the spill cells of every dynamic-array formula (the overlay's derived
-    /// `spill` map, rebuilt from the engine so a spill that shrank or got blocked loses its
-    /// cells). Returns the sheets whose spill cells changed (to invalidate their views).
-    pub fn write_back(&self, f: &mut dyn Formulas) -> Vec<SheetId> {
+    /// `spill` map, so a spill that shrank or got blocked loses its cells).
+    ///
+    /// `changed` (the engine's `drain_changed` result) limits the spill rebuild to the sheets
+    /// and anchors it touches; `None` rebuilds everything (save, find). Returns the sheets whose
+    /// spill cells changed (to invalidate their views).
+    ///
+    /// While a sheet's source is still loading, spill cells past the loaded rows are not
+    /// shown (they could hide data that has not arrived yet); `Document::poll` re-registers the
+    /// formulas once the source is complete so blocking is checked against the full data.
+    pub fn write_back(
+        &self,
+        f: &mut dyn Formulas,
+        changed: Option<&[(SheetId, CellRange)]>,
+    ) -> Vec<SheetId> {
         let mut spill_changed = Vec::new();
         for sheet in self.sheet_list() {
-            let Ok(mut st) = sheet.state.write() else {
-                continue;
-            };
+            let data = sheet.data();
             let mut updates = Vec::new();
+            let old = &data.overlay.spill;
+            let ranges: Vec<CellRange> = changed
+                .map(|c| c.iter().filter(|x| x.0 == sheet.id).map(|x| x.1).collect())
+                .unwrap_or_default();
+            let rebuild = changed.is_none() || !ranges.is_empty() || old.stale;
+            let loaded = data.src.info().rows_exact;
+            let src_rows = data.src_rows();
             let mut spill: FxHashMap<(u64, u32), Value> = FxHashMap::default();
-            for (&(r, c), e) in &st.data.overlay.cells {
+            for (&(r, c), e) in &data.overlay.cells {
                 if !e.formula {
                     continue;
                 }
@@ -228,29 +244,49 @@ impl DocShared {
                         updates.push(((r, c), v));
                     }
                 }
-                if let Some(range) = f.spill_range(sheet.id, at) {
-                    for row in range.r0..=range.r1 {
-                        for col in range.c0..=range.c1 {
-                            if (row, col) == (r, c) {
-                                continue;
-                            }
-                            match f.value(sheet.id, CellRef { row, col }) {
-                                Some(Value::Empty) | None => {}
-                                Some(v) => {
-                                    spill.insert((row, col), v);
-                                }
+                if !rebuild {
+                    continue;
+                }
+                let Some(range) = f.spill_range(sheet.id, at) else {
+                    continue;
+                };
+                let last = (range.r1, range.c1);
+                // An anchor no change touched keeps its (already computed) cells.
+                let untouched = !old.stale
+                    && changed.is_some()
+                    && old.map.contains_key(&last)
+                    && !ranges.iter().any(|x| {
+                        x.r0 <= range.r1 && range.r0 <= x.r1 && x.c0 <= range.c1 && range.c0 <= x.c1
+                    });
+                for row in range.r0..=range.r1 {
+                    if !loaded && row >= src_rows {
+                        break;
+                    }
+                    for col in range.c0..=range.c1 {
+                        if (row, col) == (r, c) {
+                            continue;
+                        }
+                        let v = if untouched {
+                            old.map.get(&(row, col)).cloned()
+                        } else {
+                            f.value(sheet.id, CellRef { row, col })
+                        };
+                        match v {
+                            Some(Value::Empty) | None => {}
+                            Some(v) => {
+                                spill.insert((row, col), v);
                             }
                         }
                     }
                 }
             }
-            let same_spill = st.data.overlay.spill.len() == spill.len()
-                && spill
-                    .iter()
-                    .all(|(k, v)| st.data.overlay.spill.get(k).is_some_and(|e| e.value == *v));
+            let same_spill = !rebuild || (!old.stale && old.map == spill);
             if updates.is_empty() && same_spill {
                 continue;
             }
+            let Ok(mut st) = sheet.state.write() else {
+                continue;
+            };
             if !same_spill {
                 spill_changed.push(sheet.id);
             }

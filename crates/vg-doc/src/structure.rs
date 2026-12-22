@@ -640,6 +640,11 @@ fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
             p.0.clone()
         }
     };
+    // Spill cells are derived and keyed by the old coordinates: drop them; the recalculation
+    // that follows rebuilds them.
+    if d.shift.is_some() || d.rows_map.0 != d.rows_map.1 || d.cols_map.0 != d.cols_map.1 {
+        o.spill = Arc::new(crate::overlay::SpillCells::stale());
+    }
     o.rows_map = pick(&d.rows_map);
     o.cols_map = pick(&d.cols_map);
     o.appended = if forward { d.appended.1 } else { d.appended.0 };

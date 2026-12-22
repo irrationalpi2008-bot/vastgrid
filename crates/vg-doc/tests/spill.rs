@@ -6,7 +6,10 @@ use vg_core::{
     CellFlags, CellRange, CellWindow, Col, GridModel, NoopNotifier, SearchQuery, SheetId, SortKey,
     SortKind,
 };
-use vg_doc::{DocEvent, Document, JobId, JobResult, SaveFormat, SaveScope};
+use vg_doc::{
+    DocEvent, Document, FindQuery, FindScope, JobId, JobResult, LookIn, PasteMode, SaveFormat,
+    SaveScope,
+};
 
 const S0: SheetId = SheetId(0);
 
@@ -243,4 +246,113 @@ fn csv_save_writes_spilled_values() {
     assert!(lines.len() >= 3, "{saved:?}");
     let body: Vec<&str> = lines.iter().rev().take(3).rev().copied().collect();
     assert_eq!(body, ["1,2", "3,4", "5,6"], "{saved:?}");
+}
+
+fn rect(r0: u64, c0: Col, r1: u64, c1: Col) -> CellRange {
+    CellRange { r0, c0, r1, c1 }
+}
+
+fn col_texts(g: &Arc<dyn GridModel>, col: Col, rows: u64) -> Vec<String> {
+    (0..rows).map(|r| text(g, r, col)).collect()
+}
+
+#[test]
+fn copy_paste_of_a_spill_with_its_anchor_respills() {
+    let mut doc = new_doc();
+    set(&mut doc, 0, 0, "=SEQUENCE(3)");
+    let g = doc.grid(S0);
+    let clip = doc.copy(S0, rect(0, 0, 2, 0)).unwrap();
+    doc.paste(S0, rect(0, 2, 0, 2), &clip, PasteMode::All)
+        .unwrap();
+    settle(&doc);
+    assert_eq!(col_texts(&g, 2, 3), ["1", "2", "3"]);
+    assert_eq!(g.edit_text(0, 2), "=SEQUENCE(3)");
+    // One undo step removes the whole pasted spill again.
+    assert!(doc.undo());
+    settle(&doc);
+    assert_eq!(col_texts(&g, 2, 3), ["", "", ""]);
+    assert_eq!(col_texts(&g, 0, 3), ["1", "2", "3"]);
+}
+
+#[test]
+fn copy_of_a_spill_without_its_anchor_pastes_values() {
+    let mut doc = new_doc();
+    set(&mut doc, 0, 0, "=SEQUENCE(3)");
+    let g = doc.grid(S0);
+    let clip = doc.copy(S0, rect(1, 0, 2, 0)).unwrap();
+    doc.paste(S0, rect(1, 2, 1, 2), &clip, PasteMode::All)
+        .unwrap();
+    settle(&doc);
+    assert_eq!(col_texts(&g, 2, 3), ["", "2", "3"]);
+    assert_eq!(g.edit_text(1, 2), "2");
+    // Cutting part of a spill is refused.
+    assert!(doc.cut(S0, rect(1, 0, 2, 0)).is_err());
+}
+
+#[test]
+fn cut_paste_of_a_whole_spill_moves_it() {
+    let mut doc = new_doc();
+    set(&mut doc, 0, 0, "=SEQUENCE(3)");
+    let g = doc.grid(S0);
+    let clip = doc.cut(S0, rect(0, 0, 2, 0)).unwrap();
+    doc.paste(S0, rect(0, 2, 0, 2), &clip, PasteMode::All)
+        .unwrap();
+    settle(&doc);
+    assert_eq!(col_texts(&g, 2, 3), ["1", "2", "3"]);
+    assert_eq!(col_texts(&g, 0, 3), ["", "", ""]);
+}
+
+#[test]
+fn find_in_formulas_skips_spilled_cells_and_replace_leaves_the_spill_alone() {
+    let mut doc = new_doc();
+    set(&mut doc, 0, 0, "=SEQUENCE(4)");
+    let g = doc.grid(S0);
+    let mut q = FindQuery::new("3", FindScope::Sheet(S0));
+    q.look_in = LookIn::Values;
+    let id = doc.find_all(q.clone());
+    wait_job(&mut doc, id);
+    assert_eq!(
+        doc.find_hits(id, 0).len(),
+        1,
+        "values mode finds the spilled 3"
+    );
+    q.look_in = LookIn::Formulas;
+    let id = doc.find_all(q.clone());
+    wait_job(&mut doc, id);
+    assert!(doc.find_hits(id, 0).is_empty());
+    let id = doc.replace_all(q, "x");
+    wait_job(&mut doc, id);
+    settle(&doc);
+    assert_eq!(col_texts(&g, 0, 4), ["1", "2", "3", "4"]);
+}
+
+#[test]
+fn row_insert_and_delete_rebuild_the_spill() {
+    let mut doc = new_doc();
+    set(&mut doc, 0, 0, "=SEQUENCE(3)");
+    let g = doc.grid(S0);
+    assert_eq!(col_texts(&g, 0, 3), ["1", "2", "3"]);
+    // Inserting rows above the anchor moves it; no spill cell may stay behind.
+    doc.insert_rows(S0, 0, 2).unwrap();
+    settle(&doc);
+    assert_eq!(col_texts(&g, 0, 6), ["", "", "1", "2", "3", ""]);
+    assert!(doc.undo());
+    settle(&doc);
+    assert_eq!(col_texts(&g, 0, 5), ["1", "2", "3", "", ""]);
+    assert!(doc.redo());
+    settle(&doc);
+    doc.delete_rows(S0, 0, 2).unwrap();
+    settle(&doc);
+    assert_eq!(col_texts(&g, 0, 4), ["1", "2", "3", ""]);
+}
+
+#[test]
+fn unrelated_edits_keep_the_spill_and_a_far_edit_does_not_disturb_it() {
+    let mut doc = new_doc();
+    set(&mut doc, 0, 0, "=SEQUENCE(3,2)");
+    set(&mut doc, 10, 10, "5");
+    set(&mut doc, 11, 10, "=K11*2");
+    let g = doc.grid(S0);
+    assert_eq!(col_texts(&g, 1, 3), ["2", "4", "6"]);
+    assert_eq!(text(&g, 11, 10), "10");
 }

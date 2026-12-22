@@ -1640,6 +1640,27 @@ impl Document {
     }
 
     /// Drained by the UI every frame in which it was woken.
+    /// Spills computed while a source was still loading were checked against the rows loaded
+    /// so far only: re-register the sheets' formulas so blocking is re-evaluated against the
+    /// complete data (and kick a recalculation).
+    fn recheck_spills(&self, sheets: &[SheetId]) {
+        let mut any = false;
+        if let Ok(mut calc) = self.shared.calc.lock() {
+            for &id in sheets {
+                let Some(sh) = self.shared.sheet(id) else {
+                    continue;
+                };
+                for (&(r, c), e) in sh.data().overlay.cells.iter().filter(|(_, e)| e.formula) {
+                    let at = CellRef { row: r, col: c };
+                    any |= calc.f.set_formula(id, at, &e.input[1..]).is_ok();
+                }
+            }
+        }
+        if any {
+            self.recalc.kick();
+        }
+    }
+
     pub fn poll(&mut self) -> Vec<DocEvent> {
         self.start_formula_scans();
         let mut out: Vec<DocEvent> = self
@@ -1650,6 +1671,7 @@ impl Document {
             .unwrap_or_default();
         // Index progress / row growth.
         let mut finished_loading = Vec::new();
+        let mut just_loaded = Vec::new();
         for (i, sh) in self.shared.sheet_list().iter().enumerate() {
             let info = sh.data().src.info();
             let Some(seen) = self.seen_rows.get_mut(i) else {
@@ -1674,6 +1696,9 @@ impl Document {
                     seen.2 = f;
                 }
             }
+            if info.rows_exact && !seen.1 {
+                just_loaded.push(id);
+            }
             seen.0 = info.rows;
             seen.1 = info.rows_exact;
             if info.rows_exact
@@ -1685,6 +1710,7 @@ impl Document {
                 finished_loading.push(id);
             }
         }
+        self.recheck_spills(&just_loaded);
         // Views computed while the file was still loading miss the later rows: redo them.
         for sheet in finished_loading {
             self.relaunch_view(sheet);
@@ -1969,7 +1995,7 @@ fn save_job(
             .f
             .recalc(&p, Duration::from_millis(50), ctl.cancel_token());
         if done {
-            shared.write_back(&mut *calc.f);
+            shared.write_back(&mut *calc.f, None);
             break;
         }
     }

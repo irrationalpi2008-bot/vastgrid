@@ -66,6 +66,20 @@ pub struct ClipCell {
     src: Option<CellRef>,
     /// `value` is exact; otherwise `input` goes through Excel's entry rules on paste.
     typed: bool,
+    /// Whether the cell is a spilled (derived) value of a dynamic-array formula.
+    spill: SpillPart,
+}
+
+/// How a copied cell relates to a dynamic-array spill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpillPart {
+    /// Not a spill cell.
+    No,
+    /// A spilled value whose anchor is inside the copied range: the pasted anchor re-spills
+    /// by itself, so the cell pastes as "no change".
+    WithAnchor,
+    /// A spilled value whose anchor was not copied: pastes as a plain value (cut is refused).
+    Loose,
 }
 
 impl ClipCell {
@@ -314,6 +328,7 @@ impl Clipboard {
                     r1c1: None,
                     src: None,
                     typed: false,
+                    spill: SpillPart::No,
                 });
             }
         }
@@ -369,6 +384,7 @@ impl Clipboard {
                     formula: a1,
                     r1c1: c.formula.clone(),
                     typed,
+                    spill: SpillPart::No,
                 });
             }
         }
@@ -507,10 +523,32 @@ impl Document {
         {
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
             let p = self.shared.provider();
+            let in_rows: Option<rustc_hash::FxHashSet<Row>> =
+                (!data.overlay.spill.map.is_empty()).then(|| logical.iter().copied().collect());
             for &r in &logical {
                 for c in range.c0..=range.c1 {
                     let at = CellRef { row: r, col: c };
                     let edit = data.edit(r, c);
+                    let spill = match &in_rows {
+                        Some(rows) if data.is_spilled(r, c) => {
+                            let inside = calc.f.spill_anchor(sheet, at).is_some_and(|a| {
+                                rows.contains(&a.row) && (range.c0..=range.c1).contains(&a.col)
+                            });
+                            if inside {
+                                SpillPart::WithAnchor
+                            } else {
+                                SpillPart::Loose
+                            }
+                        }
+                        _ => SpillPart::No,
+                    };
+                    if cut && spill == SpillPart::Loose {
+                        return Err(DocError::Unsupported(
+                            "you can't change part of a spilled array: cut the whole spill \
+                             together with its formula cell"
+                                .into(),
+                        ));
+                    }
                     let (formula, live) = match edit {
                         Some(e) if e.formula => (Some(e.input[1..].to_string()), true),
                         Some(_) => (None, false),
@@ -558,6 +596,7 @@ impl Document {
                         r1c1: None,
                         src: Some(at),
                         typed: true,
+                        spill,
                     });
                 }
             }
@@ -671,13 +710,16 @@ impl Document {
                             .clone()
                             .or_else(|| general_over(self, &data, r, c))
                     };
-                    if mode == PasteMode::Formats {
+                    if mode == PasteMode::Formats || cell.spill == SpillPart::WithAnchor {
+                        // A spilled cell whose anchor was copied too: the pasted anchor
+                        // re-spills, so only formats (if asked for) are applied.
+                        let formats = mode == PasteMode::Formats;
                         changes.push(Change {
                             key,
                             new: old.clone(),
                             old,
-                            old_fmt,
-                            new_fmt: fmt_all(),
+                            old_fmt: old_fmt.clone(),
+                            new_fmt: if formats { fmt_all() } else { old_fmt },
                         });
                         continue;
                     }
@@ -838,6 +880,10 @@ impl Document {
                     continue;
                 };
                 let (r, c) = (dest.r0 + i, dest.c0 + j);
+                if cell.spill == SpillPart::WithAnchor {
+                    // Re-created by the moved anchor's spill.
+                    continue;
+                }
                 let new = if let Some(f) = &cell.formula {
                     let f = adjust(f, sheet).unwrap_or_else(|| f.clone());
                     Some(CellEdit {

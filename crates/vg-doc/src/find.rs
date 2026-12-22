@@ -420,6 +420,11 @@ impl<'a> CellCtx<'a> {
                     buf.push_str(&e.input);
                     return Txt::Text(buf, false);
                 }
+                // Excel's Formulas look-in does not find spilled values (and replacing one
+                // would type over the spill).
+                if self.edits && self.data.is_spilled(r, c) {
+                    return Txt::Skip;
+                }
                 if let Some(b) = self.block(r, c) {
                     let shifted = self.backend.shift_formula(
                         &b.anchor,
@@ -719,7 +724,7 @@ impl Scanner {
             }
             let p = self.shared.provider();
             if calc.f.recalc(&p, crate::calc::SLICE, &self.st.cancel) {
-                self.shared.write_back(&mut *calc.f);
+                self.shared.write_back(&mut *calc.f, None);
                 return Ok(());
             }
             drop(calc);
