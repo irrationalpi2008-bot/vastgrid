@@ -28,6 +28,7 @@ mod fill;
 mod find;
 mod grid;
 mod overlay;
+#[allow(dead_code)] // Used once clipboard.rs and structure.rs land.
 mod refs;
 mod shared;
 mod structure;
@@ -41,9 +42,14 @@ use overlay::{CellEdit, Key};
 use shared::{Block, DocShared, Sheet};
 use undo::{Change, Command};
 
+// Temporary until the wave-2 feature modules land (they are placeholders for now).
+#[allow(unused_imports)]
 pub use clipboard::*;
+#[allow(unused_imports)]
 pub use fill::*;
+#[allow(unused_imports)]
 pub use find::*;
+#[allow(unused_imports)]
 pub use structure::*;
 
 /// Largest number of cells one paste/clear/fill/format operation may touch cell by cell.
@@ -142,6 +148,7 @@ impl ViewSpec {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Find/Replace are used once find.rs lands.
 enum Kind {
     View(SheetId),
     Search,
@@ -154,6 +161,7 @@ enum Kind {
     Replace,
 }
 
+#[allow(dead_code)] // Used once find.rs lands.
 /// What an extension job reports from [`ExtJob::poll`] when it has finished.
 pub(crate) enum ExtOutcome {
     /// Finished with this result.
@@ -163,6 +171,7 @@ pub(crate) enum ExtOutcome {
     Apply(Box<dyn FnOnce(&mut Document) -> JobResult + Send>),
 }
 
+#[allow(dead_code)] // Used once find.rs lands.
 /// A background job implemented outside this file (find/replace). Polled on the UI thread.
 pub(crate) trait ExtJob: Send {
     /// Pushes any events it has (e.g. `DocEvent::SearchHits`); `Some` when finished.
@@ -182,6 +191,7 @@ struct SaveDone {
     gen: u64,
 }
 
+#[allow(dead_code)] // Ext is used once find.rs lands.
 enum Work {
     Filter {
         sheet: SheetId,
