@@ -13,12 +13,14 @@ use vg_core::{
 
 mod cell;
 mod filter;
+mod findpat;
 pub mod index;
 mod search;
 mod sort;
 mod stats;
 
 pub use cell::{parse_num, Wildcard};
+pub use findpat::FindPattern;
 pub use search::Matcher;
 #[doc(hidden)]
 pub use sort::SortBudget;

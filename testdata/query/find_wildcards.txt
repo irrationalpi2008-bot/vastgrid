@@ -1,0 +1,51 @@
+# Excel Find & Replace wildcard cases (vg_query::FindPattern; loaded by findpat::tests::golden_cases).
+# Columns (tab-separated): pattern, cell text, options, matches (1/0), text after Replace All with "#" ("-" = no match), status.
+# Options: "-" none, "c" match case, "e" match entire cell contents, "ce" both. Escapes: \s = space, \t = tab.
+# Status "doc": behaviour stated in Microsoft documentation of Find & Replace wildcards (? * ~).
+# Status "unverified": not checked against Excel (AGENTS.md rule 8); mostly the exact span a
+# greedy "*" replaces, Unicode case folding, and blank/empty-pattern handling.
+abc	xxABCxx	-	1	xx#xx	doc
+abc	xxABCxx	c	0	-	doc
+ABC	xxABCxx	c	1	xx#xx	doc
+abc	ABC	e	1	#	doc
+abc	ABCD	e	0	-	doc
+abc	ABCD	-	1	#D	doc
+a?c	abc	-	1	#	doc
+a?c	ac	-	0	-	doc
+a?c	xabcxadc	-	1	x#x#	doc
+?	abc	-	1	###	unverified
+??	abc	-	1	#c	unverified
+?	abc	e	0	-	doc
+???	abc	e	1	#	doc
+a*c	abbbc	e	1	#	doc
+a*c	abbbcd	e	0	-	doc
+a*c	xabbbcd	-	1	x#d	doc
+a*	banana	-	1	b#	unverified
+*a	banana	-	1	#	unverified
+(*)	a\s(b)\sc\s(d)	-	1	a\s#	unverified
+*	anything	-	1	#	unverified
+*	anything	e	1	#	doc
+**	abc	-	1	#	unverified
+~*	5*3	-	1	5#3	doc
+~*	53	-	0	-	doc
+~?	why?	-	1	why#	doc
+~?	why	-	0	-	doc
+~~	a~b	-	1	a#b	doc
+~	a~b	-	1	a#b	unverified
+~a	~a	e	1	#	unverified
+*~*	x*	e	1	#	doc
+*~*	x	e	0	-	doc
+an	banana	-	1	b##a	doc
+ana	banana	-	1	b#na	unverified
+	abc	-	0	-	unverified
+*	\s	-	1	#	unverified
+ä	XÄX	-	1	X#X	unverified
+Ä	xäx	c	0	-	doc
+straße	STRASSE	-	0	-	unverified
+1	1001	-	1	#00#	doc
+0	1001	e	0	-	doc
+=sum(	=SUM(A1:A3)	-	1	#A1:A3)	doc
+a1	=A1+B1	-	1	=#+B1	doc
+x?z	x\tz	-	1	#	unverified
+a*b*c	aXbYbZc	e	1	#	doc
+a*b*c	aXbYbZ	e	0	-	doc

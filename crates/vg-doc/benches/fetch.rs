@@ -1,4 +1,5 @@
-//! GridModel::fetch of a 50x30 window over a 10M-row view (target < 200 us).
+//! GridModel::fetch of a 50x30 window over a 10M-row view (target < 200 us): identity,
+//! filtered, and after row/column inserts and deletes (axis maps).
 //! The source is generated procedurally (no memory for cell data) and formatting uses the mock
 //! backend, so this measures the document layer itself. `cargo bench -p vg-doc`.
 use criterion::{criterion_group, criterion_main, Criterion};
@@ -108,6 +109,22 @@ fn benches(c: &mut Criterion) {
     g.bench_function("filtered", |b| {
         b.iter(|| {
             grid.fetch(4_000_000..4_000_050, 0..30, &mut w);
+            w.cells.len()
+        })
+    });
+    // After structural edits: rows inserted/deleted inside the window and columns inserted
+    // and deleted across it, so reads go through both axis maps segment by segment.
+    let notify: Arc<dyn Notifier> = Arc::new(NoopNotifier);
+    let mut mapped = vg_doc::testkit::mock_from_formula_free(Arc::new(Gen), notify);
+    mapped.insert_rows(s, 5_000_020, 3).unwrap();
+    mapped.delete_rows(s, 5_000_030, 2).unwrap();
+    mapped.insert_cols(s, 10, 2).unwrap();
+    mapped.delete_cols(s, 20, 1).unwrap();
+    mapped.set_cell(s, 5_000_010, 3, "edited").unwrap();
+    let mgrid = mapped.grid(s);
+    g.bench_function("mapped", |b| {
+        b.iter(|| {
+            mgrid.fetch(5_000_000..5_000_050, 0..30, &mut w);
             w.cells.len()
         })
     });

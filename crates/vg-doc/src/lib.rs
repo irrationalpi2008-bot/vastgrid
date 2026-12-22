@@ -1,13 +1,20 @@
 //! Integration layer (owned by WP5): the only crate vg-app talks to.
-//! Owns the source, the sparse edit overlay (edits survive sort/filter because they are keyed by
-//! SOURCE row), the view stack (RowMap), the formula Engine + CellProvider adapter, undo/redo as a
+//! Owns the source, the sparse edit overlay (keyed by LOGICAL row/column, so edits survive
+//! sort/filter; row/column axis maps translate logical to source positions after structural
+//! edits), the view stack (RowMap), the formula Engine + CellProvider adapter, undo/redo as a
 //! command log, background jobs, open dispatch and the save pipeline (SheetFeed over
 //! source+overlay+view, temp file + atomic rename; on Windows drop the mmap before replacing).
 //!
-//! v1 limitations (documented): no row/column insert/delete in the middle; edits to a sort-key
-//! column do not re-sort; sort/filter see typed edits and computed values of formula cells but
-//! not the virtual cells of a filled formula column; formulas stored in an XLSX source display
-//! their cached values and are not re-registered with the engine.
+//! Editing features: cell entry, clear, number formats, fill (copy and Excel fill-handle series,
+//! `fill.rs`), clipboard copy/cut/paste with TSV/HTML interchange (`clipboard.rs`), find and
+//! replace (`find.rs`), insert/delete of rows and columns with Excel reference updates
+//! (`structure.rs`, `refs.rs`). Every edit is one undo step.
+//!
+//! Limitations (documented): structural edits are refused while a sheet is sorted/filtered or
+//! still loading; edits to a sort-key column do not re-sort; sort/filter see typed edits and
+//! computed values of formula cells but not the virtual cells of a filled formula column;
+//! formulas stored in an XLSX source display their cached values and are only re-registered
+//! with the engine when a structural edit rewrites them.
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,10 +29,15 @@ use vg_numfmt::Entry;
 
 mod backend;
 mod calc;
+mod clipboard;
 mod feed;
+mod fill;
+mod find;
 mod grid;
 mod overlay;
+mod refs;
 mod shared;
+mod structure;
 #[doc(hidden)]
 pub mod testkit;
 mod undo;
@@ -35,6 +47,11 @@ use calc::{Calc, RecalcWorker};
 use overlay::{CellEdit, Key};
 use shared::{Block, DocShared, Sheet};
 use undo::{Change, Command};
+
+pub use clipboard::*;
+pub use fill::*;
+pub use find::*;
+pub use structure::*;
 
 /// Largest number of cells one paste/clear/fill/format operation may touch cell by cell.
 pub const MAX_CELL_OP: u64 = 4_000_000;
@@ -138,6 +155,31 @@ enum Kind {
     Stats,
     Summary,
     Save,
+    /// Find (all / next / previous) over a sheet or the workbook.
+    Find,
+    /// Replace-all scan (edits are applied on the UI thread when it finishes).
+    Replace,
+}
+
+/// What an extension job reports from [`ExtJob::poll`] when it has finished.
+pub(crate) enum ExtOutcome {
+    /// Finished with this result.
+    Done(JobResult),
+    /// Finished; the closure runs on the UI thread inside `poll` (to apply edits as one undo
+    /// step) and returns the job's result.
+    Apply(ApplyFn),
+}
+
+/// Deferred UI-thread step of an extension job (see [`ExtOutcome::Apply`]).
+pub(crate) type ApplyFn = Box<dyn FnOnce(&mut Document) -> JobResult + Send>;
+
+/// A background job implemented outside this file (find/replace). Polled on the UI thread.
+pub(crate) trait ExtJob: Send {
+    /// Pushes any events it has (e.g. `DocEvent::SearchHits`); `Some` when finished.
+    fn poll(&mut self, id: JobId, out: &mut Vec<DocEvent>) -> Option<ExtOutcome>;
+    fn cancel(&self);
+    /// Progress in 0..=1, if known.
+    fn fraction(&self) -> Option<f32>;
 }
 
 struct SaveDone {
@@ -170,6 +212,8 @@ enum Work {
     Stats(JobHandle<ColumnStats>),
     Summary(JobHandle<RangeSummary>),
     Save(JobHandle<SaveDone>),
+    /// Find/replace and other jobs implemented in their own modules.
+    Ext(Box<dyn ExtJob>),
     /// Already finished (result delivered at the next poll).
     Ready(JobResult),
 }
@@ -194,6 +238,7 @@ impl Job {
             Work::Stats(h) => h.cancel(),
             Work::Summary(h) => h.cancel(),
             Work::Save(h) => h.cancel(),
+            Work::Ext(e) => e.cancel(),
             Work::Ready(_) => {}
         }
     }
@@ -204,6 +249,7 @@ impl Job {
             Work::Stats(h) => h.ctl().progress(),
             Work::Summary(h) => h.ctl().progress(),
             Work::Save(h) => h.ctl().progress(),
+            Work::Ext(e) => return e.fraction(),
             Work::Ready(_) => return None,
         };
         Some(p.fraction())
@@ -264,6 +310,8 @@ pub struct Document {
     seen_rows: Vec<(u64, bool, f32)>,
     xlsx_split: bool,
     active: SheetId,
+    /// State of recent find/replace jobs (see `find.rs`).
+    find_jobs: find::FindJobs,
 }
 
 fn empty_source() -> Arc<dyn TableSource> {
@@ -367,6 +415,7 @@ impl Document {
             seen_rows: vec![(u64::MAX, false, -1.0); n],
             xlsx_split: false,
             active: SheetId(0),
+            find_jobs: Vec::new(),
         }
     }
 
@@ -386,8 +435,15 @@ impl Document {
     }
 
     /// Features the file has that this version will drop when saving as XLSX (show before save).
+    ///
+    /// For an XLSX source this waits until every sheet has finished loading (sheet-level
+    /// features are only known then), so call it when the user saves, not while opening.
     pub fn dropped_on_save(&self) -> Vec<String> {
-        self.dropped.clone()
+        let mut v = self.dropped.clone();
+        if let Some(book) = &self.keep {
+            v.extend(book.dropped_on_save());
+        }
+        v
     }
 
     /// XLSX saves above 1,048,576 rows: true = continue in extra sheets, false = fail the save.
@@ -516,8 +572,8 @@ impl Document {
 
     /// Appended-row count needed to address logical row `r`.
     fn appended_for(&self, data: &overlay::LogicalTable, r: Row) -> Result<u64, DocError> {
-        let rows = data.rows();
-        if r < rows {
+        // Rows a spill covers exist without being appended: addressing one still appends.
+        if r < data.src_rows() + data.overlay.appended {
             return Ok(data.overlay.appended);
         }
         if !data.src.info().rows_exact {
@@ -682,7 +738,7 @@ impl Document {
             return Ok(());
         }
         let n = range.r1 - range.r0;
-        let (data, identity, top, rows) = {
+        let (data, identity, top, rows, blocks) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let identity = st.view.is_none();
             let top = st.logical_row(range.r0);
@@ -698,7 +754,7 @@ impl Document {
                     .map(|r| st.logical_row(r))
                     .collect()
             };
-            (st.data.clone(), identity, top, rows)
+            (st.data.clone(), identity, top, rows, st.blocks.clone())
         };
         let last_needed = if rows.is_empty() {
             top + n
@@ -710,7 +766,23 @@ impl Document {
                 let formula = match data.edit(top, c) {
                     Some(e) if e.formula => Some(e.input[1..].to_string()),
                     Some(_) => None,
-                    None => data.formula(top, c).map(|f| f.into_owned()),
+                    // A cell of a filled formula column: its template shifted to this cell.
+                    None => match blocks
+                        .iter()
+                        .rev()
+                        .find(|b| b.range.contains(CellRef { row: top, col: c }))
+                    {
+                        Some(b) => self
+                            .shared
+                            .backend
+                            .shift_formula(
+                                &b.anchor,
+                                top as i64 - b.range.r0 as i64,
+                                c as i64 - b.range.c0 as i64,
+                            )
+                            .ok(),
+                        None => data.formula(top, c).map(|f| f.into_owned()),
+                    },
                 };
                 let input = match data.edit(top, c) {
                     Some(e) => e.input.to_string(),
@@ -884,6 +956,7 @@ impl Document {
         match self.undo.pop() {
             Some(cmd) => {
                 self.apply(&cmd, false);
+                self.after_apply(&cmd, false);
                 self.redo.push(cmd);
                 self.edit_gen += 1;
                 true
@@ -896,12 +969,25 @@ impl Document {
         match self.redo.pop() {
             Some(cmd) => {
                 self.apply(&cmd, true);
+                self.after_apply(&cmd, true);
                 self.undo.push(cmd);
                 self.edit_gen += 1;
                 true
             }
             None => false,
         }
+    }
+
+    /// True while formulas are still being recalculated after an edit, undo or redo (values
+    /// shown may be stale). The notifier is woken when it turns false.
+    pub fn is_recalculating(&self) -> bool {
+        self.recalc.busy()
+    }
+
+    /// Counts completed recalculations: it increases each time the document finishes
+    /// recalculating with nothing left pending (compare with a value read earlier).
+    pub fn recalc_generation(&self) -> u64 {
+        self.recalc.generation()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1327,7 +1413,11 @@ impl Document {
             return JobResult::Saved(done.target);
         }
         if done.reopen {
-            return self.reopen_after_save(&done.target, None);
+            // Release the old sources before re-opening, so the old and the new copy of a
+            // large workbook are never in memory together (the edits are parked, and put back
+            // over the saved file if re-opening fails).
+            let parked = self.park();
+            return self.reopen_after_save(&done.target, Some(parked));
         }
         JobResult::Saved(done.target)
     }
@@ -1550,7 +1640,29 @@ impl Document {
     }
 
     /// Drained by the UI every frame in which it was woken.
+    /// Spills computed while a source was still loading were checked against the rows loaded
+    /// so far only: re-register the sheets' formulas so blocking is re-evaluated against the
+    /// complete data (and kick a recalculation).
+    fn recheck_spills(&self, sheets: &[SheetId]) {
+        let mut any = false;
+        if let Ok(mut calc) = self.shared.calc.lock() {
+            for &id in sheets {
+                let Some(sh) = self.shared.sheet(id) else {
+                    continue;
+                };
+                for (&(r, c), e) in sh.data().overlay.cells.iter().filter(|(_, e)| e.formula) {
+                    let at = CellRef { row: r, col: c };
+                    any |= calc.f.set_formula(id, at, &e.input[1..]).is_ok();
+                }
+            }
+        }
+        if any {
+            self.recalc.kick();
+        }
+    }
+
     pub fn poll(&mut self) -> Vec<DocEvent> {
+        self.start_formula_scans();
         let mut out: Vec<DocEvent> = self
             .shared
             .events
@@ -1559,6 +1671,7 @@ impl Document {
             .unwrap_or_default();
         // Index progress / row growth.
         let mut finished_loading = Vec::new();
+        let mut just_loaded = Vec::new();
         for (i, sh) in self.shared.sheet_list().iter().enumerate() {
             let info = sh.data().src.info();
             let Some(seen) = self.seen_rows.get_mut(i) else {
@@ -1583,6 +1696,9 @@ impl Document {
                     seen.2 = f;
                 }
             }
+            if info.rows_exact && !seen.1 {
+                just_loaded.push(id);
+            }
             seen.0 = info.rows;
             seen.1 = info.rows_exact;
             if info.rows_exact
@@ -1594,6 +1710,7 @@ impl Document {
                 finished_loading.push(id);
             }
         }
+        self.recheck_spills(&just_loaded);
         // Views computed while the file was still loading miss the later rows: redo them.
         for sheet in finished_loading {
             self.relaunch_view(sheet);
@@ -1603,6 +1720,7 @@ impl Document {
         let mut keep = Vec::new();
         let mut restart: Vec<(JobId, SheetId, RowMap)> = Vec::new();
         let mut saves = Vec::new();
+        let mut applies: Vec<(JobId, ApplyFn)> = Vec::new();
         for mut j in jobs.drain(..) {
             let mut done: Option<JobResult> = None;
             match &mut j.work {
@@ -1671,6 +1789,14 @@ impl Document {
                         done = Some(job_result(r, JobResult::Summary));
                     }
                 }
+                Work::Ext(e) => match e.poll(j.id, &mut out) {
+                    Some(ExtOutcome::Done(r)) => done = Some(r),
+                    Some(ExtOutcome::Apply(f)) => {
+                        applies.push((j.id, f));
+                        continue;
+                    }
+                    None => {}
+                },
                 Work::Save(h) => {
                     if let Some(r) = h.try_take() {
                         match r {
@@ -1727,6 +1853,10 @@ impl Document {
         }
         for (id, d) in saves {
             let result = self.finish_save(d);
+            out.push(DocEvent::JobDone { id, result });
+        }
+        for (id, f) in applies {
+            let result = f(self);
             out.push(DocEvent::JobDone { id, result });
         }
         // Events published while handling jobs (view changes, save re-open).
@@ -1865,7 +1995,7 @@ fn save_job(
             .f
             .recalc(&p, Duration::from_millis(50), ctl.cancel_token());
         if done {
-            shared.write_back(&mut *calc.f);
+            shared.write_back(&mut *calc.f, None);
             break;
         }
     }
@@ -1972,3 +2102,5 @@ fn save_job(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wave2_tests;

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use vg_core::{CellRange, DateSystem, Notifier, Row, RowMap, SheetId, StyleSheet, TableSource};
 
-/// A virtual calculated column created by `fill_down` (source coordinates).
+/// A virtual calculated column created by `fill_down` (LOGICAL coordinates).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub range: CellRange,
@@ -50,7 +50,7 @@ impl SheetState {
         }
     }
 
-    /// View row -> logical (source) row. Rows past the view continue after the last logical row.
+    /// View row -> logical row. Rows past the view continue after the last logical row.
     pub fn logical_row(&self, view_row: u64) -> Row {
         match &self.view {
             None => view_row,
@@ -74,6 +74,8 @@ pub struct Sheet {
     pub doc: Weak<DocShared>,
     /// Minimum (rows, cols) reported by `shape` (a new empty workbook shows a blank grid).
     pub pad: (u64, vg_core::Col),
+    /// Background scan of the formulas stored in the source (`crate::structure`).
+    pub src_formulas: Mutex<Option<crate::structure::FormulaScan>>,
 }
 
 impl Sheet {
@@ -93,6 +95,7 @@ impl Sheet {
             epoch: AtomicU64::new(1),
             doc,
             pad,
+            src_formulas: Mutex::new(None),
         }
     }
     pub fn bump(&self) {
@@ -135,7 +138,11 @@ impl DocShared {
     }
     pub fn provider(&self) -> Provider {
         Provider {
-            sheets: self.sheet_list().iter().map(|s| s.data()).collect(),
+            sheets: self
+                .sheet_list()
+                .iter()
+                .map(|s| s.data().hiding_spill())
+                .collect(),
             names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
             sys: self.date_system(),
         }
