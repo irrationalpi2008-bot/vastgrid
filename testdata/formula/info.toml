@@ -511,3 +511,244 @@ note = "errors propagate"
 formula = "T(\"\")"
 expected = ""
 status = "verified"
+
+
+# ---- SHEET, SHEETS, CELL, INFO
+
+[[case]]
+formula = "SHEET()"
+expected = 1
+status = "verified"
+note = "current sheet"
+
+[[case]]
+formula = "SHEET()"
+cell = "Sheet2!B2"
+expected = 2
+status = "verified"
+note = "current sheet is Sheet2"
+
+[[case]]
+formula = "SHEET(A1)"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "SHEET(Sheet2!A1)"
+expected = 2
+status = "verified"
+note = "sheet of a reference"
+
+[[case]]
+formula = "SHEET('My Sheet'!A1:B3)"
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "SHEET(\"NoSuchSheet\")"
+expected = "#N/A"
+status = "verified"
+note = "unknown sheet name"
+
+[[case]]
+formula = "SHEET(#REF!)"
+expected = "#REF!"
+status = "unverified"
+
+[[case]]
+formula = "SHEET(5)"
+expected = "#VALUE!"
+status = "unverified"
+note = "neither a reference nor a sheet name"
+
+[[case]]
+formula = "SHEETS(A1)"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "SHEETS(Sheet2!A1:C3)"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "SHEETS(A1:B2)"
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "SHEETS()"
+expected = 1
+status = "unverified"
+note = "Excel returns the workbook's sheet count; EvalCtx cannot see it, so vastgrid returns 1"
+
+[[case]]
+formula = "SHEETS(#N/A)"
+expected = "#N/A"
+status = "unverified"
+
+[[case]]
+formula = "SHEETS(1)"
+expected = "#REF!"
+status = "unverified"
+note = "not a reference"
+
+[[case]]
+formula = "CELL(\"row\",B7)"
+expected = 7
+status = "verified"
+
+[[case]]
+formula = "CELL(\"ROW\",B7:C9)"
+expected = 7
+status = "verified"
+note = "info_type is case-insensitive; top-left cell"
+
+[[case]]
+formula = "CELL(\"row\")"
+cell = "C5"
+expected = 5
+status = "unverified"
+note = "no reference: Excel uses the last changed cell, vastgrid the formula cell"
+
+[[case]]
+formula = "CELL(\"col\",C1)"
+expected = 3
+status = "verified"
+
+[[case]]
+formula = "CELL(\"col\",AA10)"
+expected = 27
+status = "verified"
+
+[[case]]
+formula = "CELL(\"address\",B7)"
+expected = "$B$7"
+status = "verified"
+
+[[case]]
+formula = "CELL(\"address\",B7:C9)"
+expected = "$B$7"
+status = "verified"
+
+[[case]]
+formula = "CELL(\"address\",AB100)"
+expected = "$AB$100"
+status = "verified"
+
+[[case]]
+formula = "CELL(\"contents\",A1)"
+inputs = { A1 = 5 }
+expected = 5
+status = "verified"
+
+[[case]]
+formula = "CELL(\"contents\",A1)"
+inputs = { A1 = "hi" }
+expected = "hi"
+status = "verified"
+
+[[case]]
+formula = "CELL(\"contents\",A1:B2)"
+inputs = { A1 = true }
+expected = true
+status = "verified"
+
+[[case]]
+formula = "CELL(\"contents\",A1)"
+expected = 0
+status = "unverified"
+note = "blank cell"
+
+[[case]]
+formula = "CELL(\"type\",A1)"
+expected = "b"
+status = "verified"
+note = "blank"
+
+[[case]]
+formula = "CELL(\"type\",A1)"
+inputs = { A1 = "x" }
+expected = "l"
+status = "verified"
+note = "label"
+
+[[case]]
+formula = "CELL(\"type\",A1)"
+inputs = { A1 = 3 }
+expected = "v"
+status = "verified"
+note = "value"
+
+[[case]]
+formula = "CELL(\"type\",A1)"
+inputs = { A1 = "#N/A" }
+expected = "v"
+status = "unverified"
+note = "errors count as values"
+
+[[case]]
+formula = "CELL(\"filename\",A1)"
+expected = ""
+status = "verified"
+note = "workbook not saved yet"
+
+[[case]]
+formula = "CELL(\"bogus\",A1)"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "CELL(#N/A,A1)"
+expected = "#N/A"
+status = "unverified"
+
+[[case]]
+formula = "INFO(\"system\")"
+expected = "pcdos"
+status = "unverified"
+note = "Windows Excel; Mac Excel returns \"mac\""
+
+[[case]]
+formula = "INFO(\"recalc\")"
+expected = "Automatic"
+status = "unverified"
+
+[[case]]
+formula = "INFO(\"release\")"
+expected = "16.0"
+status = "unverified"
+note = "Excel 2016 and later"
+
+[[case]]
+formula = "INFO(\"osversion\")"
+expected = "Windows (64-bit) NT 10.00"
+status = "unverified"
+
+[[case]]
+formula = "INFO(\"numfile\")"
+expected = 1
+status = "unverified"
+note = "number of active worksheets is unknown to vastgrid"
+
+[[case]]
+formula = "INFO(\"SYSTEM\")"
+expected = "pcdos"
+status = "unverified"
+note = "type_text is case-insensitive"
+
+[[case]]
+formula = "INFO(\"bogus\")"
+expected = "#VALUE!"
+status = "verified"
+
+[[case]]
+formula = "INFO(\"memavail\")"
+expected = "#N/A"
+status = "unverified"
+note = "removed in Excel 2007+"
+
+[[case]]
+formula = "INFO(#DIV/0!)"
+expected = "#DIV/0!"
+status = "verified"

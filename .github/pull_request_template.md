@@ -1,11 +1,13 @@
-## Work package
-<!-- wp1-csv | wp2-xlsx | wp3-numfmt | wp4-formula | wp5-query-doc | wp6-grid-app -->
+## What and why
+<!-- What does this change, and why? Link the issue it fixes (Fixes #123). -->
 
-## What changed
+## How it was tested
+<!-- Commands you ran, files you opened, platforms you tried. Screenshots for UI changes. -->
 
 ## Checklist
-- [ ] Only files owned by this work package changed (CI `ownership` job)
-- [ ] `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test -p <crate>` green
-- [ ] No public signature in `vg-core` or another crate changed (otherwise: separate API-change PR)
-- [ ] Perf: criterion/bench numbers attached for hot paths (open-to-first-row, index MB/s, fetch latency, sort/filter/stats)
-- [ ] Compat: golden cases added for every Excel behaviour touched; unverified-against-Excel cases marked `unverified`
+- [ ] `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and the tests for the crates I touched pass
+- [ ] New behaviour has tests (unit tests; golden cases in `testdata/` for Excel behaviour, marked `unverified` if not confirmed against Excel)
+- [ ] No public type or trait in `vg-core` changed (otherwise: a separate `API change:` issue and PR, see CONTRIBUTING.md)
+- [ ] User-visible change noted under `## [Unreleased]` in `CHANGELOG.md`
+- [ ] Performance-sensitive paths (open, index, scroll fetch, sort/filter/search/stats): benchmark numbers attached
+- [ ] Work-package branches (`wp/<id>`): only paths owned in `.github/wp-paths.txt` changed
