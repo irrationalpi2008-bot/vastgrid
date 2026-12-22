@@ -704,3 +704,168 @@ proptest! {
         prop_assert_eq!(snapshot(&doc), before);
     }
 }
+
+// ---------------------------------------------------------------- review fixes
+
+/// Counts source reads made on one thread (the test's "UI" thread).
+struct Counting {
+    inner: MemTable,
+    ui: std::thread::ThreadId,
+    reads: AtomicU64,
+}
+
+impl Counting {
+    fn note(&self) {
+        if std::thread::current().id() == self.ui {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl TableSource for Counting {
+    fn info(&self) -> TableInfo {
+        self.inner.info()
+    }
+    fn header(&self, col: Col) -> Cow<'_, str> {
+        self.inner.header(col)
+    }
+    fn read(
+        &self,
+        rows: Range<Row>,
+        cols: Range<Col>,
+        f: &mut dyn FnMut(Row, &[Raw<'_>]),
+    ) -> vg_core::Result<()> {
+        self.note();
+        self.inner.read(rows, cols, f)
+    }
+    fn scan_col(
+        &self,
+        col: Col,
+        rows: Range<Row>,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(Row, &Raw<'_>),
+    ) -> vg_core::Result<()> {
+        self.note();
+        self.inner.scan_col(col, rows, cancel, f)
+    }
+}
+
+#[test]
+fn replace_all_apply_reads_no_source_cells_on_the_ui_thread() {
+    let rows: Vec<Vec<Value>> = (0..200)
+        .map(|i| vec![t(&format!("ab{i}")), t(&format!("x{i}"))])
+        .collect();
+    let src = Arc::new(Counting {
+        inner: MemTable::from_rows(None, rows),
+        ui: std::thread::current().id(),
+        reads: AtomicU64::new(0),
+    });
+    let mut doc = mock_from_table(src.clone(), noop());
+    for r in 0..20 {
+        doc.set_cell(S0, r, 0, "abx").unwrap();
+    }
+    let before = snapshot(&doc);
+    src.reads.store(0, Ordering::SeqCst);
+    // Empty results need "is the source cell empty?" (a source read in make_edit); numbers
+    // need entry parsing. Both must happen in the background scan.
+    let id = doc.replace_all(
+        FindQuery {
+            entire_cell: true,
+            ..q("ab*")
+        },
+        "",
+    );
+    assert!(matches!(run(&mut doc, id).0, JobResult::ViewChanged));
+    assert_eq!(doc.find_status(id).unwrap().replaced, 200);
+    let id2 = doc.replace_all(
+        FindQuery {
+            entire_cell: true,
+            ..q("x5")
+        },
+        "50%",
+    );
+    run(&mut doc, id2);
+    assert_eq!(
+        src.reads.load(Ordering::SeqCst),
+        0,
+        "source read on the UI thread"
+    );
+    let g = doc.grid(S0);
+    assert_eq!(g.edit_text(0, 0), "");
+    assert_eq!(g.edit_text(150, 0), "");
+    assert_eq!(cell_text(&g, 0, 0).0, "");
+    assert_eq!(cell_text(&g, 5, 1).0, "50%");
+    assert!(doc.undo() && doc.undo());
+    assert_eq!(snapshot(&doc), before);
+}
+
+#[test]
+fn old_and_superseded_jobs_free_their_hits() {
+    let rows: Vec<Vec<Value>> = (0..100).map(|_| vec![t("a")]).collect();
+    let mut doc = mock_from_table(table(rows), noop());
+    let ids: Vec<JobId> = (0..3)
+        .map(|_| {
+            let id = doc.find_all(q("a"));
+            run(&mut doc, id);
+            id
+        })
+        .collect();
+    // Only the newest two keep their lists; every job keeps its count.
+    assert!(doc.find_hits(ids[0], 0).is_empty());
+    assert_eq!(doc.find_hits(ids[1], 0).len(), 100);
+    assert_eq!(doc.find_hits(ids[2], 0).len(), 100);
+    for id in &ids {
+        assert_eq!(doc.find_status(*id).unwrap().hits, 100);
+    }
+    // A superseded running job frees its list at once.
+    let src = Growing::new((0..100).map(|i| vec![t(&format!("r{i}"))]).collect(), 60);
+    let mut doc = mock_from_table(src.clone(), noop());
+    let a = doc.find_all(q("r"));
+    wait_hits(&mut doc, a, 60);
+    let b = doc.find_all(q("r"));
+    assert!(matches!(run(&mut doc, a).0, JobResult::Cancelled));
+    assert!(doc.find_hits(a, 0).is_empty());
+    assert_eq!(doc.find_status(a).unwrap().hits, 60);
+    src.finish();
+    assert!(matches!(run(&mut doc, b).0, JobResult::ViewChanged));
+    assert_eq!(doc.find_hits(b, 0).len(), 100);
+}
+
+#[test]
+fn block_evaluation_leaves_the_engine_lock_free_between_batches() {
+    let n = 60_000u64;
+    let rows = (0..n).map(|i| vec![Value::Number(i as f64)]).collect();
+    let mut doc = mock_from_table(table(rows), noop());
+    doc.set_cell(S0, 0, 1, "=A1*2").unwrap();
+    doc.fill_down(
+        S0,
+        CellRange::new(CellRef { row: 0, col: 1 }, CellRef { row: n - 1, col: 1 }),
+    )
+    .unwrap();
+    // No match: every block cell gets evaluated.
+    let id = doc.find_all(q("zzz"));
+    let (mut tries, mut got) = (0u32, 0u32);
+    let start = Instant::now();
+    loop {
+        let done = doc
+            .poll()
+            .iter()
+            .any(|e| matches!(e, DocEvent::JobDone { id: i, .. } if *i == id));
+        if done {
+            break;
+        }
+        tries += 1;
+        if doc.shared.calc.try_lock().is_ok() {
+            got += 1;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "job timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(tries >= 10, "job too short to measure ({tries} tries)");
+    // Measured: about 65% with the pause between batches, about 25% without it. The bound
+    // leaves room for scheduler noise on shared CI runners.
+    assert!(
+        got * 20 >= tries * 7,
+        "grid try_lock starved: {got} of {tries} attempts got the engine lock"
+    );
+}

@@ -5,6 +5,7 @@ use crate::backend::Formulas;
 use crate::overlay::LogicalTable;
 use crate::shared::DocShared;
 use crate::DocEvent;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -112,24 +113,60 @@ impl CellProvider for Provider {
 /// Background recalculation: woken after edits, runs slices until the engine reports done.
 pub struct RecalcWorker {
     tx: mpsc::Sender<()>,
+    progress: Arc<RecalcProgress>,
+}
+
+/// Request/completion counters shared with the worker thread.
+#[derive(Default)]
+struct RecalcProgress {
+    /// Bumped by every `kick`.
+    requested: AtomicU64,
+    /// Value of `requested` covered by the last completed run.
+    covered: AtomicU64,
+    /// Completed runs that covered every request made before they started.
+    generation: AtomicU64,
 }
 
 impl RecalcWorker {
     pub fn start(shared: Weak<DocShared>) -> RecalcWorker {
         let (tx, rx) = mpsc::channel::<()>();
+        let progress = Arc::new(RecalcProgress::default());
+        let p = progress.clone();
         let _ = std::thread::Builder::new()
             .name("vg-recalc".into())
             .spawn(move || {
                 while rx.recv().is_ok() {
                     while rx.try_recv().is_ok() {}
                     let Some(doc) = shared.upgrade() else { return };
+                    // Every request made up to here is covered by this run.
+                    let upto = p.requested.load(Ordering::Acquire);
                     run_to_completion(&doc);
+                    p.covered.store(upto, Ordering::Release);
+                    if upto == p.requested.load(Ordering::Acquire) {
+                        p.generation.fetch_add(1, Ordering::AcqRel);
+                        // Lets the UI observe `is_recalculating() == false` promptly.
+                        doc.notify.wake();
+                    }
                 }
             });
-        RecalcWorker { tx }
+        RecalcWorker { tx, progress }
     }
     pub fn kick(&self) {
-        let _ = self.tx.send(());
+        self.progress.requested.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(()).is_err() {
+            // No worker thread: nothing will ever run, so nothing is pending.
+            let r = self.progress.requested.load(Ordering::Acquire);
+            self.progress.covered.store(r, Ordering::Release);
+        }
+    }
+    /// True while an edit's recalculation has not finished yet.
+    pub fn busy(&self) -> bool {
+        self.progress.covered.load(Ordering::Acquire)
+            < self.progress.requested.load(Ordering::Acquire)
+    }
+    /// Number of completed recalculation runs that left nothing pending.
+    pub fn generation(&self) -> u64 {
+        self.progress.generation.load(Ordering::Acquire)
     }
 }
 
