@@ -34,6 +34,8 @@ database instead:
   around the visible window; the grid is painted from the last fetched window, so scrolling never
   stalls on I/O. The grid uses 64-bit row positions, not pixel offsets, so it does not break down
   past ~17 million rows the way float-based scroll views do.
+- **Responsive jumps.** `Ctrl+Arrow` edge-of-data searches run off the UI thread, so jumping
+  across a huge sheet never freezes the window.
 - **Bounded memory for sort, filter, search and stats.** Sort is an external parallel merge sort
   into a memory-mapped permutation file; filters are compressed (roaring) bitmaps; search runs
   directly on the mapped bytes in parallel; column statistics are a single streaming pass. Every
@@ -41,7 +43,8 @@ database instead:
 - **Lossless by default.** Opening a CSV never converts your data: no lost leading zeros, no dates
   invented out of `1-2`, cells starting with `=` stay text.
 
-Measured numbers are in [Benchmarks](#benchmarks).
+Measured numbers are in [Benchmarks](#benchmarks): on a 4-vCPU cloud VM a 5 GB CSV shows its first
+screen in 8 ms and is fully indexed in 1.2 s (warm page cache).
 
 ## Features
 
@@ -55,6 +58,8 @@ What works today on `main`:
 - Save as CSV or as an Excel workbook (`.xlsx`). Saves are streamed to a temporary file and
   atomically renamed, and run in the background with progress.
 - Asks before closing a window with unsaved edits.
+- The CSV reader/indexer, the XLSX reader, the formula parser and the number-format and date code
+  have cargo-fuzz targets that run nightly in CI.
 
 **Grid**
 - Virtualized grid that stays smooth at 100M+ rows; live row count while a CSV is still indexing.
@@ -68,7 +73,10 @@ What works today on `main`:
 - Filter a column by up to two conditions combined with AND/OR: equals, not equals, `>`, `>=`,
   `<`, `<=`, contains, does not contain, begins with, wildcard (`*`, `?`), blank, not blank,
   top N, bottom N. Sort and filter combine; *Clear sort & filter* restores the file order.
-- Find across the whole file with *Match case* and *Whole cell*, next/previous hit.
+- Find (`Ctrl+F`) and Replace (`Ctrl+H`) with Excel wildcards (`*`, `?`, `~` escapes), *Match case*
+  and *Whole cell*, next/previous hit, Replace all. The search runs in the background over the
+  current sheet and also covers formulas; the document layer additionally supports Values/Formulas
+  look-in and Sheet/Workbook scope, which the find panel does not expose yet.
 - Column statistics panel: type, count, blanks, distinct count, min, max, mean, standard deviation,
   quantiles, top values and a histogram.
 - Go To a cell (`Ctrl+G`, or type a reference such as `B12` or `A1:C10` in the name box).
@@ -76,21 +84,41 @@ What works today on `main`:
 **Editing and formulas**
 - Edit cells in place or in the formula bar; Excel data-entry rules (`50%`, `1/2/2020`, `$5`,
   `(5)`, `1 1/2`, ...). Edits are an overlay: the source file is never modified until you save.
-- Undo/redo, cut/copy/paste as tab-separated text (interoperates with Excel and Google Sheets),
-  clear contents.
+- Undo/redo, clear contents.
+- Cut/copy/paste through the system clipboard as tab-separated text plus an HTML table
+  (interoperates with Excel and Google Sheets); formulas keep working when pasted inside vastgrid
+  (references are adjusted). The document layer has paste modes (All, Values, Formulas, Formats);
+  the app currently always pastes everything.
+- Fill down (`Ctrl+D`) and fill right (`Ctrl+R`). Fill series (numbers, dates, text with numbers)
+  is implemented in the document layer; there is no fill handle to drag in the grid yet.
+- Insert and delete rows and columns anywhere in a sheet (`Ctrl+Shift+=` / `Ctrl+-`), with
+  Excel's formula reference updates (`#REF!` for deleted references) and undo.
 - Formulas with Excel semantics: operators and precedence, A1/range/whole-column references,
   array constants, error values and propagation, 15-significant-digit comparison and display, and
-  about 160 functions (math, statistics, text, logical, lookup including `XLOOKUP`/`XMATCH`,
-  date and time, information). Dependency tracking with incremental recalculation.
+  431 registered worksheet functions (math, statistics and distributions, text, logical, lookup
+  including `XLOOKUP`/`XMATCH`, date and time, information, financial, engineering, database)
+  plus the evaluator's own forms (`IF`, `OFFSET`, `INDIRECT`, ...). Dependency tracking with
+  incremental recalculation; a "Calculating…" indicator in the status bar while it runs.
+- Excel 365 dynamic arrays: `SEQUENCE`, `FILTER`, `SORT`, `SORTBY`, `UNIQUE` and friends spill into
+  the cells below and to the right, and report `#SPILL!` when the target is blocked. `LET`,
+  `LAMBDA` and the lambda helpers (`MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, `MAKEARRAY`) work.
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 
-**Known gaps** (see the [roadmap](docs/index.md#roadmap)): no insert/delete of rows or columns yet,
-no find & replace, no charts or pivot tables; saving as XLSX drops charts, pivots, macros, images,
-comments and conditional formats without a warning yet, and fails above 1,048,576 rows (save as
-CSV instead); dynamic-array spill and `LET`/`LAMBDA` return
-`#NAME?`, CJK/emoji glyphs are not in the bundled font, no native macOS menu bar, partial
-screen-reader support.
+**Known gaps** (see the [roadmap](docs/index.md#roadmap)): no charts or pivot tables; saving as
+XLSX drops charts, pivots, macros, images, comments and conditional formats without a warning yet,
+fails above 1,048,576 rows (save as CSV instead), and writes spilled dynamic-array results as plain
+values rather than dynamic-array formulas ([#23](https://github.com/irrationalpi2008-bot/vastgrid/issues/23));
+undoing a column insert/delete does not restore custom column widths; CJK/emoji glyphs are not in the bundled font, no native macOS menu
+bar, partial screen-reader support.
+
+**Limits worth knowing**
+- The XLSX memory budget (`ReadOptions::memory_budget`, 2 GiB recommended) is opt-in and off by
+  default: without it a very large workbook is read fully into memory. With it, a sheet that does
+  not fit is truncated at a row boundary and a warning says so.
+- Copy and cut of up to 100,000 cells are built on the UI thread (so formulas and formats can be
+  pasted back); larger copies are built on a worker as plain text.
+- An XLSX file's first rows appear only after its `sharedStrings.xml` has been parsed.
 
 ## Install
 
@@ -163,7 +191,9 @@ handy for trying the grid. Numbers accept `_`, `,` and `k`/`M` suffixes.
 |---|---|
 | Open file | `Ctrl+O` |
 | Save as CSV | `Ctrl+S` |
-| Find | `Ctrl+F`, then `Enter` for the next hit |
+| Find / Replace | `Ctrl+F` / `Ctrl+H`, then `Enter` for the next hit |
+| Fill down / right | `Ctrl+D` / `Ctrl+R` |
+| Insert / delete cells, rows or columns | `Ctrl+Shift+=` / `Ctrl+-` |
 | Go to cell | `Ctrl+G` |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` |
 | Cut / Copy / Paste | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
@@ -202,33 +232,50 @@ data model, performance strategy, the Excel-fidelity rules and the risks.
 
 ## Benchmarks
 
-The benchmark harness lives in [`crates/vg-bench`](crates/vg-bench): `vg-bench gen` writes a seeded
-synthetic CSV (numeric, wide, quoted or ragged), `vg-bench run` measures open-to-first-row, full
-index throughput, scroll fetch latency, sort, filter, search, column stats and peak memory. The
-nightly [`bench` workflow](.github/workflows/bench.yml) runs it on a generated 5 GB file and fails
-on a regression of more than 10%.
+The benchmark harness lives in [`crates/vg-bench`](crates/vg-bench). `vg-bench suite` generates
+seeded synthetic CSV and XLSX files (100 MB, 1 GB and 5 GB of CSV-equivalent data) and runs every
+scenario through `vg_doc::Document`, the same layer the app uses, each in a fresh process so its
+peak memory is its own. Full results, methodology and the formula recalculation numbers are in
+[`crates/vg-bench/RESULTS.md`](crates/vg-bench/RESULTS.md); the nightly
+[`bench` workflow](.github/workflows/bench.yml) tracks regressions.
+
+Machine: Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs, 16.87 GB RAM, linux 6.18.44-fc-v4990 x86_64.
+
+Cells: time of the measured operation · peak RSS of its process (decimal MB/GB; warm page cache).
+
+| scenario | format | 100M | 1G | 5G |
+|---|---|---|---|---|
+| first-rows | csv | 2 ms · 58 MB | 4 ms · 59 MB | 8 ms · 59 MB |
+| first-rows | xlsx | 809 ms · 133 MB | 9.7 s · 1.08 GB | skipped[^1] |
+| load | csv | 20 ms · 107 MB | 201 ms · 1.01 GB | 1.2 s · 5.01 GB |
+| load | xlsx | 4.7 s · 234 MB | 49.1 s · 2.09 GB | skipped[^1] |
+| sort | csv | 95 ms · 145 MB | 1.6 s · 1.14 GB | 8.8 s · 5.14 GB |
+| sort | xlsx | 87 ms · 299 MB | 72 ms · 2.15 GB | skipped[^1] |
+| filter | csv | 55 ms · 107 MB | 421 ms · 1.01 GB | 2.0 s · 5.02 GB |
+| filter | xlsx | 36 ms · 235 MB | 27 ms · 2.09 GB | skipped[^1] |
+| stats | csv | 81 ms · 135 MB | 471 ms · 1.03 GB | 2.6 s · 5.03 GB |
+| stats | xlsx | 72 ms · 267 MB | 53 ms · 2.12 GB | skipped[^1] |
+| save | csv | 658 ms · 110 MB | 6.7 s · 1.01 GB | 32.3 s · 5.02 GB |
+| save | xlsx | 9.6 s · 371 MB | 101 s · 3.16 GB | skipped[^1] |
+
+[^1]: 5G as XLSX = 1048575 rows x 596 cols = 625M cells (the row limit forces width); the reader keeps every cell in RAM (~16 B/cell => ~10.0 GB) which exceeds the memory budget of 9.8 GB
+
+How to read it:
+- *first-rows* is the time until the first screen of cells is ready; *load* is until the whole file
+  is indexed (CSV) or loaded (XLSX). A CSV can be scrolled while it is still loading.
+- CSV peak memory includes the memory-mapped file's resident pages, so it grows to roughly the
+  file size when a scenario touches every row; that is reclaimable page cache, not heap.
+- The "1G" XLSX is 1,048,575 rows x 120 columns (the row limit forces width), so XLSX sort, filter
+  and stats on one column cost about the same at 100M and 1G.
+- These are vastgrid's own numbers. Side-by-side Excel and LibreOffice Calc timings have not been
+  measured yet and are not claimed here.
+
+Reproduce:
 
 ```sh
-cargo run --release -p vg-bench -- gen --rows 60000000 --cols 12 --profile numeric --seed 1 --out big.csv
-cargo run --release -p vg-bench -- run big.csv --json bench.json
+cargo build --release -p vg-bench
+./target/release/vg-bench suite --sizes 100M,1G,5G --dir /path/to/benchdata --out results.json --md results.md
 ```
-
-<!-- BENCHMARK-PLACEHOLDER: replace this table with the numbers from crates/vg-bench/RESULTS.md
-     once it is on main. Do not fill in numbers that were not measured. -->
-
-> **Placeholder - results pending.** Published, reproducible numbers will come from
-> `crates/vg-bench/RESULTS.md` (not on `main` yet). Until then this table is intentionally empty.
-
-| Workload (5 GB CSV, 60M rows x 12 cols) | vastgrid | Excel | LibreOffice Calc |
-|---|---|---|---|
-| Open to first screen | *pending* | *pending* | *pending* |
-| Full index / import | *pending* | *pending* | *pending* |
-| Peak memory while browsing | *pending* | *pending* | *pending* |
-| Sort one column | *pending* | *pending* | *pending* |
-| Find a value | *pending* | *pending* | *pending* |
-
-Design targets (not measurements) are listed in
-[ARCHITECTURE.md §6](ARCHITECTURE.md#6-performance-strategy).
 
 ## Contributing
 
