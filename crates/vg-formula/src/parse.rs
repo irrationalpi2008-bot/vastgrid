@@ -165,6 +165,9 @@ impl P<'_> {
                 _ => break,
             }
         }
+        // A call or a parenthesised expression may be invoked: `LAMBDA(x,x+1)(5)`.
+        let paren = self.peek() == &Tok::Op('(');
+        let mut callable = prefix.is_empty();
         let mut lhs = if prefix.is_empty() {
             self.primary()?
         } else {
@@ -174,8 +177,15 @@ impl P<'_> {
             }
             e
         };
+        callable = callable && (paren || matches!(lhs, Expr::Call { .. }));
         loop {
             let t = self.peek().clone();
+            if callable && t == Tok::Op('(') && !self.tok().ws {
+                let args = self.arg_list()?;
+                lhs = Expr::Invoke(Box::new(lhs), args);
+                continue;
+            }
+            callable = false;
             if t == Tok::Op('%') {
                 if BP_PERCENT < min_bp {
                     break;
@@ -379,15 +389,22 @@ impl P<'_> {
     fn call(&mut self, w: &str) -> Result<Expr, ParseError> {
         let start = self.pos();
         self.bump(); // name
-        self.bump(); // '('
-        self.enter()?;
         let name = canonical_fn_name(w);
         let bare = name
             .trim_start_matches("_xlfn.")
-            .trim_start_matches("_xlws.");
+            .trim_start_matches("_xlws.")
+            .trim_start_matches("_xlpm.");
         if bare.is_empty() {
             return perr("empty function name", start);
         }
+        let args = self.arg_list()?;
+        Ok(Expr::Call { name, args })
+    }
+
+    /// Parenthesised argument list at the cursor (which is on the '(').
+    fn arg_list(&mut self) -> Result<Vec<Expr>, ParseError> {
+        self.bump(); // '('
+        self.enter()?;
         let mut args = Vec::new();
         if self.peek() == &Tok::Op(')') {
             self.bump();
@@ -414,7 +431,7 @@ impl P<'_> {
             }
         }
         self.nest -= 1;
-        Ok(Expr::Call { name, args })
+        Ok(args)
     }
 
     fn array(&mut self) -> Result<Expr, ParseError> {
@@ -463,12 +480,14 @@ impl P<'_> {
 
 /// Functions stored in files with an `_xlfn.` / `_xlws.` prefix that vastgrid implements
 /// (vg-fn registry entries with a prefixed `file_name`, plus the evaluator's special forms).
-/// Only these lose the prefix when parsed; any other prefixed name (FILTER, LET, LAMBDA, ...)
-/// keeps it so the formula prints back unchanged.
-const KNOWN_PREFIXED: [&str; 59] = [
+/// Only these lose the prefix when parsed; any other prefixed name (IMAGE, PY, ...) keeps it
+/// so the formula prints back unchanged.
+const KNOWN_PREFIXED: [&str; 68] = [
     "AGGREGATE",
     "ANCHORARRAY",
     "ARRAYTOTEXT",
+    "BYCOL",
+    "BYROW",
     "CEILING.MATH",
     "CHOOSECOLS",
     "CHOOSEROWS",
@@ -481,7 +500,12 @@ const KNOWN_PREFIXED: [&str; 59] = [
     "HSTACK",
     "IFNA",
     "IFS",
+    "ISOMITTED",
     "ISOWEEKNUM",
+    "LAMBDA",
+    "LET",
+    "MAKEARRAY",
+    "MAP",
     "MAXIFS",
     "MINIFS",
     "MODE.SNGL",
@@ -495,7 +519,9 @@ const KNOWN_PREFIXED: [&str; 59] = [
     "RANDARRAY",
     "RANK.AVG",
     "RANK.EQ",
+    "REDUCE",
     "RRI",
+    "SCAN",
     "SEQUENCE",
     "SHEET",
     "SHEETS",
@@ -528,14 +554,17 @@ const KNOWN_PREFIXED: [&str; 59] = [
 ];
 
 /// Canonical function name: upper-case; a `_xlfn.` / `_xlws.` prefix is dropped for known
-/// functions and otherwise kept in lower case (`_xlfn._xlws.FILTER`).
+/// functions and otherwise kept in lower case (`_xlfn._xlws.FILTER`). The `_xlpm.` prefix of a
+/// call of a LET/LAMBDA-bound name (`_xlpm.f(2)`) is always kept, in lower case.
 pub(crate) fn canonical_fn_name(w: &str) -> String {
     let mut rest = w;
     let mut prefix = String::new();
+    let mut param = false;
     loop {
         let lower = rest.get(..6).map(str::to_ascii_lowercase);
         match lower.as_deref() {
-            Some(p @ ("_xlfn." | "_xlws.")) => {
+            Some(p @ ("_xlfn." | "_xlws." | "_xlpm.")) => {
+                param |= p == "_xlpm.";
                 prefix.push_str(p);
                 rest = &rest[6..];
             }
@@ -543,7 +572,7 @@ pub(crate) fn canonical_fn_name(w: &str) -> String {
         }
     }
     let upper = rest.to_ascii_uppercase();
-    if prefix.is_empty() || KNOWN_PREFIXED.contains(&upper.as_str()) {
+    if prefix.is_empty() || (!param && KNOWN_PREFIXED.contains(&upper.as_str())) {
         upper
     } else {
         prefix + &upper
@@ -575,6 +604,10 @@ pub(crate) fn tree_depth(e: &Expr) -> usize {
                 st.push((b, d + 1));
             }
             Expr::Call { args, .. } => st.extend(args.iter().map(|a| (a, d + 1))),
+            Expr::Invoke(f, args) => {
+                st.push((f, d + 1));
+                st.extend(args.iter().map(|a| (a, d + 1)));
+            }
             Expr::Array(rows) => st.extend(rows.iter().flatten().map(|a| (a, d + 1))),
             _ => {}
         }
@@ -672,7 +705,8 @@ fn needs_quote(name: &str) -> bool {
         || looks_r1c1(name)
 }
 
-fn looks_r1c1(name: &str) -> bool {
+/// True for names Excel reads as R1C1-style references (`R`, `C`, `R1C2`, `rc`).
+pub(crate) fn looks_r1c1(name: &str) -> bool {
     let u = name.to_ascii_uppercase();
     let b = u.as_bytes();
     if b.first() != Some(&b'R') && b.first() != Some(&b'C') {
@@ -771,6 +805,17 @@ fn print_union_inner(out: &mut String, e: &Expr) {
     }
 }
 
+fn print_args(out: &mut String, args: &[Expr]) {
+    out.push('(');
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        print_into(out, a);
+    }
+    out.push(')');
+}
+
 pub(crate) fn print_into(out: &mut String, e: &Expr) {
     match e {
         Expr::Num(n) => out.push_str(&fmt_num(*n)),
@@ -805,14 +850,17 @@ pub(crate) fn print_into(out: &mut String, e: &Expr) {
         }
         Expr::Call { name, args } => {
             out.push_str(name);
-            out.push('(');
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                print_into(out, a);
+            print_args(out, args);
+        }
+        Expr::Invoke(f, args) => {
+            if matches!(**f, Expr::Call { .. } | Expr::Invoke(..)) {
+                print_into(out, f);
+            } else {
+                out.push('(');
+                print_into(out, f);
+                out.push(')');
             }
-            out.push(')');
+            print_args(out, args);
         }
         Expr::Array(rows) => {
             out.push('{');

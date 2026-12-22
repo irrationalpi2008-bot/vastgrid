@@ -83,7 +83,6 @@ pub(crate) struct Ev<'a> {
     /// a multi-cell result is returned whole (to be spilled) instead of implicitly intersected.
     pub dynamic: bool,
     /// LET / LAMBDA parameter bindings in scope (innermost last); see `lambda.rs`.
-    #[allow(dead_code)] // read by the LET/LAMBDA implementation
     pub(crate) scope: RefCell<Vec<crate::lambda::Binding>>,
 }
 
@@ -708,6 +707,7 @@ impl<'a> Ev<'a> {
             }
             Expr::Binary(op, a, b) => self.binary(*op, a, b, sc, top),
             Expr::Call { name, args } => self.call(name, args, sc),
+            Expr::Invoke(f, args) => self.invoke(f, args, sc),
             Expr::Array(rows) => {
                 let r = rows.len() as u32;
                 let c = rows.first().map_or(0, Vec::len) as u32;

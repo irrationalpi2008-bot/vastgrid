@@ -1,0 +1,536 @@
+# LET, LAMBDA and the lambda helper functions (MAP, REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY,
+# ISOMITTED): special forms of the evaluator (vg-formula lambda.rs). `array` cases are evaluated
+# with `eval_dynamic` and compared with the whole result.
+#
+# Excel refuses to enter some malformed formulas (LET with an even argument count, invalid
+# names); vastgrid evaluates them to #VALUE! instead. Such cases are marked unverified.
+
+# ---------------------------------------------------------------- LET
+
+[[case]]
+formula = "LET(x, 5, SUM(x, 1))"
+expected = 6
+status = "verified"
+note = "Microsoft LET documentation example"
+
+[[case]]
+formula = "LET(a, 2, b, a*3, a+b)"
+expected = 8
+status = "verified"
+note = "later names see earlier ones"
+
+[[case]]
+formula = "LET(Xy, 2, xY*3)"
+expected = 6
+status = "verified"
+note = "names are case-insensitive"
+
+[[case]]
+formula = "LET(x, 1, LET(x, 2, x))"
+expected = 2
+status = "verified"
+note = "the innermost binding wins"
+
+[[case]]
+formula = "LET(x, 1, LET(y, 2, x+y))"
+expected = 3
+status = "verified"
+note = "outer names are visible in a nested LET"
+
+[[case]]
+formula = "_xlfn.LET(_xlpm.x, 1, _xlpm.x+1)"
+expected = 2
+status = "verified"
+note = "file syntax: LET(x,1,x+1) is stored with _xlfn. and _xlpm. prefixes"
+
+[[case]]
+formula = "LET(_xlpm.x, 4, x*2)"
+expected = 8
+status = "verified"
+note = "the _xlpm. prefix is part of the file syntax only"
+
+[[case]]
+formula = "LET(x, A1:A3, ROWS(x))"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 3
+status = "verified"
+note = "a name bound to a range stays a reference"
+
+[[case]]
+formula = "LET(x, A1:A3, SUM(x)*2)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 12
+status = "verified"
+note = "range-valued name passed to SUM"
+
+[[case]]
+formula = "LET(x, A1:A3, x*10)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+array = "{10;20;30}"
+status = "verified"
+note = "range-valued name in an array operation spills"
+
+[[case]]
+formula = "LET(rng, A1:B2, INDEX(rng, 2, 2))"
+inputs = { A1 = 1, B1 = 2, A2 = 3, B2 = 4 }
+expected = 4
+status = "verified"
+note = "range-valued name in INDEX"
+
+[[case]]
+formula = "LET(x, {1,2,3}, x+1)"
+array = "{2,3,4}"
+status = "verified"
+note = "array-valued name"
+
+[[case]]
+formula = "LET(x, 1, y)"
+expected = "#NAME?"
+status = "verified"
+note = "unbound name"
+
+[[case]]
+formula = "LET(x, 1/0, 5)"
+expected = 5
+status = "unverified"
+note = "an unused error binding does not leak into the result (Excel evaluates names lazily; vastgrid eagerly but only the calculation is returned)"
+
+[[case]]
+formula = "LET(x, 1/0, x+1)"
+expected = "#DIV/0!"
+status = "verified"
+note = "an error binding propagates when used"
+
+[[case]]
+formula = "LET(x, 1, y, 2)"
+expected = "#VALUE!"
+status = "unverified"
+note = "even argument count: Excel refuses to enter the formula"
+
+[[case]]
+formula = "LET(A1, 1, 2)"
+expected = "#VALUE!"
+status = "unverified"
+note = "a name that reads as a cell reference is invalid: Excel refuses to enter the formula"
+
+[[case]]
+formula = "LET(R1C1, 1, 2)"
+expected = "#VALUE!"
+status = "unverified"
+note = "a name that reads as an R1C1 reference is invalid: Excel refuses to enter the formula"
+
+[[case]]
+formula = "LET(r, 1, c, 2, r+c)"
+expected = 3
+status = "unverified"
+note = "bare r and c are accepted as names (Microsoft's MAKEARRAY example uses them as LAMBDA parameters)"
+
+[[case]]
+formula = "LET(x, 1, x, 2, x)"
+expected = "#VALUE!"
+status = "unverified"
+note = "duplicate name in one LET: Excel refuses to enter the formula"
+
+[[case]]
+formula = "LET(x, 1)"
+expected = "#VALUE!"
+status = "unverified"
+note = "too few arguments: Excel refuses to enter the formula"
+
+# ---------------------------------------------------------------- LAMBDA
+
+[[case]]
+formula = "LAMBDA(x, x+122)(1)"
+expected = 123
+status = "verified"
+note = "immediate invocation (Microsoft LAMBDA documentation)"
+
+[[case]]
+formula = "LAMBDA(Temp, (5/9) * (Temp-32))(104)"
+expected = 40
+tol = 1e-12
+status = "verified"
+note = "Microsoft LAMBDA documentation: Fahrenheit to Celsius"
+
+[[case]]
+formula = "LAMBDA(a, b, SQRT(a^2+b^2))(3, 4)"
+expected = 5
+status = "verified"
+note = "Microsoft LAMBDA documentation: hypotenuse"
+
+[[case]]
+formula = "LET(f, LAMBDA(x, x*x), f(3) + f(4))"
+expected = 25
+status = "verified"
+note = "lambda bound by LET and called by name"
+
+[[case]]
+formula = "LET(F, LAMBDA(x, x+1), f(2))"
+expected = 3
+status = "verified"
+note = "calls of bound names are case-insensitive"
+
+[[case]]
+formula = "_xlfn.LET(_xlpm.f, _xlfn.LAMBDA(_xlpm.x, _xlpm.x+1), _xlpm.f(2))"
+expected = 3
+status = "verified"
+note = "file syntax of a LET-bound lambda call"
+
+[[case]]
+formula = "LET(k, 10, f, LAMBDA(x, x+k), LET(k, 100, f(1)))"
+expected = 11
+status = "verified"
+note = "lambdas capture the bindings in scope where they are defined (lexical scoping)"
+
+[[case]]
+formula = "LAMBDA(x, x+1)"
+expected = "#CALC!"
+status = "verified"
+note = "a lambda that is not called returns #CALC! (Microsoft LAMBDA documentation)"
+
+[[case]]
+formula = "LET(f, LAMBDA(x, x), f)"
+expected = "#CALC!"
+status = "verified"
+note = "a formula whose result is a lambda is #CALC!"
+
+[[case]]
+formula = "LAMBDA(a, b, a+b)(1)"
+expected = "#VALUE!"
+status = "verified"
+note = "wrong number of arguments (Microsoft LAMBDA documentation)"
+
+[[case]]
+formula = "LAMBDA(a, a)(1, 2)"
+expected = "#VALUE!"
+status = "verified"
+note = "too many arguments"
+
+[[case]]
+formula = "LAMBDA(x, x+1)+1"
+expected = "#CALC!"
+status = "unverified"
+note = "a lambda used as an operand; Excel may return #VALUE! here"
+
+[[case]]
+formula = "SUM(LAMBDA(x, x))"
+expected = "#CALC!"
+status = "unverified"
+note = "a lambda passed to an ordinary function; Excel may return #VALUE! here"
+
+[[case]]
+formula = "LAMBDA(A1, A1)(1)"
+expected = "#VALUE!"
+status = "unverified"
+note = "parameter that reads as a cell reference: Excel refuses to enter the formula"
+
+[[case]]
+formula = "LAMBDA(x, LAMBDA(y, x+y))(1)(2)"
+expected = 3
+status = "unverified"
+note = "curried lambda: the result of a call is called again"
+
+[[case]]
+formula = "LET(fact, LAMBDA(g, n, IF(n<=1, 1, n*g(g, n-1))), fact(fact, 5))"
+expected = 120
+status = "verified"
+note = "recursion by passing the lambda to itself"
+
+[[case]]
+formula = "LET(f, LAMBDA(g, n, IF(n=0, 0, 1+g(g, n-1))), f(f, 100000))"
+expected = "#NUM!"
+status = "unverified"
+note = "recursion deeper than the evaluator's limit; Excel's exact limit and error are not documented"
+
+[[case]]
+formula = "LET(x, A1:A3, LAMBDA(r, ROWS(r))(x))"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+expected = 3
+status = "verified"
+note = "a reference passed to a lambda stays a reference"
+
+[[case]]
+formula = "LAMBDA(x, x*2)(A1:A3)"
+inputs = { A1 = 1, A2 = 2, A3 = 3 }
+array = "{2;4;6}"
+status = "verified"
+note = "a lambda returning an array spills"
+
+# ---------------------------------------------------------------- ISOMITTED
+
+[[case]]
+formula = "LAMBDA(a, b, IF(ISOMITTED(b), a, a+b))(1,)"
+expected = 1
+status = "verified"
+note = "omitted argument (Microsoft ISOMITTED documentation pattern)"
+
+[[case]]
+formula = "LAMBDA(a, b, IF(ISOMITTED(b), a, a+b))(1, 2)"
+expected = 3
+status = "verified"
+note = "argument present"
+
+[[case]]
+formula = "LAMBDA(x, y, IF(ISOMITTED(y), \"y is missing\", \"y is present\"))(1,)"
+expected = "y is missing"
+status = "verified"
+note = "Microsoft ISOMITTED documentation style example"
+
+[[case]]
+formula = "LAMBDA(a, b, a+b)(1,)"
+expected = 1
+status = "unverified"
+note = "an omitted argument reads as empty (0 in arithmetic)"
+
+[[case]]
+formula = "LET(x, 1, ISOMITTED(x))"
+expected = false
+status = "verified"
+note = "a LET name is never omitted"
+
+[[case]]
+formula = "ISOMITTED(q)"
+expected = "#NAME?"
+status = "unverified"
+note = "ISOMITTED of an unknown name"
+
+# ---------------------------------------------------------------- MAP
+
+[[case]]
+formula = "MAP(A1:C2, LAMBDA(a, IF(a>4, a*a, a)))"
+inputs = { A1 = 1, B1 = 2, C1 = 3, A2 = 4, B2 = 5, C2 = 6 }
+array = "{1,2,3;4,25,36}"
+status = "verified"
+note = "Microsoft MAP documentation: square values above a threshold"
+
+[[case]]
+formula = "MAP({1,2,3}, {10,20,30}, LAMBDA(a, b, a+b))"
+array = "{11,22,33}"
+status = "verified"
+note = "two arrays mapped elementwise"
+
+[[case]]
+formula = "MAP(A1:A3, B1:B3, LAMBDA(a, b, AND(a, b)))"
+inputs = { A1 = true, A2 = true, A3 = false, B1 = true, B2 = false, B3 = true }
+array = "{TRUE;FALSE;FALSE}"
+status = "verified"
+note = "Microsoft MAP documentation style: combine two columns"
+
+[[case]]
+formula = "MAP({1,2,3}, {10,20}, LAMBDA(a, b, a+b))"
+array = "{11,22,#N/A}"
+status = "unverified"
+note = "arrays of different sizes: assumed to pad with #N/A like array operators"
+
+[[case]]
+formula = "MAP({1,2}, LAMBDA(a, b, a+b))"
+expected = "#VALUE!"
+status = "verified"
+note = "lambda parameter count differs from the number of arrays"
+
+[[case]]
+formula = "MAP({1,2}, 5)"
+expected = "#VALUE!"
+status = "verified"
+note = "last argument is not a lambda"
+
+[[case]]
+formula = "MAP({1,2}, LAMBDA(a, {1,2}))"
+expected = "#CALC!"
+status = "unverified"
+note = "a lambda returning an array (nested arrays are not supported)"
+
+[[case]]
+formula = "MAP({-1,2}, ABS)"
+array = "{1,2}"
+status = "unverified"
+note = "eta-reduced function name used as the lambda (newer Excel 365 builds)"
+
+# ---------------------------------------------------------------- REDUCE
+
+[[case]]
+formula = "REDUCE(, A1:C2, LAMBDA(a, b, a+b^2))"
+inputs = { A1 = 1, B1 = 2, C1 = 3, A2 = 4, B2 = 5, C2 = 6 }
+expected = 91
+status = "verified"
+note = "Microsoft REDUCE documentation: sum of squares, initial value omitted"
+
+[[case]]
+formula = "REDUCE(0, A1:A5, LAMBDA(a, n, IF(n>50, a+1, a)))"
+inputs = { A1 = 10, A2 = 60, A3 = 51, A4 = 50, A5 = 99 }
+expected = 3
+status = "verified"
+note = "Microsoft REDUCE documentation style: count values above 50"
+
+[[case]]
+formula = "REDUCE(1, {1,2,3,4,5}, LAMBDA(a, b, a*b))"
+expected = 120
+status = "verified"
+note = "product"
+
+[[case]]
+formula = "REDUCE(\"\", {\"a\",\"b\",\"c\"}, LAMBDA(a, b, b&a))"
+expected = "cba"
+status = "verified"
+note = "row-major order of the array"
+
+[[case]]
+formula = "REDUCE(0, {1,2}, LAMBDA(a, b, a+{1,1}*b))"
+array = "{3,3}"
+status = "unverified"
+note = "the accumulator may be an array"
+
+[[case]]
+formula = "REDUCE(0, {1,2}, LAMBDA(a, a))"
+expected = "#VALUE!"
+status = "verified"
+note = "lambda with the wrong number of parameters"
+
+[[case]]
+formula = "REDUCE(0, {1,2})"
+expected = "#VALUE!"
+status = "verified"
+note = "missing lambda"
+
+# ---------------------------------------------------------------- SCAN
+
+[[case]]
+formula = "SCAN(\"\", A1:C2, LAMBDA(a, b, a&b))"
+inputs = { A1 = "a", B1 = "b", C1 = "c", A2 = "d", B2 = "e", C2 = "f" }
+array = '{"a","ab","abc";"abcd","abcde","abcdef"}'
+status = "verified"
+note = "Microsoft SCAN documentation: concatenate characters"
+
+[[case]]
+formula = "SCAN(1, {1,2,3,4,5,6,7,8,9,10}, LAMBDA(a, b, a*b))"
+array = "{1,2,6,24,120,720,5040,40320,362880,3628800}"
+status = "verified"
+note = "Microsoft SCAN documentation: running factorial"
+
+[[case]]
+formula = "SCAN(0, {1;2;3}, LAMBDA(a, b, a+b))"
+array = "{1;3;6}"
+status = "verified"
+note = "running total keeps the array shape"
+
+[[case]]
+formula = "SCAN(, {1,2,3}, LAMBDA(a, b, a+b))"
+array = "{1,3,6}"
+status = "verified"
+note = "omitted initial value"
+
+[[case]]
+formula = "SCAN(0, {1,2}, LAMBDA(a, b, a+{1,2}))"
+expected = "#CALC!"
+status = "unverified"
+note = "an array accumulator cannot be returned as one cell"
+
+[[case]]
+formula = "SCAN(0, {1,2}, LAMBDA(a, b, c, a))"
+expected = "#VALUE!"
+status = "verified"
+note = "lambda with the wrong number of parameters"
+
+# ---------------------------------------------------------------- BYROW / BYCOL
+
+[[case]]
+formula = "BYROW(A1:C2, LAMBDA(array, MAX(array)))"
+inputs = { A1 = 1, B1 = 2, C1 = 3, A2 = 4, B2 = 5, C2 = 6 }
+array = "{3;6}"
+status = "verified"
+note = "Microsoft BYROW documentation: maximum of each row"
+
+[[case]]
+formula = "BYROW(A1:C2, LAMBDA(array, SUMSQ(array)))"
+inputs = { A1 = 1, B1 = 2, C1 = 3, A2 = 4, B2 = 5, C2 = 6 }
+array = "{14;77}"
+status = "verified"
+note = "Microsoft BYROW documentation: sum of squares of each row"
+
+[[case]]
+formula = "BYCOL(A1:C2, LAMBDA(array, MAX(array)))"
+inputs = { A1 = 1, B1 = 2, C1 = 3, A2 = 4, B2 = 5, C2 = 6 }
+array = "{4,5,6}"
+status = "verified"
+note = "Microsoft BYCOL documentation: maximum of each column"
+
+[[case]]
+formula = "BYCOL(A1:C2, LAMBDA(array, SUMSQ(array)))"
+inputs = { A1 = 1, B1 = 2, C1 = 3, A2 = 4, B2 = 5, C2 = 6 }
+array = "{17,29,45}"
+status = "verified"
+note = "Microsoft BYCOL documentation: sum of squares of each column"
+
+[[case]]
+formula = "BYROW({1,2;3,4}, LAMBDA(r, COLUMNS(r)))"
+array = "{2;2}"
+status = "verified"
+note = "each row is passed as a one-row array"
+
+[[case]]
+formula = "BYCOL({1,2;3,4}, LAMBDA(c, ROWS(c)))"
+array = "{2,2}"
+status = "verified"
+note = "each column is passed as a one-column array"
+
+[[case]]
+formula = "BYROW({1,2;3,4}, LAMBDA(r, r*2))"
+expected = "#CALC!"
+status = "verified"
+note = "a lambda returning more than one value per row is #CALC! (Microsoft BYROW documentation)"
+
+[[case]]
+formula = "BYROW({1,2;3,4}, LAMBDA(a, b, a))"
+expected = "#VALUE!"
+status = "verified"
+note = "lambda with the wrong number of parameters"
+
+[[case]]
+formula = "BYROW({1,2;3,4}, SUM)"
+array = "{3;7}"
+status = "unverified"
+note = "eta-reduced function name used as the lambda (newer Excel 365 builds)"
+
+# ---------------------------------------------------------------- MAKEARRAY
+
+[[case]]
+formula = "MAKEARRAY(3, 3, LAMBDA(r, c, r*c))"
+array = "{1,2,3;2,4,6;3,6,9}"
+status = "verified"
+note = "Microsoft MAKEARRAY documentation: multiplication table"
+
+[[case]]
+formula = "MAKEARRAY(2, 3, LAMBDA(r, c, (r-1)*3+c))"
+array = "{1,2,3;4,5,6}"
+status = "verified"
+note = "1-based row and column indices"
+
+[[case]]
+formula = "MAKEARRAY(2.9, 1, LAMBDA(r, c, r))"
+array = "{1;2}"
+status = "unverified"
+note = "fractional sizes are truncated"
+
+[[case]]
+formula = "MAKEARRAY(0, 2, LAMBDA(r, c, r))"
+expected = "#VALUE!"
+status = "verified"
+note = "invalid row count (Microsoft MAKEARRAY documentation)"
+
+[[case]]
+formula = "MAKEARRAY(2, \"x\", LAMBDA(r, c, r))"
+expected = "#VALUE!"
+status = "verified"
+note = "text column count (Microsoft MAKEARRAY documentation)"
+
+[[case]]
+formula = "MAKEARRAY(2, 2, LAMBDA(r, r))"
+expected = "#VALUE!"
+status = "verified"
+note = "lambda with the wrong number of parameters"
+
+[[case]]
+formula = "MAKEARRAY(100000, 100000, LAMBDA(r, c, 1))"
+expected = "#NUM!"
+status = "unverified"
+note = "result larger than vastgrid's 10M-cell limit for lambda helpers"

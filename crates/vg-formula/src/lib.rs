@@ -104,8 +104,12 @@ pub struct RefExpr {
     pub kind: RefKind,
 }
 
-/// Canonical syntax tree. Precedence (high to low): ':' ' ' ','; unary minus (binds tighter than
-/// ^, so -2^2 = 4); postfix %; ^ (LEFT associative, 2^3^2 = 64); * /; + -; &; comparisons.
+/// Canonical syntax tree. Precedence (high to low): invocation `f(1)(2)`; ':' ' ' ','; unary
+/// minus (binds tighter than ^, so -2^2 = 4); postfix %; ^ (LEFT associative, 2^3^2 = 64); * /;
+/// + -; &; comparisons.
+///
+/// LET names and LAMBDA parameters are [`Expr::Name`]s (kept as written, including the
+/// `_xlpm.` prefix files use); a call of a bound name is an ordinary [`Expr::Call`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Num(f64),
@@ -124,6 +128,10 @@ pub enum Expr {
     },
     /// {1,2;3,4}
     Array(Vec<Vec<Expr>>),
+    /// Call of the value of an expression (a lambda) with arguments: `LAMBDA(x,x+1)(5)`,
+    /// `f(1)(2)`. The callee parses as a function call, another invocation or a parenthesised
+    /// expression immediately followed by `(`; any other callee prints in parentheses.
+    Invoke(Box<Expr>, Vec<Expr>),
     /// Omitted argument.
     Missing,
 }

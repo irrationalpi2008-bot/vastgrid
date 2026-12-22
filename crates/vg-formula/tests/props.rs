@@ -68,8 +68,14 @@ fn leaf() -> impl Strategy<Value = Expr> {
         any::<bool>().prop_map(Expr::Bool),
         err().prop_map(Expr::Err),
         refexpr(),
-        prop_oneof![Just("nm"), Just("total_x"), Just("my.name")]
-            .prop_map(|s| Expr::Name(s.to_string())),
+        prop_oneof![
+            Just("nm"),
+            Just("total_x"),
+            Just("my.name"),
+            Just("x"),
+            Just("_xlpm.y")
+        ]
+        .prop_map(|s| Expr::Name(s.to_string())),
     ]
 }
 
@@ -138,7 +144,10 @@ fn expr() -> impl Strategy<Value = Expr> {
                     Just("INDEX"),
                     Just("OFFSET")
                 ],
-                proptest::collection::vec(prop_oneof![5 => inner, 1 => Just(Expr::Missing)], 0..4)
+                proptest::collection::vec(
+                    prop_oneof![5 => inner.clone(), 1 => Just(Expr::Missing)],
+                    0..4
+                )
             )
                 .prop_filter("single missing arg prints as no args", |(_, a)| {
                     !(a.len() == 1 && a[0] == Expr::Missing)
@@ -147,8 +156,75 @@ fn expr() -> impl Strategy<Value = Expr> {
                     name: n.to_string(),
                     args
                 }),
+            // Invocation of an arbitrary callee (parenthesised unless it is a call).
+            (
+                inner.clone(),
+                proptest::collection::vec(
+                    prop_oneof![5 => inner.clone(), 1 => Just(Expr::Missing)],
+                    0..3
+                )
+            )
+                .prop_filter("single missing arg prints as no args", |(_, a)| {
+                    !(a.len() == 1 && a[0] == Expr::Missing)
+                })
+                .prop_map(|(f, args)| Expr::Invoke(Box::new(f), args)),
+            lambda_form(inner),
         ]
     })
+}
+
+fn name(s: &str) -> Expr {
+    Expr::Name(s.to_string())
+}
+
+fn call(n: &str, args: Vec<Expr>) -> Expr {
+    Expr::Call {
+        name: n.to_string(),
+        args,
+    }
+}
+
+/// LET / LAMBDA / lambda helper calls over `inner` (bodies may use the names x and _xlpm.y).
+/// Helper arrays are small array constants so evaluation stays fast.
+fn lambda_form(inner: BoxedStrategy<Expr>) -> impl Strategy<Value = Expr> {
+    let small = prop_oneof![
+        (0u32..4).prop_map(|n| Expr::Num(n as f64)),
+        array(),
+        inner.clone()
+    ];
+    let lam1 = inner
+        .clone()
+        .prop_map(|b| call("LAMBDA", vec![name("x"), b]));
+    let lam2 = inner
+        .clone()
+        .prop_map(|b| call("LAMBDA", vec![name("x"), name("_xlpm.y"), b]));
+    prop_oneof![
+        (inner.clone(), inner.clone()).prop_map(|(v, b)| call("LET", vec![name("x"), v, b])),
+        (inner.clone(), inner.clone(), inner.clone())
+            .prop_map(|(v, w, b)| call("LET", vec![name("x"), v, name("_xlpm.y"), w, b])),
+        (lam2.clone(), inner.clone(), inner.clone())
+            .prop_map(|(f, a, b)| call("LET", vec![name("x"), f, call("X", vec![a, b])])),
+        (lam1.clone(), proptest::collection::vec(inner.clone(), 0..3))
+            .prop_map(|(f, args)| Expr::Invoke(Box::new(f), args)),
+        lam2.clone()
+            .prop_map(|f| Expr::Invoke(Box::new(f), vec![Expr::Num(1.0), Expr::Missing])),
+        inner
+            .clone()
+            .prop_map(|b| call("LAMBDA", vec![name("x"), call("ISOMITTED", vec![b])])),
+        (small.clone(), lam1.clone()).prop_map(|(a, f)| call("MAP", vec![a, f])),
+        (small.clone(), small.clone(), lam2.clone())
+            .prop_map(|(a, b, f)| call("MAP", vec![a, b, f])),
+        (small.clone(), small.clone(), lam2.clone())
+            .prop_map(|(i, a, f)| call("REDUCE", vec![i, a, f])),
+        (small.clone(), small.clone(), lam2.clone())
+            .prop_map(|(i, a, f)| call("SCAN", vec![i, a, f])),
+        (small.clone(), lam1.clone()).prop_map(|(a, f)| call("BYROW", vec![a, f])),
+        (small.clone(), lam1).prop_map(|(a, f)| call("BYCOL", vec![a, f])),
+        (0u32..4, 0u32..4, lam2).prop_map(|(r, c, f)| call(
+            "MAKEARRAY",
+            vec![Expr::Num(r as f64), Expr::Num(c as f64), f]
+        )),
+    ]
 }
 
 fn book() -> Book {

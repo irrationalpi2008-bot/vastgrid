@@ -1077,10 +1077,7 @@ fn textsplit(c: &CallCtx<'_>, a: &[Arg]) -> Value {
         }
         // Excel's grid is 1,048,576 x 16,384; also bound the dense padded result (one wide
         // row plus many short rows would otherwise be quadratic in the text length).
-        if grid.len() > 1_048_576
-            || width > 16_384
-            || grid.len().saturating_mul(width) > 1 << 23
-        {
+        if grid.len() > 1_048_576 || width > 16_384 || grid.len().saturating_mul(width) > 1 << 23 {
             return Value::Error(ErrorKind::Num);
         }
         let (Ok(r), Ok(w)) = (u32::try_from(grid.len()), u32::try_from(width)) else {
