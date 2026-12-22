@@ -183,3 +183,68 @@ fn search_started_while_indexing_sees_every_row() {
     let last96 = (0..rows).rev().find(|i| i % 97 == 96).unwrap();
     assert_eq!(doc.find_hits(id, 0)[0].row, last96);
 }
+
+/// Golden Replace cases: the replaced text is re-entered with Excel entry rules (the "=" trick
+/// turns text into a live formula, numbers and percentages re-parse, invalid formulas are kept
+/// out of the document).
+#[test]
+fn replace_reentry_golden_cases() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/query/find_replace.txt"
+    );
+    let cases = std::fs::read_to_string(path).expect("golden file");
+    let unescape = |s: &str| {
+        if s == "\\e" {
+            String::new()
+        } else {
+            s.replace("\\s", " ")
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut n = 0;
+    for (ln, line) in cases.lines().enumerate() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        assert!(f.len() >= 7, "line {}: {line:?}", ln + 1);
+        let (cell, pat, opts, with) = (unescape(f[0]), unescape(f[1]), f[2], unescape(f[3]));
+        let (want_edit, want_shown) = (unescape(f[4]), unescape(f[5]));
+        let csv = dir.path().join(format!("case{ln}.csv"));
+        std::fs::write(&csv, format!("h\n{cell}\n")).unwrap();
+        let mut doc = Document::open(&csv, noop()).unwrap();
+        let g = doc.grid(S0);
+        wait_indexed(&g);
+        // The cell is the last row (a lone "h" line may or may not be taken as a header).
+        let row = g.shape().rows - 1;
+        let query = FindQuery {
+            match_case: opts.contains('c'),
+            entire_cell: opts.contains('e'),
+            ..q(&pat)
+        };
+        let id = doc.replace_all(query, &with);
+        assert!(matches!(run(&mut doc, id).0, JobResult::ViewChanged));
+        assert_eq!(
+            g.edit_text(row, 0),
+            want_edit,
+            "line {}: formula bar",
+            ln + 1
+        );
+        let start = Instant::now();
+        loop {
+            let shown = text(&g, row, 0);
+            if shown == want_shown {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "line {}: shows {shown:?}, want {want_shown:?}",
+                ln + 1
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        n += 1;
+    }
+    assert!(n >= 9, "only {n} cases");
+}
