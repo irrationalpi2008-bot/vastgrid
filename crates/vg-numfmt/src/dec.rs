@@ -1,5 +1,6 @@
 //! Decimal view of an f64 limited to Excel's 15 significant digits, with half-away-from-zero
 //! rounding on that decimal representation. Stack only, no allocation.
+use std::cmp::Ordering;
 use std::fmt::Write;
 
 /// Fixed-capacity `fmt::Write` sink on the stack.
@@ -35,13 +36,13 @@ impl<const N: usize> Write for StackBuf<N> {
 /// `|x| = 0.d[0] d[1] .. d[n-1] * 10^exp`; `n == 0` means zero. No trailing zero digits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Dec {
-    pub d: [u8; 17],
+    pub d: [u8; 26],
     pub n: usize,
     pub exp: i32,
 }
 
 pub(crate) const ZERO: Dec = Dec {
-    d: [0; 17],
+    d: [0; 26],
     n: 0,
     exp: 0,
 };
@@ -72,21 +73,41 @@ impl Dec {
             r.trim();
             return r;
         }
-        let mut b = StackBuf::<40>::new();
-        let _ = write!(b, "{a:.14e}");
-        let s = b.as_str();
-        let (mant, e) = s.split_once('e').unwrap_or((s, "0"));
-        let e: i32 = e.parse().unwrap_or(0);
-        let mut r = ZERO;
-        for c in mant.bytes().filter(u8::is_ascii_digit) {
-            if r.n < 17 {
-                r.d[r.n] = c - b'0';
-                r.n += 1;
+        // Shortest round-trip digits: when there are at most 15 of them they are exactly the
+        // value rounded to 15 significant digits (the value is far from any 15-digit tie).
+        let mut rb = ryu::Buffer::new();
+        let mut r = parse_sci(rb.format_finite(a));
+        if r.n <= 15 {
+            return r;
+        }
+        // The shortest digits lie closer to the exact value than any other number with as few
+        // digits, so a 15-digit rounding boundary (a 16-digit number ending in 5) can only sit
+        // between them and the exact value when the shortest digits *are* that boundary.
+        // Every other case rounds the same way from the shortest digits.
+        if !(r.n == 16 && r.d[15] == 5) {
+            r.round_sig(15);
+            return r;
+        }
+        // Exact tie in the shortest form: decide which side of it the binary value lies on.
+        match tie_side(a, &r) {
+            Some(Ordering::Less) => r.truncate_sig(15),
+            Some(_) => r.round_sig(15),
+            None => {
+                // Exponent too extreme for the integer comparison: take 25 correctly rounded
+                // digits of the binary value and round half away from zero at 15.
+                let mut b = StackBuf::<48>::new();
+                let _ = write!(b, "{a:.24e}");
+                r = parse_sci(b.as_str());
+                r.round_sig(15);
             }
         }
-        r.exp = e + 1;
-        r.trim();
         r
+    }
+
+    /// Drops every digit after the first `s` significant ones.
+    fn truncate_sig(&mut self, s: usize) {
+        self.n = self.n.min(s);
+        self.trim();
     }
 
     pub fn is_zero(&self) -> bool {
@@ -191,6 +212,42 @@ impl Dec {
     }
 }
 
+/// Parses "123.45", "1.5e-7", "1e16" (as written by ryu or `{:e}`) into a Dec, keeping up to
+/// 26 digits.
+fn parse_sci(s: &str) -> Dec {
+    let (mant, e) = s.split_once(['e', 'E']).unwrap_or((s, "0"));
+    let e: i32 = e.parse().unwrap_or(0);
+    let mut r = ZERO;
+    let mut point = 0i32;
+    let mut seen_point = false;
+    let mut leading = true;
+    for c in mant.bytes() {
+        match c {
+            b'.' => seen_point = true,
+            b'0'..=b'9' => {
+                if leading && c == b'0' {
+                    if seen_point {
+                        point -= 1;
+                    }
+                    continue;
+                }
+                leading = false;
+                if !seen_point {
+                    point += 1;
+                }
+                if r.n < r.d.len() {
+                    r.d[r.n] = c - b'0';
+                    r.n += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    r.exp = point + e;
+    r.trim();
+    r
+}
+
 /// Rounds `x` half away from zero to 15 significant digits.
 pub(crate) fn round15(x: f64) -> f64 {
     if x == 0.0 || !x.is_finite() {
@@ -201,6 +258,57 @@ pub(crate) fn round15(x: f64) -> f64 {
         -v
     } else {
         v
+    }
+}
+
+/// Compares the positive finite `a` with the 16-digit decimal `t` exactly, using integer
+/// arithmetic. `None` when the exponents are out of the range the comparison covers.
+fn tie_side(a: f64, t: &Dec) -> Option<Ordering> {
+    let bits = a.to_bits();
+    let be = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    // a = m * 2^q
+    let (m, q) = if be == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1u64 << 52), be - 1075)
+    };
+    // t = big * 10^k
+    let big = t.d[..t.n]
+        .iter()
+        .fold(0u128, |v, &d| v * 10 + u128::from(d));
+    let k = t.exp - t.n as i32;
+    // Compare m * 2^q with big * 5^k * 2^k, i.e. l * 2^(q - k) with r.
+    let (l, r) = if k >= 0 {
+        (u128::from(m), big.checked_mul(pow5(k)?)?)
+    } else {
+        (u128::from(m).checked_mul(pow5(-k)?)?, big)
+    };
+    Some(cmp_shifted(l, r, q - k))
+}
+
+/// 5^k when it fits comfortably in a u128 product with a 54-bit factor.
+fn pow5(k: i32) -> Option<u128> {
+    if k > 32 {
+        return None;
+    }
+    Some(5u128.pow(k as u32))
+}
+
+/// Compares `l * 2^p` with `r` without overflow.
+fn cmp_shifted(l: u128, r: u128, p: i32) -> Ordering {
+    let bits = |v: u128| 128 - v.leading_zeros() as i32;
+    if p >= 0 {
+        if bits(l) + p > 128 {
+            return Ordering::Greater;
+        }
+        (l << p).cmp(&r)
+    } else {
+        let p = -p;
+        if bits(r) + p > 128 {
+            return Ordering::Less;
+        }
+        l.cmp(&(r << p))
     }
 }
 
@@ -256,5 +364,49 @@ mod tests {
         assert_eq!(d.to_f64(), 123000.0);
         assert_eq!(round15(0.1 + 0.2), 0.3);
         assert_eq!(round15(-1.0000000000000002), -1.0);
+    }
+
+    /// The exact tie path must agree with 25 correctly rounded digits for random 16-digit
+    /// ties and their neighbours across the magnitudes Excel uses.
+    #[test]
+    fn tie_path_matches_slow_path() {
+        let mut s: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut ties = 0;
+        for i in 0..20_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let mant = (100_000_000_000_000 + s % 900_000_000_000_000) * 10 + 5;
+            let e = i % 60 - 30;
+            let x: f64 = format!("{mant}e{e}").parse().unwrap();
+            for y in [
+                x,
+                f64::from_bits(x.to_bits() + 1),
+                f64::from_bits(x.to_bits() - 1),
+            ] {
+                let mut b = StackBuf::<48>::new();
+                let _ = write!(b, "{y:.24e}");
+                let mut slow = parse_sci(b.as_str());
+                slow.round_sig(15);
+                let fast = Dec::from_f64(y);
+                let mut rb = ryu::Buffer::new();
+                let t = parse_sci(rb.format_finite(y));
+                if t.n == 16 && t.d[15] == 5 {
+                    ties += 1;
+                }
+                assert_eq!(
+                    (&fast.d[..fast.n], fast.exp),
+                    (&slow.d[..slow.n], slow.exp),
+                    "{y:e}"
+                );
+            }
+        }
+        assert!(ties > 10_000, "only {ties} ties exercised");
+        // Exact ties round away from zero.
+        let d = Dec::from_f64(100000000000000.5);
+        assert_eq!(
+            (&d.d[..d.n], d.exp),
+            (&[1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][..], 15)
+        );
     }
 }
