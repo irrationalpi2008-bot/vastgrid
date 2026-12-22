@@ -466,6 +466,10 @@ pub fn shift(f: &str, d_row: i64, d_col: i64) -> std::result::Result<String, Str
     Ok(out)
 }
 
+/// Nesting limit of the mock evaluator (no memoisation: mutually recursive SUM ranges cost
+/// exponential time in it, so keep it small; deeper chains give #CALC!).
+const MOCK_MAX_DEPTH: u32 = 8;
+
 /// Tiny formula engine for tests: `+`, `*`, numbers, A1 refs and `SUM(range)`.
 #[derive(Default)]
 pub struct MockFormulas {
@@ -521,7 +525,7 @@ impl MockFormulas {
 
     fn eval_cell(&self, p: &dyn CellProvider, s: SheetId, at: CellRef, depth: u32) -> Value {
         match self.formula_at(s, at) {
-            Some(f) if depth < 64 => self.eval(p, s, &f, depth + 1),
+            Some(f) if depth < MOCK_MAX_DEPTH => self.eval(p, s, &f, depth + 1),
             Some(_) => Value::Error(ErrorKind::Calc),
             None => p.value(s, at),
         }
