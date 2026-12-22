@@ -52,6 +52,21 @@ pub fn mock_open_with(
 
 /// Document over an arbitrary source (e.g. `MemTable::synthetic`) with the mock backend.
 pub fn mock_from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>) -> Document {
+    from_table(src, notify, SourceKind::New)
+}
+
+/// Like [`mock_from_table`], but the source is treated as a CSV: it stores no formulas, so
+/// structural edits need no formula scan however large it is (benches).
+pub fn mock_from_formula_free(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>) -> Document {
+    let kind = SourceKind::Csv {
+        delimiter: b',',
+        bom: false,
+        eol: Eol::Lf,
+    };
+    from_table(src, notify, kind)
+}
+
+fn from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>, kind: SourceKind) -> Document {
     let name = src.info().name;
     let opened = Opened {
         sheets: vec![(
@@ -65,7 +80,7 @@ pub fn mock_from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>) -> 
         props: WorkbookProps::default(),
         names: Vec::new(),
         dropped: Vec::new(),
-        kind: SourceKind::New,
+        kind,
         keep: None,
     };
     Document::build(Arc::new(MockBackend::default()), notify, opened, (0, 0))
@@ -336,24 +351,34 @@ fn open_mock_xlsx(text: &str) -> std::result::Result<Opened, DocError> {
     if lines.next() != Some("VGMOCKXLSX") {
         return Err(DocError::Parse("not a mock xlsx file".into()));
     }
-    let mut sheets: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
+    type MockSheet = (String, Vec<Vec<Value>>, FxHashMap<(u64, u32), String>);
+    let mut sheets: Vec<MockSheet> = Vec::new();
     for l in lines {
         if let Some(name) = l.strip_prefix("#sheet ") {
-            sheets.push((name.to_string(), Vec::new()));
+            sheets.push((name.to_string(), Vec::new(), FxHashMap::default()));
         } else if let Some(last) = sheets.last_mut() {
+            let r = last.1.len() as u64;
+            for (c, cell) in l.split('\t').enumerate() {
+                if let Some(f) = cell.strip_prefix("f:").and_then(|x| x.rsplit_once('|')) {
+                    last.2.insert((r, c as u32), f.0.to_string());
+                }
+            }
             last.1.push(l.split('\t').map(decode_value).collect());
         }
     }
     Ok(Opened {
         sheets: sheets
             .into_iter()
-            .map(|(name, rows)| {
+            .map(|(name, rows, formulas)| {
                 (
                     SheetMeta {
                         name,
                         hidden: false,
                     },
-                    Arc::new(MemTable::from_rows(None, rows)) as Arc<dyn TableSource>,
+                    Arc::new(FormulaTable {
+                        table: MemTable::from_rows(None, rows),
+                        formulas,
+                    }) as Arc<dyn TableSource>,
                 )
             })
             .collect(),
@@ -364,6 +389,44 @@ fn open_mock_xlsx(text: &str) -> std::result::Result<Opened, DocError> {
         kind: SourceKind::Xlsx,
         keep: None,
     })
+}
+
+/// A `MemTable` that also stores formula texts (stands in for an XLSX sheet).
+pub struct FormulaTable {
+    pub table: MemTable,
+    /// (row, col) -> formula text without '='.
+    pub formulas: FxHashMap<(u64, u32), String>,
+}
+
+impl TableSource for FormulaTable {
+    fn info(&self) -> vg_core::TableInfo {
+        self.table.info()
+    }
+    fn header(&self, col: u32) -> std::borrow::Cow<'_, str> {
+        self.table.header(col)
+    }
+    fn read(
+        &self,
+        rows: std::ops::Range<u64>,
+        cols: std::ops::Range<u32>,
+        f: &mut dyn FnMut(u64, &[vg_core::Raw<'_>]),
+    ) -> Result<()> {
+        self.table.read(rows, cols, f)
+    }
+    fn scan_col(
+        &self,
+        col: u32,
+        rows: std::ops::Range<u64>,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(u64, &vg_core::Raw<'_>),
+    ) -> Result<()> {
+        self.table.scan_col(col, rows, cancel, f)
+    }
+    fn formula(&self, row: u64, col: u32) -> Option<std::borrow::Cow<'_, str>> {
+        self.formulas
+            .get(&(row, col))
+            .map(|f| std::borrow::Cow::Borrowed(f.as_str()))
+    }
 }
 
 /// Shifts relative A1 references (`$` parts stay).
@@ -419,6 +482,10 @@ pub fn shift(f: &str, d_row: i64, d_col: i64) -> std::result::Result<String, Str
     Ok(out)
 }
 
+/// Nesting limit of the mock evaluator (no memoisation: mutually recursive SUM ranges cost
+/// exponential time in it, so keep it small; deeper chains give #CALC!).
+const MOCK_MAX_DEPTH: u32 = 8;
+
 /// Tiny formula engine for tests: `+`, `*`, numbers, A1 refs and `SUM(range)`.
 #[derive(Default)]
 pub struct MockFormulas {
@@ -435,7 +502,7 @@ fn validate(src: &str) -> std::result::Result<(), String> {
         match ch {
             '(' => depth += 1,
             ')' => depth -= 1,
-            c if c.is_ascii_alphanumeric() || "$.:+*".contains(c) => {}
+            c if c.is_ascii_alphanumeric() || "$.:+*#!/".contains(c) => {}
             c => return Err(format!("unexpected '{c}'")),
         }
         if depth < 0 {
@@ -474,7 +541,7 @@ impl MockFormulas {
 
     fn eval_cell(&self, p: &dyn CellProvider, s: SheetId, at: CellRef, depth: u32) -> Value {
         match self.formula_at(s, at) {
-            Some(f) if depth < 64 => self.eval(p, s, &f, depth + 1),
+            Some(f) if depth < MOCK_MAX_DEPTH => self.eval(p, s, &f, depth + 1),
             Some(_) => Value::Error(ErrorKind::Calc),
             None => p.value(s, at),
         }
@@ -485,10 +552,23 @@ impl MockFormulas {
         for term in f.split('+') {
             let mut prod = 1.0;
             for factor in term.split('*') {
+                if factor.starts_with('#') {
+                    return Value::Error(ErrorKind::parse(factor).unwrap_or(ErrorKind::Ref));
+                }
                 let x = if let Some(inner) = factor
                     .strip_prefix("SUM(")
                     .and_then(|x| x.strip_suffix(')'))
                 {
+                    if inner.starts_with('#') {
+                        return Value::Error(ErrorKind::Ref);
+                    }
+                    let (s, inner) = match inner.split_once('!') {
+                        Some((name, rest)) => match p.sheet_id(name) {
+                            Some(id) => (id, rest),
+                            None => return Value::Error(ErrorKind::Ref),
+                        },
+                        None => (s, inner),
+                    };
                     let Some((a, b)) = inner.split_once(':') else {
                         return Value::Error(ErrorKind::Value);
                     };
@@ -514,6 +594,14 @@ impl MockFormulas {
                         return Value::Error(e);
                     }
                     sum
+                } else if let Some((name, cell)) = factor.split_once('!') {
+                    let (Some(id), Some(at)) = (p.sheet_id(name), parse_a1(cell)) else {
+                        return Value::Error(ErrorKind::Ref);
+                    };
+                    match num(&self.eval_cell(p, id, at, depth)) {
+                        Ok(x) => x,
+                        Err(e) => return Value::Error(e),
+                    }
                 } else if let Some(at) = parse_a1(factor) {
                     match num(&self.eval_cell(p, s, at, depth)) {
                         Ok(x) => x,
@@ -561,7 +649,19 @@ impl Formulas for MockFormulas {
             .retain(|(cs, at), _| !(*cs == s && range.contains(*at)));
         self.values
             .retain(|(cs, at), _| !(*cs == s && range.contains(*at)));
-        self.blocks.retain(|(bs, r, _)| !(*bs == s && *r == range));
+        self.blocks.retain(|(bs, r, _)| {
+            !(*bs == s
+                && range.contains(CellRef {
+                    row: r.r0,
+                    col: r.c0,
+                })
+                && {
+                    range.contains(CellRef {
+                        row: r.r1,
+                        col: r.c1,
+                    })
+                })
+        });
         self.dirty = true;
     }
     fn mark_changed(&mut self, _s: SheetId, _at: CellRef) {

@@ -1,0 +1,16 @@
+# Excel Replace re-entry cases (Document::replace_all over a one-cell CSV, real backend; loaded by
+# crates/vg-doc/tests/find.rs). The replaced text is re-entered with Excel entry rules.
+# Columns (tab-separated): CSV cell text, pattern, options, replacement, formula-bar text after,
+# displayed text after, status. Options: "-" none, "c" match case, "e" entire cell. Escapes:
+# \s = space, \e = empty field. None of these was checked against Excel (AGENTS.md rule 8).
+# A lone "=" is entered as text by vg-numfmt's entry rules (Excel rejects it with a dialog);
+# a result that is not a valid formula ("=1+") is skipped and the cell keeps its text.
+x1+1	x	-	=	=1+1	2	unverified
+total	total	e	=2*3	=2*3	6	unverified
+=1+1	1+1	-	2+2	=2+2	4	unverified
+abc	abc	-	=	=	=	unverified
+x1+	x	-	=	x1+	x1+	unverified
+1.5x	x	-	\e	1.5	1.5	unverified
+50\spct	\spct	-	%	50%	50%	unverified
+a	a	e	\e	\e	\e	unverified
+yes	YES	e	TRUE	TRUE	TRUE	unverified

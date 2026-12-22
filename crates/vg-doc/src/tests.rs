@@ -1173,3 +1173,75 @@ fn view_export_fast_path_keeps_the_document() {
     assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&src).unwrap());
     assert_eq!(doc.path(), Some(src.as_path()));
 }
+
+/// A spill computed while the source is still loading must not hide rows that arrive later:
+/// it is clipped to the loaded rows, and once loading ends the blocking is re-checked.
+#[test]
+fn spill_over_a_loading_source_is_clipped_then_blocked_by_late_rows() {
+    // Column B has data from row 13 on (the later rows).
+    let rows: Vec<Vec<Value>> = (0..20)
+        .map(|r| {
+            vec![
+                Value::Number(r as f64),
+                if r >= 12 {
+                    Value::Text("late".into())
+                } else {
+                    Value::Empty
+                },
+            ]
+        })
+        .collect();
+    let src = Loading::new(rows, 10, Duration::ZERO);
+    let (backend, notify) = (Arc::new(crate::backend::RealBackend::default()), noop());
+    let opened = Opened {
+        sheets: vec![(
+            SheetMeta {
+                name: "s".into(),
+                hidden: false,
+            },
+            src.clone() as Arc<dyn TableSource>,
+        )],
+        styles: Arc::default(),
+        props: Default::default(),
+        names: Vec::new(),
+        dropped: Vec::new(),
+        kind: SourceKind::New,
+        keep: None,
+    };
+    let mut doc = Document::build(backend, notify, opened, (10, 2));
+    doc.set_cell(S0, 0, 1, "=SEQUENCE(15)").unwrap();
+    let wait = |doc: &Document| {
+        let t = Instant::now();
+        while doc.is_recalculating() {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait(&doc);
+    let g = doc.grid(S0);
+    let col = |n: u64| -> Vec<String> {
+        let mut w = CellWindow::new(0..n, 1..2);
+        g.fetch(0..n, 1..2, &mut w);
+        (0..n)
+            .map(|r| w.get(r, 1).map(|c| c.0.to_string()).unwrap_or_default())
+            .collect()
+    };
+    // Only the loaded rows show a spill.
+    assert_eq!(g.shape().rows, 10);
+    assert_eq!(col(10)[9], "10");
+    src.finish();
+    let t = Instant::now();
+    // Once loaded, the late data blocks the spill.
+    loop {
+        doc.poll();
+        wait(&doc);
+        if col(2)[0] == "#SPILL!" {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", col(2));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(col(20)[1], "");
+    assert_eq!(col(20)[12], "late");
+    assert_eq!(g.shape().rows, 20);
+}

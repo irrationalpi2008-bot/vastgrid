@@ -1,7 +1,14 @@
 //! Undo/redo command log. Every user operation is one `Command` (multi-cell operations are a
 //! single grouped command), applied forwards for do/redo and backwards for undo.
-use crate::overlay::{CellEdit, Key};
+//!
+//! Structural edits (row/column insert/delete, `crate::structure`) are recorded as
+//! [`Command::Structure`]: per touched sheet the axis edit plus exactly what it removed and
+//! rewrote (see `crate::structure::SheetDelta`), so the log holds memory proportional to what
+//! the edit changed, never a copy of the overlay.
+use crate::calc::Calc;
+use crate::overlay::{CellEdit, Key, LogicalTable};
 use crate::shared::{Block, DocShared};
+pub use crate::structure::StructureChange;
 use crate::DocEvent;
 use std::sync::Arc;
 use vg_core::{CellRange, CellRef, Col, SheetId};
@@ -41,6 +48,34 @@ pub enum Command {
         cols: Vec<ColFmtChange>,
     },
     Group(Vec<Command>),
+    /// Row/column insert/delete: an invertible delta per touched sheet
+    /// (see `crate::structure::StructureChange`).
+    Structure(Arc<StructureChange>),
+}
+
+/// The whole sheet, as far as the formula engine can address it.
+pub const WHOLE_SHEET: CellRange = CellRange {
+    r0: 0,
+    c0: 0,
+    r1: vg_formula::MAX_ROW,
+    c1: vg_formula::MAX_COL as Col,
+};
+
+/// Drops every formula the engine holds for `sheet` and registers the sheet's blocks and
+/// overlay formulas again (after its coordinates changed). Blocks go first: a block replaces
+/// formulas underneath it, while overlay formulas inside a block take precedence over it.
+pub fn resync(calc: &mut Calc, sheet: SheetId, data: &LogicalTable, blocks: &[Block]) {
+    calc.f.clear(sheet, WHOLE_SHEET);
+    for b in blocks {
+        if calc.f.set_block(sheet, b.range, &b.anchor).is_ok() {
+            calc.any = true;
+        }
+    }
+    for (k, e) in &data.overlay.cells {
+        if e.formula && calc.f.set_formula(sheet, cell(*k), &e.input[1..]).is_ok() {
+            calc.any = true;
+        }
+    }
 }
 
 fn cell(key: Key) -> CellRef {
@@ -127,6 +162,7 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
             }
             doc.invalidate(*sheet);
         }
+        Command::Structure(change) => crate::structure::apply_change(doc, change, forward),
         Command::ColFmt { sheet, cols } => {
             let Some(sh) = doc.sheet(*sheet) else { return };
             if let Ok(mut st) = sh.state.write() {

@@ -3796,6 +3796,7 @@ dependencies = [
  "tempfile",
  "vg-core",
  "vg-csv",
+ "vg-datetime",
  "vg-fn",
  "vg-formula",
  "vg-numfmt",
