@@ -356,3 +356,29 @@ fn unrelated_edits_keep_the_spill_and_a_far_edit_does_not_disturb_it() {
     assert_eq!(col_texts(&g, 1, 3), ["2", "4", "6"]);
     assert_eq!(text(&g, 11, 10), "10");
 }
+
+#[test]
+fn spilled_values_follow_their_precedents() {
+    let mut doc = new_doc();
+    set(&mut doc, 0, 0, "1");
+    set(&mut doc, 1, 0, "2");
+    set(&mut doc, 2, 0, "3");
+    // Spill whose values (not size) depend on A1:A3.
+    set(&mut doc, 0, 2, "=A1:A3*10");
+    // Spill whose size depends on A1.
+    set(&mut doc, 0, 4, "=SEQUENCE(A1)");
+    settle(&doc);
+    let g = doc.grid(SheetId(0));
+    assert_eq!(col_texts(&g, 2, 3), vec!["10", "20", "30"]);
+    set(&mut doc, 1, 0, "7");
+    settle(&doc);
+    assert_eq!(col_texts(&g, 2, 3), vec!["10", "70", "30"]);
+    set(&mut doc, 0, 0, "3");
+    settle(&doc);
+    assert_eq!(col_texts(&g, 4, 3), vec!["1", "2", "3"]);
+    assert_eq!(col_texts(&g, 2, 3), vec!["30", "70", "30"]);
+    assert!(doc.undo());
+    settle(&doc);
+    assert_eq!(col_texts(&g, 4, 3), vec!["1", "", ""]);
+    assert_eq!(col_texts(&g, 2, 3), vec!["10", "70", "30"]);
+}
