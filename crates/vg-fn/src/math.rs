@@ -2,7 +2,9 @@
 //! INT TRUNC ROUND ROUNDUP ROUNDDOWN MROUND CEILING CEILING.MATH FLOOR FLOOR.MATH EVEN ODD MOD
 //! QUOTIENT POWER SQRT SQRTPI EXP LN LOG LOG10 PI RAND RANDBETWEEN FACT FACTDOUBLE COMBIN PERMUT
 //! GCD LCM SIN COS TAN ASIN ACOS ATAN ATAN2 SINH COSH TANH ASINH ACOSH ATANH DEGREES RADIANS
-//! SUBTOTAL AGGREGATE.
+//! SUBTOTAL AGGREGATE, matrix functions MMULT MDETERM MINVERSE MUNIT, SUMX2MY2 SUMX2PY2 SUMXMY2
+//! SERIESSUM MULTINOMIAL COMBINA PERMUTATIONA, ROMAN ARABIC BASE DECIMAL, reciprocal trigonometry
+//! COT COTH CSC CSCH SEC SECH ACOT ACOTH and CEILING.PRECISE FLOOR.PRECISE ISO.CEILING.
 //!
 //! Rounding (ROUND, ROUNDUP, ROUNDDOWN, TRUNC, MROUND, and the quotient step of CEILING/FLOOR)
 //! works on the 15-significant-digit decimal representation of the input, like Excel, so
@@ -16,8 +18,11 @@
 //! honoured.
 use crate::stat;
 use crate::try_v;
-use crate::util::{fold_numbers, lift, num, num_r, opt_num, spec, to_int, to_num, Area, R};
-use vg_core::{Arg, CallCtx, ErrorKind, FnFlags, FnSpec, Registry, Value};
+use crate::util::{
+    fold_numbers, lift, num, num_r, opt_num, scalar, spec, text, to_int, to_num, to_text, Area, R,
+};
+use std::sync::Arc;
+use vg_core::{Arg, ArrayVal, CallCtx, ErrorKind, FnFlags, FnSpec, Registry, Value};
 
 /// Registers the math and trigonometry functions.
 pub fn register(r: &mut Registry) {
@@ -90,6 +95,48 @@ pub fn register(r: &mut Registry) {
     r.register(spec("RADIANS", 1, 1, f_radians));
     r.register(spec("SUBTOTAL", 2, 255, f_subtotal));
     r.register(x(spec("AGGREGATE", 3, 255, f_aggregate), "_xlfn.AGGREGATE"));
+    let arr = |s: FnSpec| FnSpec {
+        flags: FnFlags::ARRAY_NATIVE,
+        ..s
+    };
+    r.register(arr(spec("MMULT", 2, 2, f_mmult)));
+    r.register(arr(spec("MDETERM", 1, 1, f_mdeterm)));
+    r.register(arr(spec("MINVERSE", 1, 1, f_minverse)));
+    r.register(arr(x(spec("MUNIT", 1, 1, f_munit), "_xlfn.MUNIT")));
+    r.register(spec("SUMX2MY2", 2, 2, f_sumx2my2));
+    r.register(spec("SUMX2PY2", 2, 2, f_sumx2py2));
+    r.register(spec("SUMXMY2", 2, 2, f_sumxmy2));
+    r.register(spec("SERIESSUM", 4, 4, f_seriessum));
+    r.register(spec("MULTINOMIAL", 1, 255, f_multinomial));
+    r.register(x(spec("COMBINA", 2, 2, f_combina), "_xlfn.COMBINA"));
+    r.register(x(
+        spec("PERMUTATIONA", 2, 2, f_permutationa),
+        "_xlfn.PERMUTATIONA",
+    ));
+    r.register(spec("ROMAN", 1, 2, f_roman));
+    r.register(x(spec("ARABIC", 1, 1, f_arabic), "_xlfn.ARABIC"));
+    r.register(x(spec("BASE", 2, 3, f_base), "_xlfn.BASE"));
+    r.register(x(spec("DECIMAL", 2, 2, f_decimal), "_xlfn.DECIMAL"));
+    r.register(x(spec("COT", 1, 1, f_cot), "_xlfn.COT"));
+    r.register(x(spec("COTH", 1, 1, f_coth), "_xlfn.COTH"));
+    r.register(x(spec("CSC", 1, 1, f_csc), "_xlfn.CSC"));
+    r.register(x(spec("CSCH", 1, 1, f_csch), "_xlfn.CSCH"));
+    r.register(x(spec("SEC", 1, 1, f_sec), "_xlfn.SEC"));
+    r.register(x(spec("SECH", 1, 1, f_sech), "_xlfn.SECH"));
+    r.register(x(spec("ACOT", 1, 1, f_acot), "_xlfn.ACOT"));
+    r.register(x(spec("ACOTH", 1, 1, f_acoth), "_xlfn.ACOTH"));
+    r.register(x(
+        spec("CEILING.PRECISE", 1, 2, f_ceiling_precise),
+        "_xlfn.CEILING.PRECISE",
+    ));
+    r.register(x(
+        spec("FLOOR.PRECISE", 1, 2, f_floor_precise),
+        "_xlfn.FLOOR.PRECISE",
+    ));
+    r.register(x(
+        spec("ISO.CEILING", 1, 2, f_ceiling_precise),
+        "_xlfn.ISO.CEILING",
+    ));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -713,6 +760,564 @@ fn f_aggregate(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Matrix functions.
+
+/// Largest matrix (in cells) the matrix functions accept; bigger inputs => #VALUE!.
+const MAX_MATRIX_CELLS: u64 = 1 << 22;
+
+/// A dense row-major matrix of numbers.
+struct Matrix {
+    rows: usize,
+    cols: usize,
+    data: Vec<f64>,
+}
+
+impl Matrix {
+    fn at(&self, r: usize, c: usize) -> f64 {
+        self.data[r * self.cols + c]
+    }
+}
+
+/// Reads an argument as a numeric matrix: every element must be a number (empty cells, text and
+/// logical values => #VALUE!, error values propagate).
+fn matrix(c: &CallCtx<'_>, a: &Arg) -> R<Matrix> {
+    let ar = Area::of(c, a);
+    let (rows, cols) = (ar.rows(), ar.cols());
+    if rows == 0 || cols == 0 || rows.saturating_mul(cols) > MAX_MATRIX_CELLS {
+        return Err(ErrorKind::Value);
+    }
+    let mut data = Vec::with_capacity((rows * cols) as usize);
+    for r in 0..rows {
+        for col in 0..cols {
+            match ar.get(r, col) {
+                Value::Number(x) => data.push(x),
+                Value::Error(e) => return Err(e),
+                _ => return Err(ErrorKind::Value),
+            }
+        }
+    }
+    Ok(Matrix {
+        rows: rows as usize,
+        cols: cols as usize,
+        data,
+    })
+}
+
+/// Builds an array result, normalising every element (NaN/Inf => #NUM!).
+fn matrix_value(rows: usize, cols: usize, data: Vec<f64>) -> Value {
+    Value::Array(Arc::new(ArrayVal {
+        rows: rows as u32,
+        cols: cols as u32,
+        data: data.into_iter().map(num).collect(),
+    }))
+}
+
+/// MMULT(array1, array2): matrix product; columns of array1 must equal rows of array2.
+fn f_mmult(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let x = try_v!(matrix(c, &a[0]));
+    let y = try_v!(matrix(c, &a[1]));
+    if x.cols != y.rows {
+        return Value::Error(ErrorKind::Value);
+    }
+    let mut out = vec![0.0; x.rows * y.cols];
+    for i in 0..x.rows {
+        for j in 0..y.cols {
+            let mut s = 0.0;
+            for k in 0..x.cols {
+                s += x.at(i, k) * y.at(k, j);
+            }
+            out[i * y.cols + j] = s;
+        }
+    }
+    matrix_value(x.rows, y.cols, out)
+}
+
+/// LU decomposition with partial pivoting of a square matrix: returns the determinant.
+fn determinant(m: &Matrix) -> f64 {
+    let n = m.rows;
+    let mut a = m.data.clone();
+    let mut det = 1.0;
+    for k in 0..n {
+        let p = (k..n)
+            .max_by(|&i, &j| a[i * n + k].abs().total_cmp(&a[j * n + k].abs()))
+            .unwrap_or(k);
+        if a[p * n + k] == 0.0 {
+            return 0.0;
+        }
+        if p != k {
+            for j in 0..n {
+                a.swap(k * n + j, p * n + j);
+            }
+            det = -det;
+        }
+        let piv = a[k * n + k];
+        det *= piv;
+        for i in k + 1..n {
+            let f = a[i * n + k] / piv;
+            if f != 0.0 {
+                for j in k..n {
+                    a[i * n + j] -= f * a[k * n + j];
+                }
+            }
+        }
+    }
+    det
+}
+
+/// MDETERM(array): determinant of a square matrix (non-square => #VALUE!).
+fn f_mdeterm(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let m = try_v!(matrix(c, &a[0]));
+    if m.rows != m.cols {
+        return Value::Error(ErrorKind::Value);
+    }
+    num(determinant(&m))
+}
+
+/// Gauss-Jordan inverse with partial pivoting; a zero pivot (singular matrix) => #NUM!.
+fn inverse(m: &Matrix) -> R<Vec<f64>> {
+    let n = m.rows;
+    let mut a = m.data.clone();
+    let mut inv = vec![0.0; n * n];
+    for i in 0..n {
+        inv[i * n + i] = 1.0;
+    }
+    for k in 0..n {
+        let p = (k..n)
+            .max_by(|&i, &j| a[i * n + k].abs().total_cmp(&a[j * n + k].abs()))
+            .unwrap_or(k);
+        if a[p * n + k] == 0.0 {
+            return Err(ErrorKind::Num);
+        }
+        if p != k {
+            for j in 0..n {
+                a.swap(k * n + j, p * n + j);
+                inv.swap(k * n + j, p * n + j);
+            }
+        }
+        let piv = a[k * n + k];
+        for j in 0..n {
+            a[k * n + j] /= piv;
+            inv[k * n + j] /= piv;
+        }
+        for i in 0..n {
+            if i == k {
+                continue;
+            }
+            let f = a[i * n + k];
+            if f != 0.0 {
+                for j in 0..n {
+                    a[i * n + j] -= f * a[k * n + j];
+                    inv[i * n + j] -= f * inv[k * n + j];
+                }
+            }
+        }
+    }
+    if inv.iter().any(|x| !x.is_finite()) {
+        return Err(ErrorKind::Num);
+    }
+    Ok(inv)
+}
+
+/// MINVERSE(array): inverse of a square matrix (non-square => #VALUE!, singular => #NUM!).
+fn f_minverse(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let m = try_v!(matrix(c, &a[0]));
+    if m.rows != m.cols {
+        return Value::Error(ErrorKind::Value);
+    }
+    let inv = try_v!(inverse(&m));
+    matrix_value(m.rows, m.cols, inv)
+}
+
+/// MUNIT(dimension): identity matrix; dimension < 1 => #VALUE!.
+fn f_munit(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let d = try_v!(to_num(&scalar(c, &a[0])).and_then(to_int));
+    if d < 1 {
+        return Value::Error(ErrorKind::Value);
+    }
+    if (d as u64).saturating_mul(d as u64) > MAX_MATRIX_CELLS {
+        return Value::Error(ErrorKind::Num);
+    }
+    let n = d as usize;
+    let mut data = vec![0.0; n * n];
+    for i in 0..n {
+        data[i * n + i] = 1.0;
+    }
+    matrix_value(n, n, data)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pairwise sums and series.
+
+/// Index (row-major) past the last element of `ar` that can hold data.
+fn data_len(ar: &Area<'_>) -> u64 {
+    if ar.is_ref() {
+        ar.eff_rows().min(ar.rows()) * ar.cols()
+    } else {
+        ar.len()
+    }
+}
+
+/// Sums `f(x, y)` over element pairs of two equally-sized arrays. The element counts must match
+/// (#N/A); pairs where either value is not a number are skipped; error values propagate.
+fn pair_sum(c: &CallCtx<'_>, a: &[Arg], f: fn(f64, f64) -> f64) -> Value {
+    let x = Area::of(c, &a[0]);
+    let y = Area::of(c, &a[1]);
+    if x.len() != y.len() {
+        return Value::Error(ErrorKind::NA);
+    }
+    let end = data_len(&x).max(data_len(&y)).min(x.len());
+    let mut s = 0.0;
+    for i in 0..end {
+        match (x.get_linear(i), y.get_linear(i)) {
+            (Value::Error(e), _) | (_, Value::Error(e)) => return Value::Error(e),
+            (Value::Number(p), Value::Number(q)) => s += f(p, q),
+            _ => {}
+        }
+    }
+    num(s)
+}
+
+fn f_sumx2my2(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    pair_sum(c, a, |x, y| x * x - y * y)
+}
+
+fn f_sumx2py2(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    pair_sum(c, a, |x, y| x * x + y * y)
+}
+
+fn f_sumxmy2(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    pair_sum(c, a, |x, y| (x - y) * (x - y))
+}
+
+/// SERIESSUM(x, n, m, coefficients): sum of a_i * x^(n + i*m). Non-numeric coefficients
+/// => #VALUE!; empty cells contribute nothing.
+fn f_seriessum(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let x = try_v!(to_num(&scalar(c, &a[0])));
+    let n = try_v!(to_num(&scalar(c, &a[1])));
+    let m = try_v!(to_num(&scalar(c, &a[2])));
+    let coef = Area::of(c, &a[3]);
+    let end = data_len(&coef);
+    let mut s = 0.0;
+    for i in 0..end {
+        let k = match coef.get_linear(i) {
+            Value::Number(k) => k,
+            Value::Error(e) => return Value::Error(e),
+            Value::Empty if coef.is_ref() => continue,
+            Value::Text(_) | Value::Bool(_) | Value::Empty | Value::Array(_) => {
+                return Value::Error(ErrorKind::Value)
+            }
+        };
+        let p = try_v!(power(x, n + i as f64 * m));
+        s += k * p;
+    }
+    num(s)
+}
+
+/// MULTINOMIAL(n1, ...): (n1 + n2 + ...)! / (n1! n2! ...) for truncated arguments; a negative
+/// argument => #NUM!.
+fn f_multinomial(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let mut v = Vec::new();
+    try_v!(fold_numbers(c, a, &mut |x| v.push(x.trunc())));
+    if v.iter().any(|&x| x < 0.0) {
+        return Value::Error(ErrorKind::Num);
+    }
+    // Product of binomials C(s_i, n_i) with s_i the running sum.
+    let mut total = 0.0;
+    let mut r = 1.0;
+    for k in v {
+        total += k;
+        let kk = k.min(total - k);
+        let mut i = 1.0;
+        while i <= kk {
+            r = r * (total - kk + i) / i;
+            if !r.is_finite() {
+                return Value::Error(ErrorKind::Num);
+            }
+            i += 1.0;
+        }
+        r = libm::round(r);
+    }
+    num(r)
+}
+
+/// COMBINA(n, k): combinations with repetition, COMBIN(n + k - 1, k).
+fn combina(n: f64, k: f64) -> R<f64> {
+    let (n, k) = (n.trunc(), k.trunc());
+    guard(n < 0.0 || k < 0.0, ErrorKind::Num)?;
+    if k == 0.0 {
+        return Ok(1.0);
+    }
+    if n == 0.0 {
+        return Ok(0.0);
+    }
+    let top = n + k - 1.0;
+    let kk = k.min(top - k);
+    let mut r = 1.0;
+    let mut i = 1.0;
+    while i <= kk {
+        r = r * (top - kk + i) / i;
+        guard(!r.is_finite(), ErrorKind::Num)?;
+        i += 1.0;
+    }
+    ok(libm::round(r))
+}
+binary!(f_combina, combina);
+
+/// PERMUTATIONA(n, k): permutations with repetition, n^k for truncated arguments.
+fn permutationa(n: f64, k: f64) -> R<f64> {
+    let (n, k) = (n.trunc(), k.trunc());
+    guard(n < 0.0 || k < 0.0, ErrorKind::Num)?;
+    if k == 0.0 {
+        return Ok(1.0);
+    }
+    ok(libm::pow(n, k))
+}
+binary!(f_permutationa, permutationa);
+
+// ---------------------------------------------------------------------------------------------
+// ROMAN / ARABIC / BASE / DECIMAL.
+
+/// Roman numeral of `n` (0..=3999) in Excel's `form` 0 (classic) to 4 (most simplified).
+pub fn roman(n: u32, form: u32) -> String {
+    const CH: [char; 7] = ['M', 'D', 'C', 'L', 'X', 'V', 'I'];
+    const VAL: [u32; 7] = [1000, 500, 100, 50, 10, 5, 1];
+    const MAX: usize = 6;
+    let mut out = String::new();
+    let mut v = n;
+    for i in 0..=MAX / 2 {
+        let mut idx = 2 * i;
+        let digit = v / VAL[idx];
+        if digit % 5 == 4 {
+            // Subtractive pair: the smaller symbol may move further right the simpler the form.
+            let idx2 = if digit == 4 { idx - 1 } else { idx - 2 };
+            let mut steps = 0;
+            while steps < form && idx < MAX {
+                steps += 1;
+                if VAL[idx2] - VAL[idx + 1] <= v {
+                    idx += 1;
+                } else {
+                    steps = form;
+                }
+            }
+            out.push(CH[idx]);
+            out.push(CH[idx2]);
+            v = v + VAL[idx] - VAL[idx2];
+        } else {
+            if digit > 4 {
+                out.push(CH[idx - 1]);
+            }
+            for _ in 0..digit % 5 {
+                out.push(CH[idx]);
+            }
+            v %= VAL[idx];
+        }
+    }
+    out
+}
+
+fn roman_value(v: &[Value]) -> R<Value> {
+    let n = to_num(&v[0])?.trunc();
+    if !(0.0..=3999.0).contains(&n) {
+        return Err(ErrorKind::Value);
+    }
+    let form = match v.get(1) {
+        None | Some(Value::Empty) | Some(Value::Bool(true)) => 0.0,
+        Some(Value::Bool(false)) => 4.0,
+        Some(x) => to_num(x)?.trunc(),
+    };
+    if !(0.0..=4.0).contains(&form) {
+        return Err(ErrorKind::Value);
+    }
+    Ok(text(roman(n as u32, form as u32)))
+}
+
+/// ROMAN(number, [form]): number 0..3999 (else #VALUE!); form 0-4, TRUE = 0, FALSE = 4.
+fn f_roman(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    lift(c, a, 0b11, &|v| roman_value(v).unwrap_or_else(Value::Error))
+}
+
+/// Value of a Roman numeral: case-insensitive, surrounding spaces ignored, optional leading
+/// minus, "" = 0; a symbol smaller than the largest one to its right is subtracted.
+pub fn arabic(s: &str) -> R<f64> {
+    let s = s.trim_matches(' ');
+    if s.chars().count() > 255 {
+        return Err(ErrorKind::Value);
+    }
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, s),
+    };
+    let mut total = 0i64;
+    let mut max = 0i64;
+    for ch in body.chars().rev() {
+        let v = match ch.to_ascii_uppercase() {
+            'I' => 1,
+            'V' => 5,
+            'X' => 10,
+            'L' => 50,
+            'C' => 100,
+            'D' => 500,
+            'M' => 1000,
+            _ => return Err(ErrorKind::Value),
+        };
+        if v < max {
+            total -= v;
+        } else {
+            total += v;
+            max = v;
+        }
+    }
+    Ok(if neg { -total as f64 } else { total as f64 })
+}
+
+/// ARABIC(text): Roman numeral to number (invalid text => #VALUE!).
+fn f_arabic(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    lift(c, a, 1, &|v| {
+        let r = match &v[0] {
+            Value::Number(_) | Value::Bool(_) => Err(ErrorKind::Value),
+            x => to_text(x).and_then(|s| arabic(&s)),
+        };
+        match r {
+            Ok(x) => num(x),
+            Err(e) => Value::Error(e),
+        }
+    })
+}
+
+const TWO_53: f64 = 9_007_199_254_740_992.0;
+const DIGITS36: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+fn base_value(v: &[Value]) -> R<Value> {
+    let n = to_num(&v[0])?.trunc();
+    let radix = to_num(&v[1])?.trunc();
+    let min_len = match v.get(2) {
+        None | Some(Value::Empty) => 0.0,
+        Some(x) => to_num(x)?.trunc(),
+    };
+    if !(0.0..TWO_53).contains(&n) || !(2.0..=36.0).contains(&radix) {
+        return Err(ErrorKind::Num);
+    }
+    if !(0.0..=255.0).contains(&min_len) {
+        return Err(ErrorKind::Num);
+    }
+    let (mut x, radix) = (n as u64, radix as u64);
+    let mut digits = Vec::new();
+    loop {
+        digits.push(DIGITS36[(x % radix) as usize]);
+        x /= radix;
+        if x == 0 {
+            break;
+        }
+    }
+    while digits.len() < min_len as usize {
+        digits.push(b'0');
+    }
+    digits.reverse();
+    Ok(text(String::from_utf8_lossy(&digits)))
+}
+
+/// BASE(number, radix, [min_length]): number 0..2^53, radix 2..36, min_length 0..255
+/// (else #NUM!).
+fn f_base(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    lift(c, a, 0b111, &|v| base_value(v).unwrap_or_else(Value::Error))
+}
+
+/// Parses `s` in `radix` (2..=36, case-insensitive digits). Invalid digit or result >= 2^53
+/// => #NUM!; longer than 255 characters => #VALUE!.
+pub fn decimal(s: &str, radix: u32) -> R<f64> {
+    if s.chars().count() > 255 {
+        return Err(ErrorKind::Value);
+    }
+    let mut v = 0.0f64;
+    for ch in s.chars() {
+        let d = ch
+            .to_digit(36)
+            .filter(|&d| d < radix)
+            .ok_or(ErrorKind::Num)?;
+        v = v * radix as f64 + d as f64;
+        guard(v >= TWO_53, ErrorKind::Num)?;
+    }
+    Ok(v)
+}
+
+/// DECIMAL(text, radix): text in base `radix` (2..36, else #NUM!) to a number.
+fn f_decimal(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    lift(c, a, 0b11, &|v| {
+        let r = (|| {
+            let s = to_text(&v[0])?;
+            let radix = to_num(&v[1])?.trunc();
+            guard(!(2.0..=36.0).contains(&radix), ErrorKind::Num)?;
+            decimal(&s, radix as u32)
+        })();
+        match r {
+            Ok(x) => num(x),
+            Err(e) => Value::Error(e),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reciprocal trigonometry and precise rounding.
+
+/// Reciprocal of `x`: 0 => #DIV/0!.
+fn recip(x: f64) -> R<f64> {
+    guard(x == 0.0, ErrorKind::Div0)?;
+    ok(1.0 / x)
+}
+
+unary!(f_cot, |x: f64| {
+    guard(x == 0.0, ErrorKind::Div0)?;
+    recip(libm::tan(trig_arg(x)?))
+});
+unary!(f_coth, |x: f64| {
+    guard(x == 0.0, ErrorKind::Div0)?;
+    recip(libm::tanh(trig_arg(x)?))
+});
+unary!(f_csc, |x: f64| {
+    guard(x == 0.0, ErrorKind::Div0)?;
+    recip(libm::sin(trig_arg(x)?))
+});
+unary!(f_csch, |x: f64| {
+    guard(x == 0.0, ErrorKind::Div0)?;
+    recip(libm::sinh(trig_arg(x)?))
+});
+unary!(f_sec, |x: f64| recip(libm::cos(trig_arg(x)?)));
+unary!(f_sech, |x: f64| {
+    let ch = libm::cosh(trig_arg(x)?);
+    // cosh overflows for |x| > ~710, where SECH underflows to 0.
+    ok(if ch.is_finite() { 1.0 / ch } else { 0.0 })
+});
+unary!(f_acot, |x: f64| ok(
+    std::f64::consts::FRAC_PI_2 - libm::atan(x)
+));
+unary!(f_acoth, |x: f64| {
+    guard(x.abs() <= 1.0, ErrorKind::Num)?;
+    ok(0.5 * libm::log((x + 1.0) / (x - 1.0)))
+});
+
+/// CEILING.PRECISE / ISO.CEILING: rounds up (toward +infinity) to a multiple of |significance|.
+fn f_ceiling_precise(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    nfn(c, a, &[None, Some(1.0)], &|x| {
+        let (n, sig) = (x[0], x[1]);
+        if n == 0.0 || sig == 0.0 {
+            return Ok(0.0);
+        }
+        to_multiple(n, sig, n > 0.0)
+    })
+}
+
+/// FLOOR.PRECISE: rounds down (toward -infinity) to a multiple of |significance|.
+fn f_floor_precise(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    nfn(c, a, &[None, Some(1.0)], &|x| {
+        let (n, sig) = (x[0], x[1]);
+        if n == 0.0 || sig == 0.0 {
+            return Ok(0.0);
+        }
+        to_multiple(n, sig, n < 0.0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{round_digits, RoundMode};
@@ -931,6 +1536,220 @@ mod tests {
         );
         assert_num(m.call("AGGREGATE", &[n(3.0), n(6.0), r("A1:A5")]), 4.0);
         assert_num(m.call("AGGREGATE", &[n(3.0), n(4.0), r("A1:A5")]), 5.0);
+    }
+
+    fn arr_data(v: Value) -> (u32, u32, Vec<Value>) {
+        match v {
+            Value::Array(a) => (a.rows, a.cols, a.data.clone()),
+            other => panic!("not an array: {other:?}"),
+        }
+    }
+
+    fn nums(rows: &[&[f64]]) -> vg_core::Arg {
+        arr(rows
+            .iter()
+            .map(|r| r.iter().map(|&x| vn(x)).collect())
+            .collect())
+    }
+
+    #[test]
+    fn matrices() {
+        let m = Mock::new();
+        let (rr, cc, d) = arr_data(m.call(
+            "MMULT",
+            &[nums(&[&[1., 3.], &[7., 2.]]), nums(&[&[2., 0.], &[0., 2.]])],
+        ));
+        assert_eq!((rr, cc), (2, 2));
+        assert_eq!(d, vec![vn(2.), vn(6.), vn(14.), vn(4.)]);
+        assert_eq!(
+            m.call("MMULT", &[nums(&[&[1., 2.]]), nums(&[&[1., 2.]])]),
+            ve(Value)
+        );
+        assert_eq!(
+            m.call(
+                "MMULT",
+                &[arr(vec![vec![vn(1.), vt("x")]]), nums(&[&[1.], &[2.]])]
+            ),
+            ve(Value)
+        );
+        let (_, _, d) = arr_data(m.call("MMULT", &[n(2.0), n(3.0)]));
+        assert_eq!(d, vec![vn(6.)]);
+        let mut mm = Mock::new();
+        mm.col("A1", vec![vn(1.), vn(2.)]);
+        // A2 present, B1:B2 empty => #VALUE!
+        assert_eq!(mm.call("MMULT", &[r("A1:A2"), r("B1:C1")]), ve(Value));
+
+        assert_num(
+            m.call(
+                "MDETERM",
+                &[nums(&[
+                    &[1., 3., 8., 5.],
+                    &[1., 3., 6., 1.],
+                    &[1., 1., 1., 0.],
+                    &[7., 3., 10., 2.],
+                ])],
+            ),
+            88.0,
+        );
+        assert_num(m.call("MDETERM", &[nums(&[&[3., 6.], &[1., 1.]])]), -3.0);
+        assert_num(m.call("MDETERM", &[nums(&[&[1., 2.], &[2., 4.]])]), 0.0);
+        assert_eq!(
+            m.call("MDETERM", &[nums(&[&[1., 2., 3.], &[4., 5., 6.]])]),
+            ve(Value)
+        );
+
+        let (_, _, d) = arr_data(m.call("MINVERSE", &[nums(&[&[4., -1.], &[2., 0.]])]));
+        assert_eq!(d, vec![vn(0.), vn(0.5), vn(-1.), vn(2.)]);
+        let (_, _, d) = arr_data(m.call(
+            "MINVERSE",
+            &[nums(&[&[1., 2., 1.], &[3., 4., -1.], &[0., 2., 0.]])],
+        ));
+        let want = [0.25, 0.25, -0.75, 0., 0., 0.5, 0.75, -0.25, -0.25];
+        for (g, w) in d.into_iter().zip(want) {
+            assert_num(g, w);
+        }
+        assert_eq!(
+            m.call("MINVERSE", &[nums(&[&[1., 2.], &[2., 4.]])]),
+            ve(Num)
+        );
+        assert_eq!(m.call("MINVERSE", &[nums(&[&[1., 2.]])]), ve(Value));
+
+        let (rr, cc, d) = arr_data(m.call("MUNIT", &[n(3.0)]));
+        assert_eq!((rr, cc), (3, 3));
+        assert_eq!(d[0], vn(1.));
+        assert_eq!(d[1], vn(0.));
+        assert_eq!(d[4], vn(1.));
+        assert_eq!(m.call("MUNIT", &[n(0.0)]), ve(Value));
+        assert_eq!(m.call("MUNIT", &[t("a")]), ve(Value));
+    }
+
+    #[test]
+    fn pair_sums_and_series() {
+        let m = Mock::new();
+        let a = nums(&[&[2., 3., 9., 1., 8., 7., 5.]]);
+        let b2 = nums(&[&[6., 5., 11., 7., 5., 4., 4.]]);
+        assert_num(m.call("SUMX2MY2", &[a.clone(), b2.clone()]), -55.0);
+        assert_num(m.call("SUMX2PY2", &[a.clone(), b2.clone()]), 521.0);
+        assert_num(m.call("SUMXMY2", &[a.clone(), b2]), 79.0);
+        assert_eq!(m.call("SUMXMY2", &[a, nums(&[&[1., 2.]])]), ve(NA));
+        let mut mm = Mock::new();
+        mm.col("A1", vec![vn(1.), vt("x"), vn(3.)]);
+        mm.col("B1", vec![vn(2.), vn(5.), Value::Empty]);
+        assert_num(mm.call("SUMXMY2", &[r("A1:A3"), r("B1:B3")]), 1.0);
+        mm.set("B3", ve(Div0));
+        assert_eq!(mm.call("SUMXMY2", &[r("A1:A3"), r("B1:B3")]), ve(Div0));
+
+        let pi4 = std::f64::consts::PI / 4.0;
+        let co = nums(&[&[1.], &[-0.5], &[1. / 24.], &[-1. / 720.]]);
+        let v = m.call("SERIESSUM", &[n(pi4), n(0.), n(2.), co]);
+        match v {
+            Value::Number(x) => assert!((x - 0.707103215).abs() < 1e-9, "{x}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            m.call(
+                "SERIESSUM",
+                &[n(1.), n(0.), n(1.), arr(vec![vec![vn(1.), vt("a")]])]
+            ),
+            ve(Value)
+        );
+        assert_num(m.call("MULTINOMIAL", &[n(2.), n(3.), n(4.)]), 1260.0);
+        assert_num(m.call("MULTINOMIAL", &[n(0.)]), 1.0);
+        assert_eq!(m.call("MULTINOMIAL", &[n(-1.), n(2.)]), ve(Num));
+        assert_eq!(m.call("MULTINOMIAL", &[n(1000.), n(1000.)]), ve(Num));
+        assert_num(call2("COMBINA", 4.0, 3.0), 20.0);
+        assert_num(call2("COMBINA", 10.0, 3.0), 220.0);
+        assert_num(call2("COMBINA", 0.0, 0.0), 1.0);
+        assert_eq!(call2("COMBINA", -1.0, 2.0), ve(Num));
+        assert_num(call2("PERMUTATIONA", 3.0, 2.0), 9.0);
+        assert_num(call2("PERMUTATIONA", 2.0, 2.0), 4.0);
+        assert_eq!(call2("PERMUTATIONA", 2.0, -1.0), ve(Num));
+    }
+
+    #[test]
+    fn roman_arabic() {
+        let want = ["CDXCIX", "LDVLIV", "XDIX", "VDIV", "ID"];
+        for (f, w) in want.iter().enumerate() {
+            assert_eq!(super::roman(499, f as u32), *w);
+        }
+        assert_eq!(super::roman(1999, 0), "MCMXCIX");
+        assert_eq!(super::roman(1999, 4), "MIM");
+        assert_eq!(super::roman(3999, 0), "MMMCMXCIX");
+        assert_eq!(super::roman(0, 0), "");
+        for n in 1..=3999 {
+            for f in 0..=4 {
+                let s = super::roman(n, f);
+                assert_eq!(super::arabic(&s), Ok(n as f64), "{n} form {f}: {s}");
+            }
+        }
+        let m = Mock::new();
+        assert_eq!(m.call("ROMAN", &[n(499.0), b(false)]), vt("ID"));
+        assert_eq!(m.call("ROMAN", &[n(499.0), b(true)]), vt("CDXCIX"));
+        assert_eq!(m.call("ROMAN", &[n(4000.0)]), ve(Value));
+        assert_eq!(m.call("ROMAN", &[n(-1.0)]), ve(Value));
+        assert_eq!(m.call("ROMAN", &[n(5.0), n(5.0)]), ve(Value));
+        assert_num(m.call("ARABIC", &[t("mcmxii")]), 1912.0);
+        assert_num(m.call("ARABIC", &[t(" -LVII ")]), -57.0);
+        assert_num(m.call("ARABIC", &[t("")]), 0.0);
+        assert_eq!(m.call("ARABIC", &[t("ABC")]), ve(Value));
+        assert_eq!(m.call("ARABIC", &[n(5.0)]), ve(Value));
+    }
+
+    #[test]
+    fn base_decimal() {
+        let m = Mock::new();
+        assert_eq!(m.call("BASE", &[n(7.), n(2.)]), vt("111"));
+        assert_eq!(m.call("BASE", &[n(100.), n(16.)]), vt("64"));
+        assert_eq!(m.call("BASE", &[n(15.), n(2.), n(10.)]), vt("0000001111"));
+        assert_eq!(m.call("BASE", &[n(0.), n(36.)]), vt("0"));
+        assert_eq!(m.call("BASE", &[n(-1.), n(2.)]), ve(Num));
+        assert_eq!(m.call("BASE", &[n(1.), n(37.)]), ve(Num));
+        assert_eq!(m.call("BASE", &[n(1.), n(2.), n(256.)]), ve(Num));
+        assert_num(m.call("DECIMAL", &[t("FF"), n(16.)]), 255.0);
+        assert_num(m.call("DECIMAL", &[n(111.), n(2.)]), 7.0);
+        assert_num(m.call("DECIMAL", &[t("zap"), n(36.)]), 45745.0);
+        assert_eq!(m.call("DECIMAL", &[t("12"), n(2.)]), ve(Num));
+        assert_eq!(m.call("DECIMAL", &[t("1"), n(1.)]), ve(Num));
+    }
+
+    #[test]
+    fn reciprocal_trig_and_precise() {
+        let close = |v: Value, w: f64| match v {
+            Value::Number(x) => assert!((x - w).abs() <= 1e-8 * w.abs(), "{x} vs {w}"),
+            other => panic!("{other:?}"),
+        };
+        close(call1("COT", 30.0), -0.156119952);
+        close(call1("COTH", 2.0), 1.037314721);
+        close(call1("CSC", 15.0), 1.537780562);
+        close(call1("CSCH", 1.5), 0.469642441);
+        close(call1("SEC", 45.0), 1.903594407);
+        match call1("SECH", 45.0) {
+            Value::Number(x) => assert!((x / 5.72504e-20 - 1.0).abs() < 1e-5),
+            other => panic!("{other:?}"),
+        }
+        close(call1("ACOT", 2.0), 0.463647609);
+        close(call1("ACOTH", 6.0), 0.168236118);
+        assert_eq!(call1("COT", 0.0), ve(Div0));
+        assert_eq!(call1("CSCH", 0.0), ve(Div0));
+        assert_eq!(call1("ACOTH", 0.5), ve(Num));
+        assert_eq!(call1("SEC", 2f64.powi(27)), ve(Num));
+        assert_num(call1("CEILING.PRECISE", 4.3), 5.0);
+        assert_num(call1("CEILING.PRECISE", -4.3), -4.0);
+        assert_num(call2("CEILING.PRECISE", 4.3, -2.0), 6.0);
+        assert_num(call2("CEILING.PRECISE", -4.3, -2.0), -4.0);
+        assert_num(call2("ISO.CEILING", -4.3, 2.0), -4.0);
+        assert_num(call2("FLOOR.PRECISE", -3.2, -1.0), -4.0);
+        assert_num(call2("FLOOR.PRECISE", 3.2, -1.0), 3.0);
+        assert_num(call1("FLOOR.PRECISE", 3.2), 3.0);
+        assert_num(call2("FLOOR.PRECISE", 3.2, 0.0), 0.0);
+    }
+
+    #[test]
+    fn sumproduct_array_expression() {
+        // SUMPRODUCT((A1:A3>1)*(B1:B3)): the evaluator hands the computed array to SUMPRODUCT.
+        let m = Mock::new();
+        let cond = arr(vec![vec![vn(0.)], vec![vn(20.)], vec![vn(30.)]]);
+        assert_num(m.call("SUMPRODUCT", &[cond]), 50.0);
     }
 
     #[test]

@@ -2159,3 +2159,1160 @@ inputs = { A1 = "#DIV/0!", A2 = 72, A3 = 30, A4 = "#NUM!", A5 = 31, A6 = 96, A7 
 expected = 96
 status = "verified"
 note = "array form with computed errors"
+
+# --- MMULT/MDETERM/MINVERSE/MUNIT, pair sums, SERIESSUM, MULTINOMIAL, COMBINA, PERMUTATIONA,
+# ROMAN/ARABIC/BASE/DECIMAL, reciprocal trigonometry, *.PRECISE / ISO.CEILING, SUMPRODUCT arrays.
+
+[[case]]
+formula = "INDEX(MMULT({1,3;7,2},{2,0;0,2}),1,1)"
+expected = 2
+status = "verified"
+note = "Microsoft docs example (top-left)"
+
+[[case]]
+formula = "INDEX(MMULT({1,3;7,2},{2,0;0,2}),1,2)"
+expected = 6
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INDEX(MMULT({1,3;7,2},{2,0;0,2}),2,1)"
+expected = 14
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INDEX(MMULT({1,3;7,2},{2,0;0,2}),2,2)"
+expected = 4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INDEX(MMULT(A1:B2,C1:D2),2,2)"
+inputs = { A1 = 1, B1 = 3, A2 = 7, B2 = 2, C1 = 2, D1 = 0, C2 = 0, D2 = 2 }
+expected = 4
+status = "verified"
+note = "Microsoft docs example with ranges"
+
+[[case]]
+formula = "MMULT({1,2},{1,2})"
+expected = "#VALUE!"
+status = "verified"
+note = "columns of array1 != rows of array2 => #VALUE! (documented)"
+
+[[case]]
+formula = "MMULT(A1:B1,C1:C2)"
+inputs = { A1 = 1, B1 = 2, C1 = 3 }
+expected = "#VALUE!"
+status = "verified"
+note = "empty cell => #VALUE! (documented)"
+
+[[case]]
+formula = "MMULT({1,\"a\"},{1;2})"
+expected = "#VALUE!"
+status = "verified"
+note = "text => #VALUE! (documented)"
+
+[[case]]
+formula = "MMULT(2,3)"
+expected = 6
+status = "unverified"
+note = "scalars act as 1x1 arrays"
+
+[[case]]
+formula = "MMULT({1,2},{3;4})"
+expected = 11
+status = "verified"
+note = "row times column = 1x1"
+
+[[case]]
+formula = "MDETERM({1,3,8,5;1,3,6,1;1,1,1,0;7,3,10,2})"
+expected = 88
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MDETERM({3,6,1;1,1,0;3,10,2})"
+expected = 1
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MDETERM({3,6;1,1})"
+expected = -3
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MDETERM({1,3,8,5;1,3,6,1})"
+expected = "#VALUE!"
+status = "verified"
+note = "Microsoft docs example: not square"
+
+[[case]]
+formula = "MDETERM(A1:B2)"
+inputs = { A1 = 1, B1 = 2, A2 = 3 }
+expected = "#VALUE!"
+status = "verified"
+note = "empty cell => #VALUE! (documented)"
+
+[[case]]
+formula = "MDETERM({1,2;2,4})"
+expected = 0
+tol = 1e-12
+status = "verified"
+note = "singular matrix"
+
+[[case]]
+formula = "MDETERM(5)"
+expected = 5
+status = "unverified"
+note = "1x1 matrix"
+
+[[case]]
+formula = "INDEX(MINVERSE({4,-1;2,0}),1,1)"
+expected = 0
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INDEX(MINVERSE({4,-1;2,0}),1,2)"
+expected = 0.5
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INDEX(MINVERSE({4,-1;2,0}),2,1)"
+expected = -1
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INDEX(MINVERSE({4,-1;2,0}),2,2)"
+expected = 2
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INDEX(MINVERSE({1,2,1;3,4,-1;0,2,0}),1,3)"
+expected = -0.75
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "INDEX(MINVERSE({1,2,1;3,4,-1;0,2,0}),3,1)"
+expected = 0.75
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MINVERSE({1,2;2,4})"
+expected = "#NUM!"
+status = "verified"
+note = "singular => #NUM! (documented)"
+
+[[case]]
+formula = "MINVERSE({1,2,3})"
+expected = "#VALUE!"
+status = "verified"
+note = "not square => #VALUE! (documented)"
+
+[[case]]
+formula = "MINVERSE({1,\"a\";2,3})"
+expected = "#VALUE!"
+status = "verified"
+note = "text => #VALUE! (documented)"
+
+[[case]]
+formula = "INDEX(MUNIT(3),1,1)"
+expected = 1
+status = "verified"
+note = "identity diagonal"
+
+[[case]]
+formula = "INDEX(MUNIT(3),2,3)"
+expected = 0
+status = "verified"
+note = "identity off-diagonal"
+
+[[case]]
+formula = "INDEX(MUNIT(3),3,3)"
+expected = 1
+status = "verified"
+note = "identity diagonal"
+
+[[case]]
+formula = "ROWS(MUNIT(4))"
+expected = 4
+status = "verified"
+note = "dimension"
+
+[[case]]
+formula = "MUNIT(0)"
+expected = "#VALUE!"
+status = "verified"
+note = "dimension <= 0 => #VALUE! (documented)"
+
+[[case]]
+formula = "MUNIT(-2)"
+expected = "#VALUE!"
+status = "verified"
+note = "dimension <= 0 => #VALUE! (documented)"
+
+[[case]]
+formula = "SUM(MUNIT(5))"
+expected = 5
+status = "verified"
+note = "trace of identity"
+
+[[case]]
+formula = "SUMX2MY2({2,3,9,1,8,7,5},{6,5,11,7,5,4,4})"
+expected = -55
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMX2MY2(A1:A7,B1:B7)"
+inputs = { A1 = 2, A2 = 3, A3 = 9, A4 = 1, A5 = 8, A6 = 7, A7 = 5, B1 = 6, B2 = 5, B3 = 11, B4 = 7, B5 = 5, B6 = 4, B7 = 4 }
+expected = -55
+status = "verified"
+note = "Microsoft docs example with ranges"
+
+[[case]]
+formula = "SUMX2MY2({1,2},{1,2,3})"
+expected = "#N/A"
+status = "verified"
+note = "different number of values => #N/A (documented)"
+
+[[case]]
+formula = "SUMX2MY2(A1:A3,B1:B3)"
+inputs = { A1 = 1, A2 = "x", A3 = 3, B1 = 2, B2 = 5 }
+expected = -3
+status = "verified"
+note = "pairs with text/empty are ignored (documented)"
+
+[[case]]
+formula = "SUMX2MY2(A1:A2,B1:B2)"
+inputs = { A1 = 1, A2 = 2, B1 = "#DIV/0!", B2 = 1 }
+expected = "#DIV/0!"
+status = "unverified"
+note = "error values propagate"
+
+[[case]]
+formula = "SUMX2PY2({2,3,9,1,8,7,5},{6,5,11,7,5,4,4})"
+expected = 521
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMX2PY2({1,2},{3})"
+expected = "#N/A"
+status = "verified"
+note = "different number of values => #N/A (documented)"
+
+[[case]]
+formula = "SUMX2PY2(A1:A2,B1:B2)"
+inputs = { A1 = 1, A2 = "a", B1 = 2, B2 = 4 }
+expected = 5
+status = "verified"
+note = "text pair ignored"
+
+[[case]]
+formula = "SUMX2PY2({3},{4})"
+expected = 25
+status = "verified"
+note = "single pair"
+
+[[case]]
+formula = "SUMX2PY2({-1,1},{1,-1})"
+expected = 4
+status = "verified"
+note = "signs"
+
+[[case]]
+formula = "SUMXMY2({2,3,9,1,8,7,5},{6,5,11,7,5,4,4})"
+expected = 79
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SUMXMY2({1,2},{3})"
+expected = "#N/A"
+status = "verified"
+note = "different number of values => #N/A (documented)"
+
+[[case]]
+formula = "SUMXMY2({1,2;3,4},{1,2,3,4})"
+expected = 0
+status = "unverified"
+note = "only the count must match, not the shape"
+
+[[case]]
+formula = "SUMXMY2(A1:A2,B1:B2)"
+inputs = { A1 = 1, B1 = 2, B2 = 9 }
+expected = 1
+status = "verified"
+note = "empty cell pair ignored"
+
+[[case]]
+formula = "SUMXMY2({5},{5})"
+expected = 0
+status = "verified"
+note = "equal values"
+
+[[case]]
+formula = "SERIESSUM(PI()/4,0,2,A1:A4)"
+inputs = { A1 = 1, A2 = -0.5, A3 = 0.0416666666666667, A4 = -0.00138888888888889 }
+expected = 0.707103215
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example (approximation of COS(PI()/4))"
+
+[[case]]
+formula = "SERIESSUM(2,1,1,{1,1,1})"
+expected = 14
+status = "verified"
+note = "2+4+8"
+
+[[case]]
+formula = "SERIESSUM(2,0,1,{3})"
+expected = 3
+status = "verified"
+note = "single coefficient, x^0"
+
+[[case]]
+formula = "SERIESSUM(\"a\",0,1,{1})"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "SERIESSUM(2,0,1,{1,\"a\"})"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric coefficient => #VALUE! (documented)"
+
+[[case]]
+formula = "SERIESSUM(0,-1,1,{1})"
+expected = "#DIV/0!"
+status = "unverified"
+note = "0^-1"
+
+[[case]]
+formula = "MULTINOMIAL(2,3,4)"
+expected = 1260
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "MULTINOMIAL(5)"
+expected = 1
+status = "verified"
+note = "single argument"
+
+[[case]]
+formula = "MULTINOMIAL(0,0)"
+expected = 1
+status = "verified"
+note = "0!/(0!0!)"
+
+[[case]]
+formula = "MULTINOMIAL(1,1,1)"
+expected = 6
+status = "verified"
+note = "3!"
+
+[[case]]
+formula = "MULTINOMIAL(-1,2)"
+expected = "#NUM!"
+status = "verified"
+note = "negative => #NUM! (documented)"
+
+[[case]]
+formula = "MULTINOMIAL(\"a\",2)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "MULTINOMIAL(2.9,3)"
+expected = 10
+status = "unverified"
+note = "arguments truncated"
+
+[[case]]
+formula = "COMBINA(4,3)"
+expected = 20
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "COMBINA(10,3)"
+expected = 220
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "COMBINA(3,10)"
+expected = 66
+status = "verified"
+note = "number may be smaller than number_chosen"
+
+[[case]]
+formula = "COMBINA(0,0)"
+expected = 1
+status = "unverified"
+note = "empty choice"
+
+[[case]]
+formula = "COMBINA(-1,2)"
+expected = "#NUM!"
+status = "verified"
+note = "negative => #NUM! (documented)"
+
+[[case]]
+formula = "COMBINA(4,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative => #NUM! (documented)"
+
+[[case]]
+formula = "COMBINA(\"a\",2)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "COMBINA(4.9,3.9)"
+expected = 20
+status = "verified"
+note = "arguments truncated (documented)"
+
+[[case]]
+formula = "PERMUTATIONA(3,2)"
+expected = 9
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERMUTATIONA(2,2)"
+expected = 4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "PERMUTATIONA(5,0)"
+expected = 1
+status = "verified"
+note = "n^0"
+
+[[case]]
+formula = "PERMUTATIONA(3.9,2.9)"
+expected = 9
+status = "verified"
+note = "arguments truncated (documented)"
+
+[[case]]
+formula = "PERMUTATIONA(-1,2)"
+expected = "#NUM!"
+status = "verified"
+note = "negative => #NUM! (documented)"
+
+[[case]]
+formula = "PERMUTATIONA(\"a\",2)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "ROMAN(499,0)"
+expected = "CDXCIX"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROMAN(499,1)"
+expected = "LDVLIV"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROMAN(499,2)"
+expected = "XDIX"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROMAN(499,3)"
+expected = "VDIV"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROMAN(499,4)"
+expected = "ID"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ROMAN(499)"
+expected = "CDXCIX"
+status = "verified"
+note = "form omitted = classic"
+
+[[case]]
+formula = "ROMAN(499,TRUE)"
+expected = "CDXCIX"
+status = "verified"
+note = "TRUE = classic (documented)"
+
+[[case]]
+formula = "ROMAN(499,FALSE)"
+expected = "ID"
+status = "verified"
+note = "FALSE = simplified (documented)"
+
+[[case]]
+formula = "ROMAN(1999,0)"
+expected = "MCMXCIX"
+status = "verified"
+note = "classic"
+
+[[case]]
+formula = "ROMAN(1999,4)"
+expected = "MIM"
+status = "verified"
+note = "simplified"
+
+[[case]]
+formula = "ROMAN(3999)"
+expected = "MMMCMXCIX"
+status = "verified"
+note = "largest value"
+
+[[case]]
+formula = "ROMAN(0)"
+expected = ""
+status = "verified"
+note = "zero => empty text"
+
+[[case]]
+formula = "ROMAN(4000)"
+expected = "#VALUE!"
+status = "verified"
+note = "> 3999 => #VALUE! (documented)"
+
+[[case]]
+formula = "ROMAN(-1)"
+expected = "#VALUE!"
+status = "verified"
+note = "negative => #VALUE! (documented)"
+
+[[case]]
+formula = "ROMAN(10,5)"
+expected = "#VALUE!"
+status = "unverified"
+note = "form outside 0-4"
+
+[[case]]
+formula = "ROMAN(12.9)"
+expected = "XII"
+status = "verified"
+note = "number truncated (documented)"
+
+[[case]]
+formula = "ARABIC(\"LVII\")"
+expected = 57
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ARABIC(\"mcmxii\")"
+expected = 1912
+status = "verified"
+note = "Microsoft docs example: case-insensitive"
+
+[[case]]
+formula = "ARABIC(\"\")"
+expected = 0
+status = "verified"
+note = "empty string => 0 (documented)"
+
+[[case]]
+formula = "ARABIC(\"-MMXI\")"
+expected = -2011
+status = "verified"
+note = "negative numerals (documented)"
+
+[[case]]
+formula = "ARABIC(\" XIV \")"
+expected = 14
+status = "unverified"
+note = "leading/trailing spaces ignored"
+
+[[case]]
+formula = "ARABIC(\"ABC\")"
+expected = "#VALUE!"
+status = "verified"
+note = "invalid numeral => #VALUE! (documented)"
+
+[[case]]
+formula = "ARABIC(5)"
+expected = "#VALUE!"
+status = "unverified"
+note = "a number is not a Roman numeral"
+
+[[case]]
+formula = "ARABIC(\"MIM\")"
+expected = 1999
+status = "verified"
+note = "simplified form"
+
+[[case]]
+formula = "BASE(7,2)"
+expected = "111"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BASE(100,16)"
+expected = "64"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BASE(15,2,10)"
+expected = "0000001111"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BASE(255,36)"
+expected = "73"
+status = "verified"
+note = "radix 36"
+
+[[case]]
+formula = "BASE(0,2)"
+expected = "0"
+status = "verified"
+note = "zero"
+
+[[case]]
+formula = "BASE(-1,2)"
+expected = "#NUM!"
+status = "verified"
+note = "negative => #NUM! (documented)"
+
+[[case]]
+formula = "BASE(9007199254740992,2)"
+expected = "#NUM!"
+status = "verified"
+note = ">= 2^53 => #NUM! (documented)"
+
+[[case]]
+formula = "BASE(7,1)"
+expected = "#NUM!"
+status = "verified"
+note = "radix < 2 => #NUM! (documented)"
+
+[[case]]
+formula = "BASE(7,37)"
+expected = "#NUM!"
+status = "verified"
+note = "radix > 36 => #NUM! (documented)"
+
+[[case]]
+formula = "BASE(7,2,256)"
+expected = "#NUM!"
+status = "verified"
+note = "min_length > 255 => #NUM! (documented)"
+
+[[case]]
+formula = "BASE(\"a\",2)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "BASE(7.9,2)"
+expected = "111"
+status = "verified"
+note = "number truncated (documented)"
+
+[[case]]
+formula = "DECIMAL(\"FF\",16)"
+expected = 255
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DECIMAL(111,2)"
+expected = 7
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DECIMAL(\"zap\",36)"
+expected = 45745
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DECIMAL(\"ff\",16)"
+expected = 255
+status = "verified"
+note = "case-insensitive"
+
+[[case]]
+formula = "DECIMAL(\"12\",2)"
+expected = "#NUM!"
+status = "verified"
+note = "invalid digit => #NUM!"
+
+[[case]]
+formula = "DECIMAL(\"1\",1)"
+expected = "#NUM!"
+status = "verified"
+note = "radix < 2 => #NUM! (documented)"
+
+[[case]]
+formula = "DECIMAL(\"1\",37)"
+expected = "#NUM!"
+status = "verified"
+note = "radix > 36 => #NUM! (documented)"
+
+[[case]]
+formula = "DECIMAL(\"1\",\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric radix => #VALUE!"
+
+[[case]]
+formula = "COT(30)"
+expected = -0.156119952
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "COT(A1)"
+expected = "#DIV/0!"
+status = "verified"
+note = "Microsoft docs example: empty cell"
+
+[[case]]
+formula = "COT(0)"
+expected = "#DIV/0!"
+status = "verified"
+note = "0 => #DIV/0! (documented)"
+
+[[case]]
+formula = "COT(PI()/4)"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "cot 45 degrees"
+
+[[case]]
+formula = "COT(134217728)"
+expected = "#NUM!"
+status = "verified"
+note = "|x| >= 2^27 => #NUM! (documented)"
+
+[[case]]
+formula = "COT(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "COTH(2)"
+expected = 1.037314721
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "COTH(0)"
+expected = "#DIV/0!"
+status = "verified"
+note = "0 => #DIV/0! (documented)"
+
+[[case]]
+formula = "COTH(-2)"
+expected = -1.037314721
+tol = 1e-09
+status = "verified"
+note = "odd function"
+
+[[case]]
+formula = "COTH(134217728)"
+expected = "#NUM!"
+status = "verified"
+note = "|x| >= 2^27 => #NUM! (documented)"
+
+[[case]]
+formula = "COTH(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "CSC(15)"
+expected = 1.537780562
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CSC(0)"
+expected = "#DIV/0!"
+status = "verified"
+note = "0 => #DIV/0!"
+
+[[case]]
+formula = "CSC(PI()/2)"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "csc 90 degrees"
+
+[[case]]
+formula = "CSC(134217728)"
+expected = "#NUM!"
+status = "verified"
+note = "|x| >= 2^27 => #NUM! (documented)"
+
+[[case]]
+formula = "CSC(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "CSCH(1.5)"
+expected = 0.469642441
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CSCH(0)"
+expected = "#DIV/0!"
+status = "verified"
+note = "0 => #DIV/0!"
+
+[[case]]
+formula = "CSCH(-1.5)"
+expected = -0.469642441
+tol = 1e-09
+status = "verified"
+note = "odd function"
+
+[[case]]
+formula = "CSCH(134217728)"
+expected = "#NUM!"
+status = "verified"
+note = "|x| >= 2^27 => #NUM! (documented)"
+
+[[case]]
+formula = "CSCH(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "SEC(45)"
+expected = 1.903594407
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SEC(30)"
+expected = 6.482921235
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SEC(0)"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "sec 0"
+
+[[case]]
+formula = "SEC(134217728)"
+expected = "#NUM!"
+status = "verified"
+note = "|x| >= 2^27 => #NUM! (documented)"
+
+[[case]]
+formula = "SEC(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "SECH(45)"
+expected = 5.72504e-20
+tol = 1e-24
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SECH(30)"
+expected = 1.87152e-13
+tol = 1e-18
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "SECH(0)"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "sech 0"
+
+[[case]]
+formula = "SECH(134217728)"
+expected = "#NUM!"
+status = "verified"
+note = "|x| >= 2^27 => #NUM! (documented)"
+
+[[case]]
+formula = "SECH(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "ACOT(2)"
+expected = 0.463647609
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ACOT(0)"
+expected = 1.5707963267949
+tol = 1e-12
+status = "verified"
+note = "pi/2"
+
+[[case]]
+formula = "ACOT(-1)"
+expected = 2.35619449019234
+tol = 1e-12
+status = "verified"
+note = "range 0..pi (documented)"
+
+[[case]]
+formula = "ACOT(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE!"
+
+[[case]]
+formula = "ACOT(1)"
+expected = 0.785398163397448
+tol = 1e-12
+status = "verified"
+note = "pi/4"
+
+[[case]]
+formula = "ACOTH(6)"
+expected = 0.168236118
+tol = 1e-09
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ACOTH(-6)"
+expected = -0.168236118
+tol = 1e-09
+status = "verified"
+note = "odd function"
+
+[[case]]
+formula = "ACOTH(0.5)"
+expected = "#NUM!"
+status = "verified"
+note = "|x| < 1 => #NUM! (documented)"
+
+[[case]]
+formula = "ACOTH(1)"
+expected = "#NUM!"
+status = "unverified"
+note = "|x| = 1 (infinite) => #NUM!"
+
+[[case]]
+formula = "ACOTH(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "CEILING.PRECISE(4.3)"
+expected = 5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.PRECISE(-4.3)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.PRECISE(4.3,2)"
+expected = 6
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.PRECISE(4.3,-2)"
+expected = 6
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.PRECISE(-4.3,2)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.PRECISE(-4.3,-2)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CEILING.PRECISE(4.3,0)"
+expected = 0
+status = "verified"
+note = "significance 0 => 0 (documented)"
+
+[[case]]
+formula = "CEILING.PRECISE(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE!"
+
+[[case]]
+formula = "FLOOR.PRECISE(-3.2,-1)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR.PRECISE(3.2,1)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR.PRECISE(-3.2,1)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR.PRECISE(3.2,-1)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR.PRECISE(3.2)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "FLOOR.PRECISE(3.2,0)"
+expected = 0
+status = "verified"
+note = "significance 0 => 0 (documented)"
+
+[[case]]
+formula = "FLOOR.PRECISE(\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE!"
+
+[[case]]
+formula = "ISO.CEILING(4.3)"
+expected = 5
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ISO.CEILING(-4.3)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ISO.CEILING(4.3,2)"
+expected = 6
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ISO.CEILING(4.3,-2)"
+expected = 6
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ISO.CEILING(-4.3,2)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ISO.CEILING(-4.3,-2)"
+expected = -4
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "ISO.CEILING(1.25,0.1)"
+expected = 1.3
+tol = 1e-12
+status = "verified"
+note = "decimal significance"
+
+[[case]]
+formula = "SUMPRODUCT((A1:A3>1)*(B1:B3))"
+inputs = { A1 = 1, A2 = 2, A3 = 3, B1 = 10, B2 = 20, B3 = 30 }
+expected = 50
+status = "verified"
+note = "array expression with parenthesised range"
+
+[[case]]
+formula = "SUMPRODUCT((A1:A3>1)*(B1:B3>15))"
+inputs = { A1 = 1, A2 = 2, A3 = 3, B1 = 10, B2 = 20, B3 = 30 }
+expected = 2
+status = "verified"
+note = "count of rows meeting two conditions"
+
+[[case]]
+formula = "SUMPRODUCT((A1:A3=\"x\")*B1:B3)"
+inputs = { A1 = "x", A2 = "y", A3 = "x", B1 = 10, B2 = 20, B3 = 30 }
+expected = 40
+status = "verified"
+note = "text condition"
