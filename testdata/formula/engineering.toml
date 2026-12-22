@@ -1,0 +1,1591 @@
+# Engineering functions (crates/vg-fn/src/engineering.rs). Microsoft's documented examples are
+# marked verified; other cases follow the documented rules or are marked unverified.
+
+[[case]]
+formula = "DEC2BIN(9,4)"
+expected = "1001"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DEC2BIN(-100)"
+expected = "1110011100"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DEC2BIN(511)"
+expected = "111111111"
+status = "verified"
+note = "largest value; documented range -512..511"
+
+[[case]]
+formula = "DEC2BIN(512)"
+expected = "#NUM!"
+status = "verified"
+note = "number > 511 => #NUM! (documented)"
+
+[[case]]
+formula = "DEC2BIN(-513)"
+expected = "#NUM!"
+status = "verified"
+note = "number < -512 => #NUM! (documented)"
+
+[[case]]
+formula = "DEC2BIN(-512)"
+expected = "1000000000"
+status = "verified"
+note = "smallest value, 10-bit two's complement"
+
+[[case]]
+formula = "DEC2BIN(9,3)"
+expected = "#NUM!"
+status = "verified"
+note = "more characters than places => #NUM! (documented)"
+
+[[case]]
+formula = "DEC2BIN(9,0)"
+expected = "#NUM!"
+status = "verified"
+note = "places zero or negative => #NUM! (documented)"
+
+[[case]]
+formula = "DEC2BIN(9,11)"
+expected = "#NUM!"
+status = "unverified"
+note = "places > 10: documented for BIN2*/HEX2* only, assumed for DEC2BIN"
+
+[[case]]
+formula = "DEC2BIN(\"abc\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "DEC2BIN(9,\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric places => #VALUE! (documented)"
+
+[[case]]
+formula = "DEC2BIN(-1,2)"
+expected = "1111111111"
+status = "verified"
+note = "places ignored for negative numbers (documented)"
+
+[[case]]
+formula = "DEC2BIN(9.9)"
+expected = "1001"
+status = "unverified"
+note = "non-integer number truncated (Excel truncates, not documented)"
+
+[[case]]
+formula = "DEC2BIN(5,4.9)"
+expected = "0101"
+status = "verified"
+note = "places truncated (documented)"
+
+[[case]]
+formula = "DEC2BIN(TRUE)"
+expected = "#VALUE!"
+status = "unverified"
+note = "Analysis ToolPak functions reject logical values (believed, not documented)"
+
+[[case]]
+formula = "DEC2BIN(A1)"
+expected = "0"
+status = "unverified"
+note = "empty cell is 0"
+
+[[case]]
+formula = "DEC2OCT(58,3)"
+expected = "072"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DEC2OCT(-100)"
+expected = "7777777634"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DEC2OCT(536870911)"
+expected = "3777777777"
+status = "verified"
+note = "largest value 2^29-1 (documented range)"
+
+[[case]]
+formula = "DEC2OCT(536870912)"
+expected = "#NUM!"
+status = "verified"
+note = "out of documented range"
+
+[[case]]
+formula = "DEC2OCT(-536870912)"
+expected = "4000000000"
+status = "verified"
+note = "smallest value -2^29"
+
+[[case]]
+formula = "DEC2OCT(-536870913)"
+expected = "#NUM!"
+status = "verified"
+note = "out of documented range"
+
+[[case]]
+formula = "DEC2OCT(64,2)"
+expected = "#NUM!"
+status = "verified"
+note = "result needs more than places characters"
+
+[[case]]
+formula = "DEC2OCT(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE!"
+
+[[case]]
+formula = "DEC2HEX(100,4)"
+expected = "0064"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DEC2HEX(-54)"
+expected = "FFFFFFFFCA"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DEC2HEX(28)"
+expected = "1C"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DEC2HEX(64,1)"
+expected = "#NUM!"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DEC2HEX(549755813887)"
+expected = "7FFFFFFFFF"
+status = "verified"
+note = "largest value 2^39-1 (documented range)"
+
+[[case]]
+formula = "DEC2HEX(549755813888)"
+expected = "#NUM!"
+status = "verified"
+note = "out of documented range"
+
+[[case]]
+formula = "DEC2HEX(-549755813888)"
+expected = "8000000000"
+status = "verified"
+note = "smallest value -2^39"
+
+[[case]]
+formula = "DEC2HEX(-549755813889)"
+expected = "#NUM!"
+status = "verified"
+note = "out of documented range"
+
+[[case]]
+formula = "DEC2HEX(255,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative places => #NUM! (documented)"
+
+[[case]]
+formula = "DEC2HEX(\"A\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE!"
+
+[[case]]
+formula = "BIN2DEC(1100100)"
+expected = 100
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BIN2DEC(1111111111)"
+expected = -1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BIN2DEC(\"1000000000\")"
+expected = -512
+status = "verified"
+note = "most negative 10-bit value"
+
+[[case]]
+formula = "BIN2DEC(\"0111111111\")"
+expected = 511
+status = "verified"
+note = "10 characters with leading 0 is positive"
+
+[[case]]
+formula = "BIN2DEC(\"11111111111\")"
+expected = "#NUM!"
+status = "verified"
+note = "more than 10 characters => #NUM! (documented)"
+
+[[case]]
+formula = "BIN2DEC(\"102\")"
+expected = "#NUM!"
+status = "verified"
+note = "invalid binary digit => #NUM! (documented)"
+
+[[case]]
+formula = "BIN2DEC(-1)"
+expected = "#NUM!"
+status = "unverified"
+note = "a negative number is not a valid binary string"
+
+[[case]]
+formula = "BIN2DEC(\"\")"
+expected = 0
+status = "unverified"
+note = "empty text => 0 (LibreOffice behaviour, not documented)"
+
+[[case]]
+formula = "BIN2OCT(1001,3)"
+expected = "011"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BIN2OCT(1100100)"
+expected = "144"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BIN2OCT(1111111111)"
+expected = "7777777777"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BIN2OCT(1001,1)"
+expected = "#NUM!"
+status = "verified"
+note = "more characters than places"
+
+[[case]]
+formula = "BIN2OCT(1001,11)"
+expected = "#NUM!"
+status = "verified"
+note = "places > 10 => #NUM! (documented? places must be <= 10)"
+
+[[case]]
+formula = "BIN2OCT(\"12\")"
+expected = "#NUM!"
+status = "verified"
+note = "invalid binary digit"
+
+[[case]]
+formula = "BIN2OCT(1001,\"a\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric places => #VALUE! (documented)"
+
+[[case]]
+formula = "BIN2HEX(11111011,4)"
+expected = "00FB"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BIN2HEX(1110)"
+expected = "E"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BIN2HEX(1111111111)"
+expected = "FFFFFFFFFF"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BIN2HEX(1000000000)"
+expected = "FFFFFFFE00"
+status = "verified"
+note = "-512 as 10-digit hex two's complement"
+
+[[case]]
+formula = "BIN2HEX(11111011,1)"
+expected = "#NUM!"
+status = "verified"
+note = "more characters than places"
+
+[[case]]
+formula = "BIN2HEX(\"11111111111\")"
+expected = "#NUM!"
+status = "verified"
+note = "more than 10 characters"
+
+[[case]]
+formula = "BIN2HEX(\"abc\")"
+expected = "#NUM!"
+status = "verified"
+note = "invalid binary number => #NUM! (documented)"
+
+[[case]]
+formula = "OCT2DEC(54)"
+expected = 44
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "OCT2DEC(7777777533)"
+expected = -165
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "OCT2DEC(\"4000000000\")"
+expected = -536870912
+status = "verified"
+note = "most negative 10-digit octal"
+
+[[case]]
+formula = "OCT2DEC(\"3777777777\")"
+expected = 536870911
+status = "verified"
+note = "largest positive"
+
+[[case]]
+formula = "OCT2DEC(\"8\")"
+expected = "#NUM!"
+status = "verified"
+note = "invalid octal digit => #NUM! (documented)"
+
+[[case]]
+formula = "OCT2DEC(\"12345670123\")"
+expected = "#NUM!"
+status = "verified"
+note = "more than 10 characters"
+
+[[case]]
+formula = "OCT2BIN(3,3)"
+expected = "011"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "OCT2BIN(7777777000)"
+expected = "1000000000"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "OCT2BIN(777)"
+expected = "111111111"
+status = "verified"
+note = "largest value 511"
+
+[[case]]
+formula = "OCT2BIN(1000)"
+expected = "#NUM!"
+status = "verified"
+note = "512 > 511 => #NUM! (documented)"
+
+[[case]]
+formula = "OCT2BIN(7777776777)"
+expected = "#NUM!"
+status = "verified"
+note = "-513 < -512 => #NUM! (documented)"
+
+[[case]]
+formula = "OCT2BIN(3,1)"
+expected = "#NUM!"
+status = "verified"
+note = "more characters than places"
+
+[[case]]
+formula = "OCT2BIN(\"9\")"
+expected = "#NUM!"
+status = "verified"
+note = "invalid octal digit"
+
+[[case]]
+formula = "OCT2HEX(100,4)"
+expected = "0040"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "OCT2HEX(7777777533)"
+expected = "FFFFFFFF5B"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "OCT2HEX(3777777777)"
+expected = "1FFFFFFF"
+status = "verified"
+note = "largest positive"
+
+[[case]]
+formula = "OCT2HEX(4000000000)"
+expected = "FFE0000000"
+status = "verified"
+note = "most negative"
+
+[[case]]
+formula = "OCT2HEX(100,1)"
+expected = "#NUM!"
+status = "verified"
+note = "more characters than places"
+
+[[case]]
+formula = "OCT2HEX(\"78\")"
+expected = "#NUM!"
+status = "verified"
+note = "invalid octal digit"
+
+[[case]]
+formula = "HEX2DEC(\"A5\")"
+expected = 165
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HEX2DEC(\"FFFFFFFF5B\")"
+expected = -165
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HEX2DEC(\"3DA408B9\")"
+expected = 1034160313
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HEX2DEC(\"a5\")"
+expected = 165
+status = "verified"
+note = "hex digits are case-insensitive"
+
+[[case]]
+formula = "HEX2DEC(100)"
+expected = 256
+status = "verified"
+note = "numbers are read as hex text"
+
+[[case]]
+formula = "HEX2DEC(\"8000000000\")"
+expected = -549755813888
+status = "verified"
+note = "most negative 10-digit hex"
+
+[[case]]
+formula = "HEX2DEC(\"7FFFFFFFFF\")"
+expected = 549755813887
+status = "verified"
+note = "largest positive"
+
+[[case]]
+formula = "HEX2DEC(\"G\")"
+expected = "#NUM!"
+status = "verified"
+note = "invalid hex digit => #NUM! (documented)"
+
+[[case]]
+formula = "HEX2DEC(\"12345678901\")"
+expected = "#NUM!"
+status = "verified"
+note = "more than 10 characters => #NUM! (documented)"
+
+[[case]]
+formula = "HEX2BIN(\"F\",8)"
+expected = "00001111"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HEX2BIN(\"B7\")"
+expected = "10110111"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HEX2BIN(\"FFFFFFFFFF\")"
+expected = "1111111111"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HEX2BIN(\"1FF\")"
+expected = "111111111"
+status = "verified"
+note = "largest value 511"
+
+[[case]]
+formula = "HEX2BIN(\"200\")"
+expected = "#NUM!"
+status = "verified"
+note = "512 > 511 => #NUM! (documented)"
+
+[[case]]
+formula = "HEX2BIN(\"FFFFFFFDFF\")"
+expected = "#NUM!"
+status = "verified"
+note = "-513 < -512 => #NUM! (documented)"
+
+[[case]]
+formula = "HEX2BIN(\"FFFFFFFE00\")"
+expected = "1000000000"
+status = "verified"
+note = "-512"
+
+[[case]]
+formula = "HEX2BIN(\"F\",3)"
+expected = "#NUM!"
+status = "verified"
+note = "more characters than places"
+
+[[case]]
+formula = "HEX2BIN(\"F\",0)"
+expected = "#NUM!"
+status = "verified"
+note = "places <= 0 => #NUM!"
+
+[[case]]
+formula = "HEX2OCT(\"F\",3)"
+expected = "017"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HEX2OCT(\"3B4E\")"
+expected = "35516"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HEX2OCT(\"FFFFFFFF00\")"
+expected = "7777777400"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "HEX2OCT(\"1FFFFFFF\")"
+expected = "3777777777"
+status = "verified"
+note = "largest value 2^29-1"
+
+[[case]]
+formula = "HEX2OCT(\"20000000\")"
+expected = "#NUM!"
+status = "verified"
+note = "2^29 out of range => #NUM! (documented)"
+
+[[case]]
+formula = "HEX2OCT(\"FFDFFFFFFF\")"
+expected = "#NUM!"
+status = "verified"
+note = "-2^29-1 out of range => #NUM! (documented)"
+
+[[case]]
+formula = "HEX2OCT(\"FFE0000000\")"
+expected = "4000000000"
+status = "verified"
+note = "-2^29"
+
+[[case]]
+formula = "HEX2OCT(\"F\",1)"
+expected = "#NUM!"
+status = "verified"
+note = "more characters than places"
+
+[[case]]
+formula = "BITAND(1,5)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BITAND(13,25)"
+expected = 9
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BITAND(281474976710655,1)"
+expected = 1
+status = "verified"
+note = "2^48-1 is the largest allowed value"
+
+[[case]]
+formula = "BITAND(281474976710656,1)"
+expected = "#NUM!"
+status = "verified"
+note = "> 2^48-1 => #NUM! (documented)"
+
+[[case]]
+formula = "BITAND(-1,1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative => #NUM! (documented)"
+
+[[case]]
+formula = "BITAND(1.5,1)"
+expected = "#NUM!"
+status = "verified"
+note = "non-integer => #NUM! (documented)"
+
+[[case]]
+formula = "BITAND(\"a\",1)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "BITOR(23,10)"
+expected = 31
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BITOR(0,0)"
+expected = 0
+status = "verified"
+note = "zero"
+
+[[case]]
+formula = "BITOR(-2,1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative => #NUM! (documented)"
+
+[[case]]
+formula = "BITOR(2.5,1)"
+expected = "#NUM!"
+status = "verified"
+note = "non-integer => #NUM!"
+
+[[case]]
+formula = "BITOR(\"x\",1)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE!"
+
+[[case]]
+formula = "BITXOR(5,3)"
+expected = 6
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BITXOR(281474976710655,0)"
+expected = 281474976710655
+status = "verified"
+note = "2^48-1"
+
+[[case]]
+formula = "BITXOR(5,-3)"
+expected = "#NUM!"
+status = "verified"
+note = "negative => #NUM!"
+
+[[case]]
+formula = "BITXOR(5,2^48)"
+expected = "#NUM!"
+status = "verified"
+note = "> 2^48-1 => #NUM!"
+
+[[case]]
+formula = "BITXOR(5,\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE!"
+
+[[case]]
+formula = "BITLSHIFT(4,2)"
+expected = 16
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BITLSHIFT(16,-2)"
+expected = 4
+status = "verified"
+note = "negative shift shifts right (documented)"
+
+[[case]]
+formula = "BITLSHIFT(1,47)"
+expected = 140737488355328
+status = "verified"
+note = "2^47 still below 2^48"
+
+[[case]]
+formula = "BITLSHIFT(1,48)"
+expected = "#NUM!"
+status = "verified"
+note = "result > 2^48-1 => #NUM! (documented)"
+
+[[case]]
+formula = "BITLSHIFT(1,54)"
+expected = "#NUM!"
+status = "verified"
+note = "|shift| > 53 => #NUM! (documented)"
+
+[[case]]
+formula = "BITLSHIFT(\"a\",1)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE!"
+
+[[case]]
+formula = "BITRSHIFT(13,2)"
+expected = 3
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BITRSHIFT(13,-2)"
+expected = 52
+status = "verified"
+note = "negative shift shifts left (documented)"
+
+[[case]]
+formula = "BITRSHIFT(13,53)"
+expected = 0
+status = "verified"
+note = "all bits shifted out"
+
+[[case]]
+formula = "BITRSHIFT(13,-54)"
+expected = "#NUM!"
+status = "verified"
+note = "|shift| > 53 => #NUM! (documented)"
+
+[[case]]
+formula = "BITRSHIFT(-13,1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative number => #NUM!"
+
+[[case]]
+formula = "DELTA(5,4)"
+expected = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DELTA(5,5)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DELTA(0.5,0)"
+expected = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "DELTA(0)"
+expected = 1
+status = "verified"
+note = "number2 defaults to 0 (documented)"
+
+[[case]]
+formula = "DELTA(\"a\",1)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "DELTA(TRUE,1)"
+expected = "#VALUE!"
+status = "unverified"
+note = "Analysis ToolPak functions reject logical values (believed)"
+
+[[case]]
+formula = "GESTEP(5,4)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GESTEP(5,5)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GESTEP(-4,-5)"
+expected = 1
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GESTEP(-1)"
+expected = 0
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "GESTEP(\"x\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "GESTEP(A1,0)"
+expected = 1
+status = "unverified"
+note = "empty cell is 0"
+
+[[case]]
+formula = "CONVERT(1,\"lbm\",\"kg\")"
+expected = 0.4535924
+tol = 1e-07
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CONVERT(68,\"F\",\"C\")"
+expected = 20
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CONVERT(2.5,\"ft\",\"sec\")"
+expected = "#N/A"
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CONVERT(CONVERT(100,\"ft\",\"m\"),\"ft\",\"m\")"
+expected = 9.290304
+tol = 1e-12
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "CONVERT(6,\"tsp\",\"tbs\")"
+expected = 2
+tol = 1e-12
+status = "verified"
+note = "Microsoft 'Convert measurements' example"
+
+[[case]]
+formula = "CONVERT(6,\"mi\",\"km\")"
+expected = 9.656064
+tol = 1e-12
+status = "verified"
+note = "Microsoft 'Convert measurements' example"
+
+[[case]]
+formula = "CONVERT(6,\"km\",\"mi\")"
+expected = 3.728227153
+tol = 1e-09
+status = "verified"
+note = "Microsoft 'Convert measurements' example"
+
+[[case]]
+formula = "CONVERT(6,\"in\",\"ft\")"
+expected = 0.5
+tol = 1e-12
+status = "verified"
+note = "Microsoft 'Convert measurements' example"
+
+[[case]]
+formula = "CONVERT(6,\"cm\",\"in\")"
+expected = 2.362204724
+tol = 1e-09
+status = "verified"
+note = "Microsoft 'Convert measurements' example"
+
+[[case]]
+formula = "CONVERT(6,\"gal\",\"l\")"
+expected = 22.712470704
+tol = 1e-09
+status = "unverified"
+note = "1 gal = 3.785411784 l exactly; Microsoft's article shows 22.71741274, inconsistent with that definition"
+
+[[case]]
+formula = "CONVERT(1,\"xyz\",\"m\")"
+expected = "#N/A"
+status = "verified"
+note = "unknown unit => #N/A (documented)"
+
+[[case]]
+formula = "CONVERT(1,\"m\",\"xyz\")"
+expected = "#N/A"
+status = "verified"
+note = "unknown unit => #N/A (documented)"
+
+[[case]]
+formula = "CONVERT(1,\"kft\",\"m\")"
+expected = "#N/A"
+status = "verified"
+note = "unit does not support a prefix => #N/A (documented)"
+
+[[case]]
+formula = "CONVERT(1,\"M\",\"m\")"
+expected = "#N/A"
+status = "verified"
+note = "names are case-sensitive"
+
+[[case]]
+formula = "CONVERT(\"a\",\"m\",\"ft\")"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric number => #VALUE! (documented)"
+
+[[case]]
+formula = "CONVERT(1,\"kg\",\"g\")"
+expected = 1000
+tol = 1e-12
+status = "verified"
+note = "metric prefix"
+
+[[case]]
+formula = "CONVERT(1,\"g\",\"lbm\")"
+expected = 0.00220462262184878
+tol = 1e-15
+status = "verified"
+note = "1 lbm = 453.59237 g"
+
+[[case]]
+formula = "CONVERT(1,\"ton\",\"lbm\")"
+expected = 2000
+tol = 1e-09
+status = "verified"
+note = "short ton"
+
+[[case]]
+formula = "CONVERT(1,\"uk_ton\",\"lbm\")"
+expected = 2240
+tol = 1e-09
+status = "verified"
+note = "long ton"
+
+[[case]]
+formula = "CONVERT(1,\"stone\",\"lbm\")"
+expected = 14
+tol = 1e-12
+status = "verified"
+note = "stone"
+
+[[case]]
+formula = "CONVERT(16,\"ozm\",\"lbm\")"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "ounce mass"
+
+[[case]]
+formula = "CONVERT(1,\"sg\",\"kg\")"
+expected = 14.5939029372064
+tol = 1e-09
+status = "unverified"
+note = "slug = lbf s^2/ft"
+
+[[case]]
+formula = "CONVERT(1,\"mi\",\"ft\")"
+expected = 5280
+tol = 1e-09
+status = "verified"
+note = "statute mile"
+
+[[case]]
+formula = "CONVERT(1,\"Nmi\",\"m\")"
+expected = 1852
+tol = 1e-09
+status = "verified"
+note = "nautical mile"
+
+[[case]]
+formula = "CONVERT(1,\"yd\",\"in\")"
+expected = 36
+tol = 1e-12
+status = "verified"
+note = "yard"
+
+[[case]]
+formula = "CONVERT(1,\"ang\",\"nm\")"
+expected = 0.1
+tol = 1e-15
+status = "verified"
+note = "angstrom"
+
+[[case]]
+formula = "CONVERT(1,\"ly\",\"m\")"
+expected = 9460730472580800
+tol = 1
+status = "unverified"
+note = "light year as defined by IAU (Excel constant believed identical)"
+
+[[case]]
+formula = "CONVERT(72,\"Pica\",\"in\")"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "Pica point 1/72 in"
+
+[[case]]
+formula = "CONVERT(6,\"pica\",\"in\")"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "pica 1/6 in"
+
+[[case]]
+formula = "CONVERT(1,\"survey_mi\",\"m\")"
+expected = 1609.34721869444
+tol = 1e-09
+status = "unverified"
+note = "US survey mile 5280*1200/3937 m"
+
+[[case]]
+formula = "CONVERT(1,\"day\",\"hr\")"
+expected = 24
+tol = 1e-12
+status = "verified"
+note = "day"
+
+[[case]]
+formula = "CONVERT(1,\"yr\",\"day\")"
+expected = 365.25
+tol = 1e-12
+status = "verified"
+note = "year = 365.25 days"
+
+[[case]]
+formula = "CONVERT(90,\"mn\",\"hr\")"
+expected = 1.5
+tol = 1e-12
+status = "verified"
+note = "minute alias mn"
+
+[[case]]
+formula = "CONVERT(1,\"hr\",\"s\")"
+expected = 3600
+tol = 1e-12
+status = "verified"
+note = "second alias s"
+
+[[case]]
+formula = "CONVERT(1500,\"ms\",\"s\")"
+expected = 1.5
+tol = 1e-12
+status = "verified"
+note = "milli prefix on seconds"
+
+[[case]]
+formula = "CONVERT(1,\"atm\",\"Pa\")"
+expected = 101325
+tol = 1e-09
+status = "verified"
+note = "standard atmosphere"
+
+[[case]]
+formula = "CONVERT(1,\"atm\",\"mmHg\")"
+expected = 760
+tol = 1e-09
+status = "unverified"
+note = "mmHg = 101325/760 Pa assumed"
+
+[[case]]
+formula = "CONVERT(1,\"psi\",\"Pa\")"
+expected = 6894.75729316836
+tol = 1e-08
+status = "unverified"
+note = "psi = lbf/in^2"
+
+[[case]]
+formula = "CONVERT(1,\"kPa\",\"Pa\")"
+expected = 1000
+tol = 1e-12
+status = "verified"
+note = "kilo prefix on pascal"
+
+[[case]]
+formula = "CONVERT(1,\"N\",\"dyn\")"
+expected = 100000
+tol = 1e-09
+status = "verified"
+note = "dyne"
+
+[[case]]
+formula = "CONVERT(1,\"lbf\",\"N\")"
+expected = 4.4482216152605
+tol = 1e-12
+status = "verified"
+note = "pound force"
+
+[[case]]
+formula = "CONVERT(1,\"pond\",\"N\")"
+expected = 0.00980665
+tol = 1e-15
+status = "verified"
+note = "pond"
+
+[[case]]
+formula = "CONVERT(1,\"cal\",\"J\")"
+expected = 4.1868
+tol = 1e-12
+status = "verified"
+note = "IT calorie"
+
+[[case]]
+formula = "CONVERT(1,\"c\",\"J\")"
+expected = 4.184
+tol = 1e-12
+status = "verified"
+note = "thermodynamic calorie"
+
+[[case]]
+formula = "CONVERT(1,\"Wh\",\"J\")"
+expected = 3600
+tol = 1e-09
+status = "verified"
+note = "watt-hour"
+
+[[case]]
+formula = "CONVERT(1,\"kWh\",\"J\")"
+expected = 3600000
+tol = 1e-06
+status = "verified"
+note = "kilowatt-hour"
+
+[[case]]
+formula = "CONVERT(1,\"e\",\"J\")"
+expected = 1e-07
+tol = 1e-20
+status = "verified"
+note = "erg"
+
+[[case]]
+formula = "CONVERT(1,\"BTU\",\"J\")"
+expected = 1055.05585262
+tol = 1e-06
+status = "unverified"
+note = "IT BTU (Excel constant believed identical)"
+
+[[case]]
+formula = "CONVERT(1,\"flb\",\"J\")"
+expected = 1.3558179483314
+tol = 1e-12
+status = "unverified"
+note = "foot-pound"
+
+[[case]]
+formula = "CONVERT(1,\"HP\",\"W\")"
+expected = 745.69987158227
+tol = 1e-09
+status = "unverified"
+note = "mechanical horsepower"
+
+[[case]]
+formula = "CONVERT(1,\"PS\",\"W\")"
+expected = 735.49875
+tol = 1e-09
+status = "unverified"
+note = "metric horsepower"
+
+[[case]]
+formula = "CONVERT(1,\"kW\",\"W\")"
+expected = 1000
+tol = 1e-12
+status = "verified"
+note = "kilowatt"
+
+[[case]]
+formula = "CONVERT(1,\"T\",\"ga\")"
+expected = 10000
+tol = 1e-09
+status = "verified"
+note = "tesla to gauss"
+
+[[case]]
+formula = "CONVERT(100,\"C\",\"F\")"
+expected = 212
+tol = 1e-12
+status = "verified"
+note = "Celsius to Fahrenheit"
+
+[[case]]
+formula = "CONVERT(100,\"cel\",\"K\")"
+expected = 373.15
+tol = 1e-12
+status = "verified"
+note = "Celsius alias cel"
+
+[[case]]
+formula = "CONVERT(0,\"K\",\"C\")"
+expected = -273.15
+tol = 1e-12
+status = "verified"
+note = "Kelvin to Celsius"
+
+[[case]]
+formula = "CONVERT(491.67,\"Rank\",\"C\")"
+expected = 0
+tol = 1e-09
+status = "verified"
+note = "Rankine"
+
+[[case]]
+formula = "CONVERT(80,\"Reau\",\"C\")"
+expected = 100
+tol = 1e-12
+status = "verified"
+note = "Reaumur"
+
+[[case]]
+formula = "CONVERT(32,\"fah\",\"Reau\")"
+expected = 0
+tol = 1e-12
+status = "verified"
+note = "Fahrenheit alias fah"
+
+[[case]]
+formula = "CONVERT(1000,\"mK\",\"K\")"
+expected = 1
+tol = 1e-12
+status = "unverified"
+note = "prefix on kelvin"
+
+[[case]]
+formula = "CONVERT(1,\"gal\",\"qt\")"
+expected = 4
+tol = 1e-12
+status = "verified"
+note = "US gallon"
+
+[[case]]
+formula = "CONVERT(1,\"uk_gal\",\"l\")"
+expected = 4.54609
+tol = 1e-12
+status = "verified"
+note = "imperial gallon"
+
+[[case]]
+formula = "CONVERT(1,\"cup\",\"oz\")"
+expected = 8
+tol = 1e-12
+status = "verified"
+note = "cup"
+
+[[case]]
+formula = "CONVERT(1,\"pt\",\"cup\")"
+expected = 2
+tol = 1e-12
+status = "verified"
+note = "pint"
+
+[[case]]
+formula = "CONVERT(1,\"m3\",\"l\")"
+expected = 1000
+tol = 1e-09
+status = "verified"
+note = "cubic meter"
+
+[[case]]
+formula = "CONVERT(1,\"cm3\",\"ml\")"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "cubic prefix"
+
+[[case]]
+formula = "CONVERT(1,\"ft^3\",\"in^3\")"
+expected = 1728
+tol = 1e-09
+status = "verified"
+note = "cubic feet"
+
+[[case]]
+formula = "CONVERT(1,\"barrel\",\"gal\")"
+expected = 42
+tol = 1e-12
+status = "verified"
+note = "oil barrel"
+
+[[case]]
+formula = "CONVERT(1,\"GRT\",\"ft3\")"
+expected = 100
+tol = 1e-09
+status = "unverified"
+note = "gross register ton = 100 ft3"
+
+[[case]]
+formula = "CONVERT(1,\"tspm\",\"ml\")"
+expected = 5
+tol = 1e-12
+status = "verified"
+note = "modern teaspoon"
+
+[[case]]
+formula = "CONVERT(1,\"ha\",\"m2\")"
+expected = 10000
+tol = 1e-09
+status = "verified"
+note = "hectare"
+
+[[case]]
+formula = "CONVERT(1,\"km2\",\"m^2\")"
+expected = 1000000
+tol = 1e-06
+status = "verified"
+note = "squared prefix"
+
+[[case]]
+formula = "CONVERT(1,\"ft2\",\"in2\")"
+expected = 144
+tol = 1e-09
+status = "verified"
+note = "square feet"
+
+[[case]]
+formula = "CONVERT(1,\"ar\",\"m2\")"
+expected = 100
+tol = 1e-12
+status = "verified"
+note = "are"
+
+[[case]]
+formula = "CONVERT(1,\"uk_acre\",\"m2\")"
+expected = 4046.8564224
+tol = 1e-09
+status = "verified"
+note = "international acre"
+
+[[case]]
+formula = "CONVERT(1,\"Morgen\",\"m2\")"
+expected = 2500
+tol = 1e-09
+status = "verified"
+note = "Morgen"
+
+[[case]]
+formula = "CONVERT(1,\"byte\",\"bit\")"
+expected = 8
+tol = 1e-12
+status = "verified"
+note = "byte"
+
+[[case]]
+formula = "CONVERT(1,\"kibyte\",\"byte\")"
+expected = 1024
+tol = 1e-12
+status = "verified"
+note = "binary prefix kibi"
+
+[[case]]
+formula = "CONVERT(1,\"Mibit\",\"kbit\")"
+expected = 1048.576
+tol = 1e-12
+status = "verified"
+note = "binary and metric prefixes"
+
+[[case]]
+formula = "CONVERT(1,\"kim\",\"m\")"
+expected = "#N/A"
+status = "verified"
+note = "binary prefixes only apply to bit and byte"
+
+[[case]]
+formula = "CONVERT(36,\"km/h\",\"m/s\")"
+expected = 10
+tol = 1e-12
+status = "verified"
+note = "km per hour"
+
+[[case]]
+formula = "CONVERT(1,\"mph\",\"m/s\")"
+expected = 0.44704
+tol = 1e-12
+status = "verified"
+note = "miles per hour"
+
+[[case]]
+formula = "CONVERT(1,\"kn\",\"m/h\")"
+expected = 1852
+tol = 1e-09
+status = "verified"
+note = "knot"
+
+[[case]]
+formula = "CONVERT(1,\"admkn\",\"kn\")"
+expected = 1.00063930885529
+tol = 1e-12
+status = "unverified"
+note = "admiralty knot = 6080 ft/h"
+
+[[case]]
+formula = "CONVERT(1,\"m\",\"kg\")"
+expected = "#N/A"
+status = "verified"
+note = "different categories => #N/A (documented)"
+
+[[case]]
+formula = "CONVERT(1,\"C\",\"m\")"
+expected = "#N/A"
+status = "verified"
+note = "different categories => #N/A"
+
+[[case]]
+formula = "CONVERT(TRUE,\"m\",\"ft\")"
+expected = "#VALUE!"
+status = "unverified"
+note = "logical number rejected (believed)"
+
+[[case]]
+formula = "BESSELJ(1.9,2)"
+expected = 0.329925829
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example; Excel's approximation differs from the exact value 0.3299257277 by ~1e-7"
+
+[[case]]
+formula = "BESSELJ(0,0)"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "J0(0) = 1"
+
+[[case]]
+formula = "BESSELJ(2.5,1)"
+expected = 0.497094102464274
+tol = 1e-07
+status = "unverified"
+note = "exact value; Excel agrees to ~1e-8"
+
+[[case]]
+formula = "BESSELJ(-1.9,2)"
+expected = 0.329925727692387
+tol = 1e-07
+status = "unverified"
+note = "even order: J2(-x) = J2(x)"
+
+[[case]]
+formula = "BESSELJ(1.9,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "n < 0 => #NUM! (documented)"
+
+[[case]]
+formula = "BESSELJ(\"a\",1)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "BESSELJ(1.9,2.9)"
+expected = 0.329925829
+tol = 1e-06
+status = "unverified"
+note = "n truncated (documented)"
+
+[[case]]
+formula = "BESSELY(2.5,1)"
+expected = 0.145918138
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BESSELY(1,0)"
+expected = 0.088256964215677
+tol = 1e-07
+status = "unverified"
+note = "exact Y0(1)"
+
+[[case]]
+formula = "BESSELY(0,1)"
+expected = "#NUM!"
+status = "verified"
+note = "x <= 0 => #NUM!"
+
+[[case]]
+formula = "BESSELY(2.5,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "n < 0 => #NUM! (documented)"
+
+[[case]]
+formula = "BESSELY(\"a\",1)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "BESSELI(1.5,1)"
+expected = 0.981666428
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BESSELI(0,0)"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "I0(0) = 1"
+
+[[case]]
+formula = "BESSELI(10,0)"
+expected = 2815.71662846625
+tol = 1e-05
+status = "unverified"
+note = "exact I0(10)"
+
+[[case]]
+formula = "BESSELI(1.5,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "n < 0 => #NUM! (documented)"
+
+[[case]]
+formula = "BESSELI(\"a\",1)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "BESSELK(1.5,1)"
+expected = 0.277387804
+tol = 1e-06
+status = "verified"
+note = "Microsoft docs example"
+
+[[case]]
+formula = "BESSELK(1,0)"
+expected = 0.421024438240708
+tol = 1e-07
+status = "unverified"
+note = "exact K0(1)"
+
+[[case]]
+formula = "BESSELK(0,1)"
+expected = "#NUM!"
+status = "verified"
+note = "x <= 0 => #NUM!"
+
+[[case]]
+formula = "BESSELK(1.5,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "n < 0 => #NUM! (documented)"
+
+[[case]]
+formula = "BESSELK(\"a\",1)"
+expected = "#VALUE!"
+status = "verified"
+note = "nonnumeric => #VALUE! (documented)"

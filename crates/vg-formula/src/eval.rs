@@ -32,6 +32,11 @@ pub(crate) trait Host {
     fn is_subtotal_cell(&self, _s: SheetId, _at: CellRef) -> bool {
         false
     }
+    /// Current spill range of the dynamic-array formula anchored at `at` (`A1#`); None when the
+    /// cell does not spill. May flag `ev` as aborted when the anchor is not computed yet.
+    fn spill_range(&self, _ev: &Ev<'_>, _s: SheetId, _at: CellRef) -> Option<CellRange> {
+        None
+    }
 }
 
 /// Host over a bare `CellProvider`.
@@ -74,6 +79,11 @@ pub(crate) struct Ev<'a> {
     pub volatile: Cell<bool>,
     /// Offset applied to relative references (formula blocks evaluate one template).
     pub shift: (i64, i64),
+    /// Dynamic-array (Excel 365) semantics: the formula's root is evaluated in array context and
+    /// a multi-cell result is returned whole (to be spilled) instead of implicitly intersected.
+    pub dynamic: bool,
+    /// LET / LAMBDA parameter bindings in scope (innermost last); see `lambda.rs`.
+    pub(crate) scope: RefCell<Vec<crate::lambda::Binding>>,
 }
 
 /// Internal evaluation result: a value or reference(s).
@@ -99,40 +109,9 @@ pub(crate) fn norm_num(x: f64) -> Value {
     }
 }
 
-/// Excel "General" text for numbers in concatenation (15 significant digits). Mirrors
-/// `vg_fn::util::general_text`; to be replaced by `vg_numfmt::format_general` when WP3 lands.
+/// Excel's number-to-text conversion used by `&` (15 significant digits, General-like).
 pub(crate) fn general_text(x: f64) -> String {
-    if x == 0.0 || !x.is_finite() {
-        return "0".into();
-    }
-    let s = format!("{:.14e}", x);
-    let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let neg = mant.starts_with('-');
-    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
-    let digits = digits.trim_end_matches('0');
-    let digits = if digits.is_empty() { "0" } else { digits };
-    let sign = if neg { "-" } else { "" };
-    if !(-5..15).contains(&exp) {
-        let (first, rest) = digits.split_at(1);
-        let m = if rest.is_empty() {
-            first.to_string()
-        } else {
-            format!("{first}.{rest}")
-        };
-        let esign = if exp < 0 { '-' } else { '+' };
-        return format!("{sign}{m}E{esign}{:02}", exp.abs());
-    }
-    if exp >= 0 {
-        let int_len = exp as usize + 1;
-        if digits.len() <= int_len {
-            format!("{sign}{digits}{}", "0".repeat(int_len - digits.len()))
-        } else {
-            format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
-        }
-    } else {
-        format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
-    }
+    vg_numfmt::number_to_text(x, Locale::en_us())
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -349,7 +328,35 @@ fn map1(v: &Value, f: &dyn Fn(&Value) -> Value) -> Value {
     }
 }
 
-fn first_of(v: Value) -> Value {
+/// Final value of a dynamic-array formula: Empty => 0, numbers normalised, nested arrays =>
+/// #VALUE!, a 1x1 array collapses to its element and an empty array is #CALC!.
+pub(crate) fn finish_dynamic(v: Value) -> Value {
+    let fix = |v: Value| match v {
+        Value::Empty => Value::Number(0.0),
+        Value::Number(n) => norm_num(n),
+        Value::Array(_) => verr(ErrorKind::Value),
+        v => v,
+    };
+    match v {
+        Value::Array(a) => {
+            if a.rows == 0 || a.cols == 0 || a.data.is_empty() {
+                return verr(ErrorKind::Calc);
+            }
+            if a.rows == 1 && a.cols == 1 {
+                return fix(a.data[0].clone());
+            }
+            let a = Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone());
+            Value::Array(Arc::new(ArrayVal {
+                rows: a.rows,
+                cols: a.cols,
+                data: a.data.into_iter().map(fix).collect(),
+            }))
+        }
+        v => fix(v),
+    }
+}
+
+pub(crate) fn first_of(v: Value) -> Value {
     match v {
         Value::Array(a) => a.data.first().cloned().unwrap_or(verr(ErrorKind::Value)),
         v => v,
@@ -384,6 +391,8 @@ impl<'a> Ev<'a> {
             deps: RefCell::new(Vec::new()),
             volatile: Cell::new(false),
             shift: (0, 0),
+            dynamic: false,
+            scope: RefCell::new(Vec::new()),
         }
     }
 
@@ -396,6 +405,9 @@ impl<'a> Ev<'a> {
 
     /// Evaluates a whole formula and collapses the result to a cell value.
     pub(crate) fn eval_formula(&self, e: &Expr) -> Value {
+        if self.dynamic {
+            return self.eval_formula_dynamic(e);
+        }
         let r = self.eval(e, true, true);
         let v = match r {
             R::V(v) => first_of(v),
@@ -409,6 +421,73 @@ impl<'a> Ev<'a> {
             Value::Number(n) => norm_num(n),
             v => v,
         }
+    }
+
+    /// Dynamic-array evaluation of a whole formula: references and arrays are returned whole
+    /// (a 1x1 result collapses to a scalar); Empty elements read as 0 as in a spilled range.
+    fn eval_formula_dynamic(&self, e: &Expr) -> Value {
+        let v = match self.eval(e, false, true) {
+            R::V(v) => v,
+            R::Ref(sr) => self.ref_array_full(&sr),
+            R::Union(_) => verr(ErrorKind::Value),
+        };
+        finish_dynamic(v)
+    }
+
+    /// Materialises a reference with its full declared shape (whole columns/rows are clamped to
+    /// the used range), for spilling `=A1:B10`.
+    pub(crate) fn ref_array_full(&self, sr: &SheetRange) -> Value {
+        let r = sr.range;
+        if r.r0 == r.r1 && r.c0 == r.c1 {
+            return self.cell_value(
+                sr.sheet,
+                CellRef {
+                    row: r.r0,
+                    col: r.c0,
+                },
+            );
+        }
+        // Huge references (whole columns/rows) only materialise the part that can hold data,
+        // as `vg_fn::util::lift` does.
+        let used = self.host.used_range(sr.sheet);
+        let r1 = if r.rows() > 65_536 {
+            r.r1.min(used.r1.max(r.r0))
+        } else {
+            r.r1
+        };
+        let c1 = if r.cols() > 1024 {
+            r.c1.min(used.c1.max(r.c0))
+        } else {
+            r.c1
+        };
+        let rows = r1 - r.r0 + 1;
+        let cols = (c1 - r.c0 + 1) as u64;
+        let total = rows.saturating_mul(cols);
+        if total > 50_000_000 {
+            return verr(ErrorKind::Num);
+        }
+        let mut data = vec![Value::Empty; total as usize];
+        let clamped = SheetRange {
+            sheet: sr.sheet,
+            range: CellRange {
+                r0: r.r0,
+                c0: r.c0,
+                r1,
+                c1,
+            },
+        };
+        self.host.scan(self, &clamped, &mut |at, v| {
+            let i = (at.row - r.r0) as usize * cols as usize + (at.col - r.c0) as usize;
+            if let Some(slot) = data.get_mut(i) {
+                *slot = v.clone();
+            }
+            true
+        });
+        Value::Array(Arc::new(ArrayVal {
+            rows: rows as u32,
+            cols: cols as u32,
+            data,
+        }))
     }
 
     pub(crate) fn resolve(&self, r: &RefExpr) -> Result<SheetRange, ErrorKind> {
@@ -588,7 +667,7 @@ impl<'a> Ev<'a> {
             Expr::Bool(b) => R::V(Value::Bool(*b)),
             Expr::Err(k) => R::V(verr(*k)),
             Expr::Missing => R::V(Value::Empty),
-            Expr::Name(_) => R::V(verr(ErrorKind::Name)),
+            Expr::Name(n) => self.name_value(n, sc),
             Expr::Ref(r) => match self.resolve(r) {
                 Ok(sr) => R::Ref(sr),
                 Err(k) => R::V(verr(k)),
@@ -628,6 +707,7 @@ impl<'a> Ev<'a> {
             }
             Expr::Binary(op, a, b) => self.binary(*op, a, b, sc, top),
             Expr::Call { name, args } => self.call(name, args, sc),
+            Expr::Invoke(f, args) => self.invoke(f, args, sc),
             Expr::Array(rows) => {
                 let r = rows.len() as u32;
                 let c = rows.first().map_or(0, Vec::len) as u32;
@@ -815,12 +895,18 @@ impl<'a> Ev<'a> {
 
     fn call(&self, name: &str, args: &[Expr], sc: bool) -> R {
         let name = strip_fn_prefix(name);
+        if let Some(r) = self.call_bound(name, args, sc) {
+            return r;
+        }
         match name {
             "IF" => return self.f_if(args, sc),
             "IFS" => return self.f_ifs(args, sc),
             "IFERROR" | "IFNA" => return self.f_iferror(args, sc, name == "IFNA"),
             "CHOOSE" => return self.f_choose(args, sc),
             "SWITCH" => return self.f_switch(args, sc),
+            "LET" | "LAMBDA" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY"
+            | "ISOMITTED" => return self.lambda_form(name, args, sc),
+            "ANCHORARRAY" => return self.f_anchorarray(args),
             "SINGLE" => {
                 if args.len() != 1 {
                     return R::V(verr(ErrorKind::Value));
@@ -879,6 +965,16 @@ impl<'a> Ev<'a> {
         };
         if self.aborted.get() {
             return R::V(verr(ErrorKind::Calc));
+        }
+        if self.dynamic && !sc && LOOKUPS.contains(&name) {
+            // Array context of a spilling formula: a multi-cell lookup value is lifted (one
+            // result per cell) instead of implicitly intersected, so pass it as an array.
+            if let Some(Arg::Ref(sr)) = av.first() {
+                if sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1 {
+                    let sr = *sr;
+                    av[0] = Arg::Val(self.ref_array_full(&sr));
+                }
+            }
         }
         if sc && !spec.flags.contains(FnFlags::ARRAY_NATIVE) {
             // Scalar context: multi-cell references passed to scalar parameters are implicitly
@@ -1172,6 +1268,38 @@ impl<'a> Ev<'a> {
         R::Ref(sr)
     }
 
+    /// `A1#` (stored in files as `_xlfn.ANCHORARRAY(A1)`): the spill range of the dynamic-array
+    /// formula anchored at A1, as a reference; #REF! when A1 does not spill.
+    fn f_anchorarray(&self, args: &[Expr]) -> R {
+        if args.len() != 1 {
+            return R::V(verr(ErrorKind::Value));
+        }
+        let sr = match self.eval(&args[0], false, false) {
+            R::Ref(sr) => sr,
+            R::V(Value::Error(e)) => return R::V(verr(e)),
+            _ => return R::V(verr(ErrorKind::Value)),
+        };
+        let at = CellRef {
+            row: sr.range.r0,
+            col: sr.range.c0,
+        };
+        let range = self.host.spill_range(self, sr.sheet, at);
+        if self.aborted.get() {
+            return R::V(verr(ErrorKind::Calc));
+        }
+        match range {
+            Some(range) => {
+                let out = SheetRange {
+                    sheet: sr.sheet,
+                    range,
+                };
+                self.dep(out);
+                R::Ref(out)
+            }
+            None => R::V(verr(ErrorKind::Ref)),
+        }
+    }
+
     fn f_indirect(&self, args: &[Expr]) -> R {
         if args.is_empty() || args.len() > 2 {
             return R::V(verr(ErrorKind::Value));
@@ -1320,6 +1448,9 @@ impl EvalCtx for SkipSubtotals<'_, '_> {
     }
 }
 
+/// Lookup functions whose first argument (the lookup value) lifts over arrays.
+const LOOKUPS: [&str; 6] = ["VLOOKUP", "HLOOKUP", "LOOKUP", "MATCH", "XLOOKUP", "XMATCH"];
+
 /// Strips the `_xlfn.` / `_xlws.` file prefixes kept on names the parser does not know, so a
 /// function registered later still evaluates.
 fn strip_fn_prefix(name: &str) -> &str {
@@ -1339,24 +1470,7 @@ fn strip_fn_prefix(name: &str) -> &str {
 /// intersected with the formula's cell. 0 = the function has no such parameter (aggregates,
 /// lookups, reference functions such as ISREF). Checked against vg-fn by a unit test.
 fn scalar_params(name: &str) -> u64 {
-    match name {
-        "NETWORKDAYS" | "NETWORKDAYS.INTL" | "WORKDAY" | "WORKDAY.INTL" => 0b11,
-        "TEXTAFTER" | "TEXTBEFORE" => 0b11101,
-        "ABS" | "ACOS" | "ACOSH" | "ASIN" | "ASINH" | "ATAN" | "ATAN2" | "ATANH" | "CEILING"
-        | "CEILING.MATH" | "CHAR" | "CLEAN" | "CODE" | "COMBIN" | "COS" | "COSH" | "DATE"
-        | "DATEDIF" | "DATEVALUE" | "DAY" | "DAYS" | "DAYS360" | "DEGREES" | "DOLLAR" | "EDATE"
-        | "EOMONTH" | "ERROR.TYPE" | "EVEN" | "EXACT" | "EXP" | "FACT" | "FACTDOUBLE" | "FIND"
-        | "FIXED" | "FLOOR" | "FLOOR.MATH" | "HOUR" | "INT" | "ISBLANK" | "ISERR" | "ISERROR"
-        | "ISEVEN" | "ISLOGICAL" | "ISNA" | "ISNONTEXT" | "ISNUMBER" | "ISODD" | "ISOWEEKNUM"
-        | "ISTEXT" | "LEFT" | "LEN" | "LN" | "LOG" | "LOG10" | "LOWER" | "MID" | "MINUTE"
-        | "MOD" | "MONTH" | "MROUND" | "NOT" | "NUMBERVALUE" | "ODD" | "PERMUT" | "POWER"
-        | "PROPER" | "QUOTIENT" | "RADIANS" | "RANDBETWEEN" | "REPLACE" | "REPT" | "RIGHT"
-        | "ROUND" | "ROUNDDOWN" | "ROUNDUP" | "SEARCH" | "SECOND" | "SIGN" | "SIN" | "SINH"
-        | "SQRT" | "SQRTPI" | "SUBSTITUTE" | "TAN" | "TANH" | "TEXT" | "TIME" | "TIMEVALUE"
-        | "TRIM" | "TRUNC" | "UNICHAR" | "UNICODE" | "UPPER" | "VALUE" | "WEEKDAY" | "WEEKNUM"
-        | "YEAR" | "YEARFRAC" => u64::MAX,
-        _ => 0,
-    }
+    crate::scalar_params::scalar_params(name)
 }
 
 /// Key for memoising a range aggregate: only for functions whose result depends on the

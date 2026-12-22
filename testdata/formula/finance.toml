@@ -1,0 +1,1771 @@
+# Golden cases for the financial family (crates/vg-fn/src/finance.rs).
+# "verified": Microsoft documentation examples (rounded values use tol) or results that
+# follow directly from Excel's documented formulas and argument checks.
+# "unverified": edge cases whose exact Excel result or error code was not checked in Excel.
+
+[[case]]
+formula = "PMT(0.08/12,10,10000)"
+expected = -1037.03
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PMT(0.08/12,10,10000,0,1)"
+expected = -1030.16
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PMT(0.06/12,18*12,0,50000)"
+expected = -129.08
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example (savings)"
+
+[[case]]
+formula = "PMT(0,10,1000)"
+expected = -100
+status = "verified"
+note = "rate 0 uses -(pv+fv)/nper"
+
+[[case]]
+formula = "PMT(0,10,1000,500)"
+expected = -150
+status = "verified"
+note = "rate 0 with fv"
+
+[[case]]
+formula = "PMT(0.1,0,1000)"
+expected = "#NUM!"
+status = "unverified"
+note = "nper 0; Excel returns #NUM! (not checked in Excel)"
+
+[[case]]
+formula = 'PMT("x",10,1000)'
+expected = "#VALUE!"
+status = "verified"
+note = "non-numeric text"
+
+[[case]]
+formula = "PMT(0.08/12,10,10000,0,5)"
+expected = -1030.16
+tol = 0.005
+status = "unverified"
+note = "any non-zero type means beginning of period"
+
+[[case]]
+formula = "PMT(A1,10,10000)"
+inputs = { A1 = 0.006666666666666667 }
+expected = -1037.03
+tol = 0.005
+status = "verified"
+note = "rate from a cell"
+
+[[case]]
+formula = "FV(0.06/12,10,-200,-500,1)"
+expected = 2581.4
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "FV(0.12/12,12,-1000)"
+expected = 12682.5
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "FV(0.11/12,35,-2000,,1)"
+expected = 82846.25
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "FV(0.06/12,12,-100,-1000,1)"
+expected = 2301.4
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example (older version)"
+
+[[case]]
+formula = "FV(0,10,-100,-1000)"
+expected = 2000
+status = "verified"
+note = "rate 0 closed form"
+
+[[case]]
+formula = 'FV(0.1,"a",1)'
+expected = "#VALUE!"
+status = "verified"
+note = "non-numeric nper"
+
+[[case]]
+formula = "PV(0.08/12,12*20,500,,0)"
+expected = -59777.15
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PV(0,10,-100)"
+expected = 1000
+status = "verified"
+note = "rate 0 closed form"
+
+[[case]]
+formula = "PV(0.1,5,0,1000)"
+expected = -620.921323
+tol = 1e-06
+status = "verified"
+note = "present value of a lump sum"
+
+[[case]]
+formula = "PV(0.1,5,-100,0,1)"
+expected = 416.98654
+tol = 1e-05
+status = "verified"
+note = "annuity due"
+
+[[case]]
+formula = "PV(#N/A,5,-100)"
+expected = "#N/A"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "NPER(0.12/12,-100,-1000,10000,1)"
+expected = 59.6738657
+tol = 1e-07
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "NPER(0.12/12,-100,-1000,10000)"
+expected = 60.0821229
+tol = 1e-07
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "NPER(0.12/12,-100,-1000)"
+expected = -9.57859404
+tol = 1e-08
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "NPER(0,-100,1000)"
+expected = 10
+status = "verified"
+note = "rate 0 closed form"
+
+[[case]]
+formula = "NPER(0,0,1000)"
+expected = "#NUM!"
+status = "unverified"
+note = "rate 0 and pmt 0 (Excel's exact error code not checked)"
+
+[[case]]
+formula = "NPER(0.1,100,1000)"
+expected = -7.272540897
+tol = 1e-08
+status = "verified"
+note = "closed form gives a negative period count"
+
+[[case]]
+formula = "NPER(0.1,-50,1000)"
+expected = "#NUM!"
+status = "unverified"
+note = "payment below the interest: log of a negative number"
+
+[[case]]
+formula = "RATE(4*12,-200,8000)"
+expected = 0.00770147
+tol = 1e-08
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "RATE(4*12,-200,8000)*12"
+expected = 0.09241767
+tol = 1e-07
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "RATE(360,-1000,100000)"
+expected = 0.009689245823
+tol = 1e-08
+status = "unverified"
+note = "30-year mortgage; needs more than 20 Newton steps from the default guess"
+
+[[case]]
+formula = "RATE(10,-100,1000)"
+expected = 0
+tol = 1e-09
+status = "verified"
+note = "zero interest"
+
+[[case]]
+formula = "RATE(10,100,1000)"
+expected = "#NUM!"
+status = "verified"
+note = "no solution"
+
+[[case]]
+formula = "RATE(0,-100,1000)"
+expected = "#NUM!"
+status = "unverified"
+note = "nper 0"
+
+[[case]]
+formula = "RATE(4*12,-200,8000,0,0,0.01)"
+expected = 0.00770147
+tol = 1e-08
+status = "verified"
+note = "explicit guess"
+
+[[case]]
+formula = "IPMT(0.1/12,1,3*12,8000)"
+expected = -66.67
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "IPMT(0.1,3,3,8000)"
+expected = -292.45
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "IPMT(0.1,1,3,8000,0,1)"
+expected = 0
+status = "verified"
+note = "first payment in advance has no interest"
+
+[[case]]
+formula = "IPMT(0.1,0,3,8000)"
+expected = "#NUM!"
+status = "verified"
+note = "per below 1"
+
+[[case]]
+formula = "IPMT(0.1,4,3,8000)"
+expected = "#NUM!"
+status = "verified"
+note = "per after nper"
+
+[[case]]
+formula = "PPMT(0.1/12,1,2*12,2000)"
+expected = -75.62
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PPMT(0.08,10,10,200000)"
+expected = -27598.05
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PPMT(0.1,4,3,8000)"
+expected = "#NUM!"
+status = "verified"
+note = "per after nper"
+
+[[case]]
+formula = "IPMT(0.1,2,3,8000)+PPMT(0.1,2,3,8000)-PMT(0.1,3,8000)"
+expected = 0
+tol = 1e-09
+status = "verified"
+note = "IPMT + PPMT = PMT"
+
+[[case]]
+formula = "PPMT(0,2,4,1000)"
+expected = -250
+status = "verified"
+note = "rate 0"
+
+[[case]]
+formula = "CUMIPMT(0.09/12,30*12,125000,13,24,0)"
+expected = -11135.23213
+tol = 1e-05
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "CUMIPMT(0.09/12,30*12,125000,1,1,0)"
+expected = -937.5
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "CUMIPMT(0.09/12,30*12,125000,1,1,2)"
+expected = "#NUM!"
+status = "verified"
+note = "type must be 0 or 1"
+
+[[case]]
+formula = "CUMIPMT(0,30*12,125000,1,1,0)"
+expected = "#NUM!"
+status = "verified"
+note = "rate must be positive"
+
+[[case]]
+formula = "CUMIPMT(0.09/12,30*12,125000,13,12,0)"
+expected = "#NUM!"
+status = "verified"
+note = "start after end"
+
+[[case]]
+formula = "CUMPRINC(0.09/12,30*12,125000,13,24,0)"
+expected = -934.1071234
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "CUMPRINC(0.09/12,30*12,125000,1,1,0)"
+expected = -68.27827118
+tol = 1e-07
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "CUMPRINC(0.09/12,30*12,-125000,1,1,0)"
+expected = "#NUM!"
+status = "verified"
+note = "pv must be positive"
+
+[[case]]
+formula = "CUMPRINC(0.09/12,30*12,125000,0,1,0)"
+expected = "#NUM!"
+status = "verified"
+note = "start below 1"
+
+[[case]]
+formula = "CUMPRINC(0.09/12,30*12,125000,1,361,0)"
+expected = "#NUM!"
+status = "unverified"
+note = "end after nper"
+
+[[case]]
+formula = "ISPMT(0.1/12,1,3*12,8000000)"
+expected = -64814.81
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "ISPMT(0.1,1,3,8000000)"
+expected = -533333.33
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "ISPMT(0.1,0,3,1000)"
+expected = -100
+status = "verified"
+note = "first period"
+
+[[case]]
+formula = "ISPMT(0.1,1,0,1000)"
+expected = "#DIV/0!"
+status = "verified"
+note = "nper 0"
+
+[[case]]
+formula = 'ISPMT("x",1,3,1000)'
+expected = "#VALUE!"
+status = "verified"
+note = "text"
+
+[[case]]
+formula = "EFFECT(0.0525,4)"
+expected = 0.053542667
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "EFFECT(0.0525,4.9)"
+expected = 0.053542667
+tol = 1e-09
+status = "verified"
+note = "npery truncated"
+
+[[case]]
+formula = "EFFECT(0,4)"
+expected = "#NUM!"
+status = "verified"
+note = "nominal must be positive"
+
+[[case]]
+formula = "EFFECT(0.05,0.5)"
+expected = "#NUM!"
+status = "verified"
+note = "npery below 1"
+
+[[case]]
+formula = 'EFFECT("a",4)'
+expected = "#VALUE!"
+status = "verified"
+note = "text"
+
+[[case]]
+formula = "NOMINAL(0.053543,4)"
+expected = 0.05250032
+tol = 1e-08
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "NOMINAL(EFFECT(0.1,12),12)"
+expected = 0.1
+tol = 1e-12
+status = "verified"
+note = "inverse of EFFECT"
+
+[[case]]
+formula = "NOMINAL(-0.1,4)"
+expected = "#NUM!"
+status = "verified"
+note = "effect must be positive"
+
+[[case]]
+formula = "NOMINAL(0.1,0)"
+expected = "#NUM!"
+status = "verified"
+note = "npery below 1"
+
+[[case]]
+formula = "NOMINAL(#DIV/0!,4)"
+expected = "#DIV/0!"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "RRI(96,10000,11000)"
+expected = 0.0009933
+tol = 1e-07
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "RRI(2,100,121)"
+expected = 0.1
+tol = 1e-12
+status = "verified"
+note = "simple growth"
+
+[[case]]
+formula = "RRI(0,100,121)"
+expected = "#NUM!"
+status = "verified"
+note = "nper 0"
+
+[[case]]
+formula = "RRI(2,0,121)"
+expected = "#NUM!"
+status = "unverified"
+note = "pv 0"
+
+[[case]]
+formula = 'RRI("x",100,121)'
+expected = "#VALUE!"
+status = "verified"
+note = "text"
+
+[[case]]
+formula = "PDURATION(0.025,2000,2200)"
+expected = 3.86
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PDURATION(0.025/12,1000,1200)"
+expected = 87.6
+tol = 0.05
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PDURATION(0,1000,1200)"
+expected = "#NUM!"
+status = "verified"
+note = "rate must be positive"
+
+[[case]]
+formula = "PDURATION(0.1,-1000,1200)"
+expected = "#NUM!"
+status = "verified"
+note = "pv must be positive"
+
+[[case]]
+formula = "PDURATION(0.1,1000,0)"
+expected = "#NUM!"
+status = "verified"
+note = "fv must be positive"
+
+[[case]]
+formula = "FVSCHEDULE(1,{0.09,0.11,0.1})"
+expected = 1.33089
+tol = 1e-12
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "FVSCHEDULE(100,A1:A3)"
+inputs = { A1 = 0.1 }
+expected = 110
+tol = 1e-12
+status = "verified"
+note = "blank cells in schedule count as 0"
+
+[[case]]
+formula = "FVSCHEDULE(100,A1:A2)"
+inputs = { A1 = 0.1, A2 = "x" }
+expected = "#VALUE!"
+status = "verified"
+note = "text in schedule"
+
+[[case]]
+formula = "FVSCHEDULE(100,A1:A2)"
+inputs = { A1 = 0.1, A2 = "#DIV/0!" }
+expected = "#DIV/0!"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "FVSCHEDULE(100,0.5)"
+expected = 150
+status = "verified"
+note = "scalar schedule"
+
+[[case]]
+formula = "NPV(0.1,-10000,3000,4200,6800)"
+expected = 1188.44
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "NPV(A2,A4:A8)+A3"
+inputs = { A2 = 0.08, A3 = -40000, A4 = 8000, A5 = 9200, A6 = 10000, A7 = 12000, A8 = 14500 }
+expected = 1922.06
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "NPV(A2,A4:A8,-9000)+A3"
+inputs = { A2 = 0.08, A3 = -40000, A4 = 8000, A5 = 9200, A6 = 10000, A7 = 12000, A8 = 14500 }
+expected = -3749.47
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "NPV(0.1,A1:A3)"
+inputs = { A1 = 100, A2 = "x", A3 = 200 }
+expected = 256.19834710743805
+tol = 1e-09
+status = "verified"
+note = "text and blank cells in references are ignored"
+
+[[case]]
+formula = "NPV(0.1,A1:A2)"
+inputs = { A1 = 100, A2 = "#N/A" }
+expected = "#N/A"
+status = "verified"
+note = "errors in references propagate"
+
+[[case]]
+formula = "NPV(-1,100)"
+expected = "#DIV/0!"
+status = "unverified"
+note = "rate -1"
+
+[[case]]
+formula = 'NPV(0.1,"100")'
+expected = 90.9090909090909
+tol = 1e-09
+status = "verified"
+note = "numeric text typed directly is counted"
+
+[[case]]
+formula = "IRR(A2:A6)"
+inputs = { A2 = -70000, A3 = 12000, A4 = 15000, A5 = 18000, A6 = 21000, A7 = 26000 }
+expected = -0.021244848
+tol = 1e-08
+status = "verified"
+note = "Microsoft documentation example (shown as -2.1%)"
+
+[[case]]
+formula = "IRR(A2:A7)"
+inputs = { A2 = -70000, A3 = 12000, A4 = 15000, A5 = 18000, A6 = 21000, A7 = 26000 }
+expected = 0.086630948
+tol = 1e-08
+status = "verified"
+note = "Microsoft documentation example (shown as 8.7%)"
+
+[[case]]
+formula = "IRR(A2:A4,-10%)"
+inputs = { A2 = -70000, A3 = 12000, A4 = 15000, A5 = 18000, A6 = 21000, A7 = 26000 }
+expected = -0.443506941
+tol = 1e-08
+status = "verified"
+note = "Microsoft documentation example (shown as -44.4%)"
+
+[[case]]
+formula = "IRR({100,200})"
+expected = "#NUM!"
+status = "verified"
+note = "needs a negative and a positive value"
+
+[[case]]
+formula = "IRR({-100,110})"
+expected = 0.1
+tol = 1e-09
+status = "verified"
+note = "one period"
+
+[[case]]
+formula = "IRR(A2:A3)"
+inputs = { A2 = -100, A3 = "#N/A" }
+expected = "#N/A"
+status = "verified"
+note = "errors propagate"
+
+[[case]]
+formula = "XNPV(0.09,A1:A5,B1:B5)"
+inputs = { A1 = -10000, A2 = 2750, A3 = 4250, A4 = 3250, A5 = 2750, B1 = 39448, B2 = 39508, B3 = 39751, B4 = 39859, B5 = 39904 }
+expected = 2086.647602
+tol = 1e-05
+status = "verified"
+note = "Microsoft documentation example (2086.65)"
+
+[[case]]
+formula = "XNPV(0.09,A1:A5,B1:B4)"
+inputs = { A1 = -10000, A2 = 2750, A3 = 4250, A4 = 3250, A5 = 2750, B1 = 39448, B2 = 39508, B3 = 39751, B4 = 39859, B5 = 39904 }
+expected = "#NUM!"
+status = "verified"
+note = "values and dates differ in count"
+
+[[case]]
+formula = "XNPV(0.09,{-100,110},{40000,39999})"
+expected = "#NUM!"
+status = "verified"
+note = "a date before the first date"
+
+[[case]]
+formula = 'XNPV(0.09,{-100,110},{40000,"x"})'
+expected = "#VALUE!"
+status = "verified"
+note = "non-numeric date"
+
+[[case]]
+formula = "XNPV(0,{-100,110},{40000,40365})"
+expected = 10
+tol = 1e-09
+status = "verified"
+note = "rate 0 sums the values"
+
+[[case]]
+formula = "XIRR(A1:A5,B1:B5)"
+inputs = { A1 = -10000, A2 = 2750, A3 = 4250, A4 = 3250, A5 = 2750, B1 = 39448, B2 = 39508, B3 = 39751, B4 = 39859, B5 = 39904 }
+expected = 0.373362535
+tol = 1e-08
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "XIRR(A1:A5,B1:B5,0.5)"
+inputs = { A1 = -10000, A2 = 2750, A3 = 4250, A4 = 3250, A5 = 2750, B1 = 39448, B2 = 39508, B3 = 39751, B4 = 39859, B5 = 39904 }
+expected = 0.373362535
+tol = 1e-08
+status = "verified"
+note = "explicit guess"
+
+[[case]]
+formula = "XIRR({-100,110},{40000,40365})"
+expected = 0.1
+tol = 1e-09
+status = "verified"
+note = "one year"
+
+[[case]]
+formula = "XIRR({100,110},{40000,40365})"
+expected = "#NUM!"
+status = "verified"
+note = "no sign change"
+
+[[case]]
+formula = "XIRR({-100,110},{40000})"
+expected = "#NUM!"
+status = "verified"
+note = "count mismatch"
+
+[[case]]
+formula = "MIRR(A2:A7,0.1,0.12)"
+inputs = { A2 = -120000, A3 = 39000, A4 = 30000, A5 = 21000, A6 = 37000, A7 = 46000 }
+expected = 0.126094
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "MIRR(A2:A5,0.1,0.12)"
+inputs = { A2 = -120000, A3 = 39000, A4 = 30000, A5 = 21000, A6 = 37000, A7 = 46000 }
+expected = -0.048044
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "MIRR(A2:A7,0.1,0.14)"
+inputs = { A2 = -120000, A3 = 39000, A4 = 30000, A5 = 21000, A6 = 37000, A7 = 46000 }
+expected = 0.134759
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "MIRR({100,200},0.1,0.1)"
+expected = "#DIV/0!"
+status = "verified"
+note = "no negative value"
+
+[[case]]
+formula = "MIRR({-100,121},0.1,0.1)"
+expected = 0.21
+tol = 1e-12
+status = "verified"
+note = "two cash flows span one period"
+
+[[case]]
+formula = "SLN(30000,7500,10)"
+expected = 2250
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "SLN(30000,7500,0)"
+expected = "#DIV/0!"
+status = "verified"
+note = "life 0"
+
+[[case]]
+formula = 'SLN("a",7500,10)'
+expected = "#VALUE!"
+status = "verified"
+note = "text"
+
+[[case]]
+formula = "SLN(1000,0,-4)"
+expected = -250
+status = "unverified"
+note = "negative life is not rejected"
+
+[[case]]
+formula = "SLN(1000,100,3)"
+expected = 300
+status = "verified"
+note = "simple"
+
+[[case]]
+formula = "SYD(30000,7500,10,1)"
+expected = 4090.91
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "SYD(30000,7500,10,10)"
+expected = 409.09
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "SYD(30000,7500,10,11)"
+expected = "#NUM!"
+status = "verified"
+note = "per after life"
+
+[[case]]
+formula = "SYD(30000,7500,10,0)"
+expected = "#NUM!"
+status = "verified"
+note = "per 0"
+
+[[case]]
+formula = "SYD(30000,7500,0,1)"
+expected = "#NUM!"
+status = "verified"
+note = "life 0"
+
+[[case]]
+formula = "DB(1000000,100000,6,1,7)"
+expected = 186083.33
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DB(1000000,100000,6,2,7)"
+expected = 259639.42
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DB(1000000,100000,6,3,7)"
+expected = 176814.44
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DB(1000000,100000,6,4,7)"
+expected = 120410.64
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DB(1000000,100000,6,5,7)"
+expected = 81999.64
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DB(1000000,100000,6,6,7)"
+expected = 55841.76
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DB(1000000,100000,6,7,7)"
+expected = 15845.1
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DB(1000000,100000,6,8,7)"
+expected = "#NUM!"
+status = "verified"
+note = "period after life + 1"
+
+[[case]]
+formula = "DB(1000000,100000,6,1,13)"
+expected = "#NUM!"
+status = "verified"
+note = "month above 12"
+
+[[case]]
+formula = "DB(1000000,100000,6,1)"
+expected = 319000
+status = "verified"
+note = "month defaults to 12"
+
+[[case]]
+formula = "DB(-1,0,6,1)"
+expected = "#NUM!"
+status = "unverified"
+note = "negative cost"
+
+[[case]]
+formula = "DDB(2400,300,10*365,1)"
+expected = 1.32
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DDB(2400,300,10*12,1,2)"
+expected = 40
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DDB(2400,300,10,1,2)"
+expected = 480
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DDB(2400,300,10,2,1.5)"
+expected = 306
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DDB(2400,300,10,10)"
+expected = 22.12
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DDB(2400,300,10,11)"
+expected = "#NUM!"
+status = "verified"
+note = "period after life"
+
+[[case]]
+formula = "DDB(2400,300,10,1,0)"
+expected = "#NUM!"
+status = "verified"
+note = "factor 0"
+
+[[case]]
+formula = "DDB(2400,-1,10,1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative salvage"
+
+[[case]]
+formula = "VDB(2400,300,10*365,0,1)"
+expected = 1.32
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "VDB(2400,300,10*12,0,1)"
+expected = 40
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "VDB(2400,300,10,0,1)"
+expected = 480
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "VDB(2400,300,10*12,6,18)"
+expected = 396.31
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "VDB(2400,300,10*12,6,18,1.5)"
+expected = 311.81
+tol = 0.005
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "VDB(2400,300,10,0,0.875,1.5)"
+expected = 315
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "VDB(2400,300,10,0,10)"
+expected = 2100
+tol = 1e-09
+status = "verified"
+note = "whole life depreciates to salvage"
+
+[[case]]
+formula = "VDB(2400,300,10,0,10,2,TRUE)"
+expected = 2100
+tol = 1e-09
+status = "unverified"
+note = "no switch: declining balance stops at salvage"
+
+[[case]]
+formula = "VDB(2400,300,10,0,1,2,TRUE)"
+expected = 480
+tol = 1e-09
+status = "verified"
+note = "no switch, first period equals DDB"
+
+[[case]]
+formula = "VDB(2400,300,10,5,4)"
+expected = "#NUM!"
+status = "verified"
+note = "end before start"
+
+[[case]]
+formula = "VDB(2400,300,10,0,11)"
+expected = "#NUM!"
+status = "verified"
+note = "end after life"
+
+[[case]]
+formula = "DOLLARDE(1.02,16)"
+expected = 1.125
+tol = 1e-12
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DOLLARDE(1.1,32)"
+expected = 1.3125
+tol = 1e-12
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DOLLARDE(1.02,0)"
+expected = "#DIV/0!"
+status = "verified"
+note = "fraction 0"
+
+[[case]]
+formula = "DOLLARDE(1.02,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative fraction"
+
+[[case]]
+formula = "DOLLARDE(-1.02,16)"
+expected = -1.125
+tol = 1e-12
+status = "verified"
+note = "negative values"
+
+[[case]]
+formula = "DOLLARDE(1.5,10)"
+expected = 1.5
+tol = 1e-12
+status = "verified"
+note = "fraction 10"
+
+[[case]]
+formula = "DOLLARFR(1.125,16)"
+expected = 1.02
+tol = 1e-12
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DOLLARFR(1.125,32)"
+expected = 1.04
+tol = 1e-12
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DOLLARFR(1.125,0.5)"
+expected = "#DIV/0!"
+status = "verified"
+note = "fraction truncates to 0"
+
+[[case]]
+formula = "DOLLARFR(1.125,-2)"
+expected = "#NUM!"
+status = "verified"
+note = "negative fraction"
+
+[[case]]
+formula = 'DOLLARFR("x",16)'
+expected = "#VALUE!"
+status = "verified"
+note = "text"
+
+[[case]]
+formula = "TBILLEQ(DATE(2008,3,31),DATE(2008,6,1),0.0914)"
+expected = 0.094151
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "TBILLEQ(DATE(2008,3,31),DATE(2008,3,1),0.0914)"
+expected = "#NUM!"
+status = "verified"
+note = "maturity before settlement"
+
+[[case]]
+formula = "TBILLEQ(DATE(2008,3,31),DATE(2009,6,1),0.0914)"
+expected = "#NUM!"
+status = "verified"
+note = "more than one year"
+
+[[case]]
+formula = "TBILLEQ(DATE(2008,3,31),DATE(2008,6,1),0)"
+expected = "#NUM!"
+status = "verified"
+note = "discount 0"
+
+[[case]]
+formula = "TBILLEQ(DATE(2008,1,1),DATE(2008,12,1),0.05)"
+expected = 0.0525399345
+tol = 1e-07
+status = "unverified"
+note = "over 182 days uses the semi-annual formula (computed, not checked in Excel)"
+
+[[case]]
+formula = "TBILLPRICE(DATE(2008,3,31),DATE(2008,6,1),0.09)"
+expected = 98.45
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "TBILLPRICE(DATE(2008,3,31),DATE(2008,6,1),-0.09)"
+expected = "#NUM!"
+status = "verified"
+note = "negative discount"
+
+[[case]]
+formula = "TBILLPRICE(DATE(2008,6,1),DATE(2008,3,31),0.09)"
+expected = "#NUM!"
+status = "verified"
+note = "settlement after maturity"
+
+[[case]]
+formula = 'TBILLPRICE("x",DATE(2008,3,31),0.09)'
+expected = "#VALUE!"
+status = "verified"
+note = "bad date"
+
+[[case]]
+formula = "TBILLPRICE(DATE(2008,3,31),DATE(2009,3,31),0.09)"
+expected = 90.875
+tol = 1e-09
+status = "verified"
+note = "exactly one year"
+
+[[case]]
+formula = "TBILLYIELD(DATE(2008,3,31),DATE(2008,6,1),98.45)"
+expected = 0.091417
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "TBILLYIELD(DATE(2008,3,31),DATE(2008,6,1),0)"
+expected = "#NUM!"
+status = "verified"
+note = "price 0"
+
+[[case]]
+formula = "TBILLYIELD(DATE(2008,3,31),DATE(2009,4,1),98)"
+expected = "#NUM!"
+status = "verified"
+note = "more than one year"
+
+[[case]]
+formula = "TBILLYIELD(DATE(2008,3,31),DATE(2008,3,31),98)"
+expected = "#NUM!"
+status = "verified"
+note = "same day"
+
+[[case]]
+formula = "TBILLYIELD(DATE(2008,3,31),DATE(2008,6,1),TBILLPRICE(DATE(2008,3,31),DATE(2008,6,1),0.09))"
+expected = 0.0914169629253428
+tol = 1e-12
+status = "verified"
+note = "round trip with TBILLPRICE"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,3,1),DATE(2008,8,31),DATE(2008,5,1),0.1,1000,2,0)"
+expected = 16.666667
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,3,5),DATE(2008,8,31),DATE(2008,5,1),0.1,1000,2,0,FALSE)"
+expected = 15.555556
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,4,5),DATE(2008,8,31),DATE(2008,5,1),0.1,1000,2,0,TRUE)"
+expected = 7.2222222
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,3,1),DATE(2008,8,31),DATE(2008,5,1),0.1,,2,0)"
+expected = 16.666667
+tol = 1e-06
+status = "unverified"
+note = "omitted par defaults to 1000"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,3,1),DATE(2008,8,31),DATE(2008,5,1),0,1000,2,0)"
+expected = "#NUM!"
+status = "verified"
+note = "rate 0"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,3,1),DATE(2008,8,31),DATE(2008,5,1),0.1,1000,3,0)"
+expected = "#NUM!"
+status = "verified"
+note = "bad frequency"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,3,1),DATE(2008,8,31),DATE(2008,5,1),0.1,1000,2,5)"
+expected = "#NUM!"
+status = "verified"
+note = "bad basis"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,5,1),DATE(2008,8,31),DATE(2008,3,1),0.1,1000,2,0)"
+expected = "#NUM!"
+status = "verified"
+note = "settlement before issue"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,3,1),DATE(2008,8,31),DATE(2009,2,28),0.1,1000,2,0,FALSE)"
+expected = 0
+status = "unverified"
+note = "settlement on a coupon date, accrued from the last coupon"
+
+[[case]]
+formula = "ACCRINT(DATE(2008,1,1),DATE(2008,7,1),DATE(2009,1,1),0.1,1000,2,0,TRUE)"
+expected = 100
+tol = 1e-09
+status = "unverified"
+note = "one year from issue at 10%"
+
+[[case]]
+formula = "COUPDAYBS(DATE(2011,1,25),DATE(2011,11,15),2,1)"
+expected = 71
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "COUPDAYS(DATE(2011,1,25),DATE(2011,11,15),2,1)"
+expected = 181
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "COUPDAYSNC(DATE(2011,1,25),DATE(2011,11,15),2,1)"
+expected = 110
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "COUPNCD(DATE(2011,1,25),DATE(2011,11,15),2,1)"
+expected = 40678
+status = "verified"
+note = "Microsoft documentation example (2011-05-15)"
+
+[[case]]
+formula = "COUPNUM(DATE(2007,1,25),DATE(2008,11,15),2,1)"
+expected = 4
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "COUPPCD(DATE(2011,1,25),DATE(2011,11,15),2,1)"
+expected = 40497
+status = "verified"
+note = "Microsoft documentation example (2010-11-15)"
+
+[[case]]
+formula = "COUPDAYBS(DATE(2011,1,25),DATE(2011,11,15),2,0)"
+expected = 70
+status = "verified"
+note = "30/360: 2010-11-15 to 2011-01-25"
+
+[[case]]
+formula = "COUPDAYS(DATE(2011,1,25),DATE(2011,11,15),2)"
+expected = 180
+status = "verified"
+note = "30/360 period"
+
+[[case]]
+formula = "COUPDAYS(DATE(2011,1,25),DATE(2011,11,15),4,3)"
+expected = 91.25
+status = "verified"
+note = "actual/365 quarterly"
+
+[[case]]
+formula = "COUPDAYSNC(DATE(2011,1,25),DATE(2011,11,15),2,0)"
+expected = 110
+status = "verified"
+note = "basis 0 = COUPDAYS - COUPDAYBS"
+
+[[case]]
+formula = "COUPNCD(DATE(2011,1,25),DATE(2011,11,15),2,5)"
+expected = "#NUM!"
+status = "verified"
+note = "bad basis"
+
+[[case]]
+formula = "COUPNCD(DATE(2011,1,25),DATE(2011,11,15),3)"
+expected = "#NUM!"
+status = "verified"
+note = "bad frequency"
+
+[[case]]
+formula = "COUPNUM(DATE(2011,11,15),DATE(2011,1,25),2)"
+expected = "#NUM!"
+status = "verified"
+note = "settlement after maturity"
+
+[[case]]
+formula = "COUPNUM(DATE(2011,1,25),DATE(2011,11,15),4)"
+expected = 4
+status = "verified"
+note = "quarterly"
+
+[[case]]
+formula = "COUPPCD(DATE(2011,5,15),DATE(2011,11,15),2)"
+expected = 40678
+status = "verified"
+note = "settlement on a coupon date"
+
+[[case]]
+formula = "COUPNCD(DATE(2011,3,1),DATE(2011,8,31),2)"
+expected = 40786
+status = "unverified"
+note = "end-of-month maturity: coupons on month ends (2011-08-31) (unverified: Excel may apply the month-end coupon rule only for some bases)"
+
+[[case]]
+formula = "COUPPCD(DATE(2011,3,1),DATE(2011,8,31),2)"
+expected = 40602
+status = "unverified"
+note = "end-of-month maturity: 2011-02-28 (unverified: Excel may apply the month-end coupon rule only for some bases)"
+
+[[case]]
+formula = "COUPDAYS(DATE(2011,3,1),DATE(2011,8,31),2,1)"
+expected = 184
+status = "unverified"
+note = "2011-02-28 to 2011-08-31 (unverified: Excel may apply the month-end coupon rule only for some bases)"
+
+[[case]]
+formula = 'COUPNUM("x",DATE(2011,11,15),2)'
+expected = "#VALUE!"
+status = "verified"
+note = "bad date"
+
+[[case]]
+formula = "PRICE(DATE(2008,2,15),DATE(2017,11,15),0.0575,0.065,100,2,0)"
+expected = 94.63436
+tol = 1e-05
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PRICE(DATE(2008,5,15),DATE(2017,11,15),0.0575,0.0575,100,2,0)"
+expected = 100
+tol = 1e-09
+status = "verified"
+note = "yield = coupon on a coupon date is par"
+
+[[case]]
+formula = "PRICE(DATE(2008,2,15),DATE(2017,11,15),-0.01,0.065,100,2,0)"
+expected = "#NUM!"
+status = "verified"
+note = "negative rate"
+
+[[case]]
+formula = "PRICE(DATE(2008,2,15),DATE(2017,11,15),0.0575,0.065,0,2,0)"
+expected = "#NUM!"
+status = "verified"
+note = "redemption 0"
+
+[[case]]
+formula = "PRICE(DATE(2008,2,15),DATE(2017,11,15),0.0575,0.065,100,3,0)"
+expected = "#NUM!"
+status = "verified"
+note = "bad frequency"
+
+[[case]]
+formula = "YIELD(DATE(2008,2,15),DATE(2016,11,15),0.0575,95.04287,100,2,0)"
+expected = 0.065
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "YIELD(DATE(2008,2,15),DATE(2017,11,15),0.0575,PRICE(DATE(2008,2,15),DATE(2017,11,15),0.0575,0.065,100,2,0),100,2,0)"
+expected = 0.065
+tol = 1e-09
+status = "verified"
+note = "inverse of PRICE"
+
+[[case]]
+formula = "YIELD(DATE(2008,2,15),DATE(2008,5,15),0.0575,99,100,2,0)"
+expected = 0.0970752956
+tol = 1e-06
+status = "unverified"
+note = "one coupon period left: closed form (computed, not checked in Excel)"
+
+[[case]]
+formula = "YIELD(DATE(2008,2,15),DATE(2016,11,15),0.0575,0,100,2,0)"
+expected = "#NUM!"
+status = "verified"
+note = "price 0"
+
+[[case]]
+formula = "YIELD(DATE(2016,11,15),DATE(2008,2,15),0.0575,95,100,2,0)"
+expected = "#NUM!"
+status = "verified"
+note = "settlement after maturity"
+
+[[case]]
+formula = "DURATION(DATE(2018,7,1),DATE(2048,1,1),0.08,0.09,2,1)"
+expected = 10.9191453
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "DURATION(DATE(2018,7,1),DATE(2019,7,1),0,0.09,1,1)"
+expected = 1
+tol = 1e-12
+status = "verified"
+note = "zero-coupon bond: duration = time to maturity"
+
+[[case]]
+formula = "DURATION(DATE(2018,7,1),DATE(2048,1,1),-0.08,0.09,2,1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative coupon"
+
+[[case]]
+formula = "DURATION(DATE(2018,7,1),DATE(2048,1,1),0.08,0.09,5,1)"
+expected = "#NUM!"
+status = "verified"
+note = "bad frequency"
+
+[[case]]
+formula = "DURATION(DATE(2048,1,1),DATE(2018,7,1),0.08,0.09,2,1)"
+expected = "#NUM!"
+status = "verified"
+note = "settlement after maturity"
+
+[[case]]
+formula = "MDURATION(DATE(2008,1,1),DATE(2016,1,1),0.08,0.09,2,1)"
+expected = 5.73567
+tol = 1e-05
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "MDURATION(DATE(2018,7,1),DATE(2048,1,1),0.08,0.09,2,1)"
+expected = 10.448942870813399
+tol = 1e-06
+status = "verified"
+note = "DURATION / (1 + yld/frequency)"
+
+[[case]]
+formula = "MDURATION(DATE(2008,1,1),DATE(2016,1,1),0.08,-0.09,2,1)"
+expected = "#NUM!"
+status = "verified"
+note = "negative yield"
+
+[[case]]
+formula = "MDURATION(DATE(2008,1,1),DATE(2016,1,1),0.08,0.09,2,7)"
+expected = "#NUM!"
+status = "verified"
+note = "bad basis"
+
+[[case]]
+formula = "MDURATION(DATE(2018,7,1),DATE(2019,7,1),0,0.1,1,1)"
+expected = 0.9090909090909091
+tol = 1e-12
+status = "verified"
+note = "zero-coupon bond"
+
+[[case]]
+formula = "DISC(DATE(2018,7,1),DATE(2048,1,1),97.975,100,1)"
+expected = 0.000686
+tol = 5e-07
+status = "verified"
+note = "Microsoft documentation example (0.000686)"
+
+[[case]]
+formula = "DISC(DATE(2018,7,1),DATE(2019,7,1),95,100,2)"
+expected = 0.049315068493150684
+tol = 1e-12
+status = "verified"
+note = "actual/360"
+
+[[case]]
+formula = "DISC(DATE(2018,7,1),DATE(2048,1,1),0,100,1)"
+expected = "#NUM!"
+status = "verified"
+note = "price 0"
+
+[[case]]
+formula = "DISC(DATE(2048,1,1),DATE(2018,7,1),97,100,1)"
+expected = "#NUM!"
+status = "verified"
+note = "settlement after maturity"
+
+[[case]]
+formula = "DISC(DATE(2018,7,1),DATE(2048,1,1),97,100,9)"
+expected = "#NUM!"
+status = "verified"
+note = "bad basis"
+
+[[case]]
+formula = "INTRATE(DATE(2008,2,15),DATE(2008,5,15),1000000,1014420,2)"
+expected = 0.05768
+tol = 1e-09
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "INTRATE(DATE(2008,2,15),DATE(2008,5,15),0,1014420,2)"
+expected = "#NUM!"
+status = "verified"
+note = "investment 0"
+
+[[case]]
+formula = "INTRATE(DATE(2008,2,15),DATE(2008,5,15),1000000,0,2)"
+expected = "#NUM!"
+status = "verified"
+note = "redemption 0"
+
+[[case]]
+formula = "INTRATE(DATE(2008,5,15),DATE(2008,2,15),1000000,1014420,2)"
+expected = "#NUM!"
+status = "verified"
+note = "settlement after maturity"
+
+[[case]]
+formula = "INTRATE(DATE(2008,1,1),DATE(2009,1,1),100,110,3)"
+expected = 0.09972677595628415
+tol = 1e-12
+status = "verified"
+note = "actual/365 over a leap year"
+
+[[case]]
+formula = "RECEIVED(DATE(2008,2,15),DATE(2008,5,15),1000000,0.0575,2)"
+expected = 1014584.654
+tol = 0.001
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "RECEIVED(DATE(2008,2,15),DATE(2008,5,15),1000000,0,2)"
+expected = "#NUM!"
+status = "verified"
+note = "discount 0"
+
+[[case]]
+formula = "RECEIVED(DATE(2008,2,15),DATE(2008,5,15),0,0.0575,2)"
+expected = "#NUM!"
+status = "verified"
+note = "investment 0"
+
+[[case]]
+formula = "RECEIVED(DATE(2008,2,15),DATE(2008,5,15),1000000,0.0575,5)"
+expected = "#NUM!"
+status = "verified"
+note = "bad basis"
+
+[[case]]
+formula = "RECEIVED(DATE(2008,1,1),DATE(2008,7,1),100,0.1,0)"
+expected = 105.26315789473685
+tol = 1e-09
+status = "verified"
+note = "half a year 30/360"
+
+[[case]]
+formula = "PRICEDISC(DATE(2008,2,16),DATE(2008,3,1),0.0525,100,2)"
+expected = 99.79583
+tol = 1e-05
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PRICEDISC(DATE(2008,2,16),DATE(2008,3,1),0,100,2)"
+expected = "#NUM!"
+status = "verified"
+note = "discount 0"
+
+[[case]]
+formula = "PRICEDISC(DATE(2008,3,1),DATE(2008,2,16),0.05,100,2)"
+expected = "#NUM!"
+status = "verified"
+note = "settlement after maturity"
+
+[[case]]
+formula = "PRICEDISC(DATE(2008,1,1),DATE(2008,7,1),0.1,100,0)"
+expected = 95
+tol = 1e-12
+status = "verified"
+note = "half a year 30/360"
+
+[[case]]
+formula = "PRICEDISC(DATE(2008,1,1),DATE(2008,7,1),0.1,-100,0)"
+expected = "#NUM!"
+status = "verified"
+note = "negative redemption"
+
+[[case]]
+formula = "PRICEMAT(DATE(2008,2,15),DATE(2008,4,13),DATE(2007,11,11),0.061,0.061,0)"
+expected = 99.98449888
+tol = 1e-07
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "PRICEMAT(DATE(2008,2,15),DATE(2008,4,13),DATE(2008,3,11),0.061,0.061,0)"
+expected = "#NUM!"
+status = "verified"
+note = "issue after settlement"
+
+[[case]]
+formula = "PRICEMAT(DATE(2008,2,15),DATE(2008,4,13),DATE(2007,11,11),-0.061,0.061,0)"
+expected = "#NUM!"
+status = "verified"
+note = "negative rate"
+
+[[case]]
+formula = "PRICEMAT(DATE(2008,2,15),DATE(2008,4,13),DATE(2007,11,11),0.061,0.061,5)"
+expected = "#NUM!"
+status = "verified"
+note = "bad basis"
+
+[[case]]
+formula = "PRICEMAT(DATE(2008,1,1),DATE(2009,1,1),DATE(2007,1,1),0.05,0.05,0)"
+expected = 99.76190476190476
+tol = 1e-09
+status = "verified"
+note = "whole years 30/360"
+
+[[case]]
+formula = "YIELDDISC(DATE(2008,2,16),DATE(2008,3,1),99.795,100,2)"
+expected = 0.052823
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "YIELDDISC(DATE(2008,2,16),DATE(2008,3,1),0,100,2)"
+expected = "#NUM!"
+status = "verified"
+note = "price 0"
+
+[[case]]
+formula = "YIELDDISC(DATE(2008,3,1),DATE(2008,2,16),99,100,2)"
+expected = "#NUM!"
+status = "verified"
+note = "settlement after maturity"
+
+[[case]]
+formula = "YIELDDISC(DATE(2008,1,1),DATE(2008,7,1),95,100,0)"
+expected = 0.10526315789473684
+tol = 1e-12
+status = "verified"
+note = "half a year 30/360"
+
+[[case]]
+formula = "YIELDDISC(DATE(2008,2,16),DATE(2008,3,1),99,100,-1)"
+expected = "#NUM!"
+status = "verified"
+note = "bad basis"
+
+[[case]]
+formula = "YIELDMAT(DATE(2008,3,15),DATE(2008,11,3),DATE(2007,11,8),0.0625,100.0123,0)"
+expected = 0.060954
+tol = 1e-06
+status = "verified"
+note = "Microsoft documentation example"
+
+[[case]]
+formula = "YIELDMAT(DATE(2008,3,15),DATE(2008,11,3),DATE(2007,11,8),0.0625,0,0)"
+expected = "#NUM!"
+status = "verified"
+note = "price 0"
+
+[[case]]
+formula = "YIELDMAT(DATE(2008,3,15),DATE(2008,11,3),DATE(2008,4,8),0.0625,100,0)"
+expected = "#NUM!"
+status = "verified"
+note = "issue after settlement"
+
+[[case]]
+formula = "YIELDMAT(DATE(2008,1,1),DATE(2009,1,1),DATE(2007,1,1),0.05,PRICEMAT(DATE(2008,1,1),DATE(2009,1,1),DATE(2007,1,1),0.05,0.05,0),0)"
+expected = 0.05
+tol = 1e-12
+status = "verified"
+note = "inverse of PRICEMAT"
+
+[[case]]
+formula = "YIELDMAT(DATE(2008,3,15),DATE(2008,11,3),DATE(2007,11,8),0.0625,100,6)"
+expected = "#NUM!"
+status = "verified"
+note = "bad basis"
+
+[[case]]
+formula = "CUMIPMT(0.01,1E12,1,1,1E12,0)"
+expected = "#NUM!"
+status = "unverified"
+note = "more than 1E6 periods: capped (Excel's practical limit) instead of looping"
+
+[[case]]
+formula = "CUMPRINC(0.01,1E12,1,1,1E12,0)"
+expected = "#NUM!"
+status = "unverified"
+note = "more than 1E6 periods: capped"
+
+[[case]]
+formula = "VDB(1,0,1E12,0,1E12)"
+expected = "#NUM!"
+status = "unverified"
+note = "more than 1E6 periods: capped"
+
+[[case]]
+formula = "VDB(1,0,1E12,0,1)"
+expected = 2e-12
+tol = 1e-16
+status = "unverified"
+note = "huge life, one period"
+
+[[case]]
+formula = "CUMIPMT(0.01,2E6,1,1,1E6+1,0)"
+expected = "#NUM!"
+status = "unverified"
+note = "just over the 1E6-period cap"
+
+[[case]]
+formula = "PMT({0,0.1},2,{100;200})"
+array = "{-50,-57.6190476190476;-100,-115.238095238095}"
+tol = 1e-09
+status = "verified"
+note = "scalar parameters lift over arrays"
+
+[[case]]
+formula = "NPV({0,0.1},100,100)"
+array = "{200,173.553719008264}"
+tol = 1e-09
+status = "verified"
+note = "NPV lifts its rate"
+
+[[case]]
+formula = "IRR({-100,110},{0.1,0.2})"
+array = "{0.1,0.1}"
+tol = 1e-09
+status = "verified"
+note = "IRR lifts its guess"
