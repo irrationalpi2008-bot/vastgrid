@@ -1,6 +1,20 @@
 //! The sparse edit overlay and `LogicalTable`: an immutable snapshot of (source + edits +
-//! appended rows) that implements `TableSource`, so sort/filter/search/stats and the save feed
-//! all see edited values. Edits are keyed by SOURCE row, so they survive sort and filter.
+//! appended rows + structural edits) that implements `TableSource`, so sort/filter/search/stats,
+//! the formula provider and the save feed all see the document as the user does.
+//!
+//! Coordinates. Everything above this module (overlay keys, formula blocks, the formula engine,
+//! views) works in LOGICAL (document) coordinates. Logical and source coordinates are the same
+//! until rows or columns are inserted or deleted in the middle (`crate::structure`); from then on
+//! the overlay carries an [`AxisMap`] per axis that maps logical indices to source indices
+//! (`None` = an inserted blank row/column). Maps are piecewise (a handful of segments per
+//! structural edit), so reads translate segment by segment and never look anything up per cell;
+//! with both maps absent (identity) every read takes the original zero-overhead path.
+//!
+//! Rows: logical rows `0..src_rows()` are backed by the source (through the row map when there
+//! is one, in which case `src_rows()` is the map's length and includes inserted blank rows);
+//! `overlay.appended` rows follow and exist only in the overlay. Columns: logical columns
+//! `0..len` of the column map are backed by the source (or blank when inserted); columns past it
+//! are blank, like columns past the source's width without a map.
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::ops::Range;
@@ -9,6 +23,161 @@ use vg_core::{
     col_name, Cancel, Col, CoreError, Raw, Result, Row, RowAnchor, SearchQuery, StyleId, TableInfo,
     TableSource, Value,
 };
+
+/// One run of consecutive logical indices: `start..start + len` maps to `src..src + len`, or to
+/// nothing (inserted blank rows/columns) when `src` is `None`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Seg {
+    pub start: u64,
+    pub len: u64,
+    pub src: Option<u64>,
+}
+
+/// Piecewise map from logical indices to source indices along one axis. Indices at or past
+/// [`AxisMap::len`] map to nothing. Source indices increase with logical ones (only inserts and
+/// deletes are expressible, never moves), which keeps the inverse a binary search.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AxisMap {
+    segs: Vec<Seg>,
+}
+
+impl AxisMap {
+    /// `0..n` mapped onto itself.
+    pub fn identity(n: u64) -> AxisMap {
+        let mut m = AxisMap::default();
+        m.push(n, Some(0));
+        m
+    }
+
+    /// Logical length covered by the map.
+    pub fn len(&self) -> u64 {
+        self.segs.last().map_or(0, |s| s.start + s.len)
+    }
+
+    /// True when the map covers nothing.
+    pub fn is_empty(&self) -> bool {
+        self.segs.is_empty()
+    }
+
+    /// True when this is exactly `identity(n)`.
+    pub fn is_identity(&self, n: u64) -> bool {
+        match self.segs.as_slice() {
+            [] => n == 0,
+            [s] => s.start == 0 && s.len == n && s.src == Some(0),
+            _ => false,
+        }
+    }
+
+    /// The segments, in logical order.
+    pub fn segs(&self) -> &[Seg] {
+        &self.segs
+    }
+
+    fn push(&mut self, len: u64, src: Option<u64>) {
+        if len == 0 {
+            return;
+        }
+        if let Some(last) = self.segs.last_mut() {
+            let contiguous = match (last.src, src) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a + last.len == b,
+                _ => false,
+            };
+            if contiguous {
+                last.len += len;
+                return;
+            }
+        }
+        let start = self.len();
+        self.segs.push(Seg { start, len, src });
+    }
+
+    /// Source index of logical index `i`.
+    pub fn get(&self, i: u64) -> Option<u64> {
+        let k = self.segs.partition_point(|s| s.start + s.len <= i);
+        let s = self.segs.get(k)?;
+        (s.start <= i).then_some(())?;
+        s.src.map(|x| x + (i - s.start))
+    }
+
+    /// Segments clipped to `range` (only the part of `range` the map covers).
+    pub fn segments(&self, range: Range<u64>) -> impl Iterator<Item = Seg> + '_ {
+        let k = self.segs.partition_point(|s| s.start + s.len <= range.start);
+        self.segs[k..]
+            .iter()
+            .take_while(move |s| s.start < range.end)
+            .map(move |s| {
+                let lo = s.start.max(range.start);
+                let hi = (s.start + s.len).min(range.end);
+                Seg {
+                    start: lo,
+                    len: hi - lo,
+                    src: s.src.map(|x| x + (lo - s.start)),
+                }
+            })
+    }
+
+    /// Inverse lookup table (source index -> logical index) for many queries.
+    pub fn inverse(&self) -> Inverse {
+        Inverse {
+            runs: self
+                .segs
+                .iter()
+                .filter_map(|s| s.src.map(|x| (x, s.len, s.start)))
+                .collect(),
+        }
+    }
+
+    /// Inserts `n` unmapped indices before `at` (no-op at or past the end).
+    pub fn insert(&mut self, at: u64, n: u64) {
+        if at >= self.len() || n == 0 {
+            return;
+        }
+        let old = std::mem::take(&mut self.segs);
+        for s in old {
+            if s.start <= at && at < s.start + s.len {
+                let head = at - s.start;
+                self.push(head, s.src);
+                self.push(n, None);
+                self.push(s.len - head, s.src.map(|x| x + head));
+            } else {
+                self.push(s.len, s.src);
+            }
+        }
+    }
+
+    /// Removes logical indices `at..at + n` (clipped to the map).
+    pub fn delete(&mut self, at: u64, n: u64) {
+        let end = at.saturating_add(n);
+        let old = std::mem::take(&mut self.segs);
+        for s in old {
+            let (lo, hi) = (s.start, s.start + s.len);
+            if lo < at {
+                let keep = hi.min(at) - lo;
+                self.push(keep, s.src);
+            }
+            if hi > end {
+                let from = lo.max(end);
+                self.push(hi - from, s.src.map(|x| x + (from - lo)));
+            }
+        }
+    }
+}
+
+/// Source index -> logical index (see [`AxisMap::inverse`]).
+pub struct Inverse {
+    /// (source start, len, logical start), ordered by source start.
+    runs: Vec<(u64, u64, u64)>,
+}
+
+impl Inverse {
+    /// Logical index of source index `src`, if it is still mapped.
+    pub fn get(&self, src: u64) -> Option<u64> {
+        let k = self.runs.partition_point(|r| r.0 + r.1 <= src);
+        let &(x, len, start) = self.runs.get(k)?;
+        (x <= src && src < x + len).then_some(start + (src - x))
+    }
+}
 
 /// One edited cell. `input` is what the user typed ("=SUM(A:A)" for formulas).
 #[derive(Clone, Debug, PartialEq)]
@@ -31,21 +200,31 @@ impl CellEdit {
 
 pub type Key = (Row, Col);
 
-/// Edits and number-format overrides of one sheet.
-#[derive(Clone, Default, Debug)]
+/// Edits, number-format overrides and structural edits of one sheet (all keyed by LOGICAL
+/// coordinates).
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct Overlay {
     pub cells: FxHashMap<Key, CellEdit>,
     /// Per-cell number-format overrides (from set_numfmt or auto formats like "0%").
     pub fmt: FxHashMap<Key, Arc<str>>,
     /// Whole-column number formats.
     pub col_fmt: FxHashMap<Col, Arc<str>>,
-    /// Rows appended below the source.
+    /// Rows appended below the source-backed rows.
     pub appended: u64,
+    /// Logical row -> source row after row inserts/deletes (None = identity).
+    pub rows_map: Option<Arc<AxisMap>>,
+    /// Logical column -> source column after column inserts/deletes (None = identity).
+    pub cols_map: Option<Arc<AxisMap>>,
 }
 
 impl Overlay {
+    /// True when the overlay changes nothing (reads may go straight to the source).
     pub fn is_empty(&self) -> bool {
-        self.cells.is_empty() && self.appended == 0
+        self.cells.is_empty() && self.appended == 0 && !self.is_mapped()
+    }
+    /// True when rows or columns were inserted/deleted (logical != source coordinates).
+    pub fn is_mapped(&self) -> bool {
+        self.rows_map.is_some() || self.cols_map.is_some()
     }
     pub fn max_col(&self) -> Option<Col> {
         self.cells.keys().map(|k| k.1).max()
@@ -60,11 +239,24 @@ struct EditIndex {
     rows: FxHashSet<Row>,
 }
 
+/// How a window of logical columns is read from the source.
+enum ColPlan {
+    /// Logical columns are source columns.
+    Identity,
+    /// Read `src` from the source (if any column is source-backed) and pick `idx[k]` (an index
+    /// into that read) for logical column `k` of the window, or blank.
+    Mapped {
+        src: Option<Range<Col>>,
+        idx: Vec<Option<usize>>,
+    },
+}
+
 /// Immutable (source + overlay) snapshot. Cheap to clone via Arc.
 pub struct LogicalTable {
     pub src: Arc<dyn TableSource>,
     pub overlay: Arc<Overlay>,
     /// Source rows at the time appended rows were first created (None = no appended rows).
+    /// Ignored while a row map exists (the map's length is the source-backed row count).
     pub append_base: Option<Row>,
     index: OnceLock<EditIndex>,
 }
@@ -93,8 +285,12 @@ impl LogicalTable {
         })
     }
 
-    /// Rows of the underlying source (grows while a CSV indexes).
+    /// Logical rows backed by the source (grows while a CSV indexes; includes inserted blank
+    /// rows once rows were inserted in the middle).
     pub fn src_rows(&self) -> u64 {
+        if let Some(m) = &self.overlay.rows_map {
+            return m.len();
+        }
         self.append_base.unwrap_or_else(|| self.src.info().rows)
     }
 
@@ -102,13 +298,57 @@ impl LogicalTable {
         self.src_rows() + self.overlay.appended
     }
 
+    /// Logical columns backed by the source (or blank inserted columns).
+    pub fn src_cols(&self) -> Col {
+        match &self.overlay.cols_map {
+            Some(m) => m.len() as Col,
+            None => self.src.info().cols,
+        }
+    }
+
     pub fn cols(&self) -> Col {
-        let src = self.src.info().cols;
+        let src = self.src_cols();
         self.overlay.max_col().map_or(src, |m| src.max(m + 1))
     }
 
     pub fn edit(&self, r: Row, c: Col) -> Option<&CellEdit> {
         self.overlay.cells.get(&(r, c))
+    }
+
+    /// Source row of logical row `r` (None for inserted and appended rows).
+    pub fn src_row(&self, r: Row) -> Option<Row> {
+        match &self.overlay.rows_map {
+            Some(m) => m.get(r),
+            None => (r < self.src_rows()).then_some(r),
+        }
+    }
+
+    /// Source column of logical column `c` (None for inserted columns and columns past the
+    /// mapped width).
+    pub fn src_col(&self, c: Col) -> Option<Col> {
+        match &self.overlay.cols_map {
+            Some(m) => m.get(c as u64).map(|x| x as Col),
+            None => Some(c),
+        }
+    }
+
+    /// Source cell of logical cell (r, c), if it is backed by the source.
+    pub fn src_cell(&self, r: Row, c: Col) -> Option<(Row, Col)> {
+        Some((self.src_row(r)?, self.src_col(c)?))
+    }
+
+    /// Logical cell of source cell (sr, sc), if it was not deleted. For many lookups use the
+    /// maps' [`AxisMap::inverse`] tables instead.
+    pub fn logical_cell(&self, sr: Row, sc: Col) -> Option<(Row, Col)> {
+        let r = match &self.overlay.rows_map {
+            Some(m) => m.inverse().get(sr)?,
+            None => sr,
+        };
+        let c = match &self.overlay.cols_map {
+            Some(m) => m.inverse().get(sc as u64)? as Col,
+            None => sc,
+        };
+        Some((r, c))
     }
 
     /// Value as seen by formulas and the feed (edits first, then the source).
@@ -123,10 +363,13 @@ impl LogicalTable {
         if r >= self.src_rows() {
             return Value::Empty;
         }
+        let Some((sr, sc)) = self.src_cell(r, c) else {
+            return Value::Empty;
+        };
         let mut v = Value::Empty;
         let _ = self
             .src
-            .read(r..r + 1, c..c + 1, &mut |_, cells| v = cells[0].to_value());
+            .read(sr..sr + 1, sc..sc + 1, &mut |_, cells| v = cells[0].to_value());
         v
     }
 
@@ -136,6 +379,178 @@ impl LogicalTable {
             .fmt
             .get(&(r, c))
             .or_else(|| self.overlay.col_fmt.get(&c))
+    }
+
+    /// Source-backed row segments of logical rows `rows` (clipped to `src_rows()`).
+    fn row_segs(&self, rows: Range<Row>) -> Vec<Seg> {
+        let end = rows.end.min(self.src_rows());
+        if rows.start >= end {
+            return Vec::new();
+        }
+        match &self.overlay.rows_map {
+            Some(m) => m.segments(rows.start..end).collect(),
+            None => vec![Seg {
+                start: rows.start,
+                len: end - rows.start,
+                src: Some(rows.start),
+            }],
+        }
+    }
+
+    fn col_plan(&self, cols: &Range<Col>) -> ColPlan {
+        let Some(m) = &self.overlay.cols_map else {
+            return ColPlan::Identity;
+        };
+        let srcs: Vec<Option<Col>> = cols
+            .clone()
+            .map(|c| m.get(c as u64).map(|x| x as Col))
+            .collect();
+        let lo = srcs.iter().flatten().min().copied();
+        let hi = srcs.iter().flatten().max().copied();
+        match (lo, hi) {
+            (Some(lo), Some(hi)) => ColPlan::Mapped {
+                src: Some(lo..hi + 1),
+                idx: srcs
+                    .iter()
+                    .map(|s| s.map(|x| (x - lo) as usize))
+                    .collect(),
+            },
+            _ => ColPlan::Mapped {
+                src: None,
+                idx: vec![None; cols.len()],
+            },
+        }
+    }
+
+    /// One logical row made only of overlay edits (inserted or appended rows).
+    fn overlay_row<'a>(&'a self, r: Row, cols: &Range<Col>, row: &mut Vec<Raw<'a>>) {
+        row.clear();
+        row.extend(
+            cols.clone()
+                .map(|c| self.edit(r, c).map_or(Raw::Empty, edited)),
+        );
+    }
+
+    /// `read` once rows or columns were inserted/deleted (segment by segment).
+    fn read_mapped(
+        &self,
+        rows: Range<Row>,
+        cols: Range<Col>,
+        f: &mut dyn FnMut(Row, &[Raw<'_>]),
+    ) -> Result<()> {
+        let src_rows = self.src_rows();
+        let end = rows.end.min(self.rows());
+        let plan = self.col_plan(&cols);
+        let ix = (!self.overlay.cells.is_empty()).then(|| self.index());
+        let mut blank: Vec<Raw<'_>> = Vec::with_capacity(cols.len());
+        for seg in self.row_segs(rows.start..end) {
+            let src_range = match &plan {
+                ColPlan::Identity => Some(cols.clone()),
+                ColPlan::Mapped { src, .. } => src.clone(),
+            };
+            match (seg.src, src_range) {
+                (Some(s0), Some(sc)) => {
+                    self.src
+                        .read(s0..s0 + seg.len, sc, &mut |sr, cells| {
+                            let r = seg.start + (sr - s0);
+                            let edited_row = ix.is_some_and(|ix| ix.rows.contains(&r));
+                            match &plan {
+                                ColPlan::Identity if !edited_row => f(r, cells),
+                                ColPlan::Identity => {
+                                    let row: Vec<Raw<'_>> = cells
+                                        .iter()
+                                        .zip(cols.clone())
+                                        .map(|(raw, c)| match self.edit(r, c) {
+                                            Some(e) => edited(e),
+                                            None => raw.clone(),
+                                        })
+                                        .collect();
+                                    f(r, &row);
+                                }
+                                ColPlan::Mapped { idx, .. } => {
+                                    let row: Vec<Raw<'_>> = idx
+                                        .iter()
+                                        .zip(cols.clone())
+                                        .map(|(i, c)| match self.edit(r, c) {
+                                            Some(e) if edited_row => edited(e),
+                                            _ => i
+                                                .and_then(|i| cells.get(i))
+                                                .map_or(Raw::Empty, Raw::clone),
+                                        })
+                                        .collect();
+                                    f(r, &row);
+                                }
+                            }
+                        })?;
+                }
+                _ => {
+                    for r in seg.start..seg.start + seg.len {
+                        self.overlay_row(r, &cols, &mut blank);
+                        f(r, &blank);
+                    }
+                }
+            }
+        }
+        for r in rows.start.max(src_rows)..end {
+            self.overlay_row(r, &cols, &mut blank);
+            f(r, &blank);
+        }
+        Ok(())
+    }
+
+    /// `scan_col` once rows or columns were inserted/deleted (segment by segment).
+    fn scan_col_mapped(
+        &self,
+        col: Col,
+        rows: Range<Row>,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(Row, &Raw<'_>),
+    ) -> Result<()> {
+        let src_rows = self.src_rows();
+        let end = rows.end.min(self.rows());
+        let edits: &[Row] = if self.overlay.cells.is_empty() {
+            &[]
+        } else {
+            self.index().by_col.get(&col).map_or(&[], |v| v.as_slice())
+        };
+        let sc = self.src_col(col);
+        let mut i = edits.partition_point(|&r| r < rows.start);
+        let mut emit = |r: Row, raw: &Raw<'_>, i: &mut usize| {
+            while *i < edits.len() && edits[*i] < r {
+                *i += 1;
+            }
+            if *i < edits.len() && edits[*i] == r {
+                if let Some(e) = self.edit(r, col) {
+                    return f(r, &edited(e));
+                }
+            }
+            f(r, raw)
+        };
+        for seg in self.row_segs(rows.start..end) {
+            match (seg.src, sc) {
+                (Some(s0), Some(sc)) => {
+                    self.src
+                        .scan_col(sc, s0..s0 + seg.len, cancel, &mut |sr, raw| {
+                            emit(seg.start + (sr - s0), raw, &mut i)
+                        })?
+                }
+                _ => {
+                    for r in seg.start..seg.start + seg.len {
+                        if (r - seg.start) % 4096 == 0 && cancel.is_cancelled() {
+                            return Err(CoreError::Cancelled);
+                        }
+                        emit(r, &Raw::Empty, &mut i);
+                    }
+                }
+            }
+        }
+        for r in rows.start.max(src_rows)..end {
+            if (r - src_rows) % 4096 == 0 && cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            emit(r, &Raw::Empty, &mut i);
+        }
+        Ok(())
     }
 }
 
@@ -151,14 +566,17 @@ impl TableSource for LogicalTable {
         i
     }
     fn header(&self, col: Col) -> Cow<'_, str> {
-        if col < self.src.info().cols {
-            self.src.header(col)
-        } else {
-            Cow::Owned(col_name(col))
+        let src_cols = self.src.info().cols;
+        match self.src_col(col) {
+            Some(sc) if sc < src_cols && col < self.src_cols() => self.src.header(sc),
+            _ => Cow::Owned(col_name(col)),
         }
     }
     fn col_hint(&self, col: Col) -> vg_core::ColType {
-        self.src.col_hint(col)
+        match self.src_col(col) {
+            Some(sc) => self.src.col_hint(sc),
+            None => vg_core::ColType::Mixed,
+        }
     }
     fn read(
         &self,
@@ -166,6 +584,9 @@ impl TableSource for LogicalTable {
         cols: Range<Col>,
         f: &mut dyn FnMut(Row, &[Raw<'_>]),
     ) -> Result<()> {
+        if self.overlay.is_mapped() {
+            return self.read_mapped(rows, cols, f);
+        }
         let src_rows = self.src_rows();
         let end = rows.end.min(self.rows());
         if rows.start < src_rows {
@@ -191,11 +612,7 @@ impl TableSource for LogicalTable {
         }
         let mut row: Vec<Raw<'_>> = Vec::with_capacity(cols.len());
         for r in rows.start.max(src_rows)..end {
-            row.clear();
-            row.extend(
-                cols.clone()
-                    .map(|c| self.edit(r, c).map_or(Raw::Empty, edited)),
-            );
+            self.overlay_row(r, &cols, &mut row);
             f(r, &row);
         }
         Ok(())
@@ -207,6 +624,9 @@ impl TableSource for LogicalTable {
         cancel: &Cancel,
         f: &mut dyn FnMut(Row, &Raw<'_>),
     ) -> Result<()> {
+        if self.overlay.is_mapped() {
+            return self.scan_col_mapped(col, rows, cancel, f);
+        }
         let src_rows = self.src_rows();
         let end = rows.end.min(self.rows());
         let edits: &[Row] = if self.overlay.cells.is_empty() {
@@ -239,8 +659,16 @@ impl TableSource for LogicalTable {
         Ok(())
     }
     fn partition(&self, n: usize) -> Vec<Range<Row>> {
-        let mut p = self.src.partition(n);
         let rows = self.rows();
+        if self.overlay.rows_map.is_some() {
+            // Source seek points no longer line up with logical rows: split evenly.
+            let n = (n.max(1) as u64).min(rows.max(1));
+            let step = rows.div_ceil(n).max(1);
+            return (0..n)
+                .map(|i| (i * step).min(rows)..((i + 1) * step).min(rows))
+                .collect();
+        }
+        let mut p = self.src.partition(n);
         match p.last_mut() {
             Some(last) => last.end = last.end.max(rows),
             None => p.push(0..rows),
@@ -248,10 +676,22 @@ impl TableSource for LogicalTable {
         p
     }
     fn anchor_to_row(&self, a: RowAnchor) -> Row {
-        self.src.anchor_to_row(a)
+        match (&self.overlay.rows_map, a) {
+            (None, _) => self.src.anchor_to_row(a),
+            (Some(_), RowAnchor::Row(r)) => r,
+            // Byte anchors only exist while a file indexes, which rules out row edits; map the
+            // source row back as well as possible anyway.
+            (Some(m), a) => {
+                let sr = self.src.anchor_to_row(a);
+                m.inverse().get(sr).unwrap_or(sr).min(self.rows())
+            }
+        }
     }
     fn row_to_anchor(&self, r: Row) -> RowAnchor {
-        self.src.row_to_anchor(r)
+        match &self.overlay.rows_map {
+            None => self.src.row_to_anchor(r),
+            Some(_) => RowAnchor::Row(r),
+        }
     }
     fn formula(&self, row: Row, col: Col) -> Option<Cow<'_, str>> {
         match self.edit(row, col) {
@@ -259,15 +699,20 @@ impl TableSource for LogicalTable {
                 Some(Cow::Borrowed(e.input.strip_prefix('=').unwrap_or(&e.input)))
             }
             Some(_) => None,
-            None if row < self.src_rows() => self.src.formula(row, col),
+            None if row < self.src_rows() => {
+                let (sr, sc) = self.src_cell(row, col)?;
+                self.src.formula(sr, sc)
+            }
             None => None,
         }
     }
     fn style(&self, row: Row, col: Col) -> StyleId {
-        if row < self.src_rows() {
-            self.src.style(row, col)
-        } else {
-            0
+        if row >= self.src_rows() {
+            return 0;
+        }
+        match self.src_cell(row, col) {
+            Some((sr, sc)) => self.src.style(sr, sc),
+            None => 0,
         }
     }
     fn byte_search(

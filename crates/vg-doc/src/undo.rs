@@ -1,10 +1,17 @@
 //! Undo/redo command log. Every user operation is one `Command` (multi-cell operations are a
 //! single grouped command), applied forwards for do/redo and backwards for undo.
-use crate::overlay::{CellEdit, Key};
+//!
+//! Structural edits (row/column insert/delete, `crate::structure`) are recorded as
+//! [`Command::Structure`]: before/after snapshots of every sheet they touched (the Arc'd overlay
+//! with its axis maps, and the formula blocks). Applying one installs a snapshot and re-syncs the
+//! formula engine for those sheets. Snapshots share their overlays with the document, so the
+//! memory they hold is proportional to the edits, never to the source.
+use crate::calc::Calc;
+use crate::overlay::{CellEdit, Key, LogicalTable, Overlay};
 use crate::shared::{Block, DocShared};
 use crate::DocEvent;
 use std::sync::Arc;
-use vg_core::{CellRange, CellRef, Col, SheetId};
+use vg_core::{CellRange, CellRef, Col, DefinedName, Row, SheetId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
@@ -41,6 +48,57 @@ pub enum Command {
         cols: Vec<ColFmtChange>,
     },
     Group(Vec<Command>),
+    /// Row/column insert/delete: whole-sheet snapshots before and after.
+    Structure(Arc<StructureChange>),
+}
+
+/// The state of one sheet that a structural edit replaces.
+#[derive(Clone, Debug)]
+pub struct SheetSnap {
+    pub sheet: SheetId,
+    pub overlay: Arc<Overlay>,
+    pub append_base: Option<Row>,
+    pub blocks: Vec<Block>,
+}
+
+/// Before/after snapshots of a structural edit (only sheets it changed).
+#[derive(Debug)]
+pub struct StructureChange {
+    pub before: Vec<SheetSnap>,
+    pub after: Vec<SheetSnap>,
+    /// Workbook defined names (before, after) when any of them was rewritten.
+    pub names: Option<(Vec<DefinedName>, Vec<DefinedName>)>,
+}
+
+impl PartialEq for StructureChange {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+/// The whole sheet, as far as the formula engine can address it.
+pub const WHOLE_SHEET: CellRange = CellRange {
+    r0: 0,
+    c0: 0,
+    r1: vg_formula::MAX_ROW,
+    c1: vg_formula::MAX_COL as Col,
+};
+
+/// Drops every formula the engine holds for `sheet` and registers the sheet's blocks and
+/// overlay formulas again (after its coordinates changed). Blocks go first: a block replaces
+/// formulas underneath it, while overlay formulas inside a block take precedence over it.
+pub fn resync(calc: &mut Calc, sheet: SheetId, data: &LogicalTable, blocks: &[Block]) {
+    calc.f.clear(sheet, WHOLE_SHEET);
+    for b in blocks {
+        if calc.f.set_block(sheet, b.range, &b.anchor).is_ok() {
+            calc.any = true;
+        }
+    }
+    for (k, e) in &data.overlay.cells {
+        if e.formula && calc.f.set_formula(sheet, cell(*k), &e.input[1..]).is_ok() {
+            calc.any = true;
+        }
+    }
 }
 
 fn cell(key: Key) -> CellRef {
@@ -126,6 +184,40 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
                 }
             }
             doc.invalidate(*sheet);
+        }
+        Command::Structure(change) => {
+            let snaps = if forward {
+                &change.after
+            } else {
+                &change.before
+            };
+            {
+                // Lock order: calc before sheet state.
+                let Ok(mut calc) = doc.calc.lock() else {
+                    return;
+                };
+                for snap in snaps {
+                    let Some(sh) = doc.sheet(snap.sheet) else {
+                        continue;
+                    };
+                    let Ok(mut st) = sh.state.write() else {
+                        continue;
+                    };
+                    st.data = Arc::new(LogicalTable::new(
+                        st.data.src.clone(),
+                        snap.overlay.clone(),
+                        snap.append_base,
+                    ));
+                    st.blocks = snap.blocks.clone();
+                    // A view over the other coordinates is meaningless; the document re-runs
+                    // the sheet's view pipeline (`Document::after_apply`).
+                    st.view = None;
+                    resync(&mut calc, snap.sheet, &st.data, &st.blocks);
+                }
+            }
+            for snap in snaps {
+                doc.invalidate(snap.sheet);
+            }
         }
         Command::ColFmt { sheet, cols } => {
             let Some(sh) = doc.sheet(*sheet) else { return };
