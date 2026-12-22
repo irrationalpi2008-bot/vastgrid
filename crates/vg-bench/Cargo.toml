@@ -12,7 +12,12 @@ workspace = true
 [dependencies]
 vg-core.workspace = true
 vg-csv.workspace = true
+vg-xlsx.workspace = true
+vg-doc.workspace = true
+vg-formula.workspace = true
+vg-fn.workspace = true
 itoa.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -3747,6 +3747,11 @@ dependencies = [
  "tempfile",
  "vg-core",
  "vg-csv",
+ "vg-doc",
+ "vg-fn",
+ "vg-formula",
+ "vg-xlsx",
+ "zip",
 ]
 
 [[package]]

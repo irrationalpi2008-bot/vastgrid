@@ -1,5 +1,19 @@
 //! Dev-only: synthetic data generation, end-to-end benchmark scenarios, golden-corpus runners.
 //! Owned by WP1. Nothing here is generated into git; CI generates files on the runner.
+//!
+//! * [`generate`] / [`xlsxgen::generate_xlsx`]: seeded, constant-memory CSV and XLSX generators.
+//! * [`run_csv`]: the nightly `vg-bench run` metrics (github-action-benchmark JSON).
+//! * [`suite`]: the end-to-end suite (`vg-bench suite`), one child process per scenario so each
+//!   scenario reports its own peak RSS; [`scenario`] holds the scenario bodies.
+//! * [`report`]: markdown tables (and before/after deltas) from suite result files.
+pub mod json;
+pub mod mem;
+pub mod plan;
+pub mod report;
+pub mod scenario;
+pub mod suite;
+pub mod xlsxgen;
+
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -28,6 +42,15 @@ impl Profile {
             "quoted" => Some(Profile::Quoted),
             "ragged" => Some(Profile::Ragged),
             _ => None,
+        }
+    }
+    /// The name accepted by [`Profile::parse`].
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::Numeric => "numeric",
+            Profile::Wide => "wide",
+            Profile::Quoted => "quoted",
+            Profile::Ragged => "ragged",
         }
     }
 }
@@ -145,6 +168,103 @@ fn quoted_cell(out: &mut Vec<u8>, rng: &mut Rng, r: u64, c: u32) {
     }
 }
 
+/// Appends one generated record (no line terminator) to `line`. `spans` receives the byte range
+/// of every cell in `line` (separators excluded), so other writers (XLSX) can reuse the data.
+fn write_row(
+    profile: Profile,
+    rng: &mut Rng,
+    r: u64,
+    cols: u32,
+    line: &mut Vec<u8>,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    let n = match profile {
+        Profile::Ragged => {
+            let lo = (cols / 2).max(1) as u64;
+            (lo + rng.below(cols as u64 - lo + 3)) as u32
+        }
+        _ => cols,
+    };
+    for c in 0..n {
+        if c > 0 {
+            line.push(b',');
+        }
+        let start = line.len();
+        match profile {
+            Profile::Numeric => numeric_cell(line, rng, r, c),
+            Profile::Wide if c == 0 => push_int(line, r as i64),
+            Profile::Wide => wide_cell(line, rng),
+            Profile::Quoted => quoted_cell(line, rng, r, c),
+            Profile::Ragged => {
+                // Occasional empty fields as well as missing/extra ones.
+                if rng.below(8) != 0 {
+                    numeric_cell(line, rng, r, c);
+                }
+            }
+        }
+        spans.push((start, line.len()));
+    }
+}
+
+/// Deterministic row source shared by the CSV and XLSX generators: the same `(profile, cols,
+/// seed)` always yields the same cells, row after row, in constant memory.
+pub struct RowGen {
+    profile: Profile,
+    cols: u32,
+    rng: Rng,
+    next: u64,
+    line: Vec<u8>,
+    spans: Vec<(usize, usize)>,
+}
+
+impl RowGen {
+    /// A generator positioned before data row 0.
+    pub fn new(profile: Profile, cols: u32, seed: u64) -> Self {
+        RowGen {
+            profile,
+            cols: cols.max(1),
+            rng: Rng::new(seed),
+            next: 0,
+            line: Vec::with_capacity(1024),
+            spans: Vec::with_capacity(cols.max(1) as usize + 4),
+        }
+    }
+
+    /// Generates the next data row and returns it as CSV bytes (no line terminator) plus the
+    /// byte range of each cell inside those bytes.
+    pub fn next_row(&mut self) -> (&[u8], &[(usize, usize)]) {
+        self.line.clear();
+        self.spans.clear();
+        write_row(
+            self.profile,
+            &mut self.rng,
+            self.next,
+            self.cols,
+            &mut self.line,
+            &mut self.spans,
+        );
+        self.next += 1;
+        (&self.line, &self.spans)
+    }
+}
+
+/// Header cell names `c1..cN` used by every generator.
+pub fn header_names(cols: u32) -> Vec<String> {
+    (1..=cols.max(1)).map(|c| format!("c{c}")).collect()
+}
+
+/// Average CSV bytes per data row (newline included) for `profile` x `cols`, measured on
+/// `sample` generated rows. Used to size files to a byte target without writing them.
+pub fn csv_row_bytes(profile: Profile, cols: u32, seed: u64, sample: u64) -> f64 {
+    let mut g = RowGen::new(profile, cols, seed);
+    let sample = sample.max(1);
+    let mut total = 0u64;
+    for _ in 0..sample {
+        total += g.next_row().0.len() as u64 + 1;
+    }
+    total as f64 / sample as f64
+}
+
 /// Streams a seeded, deterministic CSV of `rows` x `cols` to `out` in constant memory.
 /// A header row `c1,...,cN` precedes the `rows` data records.
 pub fn generate(
@@ -157,45 +277,13 @@ pub fn generate(
     let cols = cols.max(1);
     let file = std::fs::File::create(out)?;
     let mut w = BufWriter::with_capacity(1 << 20, file);
-    let mut line: Vec<u8> = Vec::with_capacity(1024);
-    for c in 0..cols {
-        if c > 0 {
-            line.push(b',');
-        }
-        line.push(b'c');
-        push_int(&mut line, c as i64 + 1);
-    }
-    line.push(b'\n');
-    w.write_all(&line)?;
-    let mut rng = Rng::new(seed);
-    for r in 0..rows {
-        line.clear();
-        let n = match profile {
-            Profile::Ragged => {
-                let lo = (cols / 2).max(1) as u64;
-                (lo + rng.below(cols as u64 - lo + 3)) as u32
-            }
-            _ => cols,
-        };
-        for c in 0..n {
-            if c > 0 {
-                line.push(b',');
-            }
-            match profile {
-                Profile::Numeric => numeric_cell(&mut line, &mut rng, r, c),
-                Profile::Wide if c == 0 => push_int(&mut line, r as i64),
-                Profile::Wide => wide_cell(&mut line, &mut rng),
-                Profile::Quoted => quoted_cell(&mut line, &mut rng, r, c),
-                Profile::Ragged => {
-                    // Occasional empty fields as well as missing/extra ones.
-                    if rng.below(8) != 0 {
-                        numeric_cell(&mut line, &mut rng, r, c);
-                    }
-                }
-            }
-        }
-        line.push(b'\n');
-        w.write_all(&line)?;
+    w.write_all(header_names(cols).join(",").as_bytes())?;
+    w.write_all(b"\n")?;
+    let mut g = RowGen::new(profile, cols, seed);
+    for _ in 0..rows {
+        let (line, _) = g.next_row();
+        w.write_all(line)?;
+        w.write_all(b"\n")?;
     }
     w.flush()
 }
@@ -268,13 +356,7 @@ pub fn to_json(metrics: &[Metric]) -> String {
 
 /// Peak and anonymous resident memory in MB (Linux `/proc/self/status`; None elsewhere).
 pub fn memory_mb() -> Option<(f64, f64)> {
-    let s = std::fs::read_to_string("/proc/self/status").ok()?;
-    let field = |k: &str| -> Option<f64> {
-        let line = s.lines().find(|l| l.starts_with(k))?;
-        let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kb / 1024.0)
-    };
-    Some((field("VmHWM:")?, field("RssAnon:")?))
+    Some((mem::peak_rss_mb()?, mem::rss_anon_mb()?))
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
