@@ -42,7 +42,7 @@ impl GenFeed {
             1 => Raw::Number((h % 1_000_000) as f64 / 64.0),
             2 => Raw::Text(Cow::Borrowed(WORDS[(h % 8) as usize])),
             3 if h % 16 == 0 => Raw::Empty,
-            3 => Raw::Number((h % 100_000) as f64 * 0.01),
+            3 => Raw::Number((h % 100_000) as f64 / 100.0),
             4 => Raw::Bool(h % 2 == 0),
             _ => Raw::Text(Cow::Borrowed(WORDS[((h >> 7) % 6) as usize])),
         }

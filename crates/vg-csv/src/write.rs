@@ -7,6 +7,7 @@ use crate::CsvWriteOptions;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use vg_core::{Cancel, CoreError, Eol, OutCell, Raw, Result, SheetFeed};
 
 /// Rows between progress / cancellation checks.
@@ -23,12 +24,49 @@ pub(crate) fn needs_quotes(s: &[u8], delim: u8) -> bool {
     match (s.first(), s.last()) {
         (None, _) => false,
         (Some(b' '), _) | (_, Some(b' ')) => true,
-        // Branch-free OR over the bytes: LLVM vectorises this for long fields, and short
-        // fields stay a tight scalar loop (cheaper than a memchr call per byte class).
-        _ => s.iter().fold(false, |acc, &b| {
-            acc | (b == delim) | (b == b'"') | (b == b'\n') | (b == b'\r')
-        }),
+        _ => has_special(s, delim),
     }
+}
+
+const LO: u64 = 0x0101_0101_0101_0101;
+const HI: u64 = 0x8080_8080_8080_8080;
+
+/// Non-zero iff some byte of `x` equals the byte splatted in `pat` (exact for "any byte").
+#[inline(always)]
+fn has_byte(x: u64, pat: u64) -> u64 {
+    let v = x ^ pat;
+    v.wrapping_sub(LO) & !v & HI
+}
+
+/// Whether `s` contains the delimiter, `"`, LF or CR: SWAR over 8-byte words (fields are mostly
+/// short, where a memchr call per byte class costs more than the scan).
+#[inline]
+fn has_special(s: &[u8], delim: u8) -> bool {
+    let d = LO * delim as u64;
+    let hit = |x: u64| {
+        has_byte(x, d)
+            | has_byte(x, LO * b'"' as u64)
+            | has_byte(x, LO * b'\n' as u64)
+            | has_byte(x, LO * b'\r' as u64)
+            != 0
+    };
+    let mut chunks = s.chunks_exact(8);
+    for c in &mut chunks {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(c);
+        if hit(u64::from_le_bytes(w)) {
+            return true;
+        }
+    }
+    let r = chunks.remainder();
+    if r.is_empty() {
+        return false;
+    }
+    // Pad with a byte that is none of the four.
+    let pad = if delim == b'a' { b'b' } else { b'a' };
+    let mut w = [pad; 8];
+    w[..r.len()].copy_from_slice(r);
+    hit(u64::from_le_bytes(w))
 }
 
 /// Appends `s` quoted, with every `"` doubled.
@@ -162,7 +200,7 @@ fn push_short_decimal(v: f64, out: &mut Vec<u8>) -> bool {
         return false;
     }
     // Round half up; exact below 2^51 (truncating conversion of a non-negative value).
-    let n = (m + 0.5) as u64;
+    let n = (m + 0.5) as i64;
     if n as f64 / p != a {
         return false;
     }
@@ -307,13 +345,93 @@ pub(crate) fn write_csv(
     }
 }
 
+/// Writes full buffers on a dedicated thread so file IO overlaps serialisation. Emptied buffers
+/// are sent back for reuse, so at most a handful of `FLUSH_AT`-sized buffers ever exist.
+struct Sink<'s> {
+    full: Option<SyncSender<Vec<u8>>>,
+    empty: Receiver<Vec<u8>>,
+    handle: std::thread::ScopedJoinHandle<'s, std::io::Result<File>>,
+}
+
+impl<'s> Sink<'s> {
+    fn spawn<'e>(scope: &'s std::thread::Scope<'s, 'e>, mut file: File) -> Self {
+        let (full_tx, full_rx) = sync_channel::<Vec<u8>>(2);
+        let (empty_tx, empty_rx) = sync_channel::<Vec<u8>>(4);
+        let handle = scope.spawn(move || {
+            for mut b in full_rx {
+                file.write_all(&b)?;
+                b.clear();
+                let _ = empty_tx.try_send(b);
+            }
+            Ok(file)
+        });
+        Sink {
+            full: Some(full_tx),
+            empty: empty_rx,
+            handle,
+        }
+    }
+
+    /// Hands `buf` to the IO thread and replaces it with an empty buffer. False when the IO
+    /// thread stopped (write error; reported by [`Sink::finish`]).
+    fn flush(&mut self, buf: &mut Vec<u8>) -> bool {
+        let next = self
+            .empty
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(FLUSH_AT + (64 << 10)));
+        let full = std::mem::replace(buf, next);
+        match &self.full {
+            Some(tx) => tx.send(full).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Sends the last buffer, waits for the IO thread and returns the file or the first error.
+    fn finish(mut self, last: Option<Vec<u8>>) -> std::io::Result<File> {
+        if let (Some(tx), Some(b)) = (&self.full, last) {
+            let _ = tx.send(b);
+        }
+        self.full = None;
+        match self.handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(std::io::Error::other("CSV writer IO thread panicked")),
+        }
+    }
+}
+
 fn write_body(
     feed: &dyn SheetFeed,
-    mut file: File,
+    file: File,
     opts: &CsvWriteOptions,
     cancel: &Cancel,
     progress: &dyn Fn(f32),
 ) -> Result<File> {
+    std::thread::scope(|scope| {
+        let mut sink = Sink::spawn(scope, file);
+        match serialise(feed, &mut sink, opts, cancel, progress) {
+            Ok(Some(last)) => Ok(sink.finish(Some(last))?),
+            // The IO thread stopped early: it holds the error.
+            Ok(None) => match sink.finish(None) {
+                Err(e) => Err(e.into()),
+                Ok(_) => Err(std::io::Error::other("CSV writer IO thread stopped").into()),
+            },
+            Err(e) => {
+                let _ = sink.finish(None);
+                Err(e)
+            }
+        }
+    })
+}
+
+/// Streams header and rows into buffers handed to `sink`; returns the last partial buffer, or
+/// `None` when the IO thread stopped on a write error.
+fn serialise(
+    feed: &dyn SheetFeed,
+    sink: &mut Sink<'_>,
+    opts: &CsvWriteOptions,
+    cancel: &Cancel,
+    progress: &dyn Fn(f32),
+) -> Result<Option<Vec<u8>>> {
     let ser = Ser::new(opts.delimiter);
     let delim = opts.delimiter;
     let eol: &[u8] = match opts.eol {
@@ -343,10 +461,10 @@ fn write_body(
     let total = feed.rows().max(1) as f32;
     // The feed only stops through its cancel token: forward user cancellation and IO errors.
     let inner_cancel = Cancel::new();
-    let mut io_err: Option<std::io::Error> = None;
+    let mut io_failed = false;
     let mut n: u64 = 0;
     let r = feed.for_each_row(&inner_cancel, &mut |_, cells| {
-        if io_err.is_some() {
+        if io_failed {
             return;
         }
         if let Some((first, tail)) = cells.split_first() {
@@ -363,13 +481,10 @@ fn write_body(
         }
         at_start = false;
         buf.extend_from_slice(eol);
-        if buf.len() >= FLUSH_AT {
-            if let Err(e) = file.write_all(&buf) {
-                io_err = Some(e);
-                inner_cancel.cancel();
-                return;
-            }
-            buf.clear();
+        if buf.len() >= FLUSH_AT && !sink.flush(&mut buf) {
+            io_failed = true;
+            inner_cancel.cancel();
+            return;
         }
         n += 1;
         if n % CHECK_EVERY == 0 {
@@ -379,15 +494,14 @@ fn write_body(
             progress((n as f32 / total).min(0.999));
         }
     });
-    if let Some(e) = io_err {
-        return Err(e.into());
+    if io_failed {
+        return Ok(None);
     }
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
     r?;
-    file.write_all(&buf)?;
-    Ok(file)
+    Ok(Some(buf))
 }
 
 #[cfg(test)]
@@ -480,6 +594,96 @@ mod tests {
                 continue;
             }
             assert_eq!(num(v), via_ryu(v), "{v:e} bits {:#x}", v.to_bits());
+        }
+    }
+
+    /// `rows` rows of two cells.
+    struct Many(u64);
+
+    impl SheetFeed for Many {
+        fn name(&self) -> &str {
+            "many"
+        }
+        fn cols(&self) -> vg_core::Col {
+            2
+        }
+        fn rows(&self) -> u64 {
+            self.0
+        }
+        fn for_each_row(
+            &self,
+            cancel: &Cancel,
+            f: &mut dyn FnMut(vg_core::Row, &[OutCell<'_>]),
+        ) -> Result<()> {
+            for r in 0..self.0 {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                let cell = |value| OutCell {
+                    value,
+                    formula: None,
+                    style: 0,
+                };
+                f(
+                    r,
+                    &[cell(Raw::Number(r as f64)), cell(Raw::Text("text".into()))],
+                );
+            }
+            Ok(())
+        }
+    }
+
+    fn opts() -> CsvWriteOptions {
+        CsvWriteOptions {
+            delimiter: b',',
+            bom: false,
+            eol: Eol::Lf,
+            as_displayed: false,
+        }
+    }
+
+    /// Several flushes through the IO thread produce exactly the serialised rows, in order.
+    #[test]
+    fn io_thread_writes_every_buffer_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("o.csv");
+        let rows = 300_000;
+        let file = File::create(&p).unwrap();
+        write_body(&Many(rows), file, &opts(), &Cancel::new(), &|_| {}).unwrap();
+        let got = std::fs::read(&p).unwrap();
+        assert!(got.len() > 3 * FLUSH_AT);
+        let want: String = (0..rows).map(|r| format!("{r},text\n")).collect();
+        assert!(got == want.as_bytes());
+    }
+
+    /// A write error on the IO thread stops the feed and is reported.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn io_error_is_reported() {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+        let Ok(file) = full else { return };
+        let r = write_body(&Many(1_000_000), file, &opts(), &Cancel::new(), &|_| {});
+        assert!(matches!(r, Err(CoreError::Io(_))), "{r:?}");
+    }
+
+    #[test]
+    fn special_byte_scan_matches_naive() {
+        let alphabet = b"a,;\t|\"\n\r b\x80\xff\x00\x01\x7f";
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..50_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let len = (x % 21) as usize;
+            let s: Vec<u8> = (0..len)
+                .map(|i| alphabet[((x >> (i * 3)) as usize + i) % alphabet.len()])
+                .collect();
+            for &d in b",;\t|ab\x80\x00" {
+                let naive = s
+                    .iter()
+                    .any(|&b| b == d || b == b'"' || b == b'\n' || b == b'\r');
+                assert_eq!(has_special(&s, d), naive, "{s:?} {d}");
+            }
         }
     }
 
