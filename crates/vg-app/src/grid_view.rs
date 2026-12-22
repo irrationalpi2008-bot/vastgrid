@@ -204,11 +204,15 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
-/// Galleys keyed by (text, font size): one layout per distinct string, evicted when unused.
+/// Galleys keyed by (text, font size), kept for two generations: a lookup takes the galley
+/// from this frame's map, else moves it over from last frame's, else lays it out. At the end of
+/// a frame last frame's map is cleared (keeping its capacity) and becomes the next frame's map,
+/// so memory stays at about two screens of text and eviction costs at most one screen per frame
+/// (no periodic bulk `retain` stalls while jumping through 100M rows).
 #[derive(Default)]
 struct GalleyCache {
-    map: HashMap<u64, (Arc<Galley>, u32)>,
-    frame: u32,
+    cur: HashMap<u64, Arc<Galley>>,
+    old: HashMap<u64, Arc<Galley>>,
 }
 
 impl GalleyCache {
@@ -221,28 +225,30 @@ impl GalleyCache {
 
     fn get(&mut self, ui: &Ui, text: &str, font: &FontId) -> Arc<Galley> {
         let key = Self::key(text, font);
-        if let Some((g, used)) = self.map.get_mut(&key) {
+        if let Some(g) = self.cur.get(&key) {
             if g.text() == text {
-                *used = self.frame;
                 return g.clone();
             }
         }
+        if let Some(g) = self.old.remove(&key) {
+            if g.text() == text {
+                self.cur.insert(key, g.clone());
+                return g;
+            }
+        }
         let g = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER));
-        self.map.insert(key, (g.clone(), self.frame));
+        self.cur.insert(key, g.clone());
         g
     }
 
     fn end_frame(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-        if self.frame % 240 == 0 || self.map.len() > 50_000 {
-            let now = self.frame;
-            self.map
-                .retain(|_, (_, used)| now.wrapping_sub(*used) < 240);
-        }
+        std::mem::swap(&mut self.cur, &mut self.old);
+        self.cur.clear();
     }
 
     fn clear(&mut self) {
-        self.map.clear();
+        self.cur.clear();
+        self.old.clear();
     }
 }
 
