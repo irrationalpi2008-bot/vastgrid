@@ -62,7 +62,7 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, ControlFlow, Range, RangeBounds};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vg_core::{
     Cancel, CellRange, CellRef, Col, CoreError, DateSystem, Raw, Row, RowMap, SheetId, StyleSheet,
@@ -179,7 +179,7 @@ struct Cand {
 }
 
 #[derive(Default)]
-struct FindShared {
+pub(crate) struct FindShared {
     cancel: Cancel,
     /// Cancelled through the document (Document::cancel or superseded).
     cancelled: AtomicBool,
@@ -208,52 +208,26 @@ impl FindShared {
     }
 }
 
-struct RegEntry {
-    doc: Weak<DocShared>,
-    id: JobId,
-    st: Arc<FindShared>,
-}
+/// Find jobs whose state `find_hits`/`find_status` can still report (newest last).
+pub(crate) type FindJobs = Vec<(JobId, Arc<FindShared>)>;
 
-fn registry() -> &'static Mutex<Vec<RegEntry>> {
-    static R: OnceLock<Mutex<Vec<RegEntry>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// Remembers a job's state so `find_hits`/`find_status` work after it finished.
-///
-/// Kept in a process-wide registry keyed by the document's shared state (the `Weak` keeps the
-/// address from being reused) because `Document` has no slot for it; see the module notes.
-fn register(doc: &Arc<DocShared>, id: JobId, st: Arc<FindShared>) {
-    let Ok(mut r) = registry().lock() else { return };
-    r.retain(|e| e.doc.strong_count() > 0);
-    let mine: Vec<usize> = r
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| std::ptr::eq(e.doc.as_ptr(), Arc::as_ptr(doc)))
-        .map(|(i, _)| i)
-        .collect();
-    if mine.len() >= KEEP_JOBS {
-        let drop_n = mine.len() + 1 - KEEP_JOBS;
-        let victims: Vec<usize> = mine.into_iter().take(drop_n).collect();
-        let mut i = 0;
-        r.retain(|_| {
-            let keep = !victims.contains(&i);
-            i += 1;
-            keep
-        });
+impl Document {
+    /// Remembers a job's state so `find_hits`/`find_status` work after it finished; keeps the
+    /// last `KEEP_JOBS` jobs.
+    fn register_find(&mut self, id: JobId, st: Arc<FindShared>) {
+        if self.find_jobs.len() >= KEEP_JOBS {
+            let drop_n = self.find_jobs.len() + 1 - KEEP_JOBS;
+            self.find_jobs.drain(..drop_n);
+        }
+        self.find_jobs.push((id, st));
     }
-    r.push(RegEntry {
-        doc: Arc::downgrade(doc),
-        id,
-        st,
-    });
-}
 
-fn lookup(doc: &Arc<DocShared>, id: JobId) -> Option<Arc<FindShared>> {
-    let r = registry().lock().ok()?;
-    r.iter()
-        .find(|e| e.id == id && std::ptr::eq(e.doc.as_ptr(), Arc::as_ptr(doc)))
-        .map(|e| e.st.clone())
+    fn lookup_find(&self, id: JobId) -> Option<Arc<FindShared>> {
+        self.find_jobs
+            .iter()
+            .find(|(j, _)| *j == id)
+            .map(|(_, st)| st.clone())
+    }
 }
 
 /// The `ExtJob` polled by the document on the UI thread.
@@ -1282,7 +1256,7 @@ impl Document {
     /// Hits of a find job from index `from` on (search order, VIEW coordinates). Empty for
     /// unknown ids; the hits of the last few jobs stay available after they finished.
     pub fn find_hits(&self, id: JobId, from: usize) -> Vec<FindHit> {
-        lookup(&self.shared, id)
+        self.lookup_find(id)
             .and_then(|st| {
                 st.hits
                     .lock()
@@ -1294,7 +1268,7 @@ impl Document {
 
     /// State of a find / replace job (None for unknown or long-forgotten ids).
     pub fn find_status(&self, id: JobId) -> Option<FindStatus> {
-        let st = lookup(&self.shared, id)?;
+        let st = self.lookup_find(id)?;
         let result = st.done.lock().ok().and_then(|d| d.clone());
         Some(FindStatus {
             finished: result.is_some(),
@@ -1432,7 +1406,7 @@ impl Document {
         self.supersede(kind);
         let id = self.new_id();
         let st = Arc::new(FindShared::default());
-        register(&self.shared, id, st.clone());
+        self.register_find(id, st.clone());
         let plans = match self.find_plans(&q) {
             Ok(p) => p,
             Err(msg) => {
