@@ -248,10 +248,11 @@ fn space_before_paren_after_cell_is_intersection() {
 
 #[test]
 fn xlfn_prefix_kept_for_unknown_functions() {
-    for s in ["_xlfn._xlws.FILTER(A1:A9,B1:B9)", "_xlfn._xlws.SORT(A1:A9)"] {
+    for s in ["_xlfn.IMAGE(A1:A9,B1:B9)", "_xlfn._xlws.PY(A1:A9)"] {
         assert_eq!(rt(s), s);
     }
-    assert_eq!(rt("_XLFN.filter(A1)"), "_xlfn.FILTER(A1)");
+    assert_eq!(rt("_XLFN.image(A1)"), "_xlfn.IMAGE(A1)");
+    assert_eq!(rt("_xlfn._xlws.FILTER(A1:A9,B1:B9)"), "FILTER(A1:A9,B1:B9)");
     assert_eq!(rt("_xlfn.XLOOKUP(1,A:A,B:B)"), "XLOOKUP(1,A:A,B:B)");
     assert_eq!(rt("_xlfn.IFS(TRUE,1)"), "IFS(TRUE,1)");
     assert_eq!(rt("_xlfn.SINGLE(A1:A3)"), "SINGLE(A1:A3)");

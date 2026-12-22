@@ -241,11 +241,12 @@ impl Engine {
     ) -> RecalcStatus {
         self.inner.recalc(p, budget, cancel)
     }
-    /// Cached value only (no evaluation).
+    /// Cached value only (no evaluation). Cells inside a spill range report the spilled value.
     pub fn value(&self, s: SheetId, at: CellRef) -> Option<Value> {
         self.inner.value(s, at)
     }
-    /// Evaluates a dirty/virtual cell on demand (viewport pull).
+    /// Evaluates a dirty/virtual cell on demand (viewport pull); a cell inside a spill range
+    /// brings its anchor up to date and returns the spilled value.
     pub fn ensure(&mut self, p: &dyn CellProvider, s: SheetId, at: CellRef) -> Value {
         self.inner.ensure(p, s, at)
     }
@@ -258,6 +259,36 @@ impl Engine {
     }
     pub fn circular_cells(&self) -> Vec<(SheetId, CellRef)> {
         self.inner.circular_cells()
+    }
+    /// Whether formulas stored by [`Engine::set_formula`] from now on use Excel 365
+    /// dynamic-array semantics (default false: legacy implicit intersection, as formulas
+    /// stored without the dynamic-array flag in XLSX files).
+    pub fn set_dynamic_arrays(&mut self, on: bool) {
+        self.inner.set_dynamic_arrays(on)
+    }
+    /// Stores a formula with explicit semantics. With `dynamic` a multi-cell result spills from
+    /// `at` into the cells to its right and below; when any of them holds data, another
+    /// formula, a formula block or another spill, or the result runs off the grid, the cell
+    /// shows `#SPILL!` (and is re-evaluated once that cell changes). Spilled values are served
+    /// by [`Engine::value`] / [`Engine::ensure`] for every cell of the spill range, are seen by
+    /// other formulas, and `A1#` (`_xlfn.ANCHORARRAY(A1)`) refers to the range.
+    pub fn set_formula_dynamic(
+        &mut self,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        dynamic: bool,
+    ) -> Result<(), ParseError> {
+        self.inner.set_formula_mode(s, at, src, dynamic)
+    }
+    /// The range a dynamic-array formula at `at` currently spills into (anchor included); None
+    /// when it holds no formula, does not spill, or is blocked (`#SPILL!`).
+    pub fn spill_range(&self, s: SheetId, at: CellRef) -> Option<CellRange> {
+        self.inner.spill_range(s, at)
+    }
+    /// The anchor of the spill covering `at` (`at` itself for an anchor), if any.
+    pub fn spill_anchor(&self, s: SheetId, at: CellRef) -> Option<CellRef> {
+        self.inner.spill_anchor(s, at)
     }
 }
 

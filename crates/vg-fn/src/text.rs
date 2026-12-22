@@ -1,6 +1,11 @@
 //! Text functions: LEN LEFT RIGHT MID CONCAT CONCATENATE TEXTJOIN TRIM CLEAN UPPER LOWER PROPER
 //! FIND SEARCH SUBSTITUTE REPLACE REPT TEXT VALUE NUMBERVALUE FIXED DOLLAR EXACT CHAR CODE UNICHAR
-//! UNICODE TEXTBEFORE TEXTAFTER.
+//! UNICODE TEXTBEFORE TEXTAFTER TEXTSPLIT VALUETOTEXT ARRAYTOTEXT, the byte variants LENB LEFTB
+//! RIGHTB MIDB FINDB SEARCHB REPLACEB, and ASC DBCS.
+//!
+//! en-US is a single-byte locale: the *B functions behave exactly like their character
+//! counterparts and ASC/DBCS return their text unchanged (as Excel does outside DBCS locales).
+//! BAHTTEXT and PHONETIC are not implemented.
 //!
 //! Positions and lengths (LEN, LEFT, RIGHT, MID, FIND, SEARCH, REPLACE, TEXTBEFORE/TEXTAFTER
 //! instance limits) count UTF-16 code units like Excel, so an emoji has LEN 2. Slicing through a
@@ -18,7 +23,9 @@ use crate::try_v;
 use crate::util::{
     lift, loc, scalar, spec, text, to_num, to_text, utf16_len, visit, Area, Item, R,
 };
-use vg_core::{Arg, CallCtx, DateSystem, ErrorKind, FnSpec, Registry, Value, MAX_CELL_CHARS};
+use vg_core::{
+    Arg, CallCtx, DateSystem, ErrorKind, FnFlags, FnSpec, Registry, Value, MAX_CELL_CHARS,
+};
 use vg_numfmt::Format;
 
 const V: ErrorKind = ErrorKind::Value;
@@ -58,6 +65,24 @@ pub fn register(r: &mut Registry) {
     r.register(x("UNICODE", 1, 1, unicode, "_xlfn.UNICODE"));
     r.register(x("TEXTBEFORE", 2, 6, textbefore, "_xlfn.TEXTBEFORE"));
     r.register(x("TEXTAFTER", 2, 6, textafter, "_xlfn.TEXTAFTER"));
+    let arr = |name: &'static str, min, max, imp, file: &'static str| FnSpec {
+        flags: FnFlags::ARRAY_NATIVE,
+        ..x(name, min, max, imp, file)
+    };
+    r.register(arr("TEXTSPLIT", 2, 6, textsplit, "_xlfn.TEXTSPLIT"));
+    r.register(x("VALUETOTEXT", 1, 2, valuetotext, "_xlfn.VALUETOTEXT"));
+    r.register(arr("ARRAYTOTEXT", 1, 2, arraytotext, "_xlfn.ARRAYTOTEXT"));
+    // Byte-count variants: en-US is a single-byte locale, where Excel's *B functions count
+    // characters exactly like their plain counterparts.
+    r.register(spec("LENB", 1, 1, len));
+    r.register(spec("LEFTB", 1, 2, left));
+    r.register(spec("RIGHTB", 1, 2, right));
+    r.register(spec("MIDB", 3, 3, mid));
+    r.register(spec("FINDB", 2, 3, find));
+    r.register(spec("SEARCHB", 2, 3, search));
+    r.register(spec("REPLACEB", 4, 4, replace));
+    r.register(spec("ASC", 1, 1, asc_dbcs));
+    r.register(spec("DBCS", 1, 1, asc_dbcs));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -937,6 +962,258 @@ fn textafter(c: &CallCtx<'_>, a: &[Arg]) -> Value {
 }
 
 // ---------------------------------------------------------------------------------------------
+// TEXTSPLIT
+
+/// Delimiter set of TEXTSPLIT argument `i`: every cell/element as text, empty strings dropped.
+/// An omitted argument (or one with only empty strings) yields an empty set.
+fn delim_set(c: &CallCtx<'_>, a: &[Arg], i: usize, ci: bool) -> R<Vec<Vec<u16>>> {
+    let Some(x) = a.get(i).filter(|x| !matches!(x, Arg::Missing)) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for v in area_values(c, x, false) {
+        let s = to_text(&v)?;
+        if !s.is_empty() {
+            out.push(if ci { fold_units(&s) } else { u16s(&s) });
+        }
+    }
+    Ok(out)
+}
+
+/// Length of the longest delimiter of `ds` that starts `s`.
+fn longest_prefix(s: &[u16], ds: &[Vec<u16>]) -> Option<usize> {
+    ds.iter().filter(|d| s.starts_with(d)).map(Vec::len).max()
+}
+
+/// Splits `s` into rows of cells. `fs` is the (possibly case-folded) copy of `s` used for
+/// matching; it has the same length in UTF-16 units.
+fn split_grid(
+    s: &[u16],
+    fs: &[u16],
+    cols: &[Vec<u16>],
+    rows: &[Vec<u16>],
+    ignore_empty: bool,
+) -> Vec<Vec<String>> {
+    let mut grid: Vec<Vec<String>> = vec![Vec::new()];
+    let (mut start, mut i) = (0usize, 0usize);
+    while i < fs.len() {
+        if let Some(l) = longest_prefix(&fs[i..], rows) {
+            if let Some(row) = grid.last_mut() {
+                row.push(from_u16(&s[start..i]));
+            }
+            grid.push(Vec::new());
+            i += l;
+            start = i;
+        } else if let Some(l) = longest_prefix(&fs[i..], cols) {
+            if let Some(row) = grid.last_mut() {
+                row.push(from_u16(&s[start..i]));
+            }
+            i += l;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(row) = grid.last_mut() {
+        row.push(from_u16(&s[start..]));
+    }
+    if ignore_empty {
+        for row in &mut grid {
+            row.retain(|x| !x.is_empty());
+        }
+        grid.retain(|r| !r.is_empty());
+    }
+    grid
+}
+
+/// TEXTSPLIT(text, col_delimiter, [row_delimiter], [ignore_empty], [match_mode], [pad_with]).
+///
+/// - Delimiter arguments may be arrays or ranges (any element splits); empty strings in a set are
+///   ignored, and when neither set holds a delimiter the result is #VALUE!.
+/// - When several delimiters match at one position the longest wins; a row delimiter wins over a
+///   column delimiter of the same position (unverified tie-breaks).
+/// - `ignore_empty` drops empty cells and then empty rows; when nothing is left the result is
+///   #CALC! (unverified).
+/// - Short rows are padded with `pad_with` (default #N/A). The result is always an array, 1x1
+///   when there is nothing to split; cells are text.
+/// - An array or multi-cell `text` yields one value per element: the top-left cell of each
+///   element's split (Excel does not support arrays of arrays; unverified).
+fn textsplit(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let missing = missing_mask(a);
+    let opt = |i: usize| -> Option<Value> {
+        a.get(i)
+            .filter(|_| missing & (1 << i) == 0)
+            .map(|x| scalar(c, x))
+    };
+    let ignore_empty = match opt(3) {
+        None => false,
+        Some(v) => try_v!(crate::util::to_bool(&v)),
+    };
+    let mode = match opt(4) {
+        None => 0.0,
+        Some(v) => try_v!(to_num(&v)).trunc(),
+    };
+    if mode != 0.0 && mode != 1.0 {
+        return Value::Error(V);
+    }
+    let ci = mode == 1.0;
+    let pad = opt(5).unwrap_or(Value::Error(ErrorKind::NA));
+    let cols = try_v!(delim_set(c, a, 1, ci));
+    let rows = try_v!(delim_set(c, a, 2, ci));
+    if cols.is_empty() && rows.is_empty() {
+        return Value::Error(V);
+    }
+    let one = |v: &Value| -> Value {
+        let s = match to_text(v) {
+            Ok(s) => s,
+            Err(e) => return Value::Error(e),
+        };
+        let raw = u16s(&s);
+        let fs = if ci { fold_units(&s) } else { raw.clone() };
+        let grid = split_grid(&raw, &fs, &cols, &rows, ignore_empty);
+        let width = grid.iter().map(Vec::len).max().unwrap_or(0);
+        if grid.is_empty() || width == 0 {
+            return Value::Error(ErrorKind::Calc);
+        }
+        let (Ok(r), Ok(w)) = (u32::try_from(grid.len()), u32::try_from(width)) else {
+            return Value::Error(ErrorKind::Num);
+        };
+        let mut data = Vec::with_capacity(grid.len() * width);
+        for row in grid {
+            let n = row.len();
+            data.extend(row.into_iter().map(|x| Value::Text(x.into())));
+            data.extend(std::iter::repeat_n(pad.clone(), width - n));
+        }
+        Value::Array(std::sync::Arc::new(vg_core::ArrayVal {
+            rows: r,
+            cols: w,
+            data,
+        }))
+    };
+    match lift(c, &a[..1], 1, &|v| one(&v[0])) {
+        Value::Array(arr) if is_multi(&a[0]) => {
+            // One result per element of the text argument: keep the top-left of each split.
+            let data = arr
+                .data
+                .iter()
+                .map(|x| match x {
+                    Value::Array(inner) => inner.data.first().cloned().unwrap_or(Value::Empty),
+                    o => o.clone(),
+                })
+                .collect();
+            Value::Array(std::sync::Arc::new(vg_core::ArrayVal {
+                rows: arr.rows,
+                cols: arr.cols,
+                data,
+            }))
+        }
+        other => other,
+    }
+}
+
+/// True for an array value or a multi-cell reference.
+fn is_multi(a: &Arg) -> bool {
+    match a {
+        Arg::Val(Value::Array(_)) => true,
+        Arg::Ref(sr) => sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// VALUETOTEXT ARRAYTOTEXT
+
+/// Format argument of VALUETOTEXT/ARRAYTOTEXT: 0 (concise) or 1 (strict), else #VALUE!.
+fn strict_arg(v: Option<&Value>) -> R<bool> {
+    match v {
+        None => Ok(false),
+        Some(x) => {
+            let f = to_num(x)?.trunc();
+            if f == 0.0 {
+                Ok(false)
+            } else if f == 1.0 {
+                Ok(true)
+            } else {
+                Err(V)
+            }
+        }
+    }
+}
+
+/// Text form of one value for VALUETOTEXT/ARRAYTOTEXT. Errors become their text (`#N/A`), numbers
+/// use the General text form, blanks are empty; strict mode quotes text (doubling inner quotes).
+fn value_text(v: &Value, strict: bool) -> String {
+    match v {
+        Value::Text(s) if strict => format!("\"{}\"", s.replace('"', "\"\"")),
+        Value::Text(s) => s.to_string(),
+        Value::Error(e) => e.as_str().to_string(),
+        Value::Array(a) => a
+            .data
+            .first()
+            .map_or(String::new(), |x| value_text(x, strict)),
+        other => to_text(other).unwrap_or_default(),
+    }
+}
+
+fn valuetotext(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let missing = missing_mask(a);
+    lift(c, a, 0b11, &|v| {
+        let fmt = if missing & 0b10 != 0 { None } else { v.get(1) };
+        match strict_arg(fmt) {
+            Ok(strict) => text(value_text(&v[0], strict)),
+            Err(e) => Value::Error(e),
+        }
+    })
+}
+
+/// ARRAYTOTEXT(array, [format]): concise joins every element (row-major) with ", "; strict
+/// renders an array constant `{a,b;c,d}` with quoted text. Errors inside the array are rendered,
+/// not propagated; blank cells render as nothing (unverified).
+fn arraytotext(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let fmt = match a.get(1) {
+        None | Some(Arg::Missing) => None,
+        Some(x) => Some(scalar(c, x)),
+    };
+    let strict = try_v!(strict_arg(fmt.as_ref()));
+    let ar = Area::of(c, &a[0]);
+    if ar.len() > MAX_CELL_CHARS as u64 + 1 {
+        return Value::Error(V);
+    }
+    let (rows, cols) = (ar.rows(), ar.cols());
+    let mut out = String::new();
+    let mut units = 0usize;
+    if strict {
+        try_v!(push_limited(&mut out, &mut units, "{"));
+    }
+    for r in 0..rows {
+        for col in 0..cols {
+            let sep = match (r, col, strict) {
+                (0, 0, _) => "",
+                (_, 0, true) => ";",
+                (_, _, true) => ",",
+                _ => ", ",
+            };
+            try_v!(push_limited(&mut out, &mut units, sep));
+            let s = value_text(&ar.get(r, col), strict);
+            try_v!(push_limited(&mut out, &mut units, &s));
+        }
+    }
+    if strict {
+        try_v!(push_limited(&mut out, &mut units, "}"));
+    }
+    text(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// ASC DBCS
+
+/// ASC and DBCS: en-US is a single-byte (non-DBCS) locale, where Excel leaves text unchanged, so
+/// both return their argument as text (full-width characters are not converted; unverified).
+fn asc_dbcs(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    lift(c, a, 1, &|v| rv(tx(v, 0)))
+}
+
+// ---------------------------------------------------------------------------------------------
 
 /// Test-only runner for the golden corpus in `testdata/formula/*.toml`: a tiny TOML-subset reader
 /// plus a formula evaluator for nested calls of registered functions with literal, reference and
@@ -1260,6 +1537,26 @@ pub(crate) mod golden {
         }
     }
 
+    /// A 1x1 array is a scalar (as when it spills); blanks inside arrays spill as 0.
+    fn one_by_one(v: Value) -> Value {
+        match v {
+            Value::Array(a) if a.rows == 1 && a.cols == 1 => one_by_one(a.data[0].clone()),
+            Value::Array(a) => Value::Array(Arc::new(ArrayVal {
+                rows: a.rows,
+                cols: a.cols,
+                data: a
+                    .data
+                    .iter()
+                    .map(|x| match x {
+                        Value::Empty => Value::Number(0.0),
+                        o => o.clone(),
+                    })
+                    .collect(),
+            })),
+            o => o,
+        }
+    }
+
     /// Evaluates every case of `testdata/formula/<file>` and panics listing the mismatches.
     pub fn run(file: &str) {
         let path = format!(
@@ -1273,6 +1570,14 @@ pub(crate) mod golden {
             let get = |k: &str| case.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
             let Some(T::S(formula)) = get("formula") else {
                 panic!("case without formula")
+            };
+            // Cross-sheet references need the multi-sheet provider of vg-formula's golden test.
+            if formula.contains('!') || matches!(get("cell"), Some(T::S(c)) if c.contains('!')) {
+                continue;
+            }
+            let array = match get("array") {
+                Some(T::S(a)) => Some(a),
+                _ => None,
             };
             let mut m = Mock::new();
             if let Some(T::Tab(kv)) = get("inputs") {
@@ -1299,6 +1604,7 @@ pub(crate) mod golden {
                 let a = p.arg();
                 assert!(p.peek().is_none(), "trailing input in {formula}");
                 match a {
+                    Arg::Val(v) if array.is_some() => one_by_one(v),
                     Arg::Val(v) => top_left(v),
                     Arg::Ref(sr) => vg_core::EvalCtx::value(
                         &m,
@@ -1311,7 +1617,21 @@ pub(crate) mod golden {
                     Arg::Missing => Value::Empty,
                 }
             };
-            let want = tv(&get("expected").expect("expected"));
+            let want = match &array {
+                Some(lit) => {
+                    let empty = Mock::new();
+                    let mut p = P {
+                        s: lit.as_bytes(),
+                        i: 0,
+                        m: &empty,
+                    };
+                    match p.arg() {
+                        Arg::Val(v) => one_by_one(v),
+                        o => panic!("bad array literal {o:?}"),
+                    }
+                }
+                None => tv(&get("expected").expect("expected")),
+            };
             let tol = match get("tol") {
                 Some(T::N(x)) => x,
                 _ => 0.0,
@@ -1711,6 +2031,126 @@ mod tests {
         assert_eq!(s(m.call("TEXTAFTER", &[t("abc"), t("")])), "abc");
         assert_eq!(s(m.call("TEXTBEFORE", &[t("abc"), t("")])), "");
         assert_eq!(s(m.call("TEXTBEFORE", &[t("abc"), t(""), n(-1.0)])), "abc");
+    }
+
+    fn row(v: &[&str]) -> Vec<Value> {
+        v.iter().map(|x| vt(x)).collect()
+    }
+
+    #[test]
+    fn textsplit_cases() {
+        use vg_core::Arg::Missing;
+        use vg_core::ErrorKind::Calc;
+        let m = Mock::new();
+        assert_eq!(
+            m.call("TEXTSPLIT", &[t("a b c"), t(" ")]),
+            arrv(vec![row(&["a", "b", "c"])])
+        );
+        assert_eq!(
+            m.call("TEXTSPLIT", &[t("1,2;3"), t(","), t(";")]),
+            arrv(vec![row(&["1", "2"]), vec![vt("3"), ve(NA)]])
+        );
+        assert_eq!(
+            m.call(
+                "TEXTSPLIT",
+                &[t("1,2;3"), t(","), t(";"), Missing, Missing, t("")]
+            ),
+            arrv(vec![row(&["1", "2"]), row(&["3", ""])])
+        );
+        assert_eq!(
+            m.call("TEXTSPLIT", &[t("a;b"), Missing, t(";")]),
+            arrv(vec![row(&["a"]), row(&["b"])])
+        );
+        assert_eq!(
+            m.call("TEXTSPLIT", &[t("a,,b"), t(","), Missing, b(true)]),
+            arrv(vec![row(&["a", "b"])])
+        );
+        assert_eq!(
+            m.call("TEXTSPLIT", &[t("aXbxc"), t("x"), Missing, Missing, n(1.0)]),
+            arrv(vec![row(&["a", "b", "c"])])
+        );
+        assert_eq!(
+            m.call(
+                "TEXTSPLIT",
+                &[t("a,b;c"), arr(vec![vec![vt(","), vt(";")]])]
+            ),
+            arrv(vec![row(&["a", "b", "c"])])
+        );
+        assert_eq!(
+            m.call("TEXTSPLIT", &[t("abc"), t(",")]),
+            arrv(vec![row(&["abc"])])
+        );
+        assert_eq!(m.call("TEXTSPLIT", &[t("abc"), t("")]), ve(EV));
+        assert_eq!(m.call("TEXTSPLIT", &[t("abc"), Missing, Missing]), ve(EV));
+        assert_eq!(m.call("TEXTSPLIT", &[e(NA), t(",")]), ve(NA));
+        assert_eq!(m.call("TEXTSPLIT", &[t("a"), e(NA)]), ve(NA));
+        assert_eq!(
+            m.call("TEXTSPLIT", &[t("a"), t(","), Missing, Missing, n(3.0)]),
+            ve(EV)
+        );
+        assert_eq!(
+            m.call("TEXTSPLIT", &[t(",;,"), t(","), t(";"), b(true)]),
+            ve(Calc)
+        );
+        // Surrogate pairs stay intact and case folding keeps positions.
+        assert_eq!(
+            m.call("TEXTSPLIT", &[t("😀Xé"), t("x"), Missing, Missing, n(1.0)]),
+            arrv(vec![row(&["😀", "é"])])
+        );
+        let mut m = Mock::new();
+        m.col("A1", vec![vt("a,b"), vt("c")]);
+        assert_eq!(
+            m.call("TEXTSPLIT", &[r("A1:A2"), t(",")]),
+            arrv(vec![vec![vt("a")], vec![vt("c")]])
+        );
+    }
+
+    #[test]
+    fn value_and_array_to_text() {
+        let m = Mock::new();
+        assert_eq!(s(m.call("VALUETOTEXT", &[t("x")])), "x");
+        assert_eq!(s(m.call("VALUETOTEXT", &[t("x\"y"), n(1.0)])), "\"x\"\"y\"");
+        assert_eq!(s(m.call("VALUETOTEXT", &[n(1.5), n(1.0)])), "1.5");
+        assert_eq!(s(m.call("VALUETOTEXT", &[e(NA)])), "#N/A");
+        assert_eq!(s(m.call("VALUETOTEXT", &[b(false), n(1.0)])), "FALSE");
+        assert_eq!(
+            s(m.call("VALUETOTEXT", &[t("x"), vg_core::Arg::Missing])),
+            "x"
+        );
+        assert_eq!(m.call("VALUETOTEXT", &[t("x"), n(2.0)]), ve(EV));
+        assert_eq!(m.call("VALUETOTEXT", &[t("x"), e(NA)]), ve(NA));
+        let a = || {
+            arr(vec![
+                vec![vn(1.0), vt("a")],
+                vec![ve(NA), Value::Bool(true)],
+            ])
+        };
+        assert_eq!(s(m.call("ARRAYTOTEXT", &[a()])), "1, a, #N/A, TRUE");
+        assert_eq!(
+            s(m.call("ARRAYTOTEXT", &[a(), n(1.0)])),
+            "{1,\"a\";#N/A,TRUE}"
+        );
+        assert_eq!(m.call("ARRAYTOTEXT", &[a(), n(-1.0)]), ve(EV));
+        assert_eq!(s(m.call("ARRAYTOTEXT", &[t("q"), n(1.0)])), "{\"q\"}");
+        assert_eq!(m.call("ARRAYTOTEXT", &[r("A:A")]), ve(EV));
+    }
+
+    #[test]
+    fn byte_variants_and_asc() {
+        let m = Mock::new();
+        assert_eq!(m.call("LENB", &[t("abc")]), vn(3.0));
+        assert_eq!(s(m.call("LEFTB", &[t("abc"), n(2.0)])), "ab");
+        assert_eq!(s(m.call("RIGHTB", &[t("abc"), n(2.0)])), "bc");
+        assert_eq!(s(m.call("MIDB", &[t("abc"), n(2.0), n(1.0)])), "b");
+        assert_eq!(m.call("FINDB", &[t("c"), t("abc")]), vn(3.0));
+        assert_eq!(m.call("SEARCHB", &[t("C"), t("abc")]), vn(3.0));
+        assert_eq!(
+            s(m.call("REPLACEB", &[t("abc"), n(2.0), n(1.0), t("X")])),
+            "aXc"
+        );
+        assert_eq!(s(m.call("ASC", &[t("Abc")])), "Abc");
+        assert_eq!(s(m.call("DBCS", &[n(2.0)])), "2");
+        assert_eq!(m.call("ASC", &[e(NA)]), ve(NA));
     }
 
     #[test]

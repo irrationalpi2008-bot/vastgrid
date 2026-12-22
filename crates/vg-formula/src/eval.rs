@@ -32,6 +32,11 @@ pub(crate) trait Host {
     fn is_subtotal_cell(&self, _s: SheetId, _at: CellRef) -> bool {
         false
     }
+    /// Current spill range of the dynamic-array formula anchored at `at` (`A1#`); None when the
+    /// cell does not spill. May flag `ev` as aborted when the anchor is not computed yet.
+    fn spill_range(&self, _ev: &Ev<'_>, _s: SheetId, _at: CellRef) -> Option<CellRange> {
+        None
+    }
 }
 
 /// Host over a bare `CellProvider`.
@@ -104,40 +109,9 @@ pub(crate) fn norm_num(x: f64) -> Value {
     }
 }
 
-/// Excel "General" text for numbers in concatenation (15 significant digits). Mirrors
-/// `vg_fn::util::general_text`; to be replaced by `vg_numfmt::format_general` when WP3 lands.
+/// Excel's number-to-text conversion used by `&` (15 significant digits, General-like).
 pub(crate) fn general_text(x: f64) -> String {
-    if x == 0.0 || !x.is_finite() {
-        return "0".into();
-    }
-    let s = format!("{:.14e}", x);
-    let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let neg = mant.starts_with('-');
-    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
-    let digits = digits.trim_end_matches('0');
-    let digits = if digits.is_empty() { "0" } else { digits };
-    let sign = if neg { "-" } else { "" };
-    if !(-5..15).contains(&exp) {
-        let (first, rest) = digits.split_at(1);
-        let m = if rest.is_empty() {
-            first.to_string()
-        } else {
-            format!("{first}.{rest}")
-        };
-        let esign = if exp < 0 { '-' } else { '+' };
-        return format!("{sign}{m}E{esign}{:02}", exp.abs());
-    }
-    if exp >= 0 {
-        let int_len = exp as usize + 1;
-        if digits.len() <= int_len {
-            format!("{sign}{digits}{}", "0".repeat(int_len - digits.len()))
-        } else {
-            format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
-        }
-    } else {
-        format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
-    }
+    vg_numfmt::number_to_text(x, Locale::en_us())
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -473,13 +447,15 @@ impl<'a> Ev<'a> {
                 },
             );
         }
+        // Huge references (whole columns/rows) only materialise the part that can hold data,
+        // as `vg_fn::util::lift` does.
         let used = self.host.used_range(sr.sheet);
-        let r1 = if r.r1 >= crate::parse::MAX_ROW {
+        let r1 = if r.rows() > 65_536 {
             r.r1.min(used.r1.max(r.r0))
         } else {
             r.r1
         };
-        let c1 = if r.c1 >= MAX_COL as u32 {
+        let c1 = if r.cols() > 1024 {
             r.c1.min(used.c1.max(r.c0))
         } else {
             r.c1
@@ -930,6 +906,7 @@ impl<'a> Ev<'a> {
             "SWITCH" => return self.f_switch(args, sc),
             "LET" | "LAMBDA" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY"
             | "ISOMITTED" => return self.lambda_form(name, args, sc),
+            "ANCHORARRAY" => return self.f_anchorarray(args),
             "SINGLE" => {
                 if args.len() != 1 {
                     return R::V(verr(ErrorKind::Value));
@@ -988,6 +965,16 @@ impl<'a> Ev<'a> {
         };
         if self.aborted.get() {
             return R::V(verr(ErrorKind::Calc));
+        }
+        if self.dynamic && !sc && LOOKUPS.contains(&name) {
+            // Array context of a spilling formula: a multi-cell lookup value is lifted (one
+            // result per cell) instead of implicitly intersected, so pass it as an array.
+            if let Some(Arg::Ref(sr)) = av.first() {
+                if sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1 {
+                    let sr = *sr;
+                    av[0] = Arg::Val(self.ref_array_full(&sr));
+                }
+            }
         }
         if sc && !spec.flags.contains(FnFlags::ARRAY_NATIVE) {
             // Scalar context: multi-cell references passed to scalar parameters are implicitly
@@ -1281,6 +1268,38 @@ impl<'a> Ev<'a> {
         R::Ref(sr)
     }
 
+    /// `A1#` (stored in files as `_xlfn.ANCHORARRAY(A1)`): the spill range of the dynamic-array
+    /// formula anchored at A1, as a reference; #REF! when A1 does not spill.
+    fn f_anchorarray(&self, args: &[Expr]) -> R {
+        if args.len() != 1 {
+            return R::V(verr(ErrorKind::Value));
+        }
+        let sr = match self.eval(&args[0], false, false) {
+            R::Ref(sr) => sr,
+            R::V(Value::Error(e)) => return R::V(verr(e)),
+            _ => return R::V(verr(ErrorKind::Value)),
+        };
+        let at = CellRef {
+            row: sr.range.r0,
+            col: sr.range.c0,
+        };
+        let range = self.host.spill_range(self, sr.sheet, at);
+        if self.aborted.get() {
+            return R::V(verr(ErrorKind::Calc));
+        }
+        match range {
+            Some(range) => {
+                let out = SheetRange {
+                    sheet: sr.sheet,
+                    range,
+                };
+                self.dep(out);
+                R::Ref(out)
+            }
+            None => R::V(verr(ErrorKind::Ref)),
+        }
+    }
+
     fn f_indirect(&self, args: &[Expr]) -> R {
         if args.is_empty() || args.len() > 2 {
             return R::V(verr(ErrorKind::Value));
@@ -1428,6 +1447,9 @@ impl EvalCtx for SkipSubtotals<'_, '_> {
         self.ev.cancelled()
     }
 }
+
+/// Lookup functions whose first argument (the lookup value) lifts over arrays.
+const LOOKUPS: [&str; 6] = ["VLOOKUP", "HLOOKUP", "LOOKUP", "MATCH", "XLOOKUP", "XMATCH"];
 
 /// Strips the `_xlfn.` / `_xlws.` file prefixes kept on names the parser does not know, so a
 /// function registered later still evaluates.
