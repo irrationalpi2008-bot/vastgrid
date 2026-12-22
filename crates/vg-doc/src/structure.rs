@@ -23,10 +23,12 @@
 //!   still one template; a part where they are not is materialised into overlay formulas (up to
 //!   [`MAX_CELL_OP`] cells, otherwise the edit is refused);
 //! - formulas stored in the source (XLSX) are found by a background scan started when the file
-//!   is opened (see [`FormulaScan`]); every one whose text changes becomes an overlay formula
+//!   is opened (see [`FormulaScan`]), which also registers them with the formula engine
+//!   (`crate::source`); every one whose text changes becomes an overlay formula
 //!   with the rewritten text, keeping its cached value until the engine recalculates it.
 //!   Unchanged source formulas keep reading through the maps, so a later save writes correct
-//!   formulas;
+//!   formulas, and are re-registered in their new coordinates with the result they had
+//!   (`crate::undo::resync`);
 //! - workbook defined names are rewritten too.
 //!
 //! A formula that cannot be parsed and is affected (on the edited sheet, or mentioning it)
@@ -66,6 +68,7 @@ use crate::backend::SourceKind;
 use crate::overlay::{AxisMap, CellEdit, Key, LogicalTable, Overlay};
 use crate::refs::{adjust_formula, RefCtx, RefEdit};
 use crate::shared::{Block, DocShared, Sheet};
+use crate::source::{Skipped, SrcFormula};
 use crate::undo::{resync, Command};
 use crate::{poisoned, DocError, Document, JobResult, Kind, Work, MAX_CELL_OP};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -262,13 +265,6 @@ impl Document {
                 continue;
             }
             let cells = info.rows.saturating_mul(info.cols as u64);
-            if cells > MAX_FORMULA_SCAN {
-                *state = Some(FormulaScan::TooLarge {
-                    src: Arc::downgrade(&src),
-                    cells,
-                });
-                continue;
-            }
             let done = Arc::new(AtomicU64::new(0));
             *state = Some(FormulaScan::Running {
                 src: Arc::downgrade(&src),
@@ -276,13 +272,79 @@ impl Document {
                 total: cells,
             });
             let weak = Arc::downgrade(&sh);
+            let epoch = self.shared.calc_epoch.load(Ordering::Acquire);
             let spawned = std::thread::Builder::new()
                 .name("vg-formula-scan".into())
-                .spawn(move || scan_thread(weak, src, done));
+                .spawn(move || scan_thread(weak, src, done, cells, epoch));
             if spawned.is_err() {
                 *state = None;
             }
         }
+    }
+
+    /// True once the formulas stored in the workbook's sources (XLSX) are known and registered
+    /// with the formula engine, so editing a cell recalculates the stored formulas that depend
+    /// on it (until then every formula shows its cached value; edits made meanwhile are
+    /// applied to them when registration completes). Always true for CSV and new documents.
+    /// Registration starts from [`Document::poll`] once a sheet has finished loading.
+    pub fn source_formulas_ready(&self) -> bool {
+        if matches!(self.kind, SourceKind::Csv { .. } | SourceKind::New) {
+            return true;
+        }
+        self.shared.sheet_list().iter().all(|sh| {
+            let src = sh.data().src.clone();
+            if !src.info().done {
+                return false;
+            }
+            sh.src_formulas.lock().is_ok_and(|st| {
+                matches!(
+                    st.as_ref(),
+                    Some(FormulaScan::Done { src: w, .. } | FormulaScan::TooLarge { src: w, .. })
+                        if same_src(w, &src)
+                )
+            })
+        })
+    }
+
+    /// Formulas stored in the workbook that this version cannot calculate (workbook defined
+    /// names, functions it does not implement, 3D, structured or external references): they
+    /// keep showing the values saved in the file and are not recalculated when their inputs
+    /// change. One message per sheet and reason, e.g. "Sheet1: 3 formulas use defined names
+    /// ...". Known once [`Document::source_formulas_ready`] (empty before).
+    pub fn formulas_not_recalculated(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, sh) in self.shared.sheet_list().iter().enumerate() {
+            let src = sh.data().src.clone();
+            let Ok(st) = sh.src_formulas.lock() else {
+                continue;
+            };
+            let skipped = match st.as_ref() {
+                Some(
+                    FormulaScan::Done {
+                        src: w, skipped, ..
+                    }
+                    | FormulaScan::TooLarge {
+                        src: w, skipped, ..
+                    },
+                ) if same_src(w, &src) => skipped,
+                _ => continue,
+            };
+            let name = self.meta.get(i).map_or("", |m| m.name.as_str());
+            for &(why, n) in skipped.counts() {
+                let what = if n == 1 {
+                    "formula uses"
+                } else {
+                    "formulas use"
+                };
+                out.push(format!(
+                    "{name}: {n} {what} {} and keep{} the value saved in the file (not \
+                     recalculated)",
+                    why.describe(),
+                    if n == 1 { "s" } else { "" }
+                ));
+            }
+        }
+        out
     }
 
     /// Source cells holding formulas (SOURCE coordinates) of every sheet, from the background
@@ -310,10 +372,10 @@ impl Document {
                 }
                 let state = sh.src_formulas.lock().map_err(|_| poisoned())?;
                 match state.as_ref() {
-                    Some(FormulaScan::Done { src: w, cells }) if same_src(w, src) => {
+                    Some(FormulaScan::Done { src: w, cells, .. }) if same_src(w, src) => {
                         out.push(cells.clone())
                     }
-                    Some(FormulaScan::TooLarge { src: w, cells }) if same_src(w, src) => {
+                    Some(FormulaScan::TooLarge { src: w, cells, .. }) if same_src(w, src) => {
                         return Err(DocError::Unsupported(format!(
                             "a sheet of this workbook has {cells} cells; rows and columns can \
                              be inserted or deleted in workbooks whose sheets have up to \
@@ -355,11 +417,18 @@ pub enum FormulaScan {
     Done {
         src: Weak<dyn TableSource>,
         cells: SourceCells,
+        /// Formulas left unregistered (the engine cannot calculate them).
+        skipped: Skipped,
     },
-    /// More than [`MAX_FORMULA_SCAN`] cells: not scanned.
+    /// More than [`MAX_FORMULA_SCAN`] cells: not scanned for structural edits. The formulas
+    /// were still registered with the engine when the source could enumerate them cheaply
+    /// (`registered`, SOURCE coordinates).
     TooLarge {
         src: Weak<dyn TableSource>,
         cells: u64,
+        registered: Option<SourceCells>,
+        /// Formulas left unregistered (the engine cannot calculate them).
+        skipped: Skipped,
     },
 }
 
@@ -388,29 +457,59 @@ fn same_src(w: &Weak<dyn TableSource>, src: &Arc<dyn TableSource>) -> bool {
 }
 
 /// Body of the scan thread: stops as soon as the sheet no longer shows `src` (closed, saved
-/// over, released before a replace).
-fn scan_thread(sheet: Weak<Sheet>, src: Arc<dyn TableSource>, done: Arc<AtomicU64>) {
+/// over, released before a replace). Once the formulas are known they are registered with
+/// the formula engine (`crate::source::register`) before the scan reports `Done`, so a
+/// structural edit (which waits for `Done`) always finds them registered.
+/// Scans (and registers with the engine of epoch `epoch`, see `DocShared::calc_epoch`) the
+/// formulas of `src`.
+fn scan_thread(
+    sheet: Weak<Sheet>,
+    src: Arc<dyn TableSource>,
+    done: Arc<AtomicU64>,
+    cells: u64,
+    epoch: u64,
+) {
     let alive = || {
         sheet
             .upgrade()
             .is_some_and(|s| std::ptr::addr_eq(Arc::as_ptr(&s.data().src), Arc::as_ptr(&src)))
     };
-    let found = scan_source_formulas(&*src, &alive, &done);
+    let too_large = cells > MAX_FORMULA_SCAN;
+    let found = scan_source_formulas(&*src, &alive, &done, too_large);
     let Some(sh) = sheet.upgrade() else { return };
+    let (registered, skipped) = match (&found, sh.doc.upgrade()) {
+        (Some(list), Some(doc)) => crate::source::register(&doc, &sh, &src, list, epoch),
+        _ => (false, Skipped::default()),
+    };
     let Ok(mut state) = sh.src_formulas.lock() else {
         return;
     };
     let ours =
         matches!(state.as_ref(), Some(FormulaScan::Running { src: w, .. }) if same_src(w, &src));
-    if ours {
-        *state = found.map(|cells| FormulaScan::Done {
-            src: Arc::downgrade(&src),
-            cells: Arc::new(cells),
-        });
+    if !ours {
+        return;
     }
+    let positions =
+        found.map(|list| Arc::new(list.iter().map(|f| (f.row, f.col)).collect::<Vec<_>>()));
+    *state = match (too_large, positions) {
+        (true, p) => Some(FormulaScan::TooLarge {
+            src: Arc::downgrade(&src),
+            cells,
+            registered: p.filter(|_| registered),
+            skipped,
+        }),
+        (false, Some(cells)) => Some(FormulaScan::Done {
+            src: Arc::downgrade(&src),
+            cells,
+            skipped,
+        }),
+        (false, None) => None,
+    };
 }
 
-/// Source cells that store a formula (SOURCE coordinates), or None when `alive` turned false.
+/// Formulas stored in the source (SOURCE coordinates, row-major), or None when `alive`
+/// turned false (or, for a source larger than [`MAX_FORMULA_SCAN`] cells, when it cannot
+/// enumerate them cheaply).
 ///
 /// Asks the source to enumerate its formulas (O(formulas)); a source that cannot
 /// (`for_each_formula` returns None) or fails is probed cell by cell instead.
@@ -418,15 +517,20 @@ fn scan_source_formulas(
     src: &dyn TableSource,
     alive: &dyn Fn() -> bool,
     done: &AtomicU64,
-) -> Option<Vec<(Row, Col)>> {
+    too_large: bool,
+) -> Option<Vec<SrcFormula>> {
     if !alive() {
         return None;
     }
     let cancel = Cancel::new();
     let mut out = Vec::new();
     let mut gone = false;
-    let r = src.for_each_formula(&cancel, &mut |r, c, _| {
-        out.push((r, c));
+    let r = src.for_each_formula(&cancel, &mut |row, col, text| {
+        out.push(SrcFormula {
+            row,
+            col,
+            text: text.into(),
+        });
         if out.len() % 1024 == 0 && !alive() {
             gone = true;
             cancel.cancel();
@@ -435,19 +539,20 @@ fn scan_source_formulas(
     match r {
         Some(Ok(())) if !gone => Some(out),
         Some(_) if gone || !alive() => None,
+        _ if too_large => None,
         // Cannot enumerate (or failed): probe.
         _ => probe_source_formulas(src, alive, done),
     }
 }
 
-/// Source cells that store a formula (SOURCE coordinates), or None when `alive` turned false.
+/// Formulas stored in the source (SOURCE coordinates), or None when `alive` turned false.
 ///
 /// Probes every cell, O(rows x cols): the fallback for sources without `for_each_formula`.
 fn probe_source_formulas(
     src: &dyn TableSource,
     alive: &dyn Fn() -> bool,
     done: &AtomicU64,
-) -> Option<Vec<(Row, Col)>> {
+) -> Option<Vec<SrcFormula>> {
     let info = src.info();
     let mut out = Vec::new();
     for r in 0..info.rows {
@@ -458,8 +563,12 @@ fn probe_source_formulas(
             done.store(r * info.cols as u64, Ordering::Relaxed);
         }
         for c in 0..info.cols {
-            if src.formula(r, c).is_some() {
-                out.push((r, c));
+            if let Some(text) = src.formula(r, c) {
+                out.push(SrcFormula {
+                    row: r,
+                    col: c,
+                    text: text.into(),
+                });
             }
         }
     }
@@ -489,6 +598,25 @@ pub struct AxisEdit {
 }
 
 impl AxisEdit {
+    /// The cells whose contents move (or go): every row (column) from the edit on.
+    fn band(self) -> CellRange {
+        if self.rows {
+            CellRange {
+                r0: self.at.min(vg_formula::MAX_ROW),
+                c0: 0,
+                r1: vg_formula::MAX_ROW,
+                c1: vg_formula::MAX_COL as Col,
+            }
+        } else {
+            CellRange {
+                r0: 0,
+                c0: self.at.min(vg_formula::MAX_COL) as Col,
+                r1: vg_formula::MAX_ROW,
+                c1: vg_formula::MAX_COL as Col,
+            }
+        }
+    }
+
     fn of(e: &RefEdit) -> Option<AxisEdit> {
         let (rows, insert, at, n) = match *e {
             RefEdit::InsertRows { at, n } => (true, true, at, n),
@@ -650,6 +778,9 @@ fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
                 None => o.cells.remove(k),
             };
         }
+        // Their content changed: no value computed for what they held may show (keys and
+        // the calculated values are both still in the edited coordinates here).
+        o.forget_calc(d.cells.iter().map(|c| c.0));
         if let Some(ax) = d.shift {
             let inv = ax.inverse();
             rekey(&mut o.cells, inv);
@@ -669,14 +800,32 @@ fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
             p.0.clone()
         }
     };
-    // Spill cells are derived and keyed by the old coordinates: drop them; the recalculation
-    // that follows rebuilds them.
-    if d.shift.is_some() || d.rows_map.0 != d.rows_map.1 || d.cols_map.0 != d.cols_map.1 {
-        o.spill = Arc::new(crate::overlay::SpillCells::stale());
-    }
     o.rows_map = pick(&d.rows_map);
     o.cols_map = pick(&d.cols_map);
     o.appended = if forward { d.appended.1 } else { d.appended.0 };
+    // Spill cells are derived and keyed by the old coordinates: drop them; the recalculation
+    // that follows rebuilds them. Recalculated source values move with their cells, and the
+    // cells of source arrays stay masked (in their new coordinates) so no array is ever
+    // blocked by its own cached cells in between.
+    if d.shift.is_some() || d.rows_map.0 != d.rows_map.1 || d.cols_map.0 != d.cols_map.1 {
+        let mut calc = o.spill.calc.clone();
+        if let Some(ax) = d.shift {
+            rekey(
+                Arc::make_mut(&mut calc),
+                if forward { ax } else { ax.inverse() },
+            );
+        }
+        let masked = Arc::new(o.masked_keys());
+        o.spill = Arc::new(crate::overlay::SpillCells::stale().with_source(
+            FxHashSet::default(),
+            calc,
+            masked,
+        ));
+    }
+    if forward {
+        // The rewritten cells (keys in the new coordinates, like the values now).
+        o.forget_calc(d.cells.iter().map(|c| c.0));
+    }
 }
 
 fn single(k: Key) -> CellRange {
@@ -702,6 +851,7 @@ pub(crate) fn apply_change(doc: &DocShared, ch: &StructureChange, forward: bool)
             let Ok(mut st) = sh.state.write() else {
                 continue;
             };
+            let old_data = st.data.clone();
             let mut o = (*st.data.overlay).clone();
             apply_delta(&mut o, d, forward);
             let base = if forward {
@@ -717,7 +867,25 @@ pub(crate) fn apply_change(doc: &DocShared, ch: &StructureChange, forward: bool)
                 st.view = None;
             }
             if d.shift.is_some() || d.blocks.0 != d.blocks.1 {
-                resync(&mut calc, d.sheet, &st.data, &st.blocks);
+                let data = st.data.clone();
+                let blocks = st.blocks.clone();
+                drop(st);
+                let src_cells = crate::source::scanned(&sh);
+                resync(
+                    &mut calc,
+                    doc,
+                    d.sheet,
+                    Some(&old_data),
+                    &data,
+                    &blocks,
+                    src_cells.as_deref().map(|v| v.as_slice()),
+                );
+                if let Some(ax) = d.shift {
+                    // Formulas whose text did not change but that read a range whose contents
+                    // moved (a whole column or row, a range ending past the edit), here or on
+                    // another sheet, were registered with their old results: recalculate them.
+                    calc.f.mark_range_readers_changed(d.sheet, ax.band());
+                }
                 continue;
             }
             for (k, old, new) in &d.cells {
@@ -728,9 +896,15 @@ pub(crate) fn apply_change(doc: &DocShared, ch: &StructureChange, forward: bool)
                             calc.any = true;
                         }
                     }
-                    _ => {
+                    target => {
                         calc.f.clear(d.sheet, single(*k));
                         calc.f.mark_changed(d.sheet, at);
+                        if target.is_none() {
+                            // A rewritten source formula is undone: the source's shows again.
+                            crate::source::restore(
+                                doc, &mut calc, d.sheet, &st.data, &st.blocks, *k,
+                            );
+                        }
                     }
                 }
             }

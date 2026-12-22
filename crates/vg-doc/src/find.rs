@@ -724,7 +724,7 @@ impl Scanner {
             }
             let p = self.shared.provider();
             if calc.f.recalc(&p, crate::calc::SLICE, &self.st.cancel) {
-                self.shared.write_back(&mut *calc.f, None);
+                self.shared.write_back(&mut calc, true);
                 return Ok(());
             }
             drop(calc);

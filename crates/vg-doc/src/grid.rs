@@ -331,6 +331,10 @@ impl GridModel for Sheet {
                 if let Some(e) = data.edit(a.row, a.col) {
                     return e.input.to_string();
                 }
+                // An array formula stored in the source.
+                if let Some(f) = data.formula(a.row, a.col) {
+                    return format!("={f}");
+                }
             }
             return String::new();
         }

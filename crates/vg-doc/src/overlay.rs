@@ -276,6 +276,23 @@ pub struct Overlay {
     /// must see only real data or the spill would block itself.
     /// Shared (copy-on-write) between overlay snapshots: user edits never copy or re-index it.
     pub spill: Arc<SpillCells>,
+    /// Array formulas stored in the source (XLSX), in SOURCE coordinates: set once the
+    /// sheet's source formulas are registered with the formula engine (`crate::source`).
+    /// The other cells of their ranges hold cached values in the file; they are formula
+    /// output, never data (see [`SpillCells::masked`]).
+    pub src_arrays: Arc<Vec<SrcArray>>,
+}
+
+/// An array formula stored in the source (SOURCE coordinates).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SrcArray {
+    /// Anchor (the cell holding the formula text).
+    pub anchor: Key,
+    /// The array range in the file (anchor included): a dynamic array's spill extent at
+    /// save time, or a legacy array's fixed range.
+    pub last: Key,
+    /// Dynamic (spilling) rather than legacy Ctrl+Shift+Enter.
+    pub dynamic: bool,
 }
 
 /// The computed spill cells of one sheet with what readers need about them, computed once when
@@ -294,12 +311,29 @@ pub struct SpillCells {
     /// Left behind by a structural edit (the keys are out of date): the next write-back
     /// rebuilds it whether or not the engine reports changes.
     pub stale: bool,
+    /// Anchors (in `anchors`) of legacy Ctrl+Shift+Enter array formulas (saved as such).
+    pub fixed: FxHashSet<Key>,
+    /// Recalculated results of formulas stored in the source whose value now differs from
+    /// the cached value in the file. Unlike `map`, visible to the formula provider (it is
+    /// what the cell holds). A user edit at the same key takes precedence.
+    /// Shared between snapshots (rebuilt only when it changes).
+    pub calc: Arc<FxHashMap<Key, Value>>,
+    /// Source cells inside the range of an array formula stored in the source (other than
+    /// its anchor): they hold cached values in the file but are formula output, so they read
+    /// as empty unless `map` (the current spill) or a user edit gives them a value. Applies
+    /// to the formula provider too: an array must never be blocked by its own cached cells.
+    /// Shared between snapshots (rebuilt only when the axis maps change).
+    pub masked: Arc<FxHashSet<Key>>,
     index: OnceLock<EditIndex>,
 }
 
 impl PartialEq for SpillCells {
     fn eq(&self, other: &Self) -> bool {
-        self.map == other.map && self.anchors == other.anchors
+        self.map == other.map
+            && self.anchors == other.anchors
+            && self.fixed == other.fixed
+            && self.calc == other.calc
+            && self.masked == other.masked
     }
 }
 
@@ -311,8 +345,31 @@ impl SpillCells {
             map,
             anchors: FxHashMap::default(),
             stale: false,
+            fixed: FxHashSet::default(),
+            calc: Arc::default(),
+            masked: Arc::default(),
             index: OnceLock::new(),
         }
+    }
+
+    /// Sets the legacy-array anchors, the recalculated source formula values and the masked
+    /// source array cells (see the fields).
+    pub fn with_source(
+        mut self,
+        fixed: FxHashSet<Key>,
+        calc: Arc<FxHashMap<Key, Value>>,
+        masked: Arc<FxHashSet<Key>>,
+    ) -> SpillCells {
+        self.fixed = fixed;
+        self.calc = calc;
+        self.masked = masked;
+        self
+    }
+
+    /// True when the set holds anything a reader of the provider view must see (the
+    /// recalculated source formula values or masked cells).
+    pub fn has_source(&self) -> bool {
+        !self.calc.is_empty() || !self.masked.is_empty()
     }
 
     /// Records the spill extent of each anchor (see [`SpillCells::anchors`]).
@@ -330,7 +387,14 @@ impl SpillCells {
     }
 
     fn index(&self) -> &EditIndex {
-        self.index.get_or_init(|| EditIndex::build(self.map.keys()))
+        self.index.get_or_init(|| {
+            EditIndex::build(
+                self.map
+                    .keys()
+                    .chain(self.calc.keys())
+                    .chain(self.masked.iter()),
+            )
+        })
     }
 }
 
@@ -339,6 +403,7 @@ impl Overlay {
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
             && self.spill.map.is_empty()
+            && !self.spill.has_source()
             && self.appended == 0
             && !self.is_mapped()
     }
@@ -347,14 +412,89 @@ impl Overlay {
     pub fn set_spill(&mut self, values: FxHashMap<Key, Value>) {
         self.spill = Arc::new(SpillCells::new(values));
     }
-    /// Like [`Overlay::set_spill`], also recording each spilling anchor's extent.
-    pub fn set_spill_anchored(
-        &mut self,
-        values: FxHashMap<Key, Value>,
-        anchors: FxHashMap<Key, Key>,
-    ) {
-        self.spill = Arc::new(SpillCells::new(values).with_anchors(anchors));
+    /// Logical cell of source cell (sr, sc) under this overlay's axis maps (None when its row
+    /// or column was deleted). `inv` caches the inverse maps for many lookups.
+    pub fn logical_of(&self, inv: &SrcInverse, sr: Row, sc: Col) -> Option<Key> {
+        let r = match &inv.rows {
+            Some(i) => i.get(sr)?,
+            None => sr,
+        };
+        let c = match &inv.cols {
+            Some(i) => i.get(sc as u64)? as Col,
+            None => sc,
+        };
+        Some((r, c))
     }
+
+    /// Inverse axis maps for [`Overlay::logical_of`].
+    pub fn src_inverse(&self) -> SrcInverse {
+        SrcInverse {
+            rows: self.rows_map.as_ref().map(|m| m.inverse()),
+            cols: self.cols_map.as_ref().map(|m| m.inverse()),
+        }
+    }
+
+    /// Drops the recalculated source values ([`SpillCells::calc`]) of `keys`: their content
+    /// changed (an edit, its undo or redo, a clear), so a value computed for what they held
+    /// before must not show; the next recalculation publishes what they hold now.
+    pub fn forget_calc(&mut self, keys: impl IntoIterator<Item = Key>) {
+        let cur = self.spill.clone();
+        if cur.calc.is_empty() {
+            return;
+        }
+        let mut calc = cur.calc.clone();
+        let mut any = false;
+        for k in keys {
+            if calc.contains_key(&k) {
+                Arc::make_mut(&mut calc).remove(&k);
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        let mut fresh = SpillCells::new(cur.map.clone())
+            .with_anchors(cur.anchors.clone())
+            .with_source(cur.fixed.clone(), calc, cur.masked.clone());
+        fresh.stale = cur.stale;
+        self.spill = Arc::new(fresh);
+    }
+
+    /// [`Overlay::forget_calc`] of every cell of `range` (walks the map, not the range).
+    pub fn forget_calc_in(&mut self, range: vg_core::CellRange) {
+        let keys: Vec<Key> = self
+            .spill
+            .calc
+            .keys()
+            .filter(|k| range.contains(vg_core::CellRef { row: k.0, col: k.1 }))
+            .copied()
+            .collect();
+        self.forget_calc(keys);
+    }
+
+    /// Logical cells of the source array ranges other than their anchors (see
+    /// [`SpillCells::masked`]), under the current axis maps.
+    pub fn masked_keys(&self) -> FxHashSet<Key> {
+        let mut out = FxHashSet::default();
+        if self.src_arrays.is_empty() {
+            return out;
+        }
+        let inv = self.src_inverse();
+        for a in self.src_arrays.iter() {
+            for sr in a.anchor.0..=a.last.0 {
+                for sc in a.anchor.1..=a.last.1 {
+                    if (sr, sc) == a.anchor {
+                        continue;
+                    }
+                    if let Some(k) = self.logical_of(&inv, sr, sc) {
+                        out.insert(k);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// True when rows or columns were inserted/deleted (logical != source coordinates).
     pub fn is_mapped(&self) -> bool {
         self.rows_map.is_some() || self.cols_map.is_some()
@@ -366,6 +506,12 @@ impl Overlay {
     pub fn max_col_with_spill(&self) -> Option<Col> {
         self.max_col().max(self.spill.max_col)
     }
+}
+
+/// Inverse axis maps (source -> logical) of an overlay; see [`Overlay::logical_of`].
+pub struct SrcInverse {
+    rows: Option<Inverse>,
+    cols: Option<Inverse>,
 }
 
 /// Per-snapshot lookup structures for fast column scans.
@@ -483,9 +629,15 @@ impl LogicalTable {
         !self.hide_spill && !self.overlay.spill.map.is_empty()
     }
 
-    /// True when any cell of the overlay can differ from the source (edits or visible spill).
+    /// Whether any derived cell is visible in this view (spill cells, recalculated or masked
+    /// source cells).
+    fn derived(&self) -> bool {
+        self.spills() || self.overlay.spill.has_source()
+    }
+
+    /// True when any cell of the overlay can differ from the source (edits or derived cells).
     pub fn has_cell_edits(&self) -> bool {
-        !self.overlay.cells.is_empty() || self.spills()
+        !self.overlay.cells.is_empty() || self.derived()
     }
 
     /// Index of the user's edits.
@@ -497,7 +649,7 @@ impl LogicalTable {
     /// Whether logical row `r` holds an edit or a visible spill cell.
     fn row_has_cells(&self, r: Row) -> bool {
         (!self.overlay.cells.is_empty() && self.index().rows.contains(&r))
-            || (self.spills() && self.overlay.spill.index().rows.contains(&r))
+            || (self.derived() && self.overlay.spill.index().rows.contains(&r))
     }
 
     /// Ascending rows of column `col` with edits, and with visible spill cells.
@@ -507,7 +659,7 @@ impl LogicalTable {
         } else {
             self.index().by_col.get(&col).map_or(&[][..], |v| v)
         };
-        let b = if self.spills() {
+        let b = if self.derived() {
             self.overlay
                 .spill
                 .index()
@@ -570,8 +722,19 @@ impl LogicalTable {
         if let Some(e) = self.overlay.cells.get(&(r, c)) {
             return Some(edited(e));
         }
+        let sp = &self.overlay.spill;
         if self.spills() {
-            return self.overlay.spill.map.get(&(r, c)).map(Raw::from);
+            if let Some(v) = sp.map.get(&(r, c)) {
+                return Some(Raw::from(v));
+            }
+        }
+        if sp.has_source() {
+            if let Some(v) = sp.calc.get(&(r, c)) {
+                return Some(Raw::from(v));
+            }
+            if sp.masked.contains(&(r, c)) {
+                return Some(Raw::Empty);
+            }
         }
         None
     }
@@ -1084,5 +1247,57 @@ mod tests {
         assert_eq!(h.cols(), 2);
         assert_eq!(h.value(1, 0), Value::Number(1.0));
         assert!(!h.is_spilled(7, 2));
+    }
+
+    #[test]
+    fn recalculated_and_masked_source_cells_are_seen_by_every_reader() {
+        let mut o = Overlay::default();
+        // (1,0): a source array's cell still covered by its spill; (2,0): one it no longer
+        // covers; (3,1): a recalculated source formula.
+        let spill: FxHashMap<Key, Value> = [((1, 0), Value::Number(10.0))].into_iter().collect();
+        let calc: FxHashMap<Key, Value> =
+            [((3, 1), Value::Text("new".into()))].into_iter().collect();
+        let masked: FxHashSet<Key> = [(1, 0), (2, 0)].into_iter().collect();
+        o.spill = Arc::new(SpillCells::new(spill).with_source(
+            FxHashSet::default(),
+            Arc::new(calc),
+            Arc::new(masked),
+        ));
+        o.cells.insert(
+            (2, 0),
+            CellEdit {
+                input: "x".into(),
+                value: Value::Text("x".into()),
+                formula: false,
+            },
+        );
+        let t = Arc::new(lt(o.clone()));
+        assert_eq!(t.value(1, 0), Value::Number(10.0));
+        assert_eq!(t.value(2, 0), Value::Text("x".into()), "an edit wins");
+        assert_eq!(t.value(3, 1), Value::Text("new".into()));
+        let h = t.hiding_spill();
+        // The provider sees no spill value, never the source's cached values in masked
+        // cells, and the recalculated source value.
+        assert_eq!(h.value(1, 0), Value::Empty);
+        assert_eq!(h.value(3, 1), Value::Text("new".into()));
+        o.cells.clear();
+        let t = Arc::new(lt(o));
+        assert_eq!(t.value(2, 0), Value::Empty, "masked, not the cached 2");
+        for view in [t.clone(), t.hiding_spill()] {
+            let mut col0 = vec![];
+            view.scan_col(0, 0..5, &Cancel::new(), &mut |r, raw| {
+                col0.push((r, raw.to_value()))
+            })
+            .unwrap();
+            assert_eq!(col0[2], (2, Value::Empty));
+            let mut rows = vec![];
+            view.read(0..5, 0..2, &mut |r, cells| {
+                rows.push((r, cells.iter().map(|c| c.to_value()).collect::<Vec<_>>()))
+            })
+            .unwrap();
+            assert_eq!(rows[2].1[0], Value::Empty);
+            assert_eq!(rows[3].1[1], Value::Text("new".into()));
+            assert_eq!(rows[4].1[0], Value::Number(4.0));
+        }
     }
 }

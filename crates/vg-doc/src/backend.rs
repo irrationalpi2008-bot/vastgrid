@@ -66,6 +66,89 @@ pub trait Formulas: Send {
     fn spill_anchor(&self, _s: SheetId, _at: CellRef) -> Option<CellRef> {
         None
     }
+    /// Whether this implementation registers the formulas stored in the source (XLSX) with
+    /// their cached values (`set_formula_cached`), so they recalculate after edits. When
+    /// false, source formulas only ever show their cached values.
+    fn tracks_source(&self) -> bool {
+        false
+    }
+    /// Stores a formula with explicit array semantics (dirty, like `set_formula`).
+    fn set_formula_mode(
+        &mut self,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        _mode: vg_formula::ArrayMode,
+    ) -> std::result::Result<(), String> {
+        self.set_formula(s, at, src)
+    }
+    /// Registers a formula with a known result without evaluating it (see
+    /// `vg_formula::Engine::set_formula_cached`).
+    fn set_formula_cached(
+        &mut self,
+        _p: &dyn CellProvider,
+        _s: SheetId,
+        _at: CellRef,
+        _src: &str,
+        _mode: vg_formula::ArrayMode,
+        _cached: Value,
+    ) -> std::result::Result<(), String> {
+        Err("cached formulas are not supported".into())
+    }
+    /// Registers a formula stored in the source: with its cached result (nothing evaluated)
+    /// or dirty when `cached` is None, unless the engine cannot calculate it (see
+    /// `vg_formula::Engine::set_formula_stored`); then nothing is stored and the reason is
+    /// returned.
+    fn set_formula_stored(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: vg_formula::ArrayMode,
+        cached: Option<Value>,
+    ) -> std::result::Result<(), vg_formula::Unsupported> {
+        match cached {
+            Some(v) => self.set_formula_cached(p, s, at, src, mode, v),
+            None => self.set_formula_mode(s, at, src, mode),
+        }
+        .map_err(|_| vg_formula::Unsupported::Syntax)
+    }
+    /// What in `src` the engine cannot calculate, if anything (see
+    /// `vg_formula::Engine::unsupported`).
+    fn unsupported(
+        &mut self,
+        _p: &dyn CellProvider,
+        _src: &str,
+    ) -> Option<vg_formula::Unsupported> {
+        None
+    }
+    /// Array semantics of the formula stored at `at` (None: no stored formula there).
+    fn array_mode(&self, _s: SheetId, _at: CellRef) -> Option<vg_formula::ArrayMode> {
+        None
+    }
+    /// The settled result of the formula at `at` in the form `set_formula_cached` takes
+    /// (None when it is not final).
+    fn cached_result(&self, _s: SheetId, _at: CellRef) -> Option<Value> {
+        None
+    }
+    /// Cells of `range` that store a formula (formula blocks excluded).
+    fn formulas_in(&self, _s: SheetId, _range: CellRange) -> Vec<CellRef> {
+        Vec::new()
+    }
+    /// Input cells of `range` changed: dirty their dependents.
+    fn mark_range_changed(&mut self, s: SheetId, range: CellRange) {
+        for row in range.r0..=range.r1.min(range.r0.saturating_add(64)) {
+            for col in range.c0..=range.c1.min(range.c0.saturating_add(64)) {
+                self.mark_changed(s, CellRef { row, col });
+            }
+        }
+    }
+    /// The contents of `range` moved (an insert or delete): dirty the formulas that read a
+    /// range intersecting it.
+    fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
+        self.mark_range_changed(s, range);
+    }
 }
 
 pub struct XlsxWrite<'a> {
@@ -329,8 +412,9 @@ impl EngineFormulas {
         let opts = self.opts.clone();
         self.engine.get_or_insert_with(|| {
             // Formulas the user enters get Excel 365 dynamic-array (spill) semantics. Formulas
-            // of an opened XLSX are never registered here (their cached values are used), so
-            // the file's legacy/dynamic flag has no bearing on the engine.
+            // stored in an opened XLSX are registered with their cached values and the file's
+            // own array semantics (`crate::source`): nothing is evaluated at open, and they
+            // recalculate when their inputs change.
             let mut e = vg_formula::Engine::new(Arc::new(vg_fn::default_registry()), opts);
             e.set_dynamic_arrays(true);
             e
@@ -401,5 +485,69 @@ impl Formulas for EngineFormulas {
     }
     fn spill_anchor(&self, s: SheetId, at: CellRef) -> Option<CellRef> {
         self.engine.as_ref().and_then(|e| e.spill_anchor(s, at))
+    }
+    fn tracks_source(&self) -> bool {
+        true
+    }
+    fn set_formula_mode(
+        &mut self,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: vg_formula::ArrayMode,
+    ) -> std::result::Result<(), String> {
+        self.engine()
+            .set_formula_array(s, at, src, mode)
+            .map_err(|e| e.to_string())
+    }
+    fn set_formula_cached(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: vg_formula::ArrayMode,
+        cached: Value,
+    ) -> std::result::Result<(), String> {
+        self.engine()
+            .set_formula_cached(p, s, at, src, mode, cached)
+            .map_err(|e| e.to_string())
+    }
+    fn set_formula_stored(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        src: &str,
+        mode: vg_formula::ArrayMode,
+        cached: Option<Value>,
+    ) -> std::result::Result<(), vg_formula::Unsupported> {
+        self.engine()
+            .set_formula_stored(p, s, at, src, mode, cached)
+    }
+    fn unsupported(&mut self, p: &dyn CellProvider, src: &str) -> Option<vg_formula::Unsupported> {
+        self.engine().unsupported(p, src)
+    }
+    fn array_mode(&self, s: SheetId, at: CellRef) -> Option<vg_formula::ArrayMode> {
+        self.engine.as_ref().and_then(|e| e.array_mode(s, at))
+    }
+    fn cached_result(&self, s: SheetId, at: CellRef) -> Option<Value> {
+        self.engine.as_ref().and_then(|e| e.cached_result(s, at))
+    }
+    fn formulas_in(&self, s: SheetId, range: CellRange) -> Vec<CellRef> {
+        match &self.engine {
+            Some(e) => e.formulas_in(s, range),
+            None => Vec::new(),
+        }
+    }
+    fn mark_range_changed(&mut self, s: SheetId, range: CellRange) {
+        if let Some(e) = &mut self.engine {
+            e.mark_range_changed(s, range);
+        }
+    }
+    fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
+        if let Some(e) = &mut self.engine {
+            e.mark_range_readers_changed(s, range);
+        }
     }
 }

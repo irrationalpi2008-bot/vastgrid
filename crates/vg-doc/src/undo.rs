@@ -11,7 +11,7 @@ use crate::shared::{Block, DocShared};
 pub use crate::structure::StructureChange;
 use crate::DocEvent;
 use std::sync::Arc;
-use vg_core::{CellRange, CellRef, Col, SheetId};
+use vg_core::{CellRange, CellRef, Col, Row, SheetId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
@@ -61,11 +61,53 @@ pub const WHOLE_SHEET: CellRange = CellRange {
     c1: vg_formula::MAX_COL as Col,
 };
 
-/// Drops every formula the engine holds for `sheet` and registers the sheet's blocks and
-/// overlay formulas again (after its coordinates changed). Blocks go first: a block replaces
-/// formulas underneath it, while overlay formulas inside a block take precedence over it.
-pub fn resync(calc: &mut Calc, sheet: SheetId, data: &LogicalTable, blocks: &[Block]) {
+/// Drops every formula the engine holds for `sheet` and registers the sheet's formulas again
+/// (after its coordinates changed): the formulas stored in the source that nothing hides
+/// (`src_cells`, SOURCE coordinates, when they were registered; each keeps the result the
+/// engine had for it at its position in `old`, see `crate::source::reregister`), then the
+/// blocks and the overlay formulas, which are evaluated again. Source formulas go first so
+/// that re-registering the others dirties those that read them; blocks go before overlay
+/// formulas: a block replaces formulas underneath it, while overlay formulas inside a block
+/// take precedence over it.
+pub fn resync(
+    calc: &mut Calc,
+    doc: &DocShared,
+    sheet: SheetId,
+    old: Option<&LogicalTable>,
+    data: &LogicalTable,
+    blocks: &[Block],
+    src_cells: Option<&[(Row, Col)]>,
+) {
+    let prior: Vec<_> = match (src_cells, calc.f.tracks_source()) {
+        (Some(cells), true) => {
+            let inv = old.map(|o| o.overlay.src_inverse());
+            cells
+                .iter()
+                .map(|&(sr, sc)| {
+                    let key = match (old, &inv) {
+                        (Some(o), Some(inv)) => o.overlay.logical_of(inv, sr, sc),
+                        _ => None,
+                    };
+                    // The engine's result there was this source formula's only if nothing
+                    // hid it.
+                    let value = key.and_then(|k| {
+                        let o = old?;
+                        if o.edit(k.0, k.1).is_some() {
+                            return None;
+                        }
+                        calc.f.cached_result(sheet, CellRef { row: k.0, col: k.1 })
+                    });
+                    ((sr, sc), key, value)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     calc.f.clear(sheet, WHOLE_SHEET);
+    if !prior.is_empty() {
+        let p = doc.provider();
+        crate::source::reregister(calc, &p, sheet, data, blocks, &prior);
+    }
     for b in blocks {
         if calc.f.set_block(sheet, b.range, &b.anchor).is_ok() {
             calc.any = true;
@@ -137,6 +179,7 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
                         for c in removed {
                             o.cells.remove(&c.key);
                         }
+                        o.forget_calc_in(block.range);
                     });
                     st.blocks.push(block.clone());
                     let _ = calc.f.set_block(*sheet, block.range, &block.anchor);
@@ -152,7 +195,11 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
                                 o.cells.insert(c.key, e.clone());
                             }
                         }
+                        o.forget_calc_in(block.range);
                     });
+                    // Source formulas the block covered show again.
+                    let (data, blocks) = (st.data.clone(), st.blocks.clone());
+                    crate::source::restore_range(doc, &mut calc, &sh, &data, &blocks, block.range);
                     for c in removed {
                         if let Some(e) = c.old.as_ref().filter(|e| e.formula) {
                             let _ = calc.f.set_formula(*sheet, cell(c.key), &e.input[1..]);
@@ -195,9 +242,15 @@ pub fn set_cells(
             return;
         };
         let Ok(mut st) = sh.state.write() else { return };
+        // Whether the engine holds a formula there that the new content replaces: an overlay
+        // formula, or a source formula it registered.
+        let tracks = calc.f.tracks_source();
         let prev: Vec<bool> = targets
             .iter()
-            .map(|(k, _, _)| st.data.edit(k.0, k.1).is_some_and(|e| e.formula))
+            .map(|(k, _, _)| {
+                st.data.edit(k.0, k.1).is_some_and(|e| e.formula)
+                    || (tracks && calc.f.array_mode(sheet, cell(*k)).is_some())
+            })
             .collect();
         st.update_overlay(|o| {
             for (k, e, f) in &targets {
@@ -213,6 +266,7 @@ pub fn set_cells(
             if let Some(a) = appended {
                 o.appended = a;
             }
+            o.forget_calc(targets.iter().map(|t| t.0));
         });
         for ((k, e, _), was_formula) in targets.iter().zip(prev) {
             match e {
@@ -225,6 +279,10 @@ pub fn set_cells(
                         calc.f.clear(sheet, single(*k));
                     }
                     calc.f.mark_changed(sheet, cell(*k));
+                    if e.is_none() && tracks {
+                        // Back to the source: a formula stored there shows (and counts) again.
+                        crate::source::restore(doc, &mut calc, sheet, &st.data, &st.blocks, *k);
+                    }
                 }
             }
         }
