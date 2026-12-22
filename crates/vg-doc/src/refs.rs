@@ -20,7 +20,6 @@ pub(crate) enum RefEdit {
     /// Columns `at..at + n` deleted.
     DeleteCols { at: Col, n: u32 },
     /// Cut-paste of `from` so that its top-left lands on `to` (same sheet).
-    #[allow(dead_code)] // Used by the clipboard (cut-paste).
     Move { from: CellRange, to: CellRef },
 }
 
