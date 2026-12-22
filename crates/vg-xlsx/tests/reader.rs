@@ -5,8 +5,8 @@ use common::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use vg_core::{
-    Cancel, ColType, CoreError, DateSystem, ErrorKind, Notifier, SheetId, TableSource, Value,
-    WorkbookSource,
+    ArrayFormula, Cancel, ColType, CoreError, DateSystem, ErrorKind, Notifier, SheetId,
+    TableSource, Value, WorkbookSource,
 };
 use vg_xlsx::{open_workbook_bytes, ReadOptions};
 
@@ -738,11 +738,110 @@ fn shared_dependent_before_master_is_resolved() {
 }
 
 #[test]
-fn array_formulas_are_reported_as_dropped() {
+fn array_formulas_keep_their_range_and_are_not_dropped() {
     let data = r#"<row r="1"><c r="D1"><f t="array" ref="D1:D3">A1:A3*2</f><v>2</v></c></row>"#;
     let b = open_all(Book::new().sheet("S", sheet_xml(data, "")).build());
-    assert_eq!(sheet0(&b).formula(0, 3).as_deref(), Some("A1:A3*2"));
-    assert!(b
-        .dropped_on_save()
-        .contains(&"array formulas (saved as ordinary formulas) on S".to_string()));
+    let t = sheet0(&b);
+    assert_eq!(t.formula(0, 3).as_deref(), Some("A1:A3*2"));
+    assert_eq!(
+        t.array_formula(0, 3),
+        Some(ArrayFormula {
+            first_row: 0,
+            first_col: 3,
+            last_row: 2,
+            last_col: 3,
+            dynamic: false,
+        })
+    );
+    assert_eq!(t.array_formula(1, 3), None);
+    assert_eq!(t.array_formula(0, 0), None);
+    assert!(b.dropped_on_save().is_empty(), "{:?}", b.dropped_on_save());
+}
+
+const METADATA: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="2"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="0" fCollapsed="0"/></ext></extLst></bk><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="2"><bk><rc t="1" v="0"/></bk><bk><rc t="1" v="1"/></bk></cellMetadata></metadata>"#;
+
+#[test]
+fn cm_attribute_marks_dynamic_array_anchors() {
+    let data = concat!(
+        r#"<row r="1"><c r="A1" cm="2"><f t="array" ref="A1:A3">_xlfn.SEQUENCE(3)</f><v>1</v></c>"#,
+        r#"<c r="B1" cm="1"><f t="array" ref="B1:B2">A1:A2</f><v>1</v></c>"#,
+        r#"<c r="C1"><f t="array" ref="C1">A1</f><v>1</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row>"#,
+    );
+    let mut book = Book::new().sheet("S", sheet_xml(data, ""));
+    book.extra_parts
+        .push(("xl/metadata.xml".into(), METADATA.as_bytes().to_vec()));
+    book.extra_overrides.push_str(r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>"#);
+    let mut bytes = book.build();
+    // Hand-add the workbook relationship by rebuilding the rels part.
+    bytes = add_metadata_rel(bytes);
+    let b = open_all(bytes);
+    let t = sheet0(&b);
+    assert_eq!(t.formula(0, 0).as_deref(), Some("SEQUENCE(3)"));
+    let a = t.array_formula(0, 0).unwrap();
+    assert!(a.dynamic);
+    assert_eq!((a.last_row, a.last_col), (2, 0));
+    assert!(!t.array_formula(0, 1).unwrap().dynamic, "fDynamic=0");
+    assert!(!t.array_formula(0, 2).unwrap().dynamic, "no cm");
+    assert!(b.dropped_on_save().is_empty(), "{:?}", b.dropped_on_save());
+}
+
+#[test]
+fn for_each_formula_expands_shared_formulas_row_major() {
+    let data = concat!(
+        r#"<row r="1"><c r="B1"><f t="shared" ref="B1:B3" si="0">A1*2</f><v>2</v></c><c r="A1"><v>1</v></c></row>"#,
+        r#"<row r="2"><c r="C2"><f>SUM(A1:A2)</f><v>1</v></c><c r="B2"><f t="shared" si="0"/><v>4</v></c></row>"#,
+        r#"<row r="3"><c r="B3"><f t="shared" si="0"/><v>6</v></c></row>"#,
+    );
+    let b = open_all(Book::new().sheet("S", sheet_xml(data, "")).build());
+    let t = sheet0(&b);
+    let mut got = Vec::new();
+    let r = t.for_each_formula(&Cancel::new(), &mut |r, c, f| {
+        got.push((r, c, f.to_string()))
+    });
+    assert!(matches!(r, Some(Ok(()))));
+    assert_eq!(
+        got,
+        vec![
+            (0, 1, "A1*2".to_string()),
+            (1, 1, "A2*2".to_string()),
+            (1, 2, "SUM(A1:A2)".to_string()),
+            (2, 1, "A3*2".to_string()),
+        ]
+    );
+    let c = Cancel::new();
+    c.cancel();
+    let r = t.for_each_formula(&c, &mut |_, _, _| {});
+    assert!(matches!(r, Some(Err(CoreError::Cancelled))));
+}
+
+#[test]
+fn for_each_formula_is_none_while_loading() {
+    // A sheet that is still loading reports `None` (callers fall back to probing `formula`).
+    let mut data = String::new();
+    for r in 1..=200_000u32 {
+        data.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}"><f>B{r}</f></c></row>"#
+        ));
+    }
+    let bytes = Book::new()
+        .sheet(
+            "S",
+            sheet_xml("<row r=\"1\"><c r=\"A1\"><v>1</v></c></row>", ""),
+        )
+        .sheet("T", sheet_xml(&data, ""))
+        .build();
+    let b = open(bytes).unwrap();
+    let t = b.sheet(1);
+    if !t.info().done {
+        assert!(t
+            .for_each_formula(&Cancel::new(), &mut |_, _, _| {})
+            .is_none());
+    }
+    b.wait_all().unwrap();
+    let mut n = 0;
+    let r = t.for_each_formula(&Cancel::new(), &mut |_, _, _| n += 1);
+    assert!(matches!(r, Some(Ok(()))));
+    assert_eq!(n, 200_000);
 }

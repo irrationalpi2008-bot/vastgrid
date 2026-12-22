@@ -205,6 +205,8 @@ pub struct MemFeed {
     pub rows: Vec<Vec<(Value, Option<String>, StyleId)>>,
     pub cols: Col,
     pub widths: Vec<Option<f32>>,
+    /// Array-formula anchors: (row, col, extent).
+    pub arrays: Vec<(Row, Col, vg_core::ArrayFormula)>,
 }
 
 impl MemFeed {
@@ -219,6 +221,7 @@ impl MemFeed {
                 .collect(),
             cols,
             widths: Vec::new(),
+            arrays: Vec::new(),
         }
     }
 }
@@ -246,12 +249,16 @@ impl SheetFeed for MemFeed {
                 return Err(vg_core::CoreError::Cancelled);
             }
             buf.clear();
-            for (v, fml, s) in r {
+            for (ci, (v, fml, s)) in r.iter().enumerate() {
                 buf.push(OutCell {
                     value: Raw::from(v),
                     formula: fml.as_deref().map(Cow::Borrowed),
                     style: *s,
-                    array: None,
+                    array: self
+                        .arrays
+                        .iter()
+                        .find(|(ar, ac, _)| (*ar, *ac) == (i as Row, ci as Col))
+                        .map(|x| x.2),
                 });
             }
             f(i as Row, &buf);
@@ -310,4 +317,29 @@ pub fn part(zip_bytes: &[u8], name: &str) -> String {
     let mut s = String::new();
     std::io::Read::read_to_string(&mut f, &mut s).unwrap();
     s
+}
+
+/// Rewrites `xl/_rels/workbook.xml.rels` of a `Book` package to add the sheetMetadata rel.
+pub fn add_metadata_rel(bytes: Vec<u8>) -> Vec<u8> {
+    use std::io::Read;
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut d = Vec::new();
+        f.read_to_end(&mut d).unwrap();
+        if f.name() == "xl/_rels/workbook.xml.rels" {
+            let s = String::from_utf8(d).unwrap().replace(
+                "</Relationships>",
+                &format!(r#"<Relationship Id="rIdMD" Type="{NS_R}/sheetMetadata" Target="metadata.xml"/></Relationships>"#),
+            );
+            d = s.into_bytes();
+        }
+        parts.push((f.name().to_string(), d));
+    }
+    let refs: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    zip_parts(&refs)
 }
