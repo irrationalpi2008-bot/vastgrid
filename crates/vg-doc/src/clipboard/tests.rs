@@ -62,7 +62,7 @@ fn snap(doc: &Document) -> Snap {
                 .iter()
                 .map(|(k, e)| (*k, e.input.to_string(), e.formula))
                 .collect();
-            cells.sort_by(|a, b| a.0.cmp(&b.0));
+            cells.sort_by_key(|a| a.0);
             let mut fmt: Vec<_> = o.fmt.iter().map(|(k, f)| (*k, f.to_string())).collect();
             fmt.sort();
             (cells, fmt, o.appended, st.blocks.len())
@@ -100,13 +100,16 @@ fn copy_paste_shifts_relative_refs_and_keeps_absolute() {
     let clip = doc.copy(S0, rng(0, 3, 0, 3)).unwrap();
     assert_eq!(clip.cell(0, 0).unwrap().formula(), Some("A1*$A$2"));
     assert_eq!(clip.cell(0, 0).unwrap().display(), "2");
-    let r = doc.paste(S0, rng(2, 4, 2, 4), &clip, PasteMode::All).unwrap();
+    let r = doc
+        .paste(S0, rng(2, 4, 2, 4), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(r, rng(2, 4, 2, 4));
     assert_eq!(edit(&doc, 2, 4), "=B3*$A$2");
     // Off the grid: #REF! (mock shift).
     doc.set_cell(S0, 3, 3, "=A1").unwrap();
     let clip = doc.copy(S0, rng(3, 3, 3, 3)).unwrap();
-    doc.paste(S0, rng(0, 3, 0, 3), &clip, PasteMode::All).unwrap();
+    doc.paste(S0, rng(0, 3, 0, 3), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(edit(&doc, 0, 3), "=#REF!");
 }
 
@@ -115,12 +118,25 @@ fn constants_keep_type_and_precision() {
     let mut doc = numbers_doc();
     doc.set_cell(S0, 0, 4, "0.30000000000000004").unwrap();
     let clip = doc.copy(S0, rng(0, 1, 0, 4)).unwrap();
-    assert!(clip.to_tsv().starts_with("001\t=A1\t\t0.3"), "{}", clip.to_tsv());
-    doc.paste(S0, rng(3, 1, 3, 1), &clip, PasteMode::All).unwrap();
+    assert!(
+        clip.to_tsv().starts_with("001\t=A1\t\t0.3"),
+        "{}",
+        clip.to_tsv()
+    );
+    doc.paste(S0, rng(3, 1, 3, 1), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(value(&doc, 3, 1), t("001"));
     assert_eq!(value(&doc, 3, 2), t("=A1"));
     assert_eq!(edit(&doc, 3, 2), "=A1");
-    assert!(!doc.shared.sheet(S0).unwrap().data().edit(3, 2).unwrap().formula);
+    assert!(
+        !doc.shared
+            .sheet(S0)
+            .unwrap()
+            .data()
+            .edit(3, 2)
+            .unwrap()
+            .formula
+    );
     assert_eq!(value(&doc, 3, 4), Value::Number(0.30000000000000004));
 }
 
@@ -131,12 +147,16 @@ fn tiling_and_clip_size() {
     doc.set_cell(S0, 0, 1, "=A1+1").unwrap();
     let clip = doc.copy(S0, rng(0, 0, 0, 1)).unwrap();
     // 3x4 is a multiple of 1x2: tiled.
-    let r = doc.paste(S0, rng(2, 0, 4, 3), &clip, PasteMode::All).unwrap();
+    let r = doc
+        .paste(S0, rng(2, 0, 4, 3), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(r, rng(2, 0, 4, 3));
     assert_eq!(edit(&doc, 4, 2), "1");
     assert_eq!(edit(&doc, 4, 3), "=C5+1");
     // 2x3 is not: the clipboard's own size at the top-left.
-    let r = doc.paste(S0, rng(6, 0, 7, 2), &clip, PasteMode::All).unwrap();
+    let r = doc
+        .paste(S0, rng(6, 0, 7, 2), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(r, rng(6, 0, 6, 1));
     assert_eq!(edit(&doc, 7, 0), "");
     assert!(doc.undo());
@@ -154,26 +174,37 @@ fn paste_special_modes() {
     assert_eq!(clip.cell(0, 1).unwrap().numfmt(), Some("0.00"));
 
     doc.set_numfmt(S0, rng(2, 1, 2, 1), "0%").unwrap();
-    doc.paste(S0, rng(2, 0, 2, 0), &clip, PasteMode::Values).unwrap();
+    doc.paste(S0, rng(2, 0, 2, 0), &clip, PasteMode::Values)
+        .unwrap();
     assert_eq!(edit(&doc, 2, 1), "4");
     assert_eq!(value(&doc, 2, 1), Value::Number(4.0));
     assert_eq!(shown(&doc, 2, 1), "400%", "Values leaves formats alone");
 
-    doc.paste(S0, rng(3, 0, 3, 0), &clip, PasteMode::Formulas).unwrap();
+    doc.paste(S0, rng(3, 0, 3, 0), &clip, PasteMode::Formulas)
+        .unwrap();
     assert_eq!(edit(&doc, 3, 1), "=A4*2");
     let d = doc.shared.sheet(S0).unwrap().data();
-    assert!(d.overlay.fmt.get(&(3, 1)).is_none());
+    assert!(!d.overlay.fmt.contains_key(&(3, 1)));
 
     doc.set_cell(S0, 4, 1, "7").unwrap();
-    doc.paste(S0, rng(4, 0, 4, 0), &clip, PasteMode::Formats).unwrap();
+    doc.paste(S0, rng(4, 0, 4, 0), &clip, PasteMode::Formats)
+        .unwrap();
     assert_eq!(edit(&doc, 4, 1), "7");
     assert_eq!(shown(&doc, 4, 1), "7.00");
     assert_eq!(edit(&doc, 4, 0), "");
 
-    doc.paste(S0, rng(5, 0, 5, 0), &clip, PasteMode::All).unwrap();
+    doc.paste(S0, rng(5, 0, 5, 0), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(edit(&doc, 5, 1), "=A6*2");
     assert_eq!(
-        doc.shared.sheet(S0).unwrap().data().overlay.fmt.get(&(5, 1)).map(|s| s.to_string()),
+        doc.shared
+            .sheet(S0)
+            .unwrap()
+            .data()
+            .overlay
+            .fmt
+            .get(&(5, 1))
+            .map(|s| s.to_string()),
         Some("0.00".into())
     );
 }
@@ -183,7 +214,8 @@ fn all_mode_overrides_column_format_with_general() {
     let mut doc = numbers_doc();
     doc.set_numfmt(S0, rng(0, 3, 4, 3), "0.00").unwrap(); // whole column D
     let clip = doc.copy(S0, rng(0, 0, 0, 0)).unwrap();
-    doc.paste(S0, rng(0, 3, 0, 3), &clip, PasteMode::All).unwrap();
+    doc.paste(S0, rng(0, 3, 0, 3), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(shown(&doc, 0, 3), "1");
 }
 
@@ -192,7 +224,8 @@ fn paste_past_the_end_appends_rows_and_undo_restores() {
     let mut doc = numbers_doc();
     let before = snap(&doc);
     let clip = doc.copy(S0, rng(0, 0, 2, 2)).unwrap();
-    doc.paste(S0, rng(4, 0, 4, 0), &clip, PasteMode::All).unwrap();
+    doc.paste(S0, rng(4, 0, 4, 0), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(doc.grid(S0).shape().rows, 7);
     assert_eq!(value(&doc, 6, 1), t("001"));
     assert!(doc.undo());
@@ -220,7 +253,12 @@ fn limits_and_empty() {
         .unwrap_err();
     assert!(err.to_string().contains("limit"), "{err}");
     assert!(doc
-        .paste(S0, rng(0, 0, 0, 0), &Clipboard::from_tsv(""), PasteMode::All)
+        .paste(
+            S0,
+            rng(0, 0, 0, 0),
+            &Clipboard::from_tsv(""),
+            PasteMode::All
+        )
         .is_err());
     // Reversed ranges are normalised.
     let clip = doc.copy(S0, rng(1, 1, 0, 0)).unwrap();
@@ -236,16 +274,30 @@ fn blocks_copy_per_cell_and_partial_paste_is_refused() {
     let n = crate::BLOCK_MIN_ROWS + 9;
     doc.set_cell(S0, 0, 1, "=A1*2").unwrap();
     doc.fill_down(S0, rng(0, 1, n, 1)).unwrap();
-    assert_eq!(doc.shared.sheet(S0).unwrap().state.read().unwrap().blocks.len(), 1);
+    assert_eq!(
+        doc.shared
+            .sheet(S0)
+            .unwrap()
+            .state
+            .read()
+            .unwrap()
+            .blocks
+            .len(),
+        1
+    );
     let clip = doc.copy(S0, rng(5, 1, 6, 1)).unwrap();
     assert_eq!(clip.cell(0, 0).unwrap().formula(), Some("A6*2"));
     assert_eq!(clip.cell(1, 0).unwrap().value(), &Value::Number(12.0));
-    doc.paste(S0, rng(0, 3, 0, 3), &clip, PasteMode::All).unwrap();
+    doc.paste(S0, rng(0, 3, 0, 3), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(edit(&doc, 0, 3), "=C1*2");
-    let err = doc.paste(S0, rng(5, 1, 5, 1), &clip, PasteMode::All).unwrap_err();
+    let err = doc
+        .paste(S0, rng(5, 1, 5, 1), &clip, PasteMode::All)
+        .unwrap_err();
     assert!(err.to_string().contains("filled formula column"), "{err}");
     // Formats are fine over a block.
-    doc.paste(S0, rng(5, 1, 5, 1), &clip, PasteMode::Formats).unwrap();
+    doc.paste(S0, rng(5, 1, 5, 1), &clip, PasteMode::Formats)
+        .unwrap();
     assert!(doc.cut(S0, rng(0, 0, 3, 1)).is_err());
 }
 
@@ -260,7 +312,8 @@ fn paste_covering_a_whole_block_replaces_it() {
     doc.fill_down(S0, rng(0, 1, n, 1)).unwrap();
     let before = snap(&doc);
     let clip = Clipboard::from_tsv("x\r\n");
-    doc.paste(S0, rng(0, 1, n, 1), &clip, PasteMode::All).unwrap();
+    doc.paste(S0, rng(0, 1, n, 1), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(snap(&doc)[0].3, 0);
     assert_eq!(edit(&doc, 7, 1), "x");
     assert!(doc.undo());
@@ -281,7 +334,9 @@ fn cut_moves_clears_and_retargets_in_one_undo_step() {
     let clip = doc.cut(S0, rng(0, 0, 1, 1)).unwrap();
     assert!(clip.is_cut());
     assert_eq!(snap(&doc), before, "cut changes nothing");
-    let r = doc.paste(S0, rng(0, 3, 0, 3), &clip, PasteMode::All).unwrap();
+    let r = doc
+        .paste(S0, rng(0, 3, 0, 3), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(r, rng(0, 3, 1, 4));
     assert_eq!(edit(&doc, 0, 3), "1");
     assert_eq!(edit(&doc, 0, 4), "=D1+D2");
@@ -292,9 +347,14 @@ fn cut_moves_clears_and_retargets_in_one_undo_step() {
     assert_eq!(edit(&doc, 6, 0), "=#REF!");
     assert_eq!(shown(&doc, 0, 3), "1.00", "format moved");
     let d = doc.shared.sheet(S0).unwrap().data();
-    assert!(d.overlay.fmt.get(&(0, 0)).is_none(), "source format cleared");
+    assert!(
+        !d.overlay.fmt.contains_key(&(0, 0)),
+        "source format cleared"
+    );
     // Once only.
-    let err = doc.paste(S0, rng(9, 0, 9, 0), &clip, PasteMode::All).unwrap_err();
+    let err = doc
+        .paste(S0, rng(9, 0, 9, 0), &clip, PasteMode::All)
+        .unwrap_err();
     assert!(err.to_string().contains("already pasted"), "{err}");
     assert!(clip.cut_consumed());
     assert!(doc.undo());
@@ -306,14 +366,19 @@ fn cut_rules() {
     let mut doc = mock_document(noop());
     doc.set_cell(S0, 0, 0, "1").unwrap();
     let clip = doc.cut(S0, rng(0, 0, 0, 0)).unwrap();
-    assert!(doc.paste(S0, rng(1, 0, 1, 0), &clip, PasteMode::Values).is_err());
+    assert!(doc
+        .paste(S0, rng(1, 0, 1, 0), &clip, PasteMode::Values)
+        .is_err());
     doc.set_cell(S0, 3, 3, "x").unwrap();
-    let err = doc.paste(S0, rng(1, 0, 1, 0), &clip, PasteMode::All).unwrap_err();
+    let err = doc
+        .paste(S0, rng(1, 0, 1, 0), &clip, PasteMode::All)
+        .unwrap_err();
     assert!(err.to_string().contains("cancelled"), "{err}");
     // Overlapping move.
     doc.set_cell(S0, 1, 0, "2").unwrap();
     let clip = doc.cut(S0, rng(0, 0, 1, 0)).unwrap();
-    doc.paste(S0, rng(1, 0, 1, 0), &clip, PasteMode::All).unwrap();
+    doc.paste(S0, rng(1, 0, 1, 0), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(
         (edit(&doc, 0, 0), edit(&doc, 1, 0), edit(&doc, 2, 0)),
         ("".into(), "1".into(), "2".into())
@@ -321,31 +386,53 @@ fn cut_rules() {
     // Another document.
     let mut other = mock_document(noop());
     let clip = doc.cut(S0, rng(1, 0, 1, 0)).unwrap();
-    assert!(other.paste(S0, rng(0, 0, 0, 0), &clip, PasteMode::All).is_err());
+    assert!(other
+        .paste(S0, rng(0, 0, 0, 0), &clip, PasteMode::All)
+        .is_err());
     // A copy works across documents.
     let clip = doc.copy(S0, rng(1, 0, 1, 0)).unwrap();
-    other.paste(S0, rng(0, 0, 0, 0), &clip, PasteMode::All).unwrap();
+    other
+        .paste(S0, rng(0, 0, 0, 0), &clip, PasteMode::All)
+        .unwrap();
     assert_eq!(edit(&other, 0, 0), "1");
 }
 
 #[test]
 fn external_tsv_and_html() {
     let mut doc = mock_document(noop());
-    doc.paste_external(S0, rng(0, 0, 0, 0), Some("1\t50%\r\n=A1+1\tx\r\n"), None, PasteMode::All)
-        .unwrap();
+    doc.paste_external(
+        S0,
+        rng(0, 0, 0, 0),
+        Some("1\t50%\r\n=A1+1\tx\r\n"),
+        None,
+        PasteMode::All,
+    )
+    .unwrap();
     assert_eq!(edit(&doc, 1, 0), "=A1+1");
     assert_eq!(shown(&doc, 0, 1), "50%");
     // HTML wins when it has a table.
     let html = "<table><tr><td x:num=\"0.1\">0.10</td><td data-sheets-value='{\"1\":2,\"2\":\"007\"}'>007</td>\
                 <td data-sheets-value='{\"1\":3,\"3\":0.2}' data-sheets-formula=\"=R[0]C[-2]*2\">0.2</td></tr></table>";
-    doc.paste_external(S0, rng(4, 0, 4, 0), Some("ignored"), Some(html), PasteMode::All)
-        .unwrap();
+    doc.paste_external(
+        S0,
+        rng(4, 0, 4, 0),
+        Some("ignored"),
+        Some(html),
+        PasteMode::All,
+    )
+    .unwrap();
     assert_eq!(value(&doc, 4, 0), Value::Number(0.1));
     assert_eq!(value(&doc, 4, 1), t("007"));
     assert_eq!(edit(&doc, 4, 2), "=A5*2");
     // Not a table: text is used.
-    doc.paste_external(S0, rng(6, 0, 6, 0), Some("z"), Some("<b>z</b>"), PasteMode::All)
-        .unwrap();
+    doc.paste_external(
+        S0,
+        rng(6, 0, 6, 0),
+        Some("z"),
+        Some("<b>z</b>"),
+        PasteMode::All,
+    )
+    .unwrap();
     assert_eq!(edit(&doc, 6, 0), "z");
     assert!(doc
         .paste_external(S0, rng(6, 0, 6, 0), None, Some("<p/>"), PasteMode::All)
@@ -362,8 +449,14 @@ fn html_round_trip_of_a_copy() {
     doc.set_numfmt(S0, rng(0, 0, 0, 0), "0.00").unwrap();
     let clip = doc.copy(S0, rng(0, 0, 1, 1)).unwrap();
     let html = clip.to_html();
-    assert!(html.contains("data-sheets-formula=\"=R[0]C[-1]*2\""), "{html}");
-    assert!(html.contains("mso-number-format:&quot;0\\.00&quot;"), "{html}");
+    assert!(
+        html.contains("data-sheets-formula=\"=R[0]C[-1]*2\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("mso-number-format:&quot;0\\.00&quot;"),
+        "{html}"
+    );
     let back = Clipboard::from_html(&html).unwrap();
     assert_eq!((back.rows(), back.cols()), (2, 2));
     for i in 0..2 {
@@ -376,7 +469,8 @@ fn html_round_trip_of_a_copy() {
         }
     }
     // Pasting the HTML elsewhere adjusts the R1C1 formula at the destination.
-    doc.paste(S0, rng(5, 2, 5, 2), &back, PasteMode::All).unwrap();
+    doc.paste(S0, rng(5, 2, 5, 2), &back, PasteMode::All)
+        .unwrap();
     assert_eq!(edit(&doc, 5, 3), "=C6*2");
     assert_eq!(value(&doc, 6, 2), t("007"));
     assert_eq!(value(&doc, 6, 3), Value::Bool(true));

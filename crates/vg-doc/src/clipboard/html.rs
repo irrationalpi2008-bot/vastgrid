@@ -73,7 +73,10 @@ pub fn tokenize<'a>(s: &'a str) -> Vec<Tok<'a>> {
             text_start = i;
         } else if next == b'!' || next == b'?' {
             flush(&mut out, text_start, i);
-            i = b[i..].iter().position(|&c| c == b'>').map_or(b.len(), |p| i + p + 1);
+            i = b[i..]
+                .iter()
+                .position(|&c| c == b'>')
+                .map_or(b.len(), |p| i + p + 1);
             text_start = i;
         } else if next == b'/' && b.get(i + 2).is_some_and(|c| c.is_ascii_alphabetic()) {
             flush(&mut out, text_start, i);
@@ -82,7 +85,10 @@ pub fn tokenize<'a>(s: &'a str) -> Vec<Tok<'a>> {
                 j += 1;
             }
             let name = s[i + 2..j].to_ascii_lowercase();
-            i = b[j..].iter().position(|&c| c == b'>').map_or(b.len(), |p| j + p + 1);
+            i = b[j..]
+                .iter()
+                .position(|&c| c == b'>')
+                .map_or(b.len(), |p| j + p + 1);
             out.push(Tok::End { name });
             text_start = i;
         } else if next.is_ascii_alphabetic() {
@@ -151,7 +157,10 @@ fn attributes(s: &str, mut i: usize) -> (Vec<(String, String)>, usize) {
             match b.get(j) {
                 Some(&q) if q == b'"' || q == b'\'' => {
                     let v0 = j + 1;
-                    let v1 = b[v0..].iter().position(|&c| c == q).map_or(b.len(), |p| v0 + p);
+                    let v1 = b[v0..]
+                        .iter()
+                        .position(|&c| c == q)
+                        .map_or(b.len(), |p| v0 + p);
                     value = decode_entities(&s[v0..v1]);
                     j = (v1 + 1).min(b.len());
                 }
@@ -228,7 +237,11 @@ pub fn decode_entities(s: &str) -> String {
                     Some(h) => u32::from_str_radix(h, 16).ok(),
                     None => num.parse::<u32>().ok(),
                 }?;
-                Some(char::from_u32(n).filter(|&c| c != '\0').unwrap_or('\u{fffd}'))
+                Some(
+                    char::from_u32(n)
+                        .filter(|&c| c != '\0')
+                        .unwrap_or('\u{fffd}'),
+                )
             } else {
                 named_entity(body)
             }?;
@@ -280,7 +293,11 @@ fn css_unescape(s: &str) -> String {
             it.next();
         }
         let n = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
-        out.push(char::from_u32(n).filter(|&c| c != '\0').unwrap_or('\u{fffd}'));
+        out.push(
+            char::from_u32(n)
+                .filter(|&c| c != '\0')
+                .unwrap_or('\u{fffd}'),
+        );
     }
     out
 }
@@ -351,10 +368,7 @@ fn declarations(s: &str) -> Vec<(String, String)> {
 /// Value of a CSS declaration with quotes removed and escapes resolved.
 fn css_value(v: &str) -> String {
     let v = v.trim();
-    let v = v
-        .strip_suffix("!important")
-        .map(str::trim_end)
-        .unwrap_or(v);
+    let v = v.strip_suffix("!important").map(str::trim_end).unwrap_or(v);
     let mut chars = v.chars();
     match chars.next() {
         Some(q @ ('"' | '\'')) => {
@@ -574,7 +588,10 @@ impl JsonParser<'_> {
             _ => {
                 let start = self.i;
                 while self.i < self.b.len()
-                    && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                    && matches!(
+                        self.b[self.i],
+                        b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+                    )
                 {
                     self.i += 1;
                 }
@@ -626,7 +643,11 @@ impl JsonParser<'_> {
                             {
                                 self.i += 2;
                                 let lo = self.hex4()?;
-                                char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF))
+                                char::from_u32(
+                                    0x10000
+                                        + ((hi - 0xD800) << 10)
+                                        + (lo.wrapping_sub(0xDC00) & 0x3FF),
+                                )
                             } else {
                                 char::from_u32(hi)
                             };
@@ -714,12 +735,16 @@ impl OpenCell {
             self.raw.push(c);
         }
         let decoded = decode_entities(&self.raw);
-        self.text.extend(decoded.chars().map(|c| if c == '\u{a0}' { ' ' } else { c }));
+        self.text
+            .extend(decoded.chars().map(|c| if c == '\u{a0}' { ' ' } else { c }));
     }
 }
 
 fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    attrs
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
 }
 
 fn style_format(attrs: &[(String, String)]) -> Option<Option<String>> {
@@ -739,7 +764,11 @@ fn class_format(
     let mut found = None;
     for name in class.split_ascii_whitespace() {
         // Later rules win, as in CSS.
-        if let Some((_, f)) = classes.iter().rev().find(|(c, _)| c.eq_ignore_ascii_case(name)) {
+        if let Some((_, f)) = classes
+            .iter()
+            .rev()
+            .find(|(c, _)| c.eq_ignore_ascii_case(name))
+        {
             found = Some(f.clone());
         }
     }
@@ -755,7 +784,10 @@ fn typed_value(attrs: &[(String, String)], text: &str) -> Option<Value> {
                 _ => None,
             },
             3 => j.get("3").and_then(Json::num).map(Value::Number),
-            4 => j.get("4").and_then(Json::num).map(|n| Value::Bool(n != 0.0)),
+            4 => j
+                .get("4")
+                .and_then(Json::num)
+                .map(|n| Value::Bool(n != 0.0)),
             _ => None,
         };
         if v.is_some() {
@@ -990,8 +1022,7 @@ pub fn parse_table(html: &str) -> Option<HtmlTable> {
                     depth -= 1;
                     if depth == 0 {
                         if let Some(c) = cell.take() {
-                            let (cs, rs) =
-                                (span(&c.attrs, "colspan"), span(&c.attrs, "rowspan"));
+                            let (cs, rs) = (span(&c.attrs, "colspan"), span(&c.attrs, "rowspan"));
                             b.place(finish_cell(c, &row_fmt, &classes), cs, rs);
                         }
                         done = true;
@@ -1129,10 +1160,16 @@ pub fn write(rows: &[Vec<OutCell<'_>>]) -> String {
             s.push_str("  <td");
             if let Some(f) = c.fmt {
                 s.push_str(" style=\"");
-                s.push_str(&esc_attr(&format!("mso-number-format:\"{}\"", css_escape(f))));
+                s.push_str(&esc_attr(&format!(
+                    "mso-number-format:\"{}\"",
+                    css_escape(f)
+                )));
                 s.push('"');
                 s.push_str(" data-sheets-numberformat=\"");
-                s.push_str(&esc_attr(&format!("{{\"1\":2,\"2\":{},\"3\":1}}", json_str(f))));
+                s.push_str(&esc_attr(&format!(
+                    "{{\"1\":2,\"2\":{},\"3\":1}}",
+                    json_str(f)
+                )));
                 s.push('"');
             }
             match c.value {
@@ -1159,7 +1196,10 @@ pub fn write(rows: &[Vec<OutCell<'_>>]) -> String {
                     ));
                 }
                 Value::Error(e) => {
-                    s.push_str(&format!(" align=\"center\" x:err=\"{}\"", esc_attr(e.as_str())));
+                    s.push_str(&format!(
+                        " align=\"center\" x:err=\"{}\"",
+                        esc_attr(e.as_str())
+                    ));
                 }
                 Value::Empty | Value::Array(_) => {}
             }
@@ -1209,18 +1249,32 @@ mod tests {
 
     #[test]
     fn entities() {
-        assert_eq!(decode_entities("a&amp;b&lt;&#65;&#x42;&nbsp;&bogus; & x"), "a&b<AB\u{a0}&bogus; & x");
+        assert_eq!(
+            decode_entities("a&amp;b&lt;&#65;&#x42;&nbsp;&bogus; & x"),
+            "a&b<AB\u{a0}&bogus; & x"
+        );
         assert_eq!(decode_entities("&#0;&#xD800;"), "\u{fffd}\u{fffd}");
     }
 
     #[test]
     fn css_escapes_round_trip() {
-        for code in ["0.00", "\"$\"#,##0.00", "0\" kg\"", "#,##0;[Red]-#,##0", "@", "yyyy-mm-dd\\ hh:mm", "0.0\"a\"0"] {
+        for code in [
+            "0.00",
+            "\"$\"#,##0.00",
+            "0\" kg\"",
+            "#,##0;[Red]-#,##0",
+            "@",
+            "yyyy-mm-dd\\ hh:mm",
+            "0.0\"a\"0",
+        ] {
             let e = css_escape(code);
             assert_eq!(css_value(&format!("\"{e}\"")), code, "{e}");
         }
         assert_eq!(css_value("\"0\\.00\""), "0.00");
-        assert_eq!(css_value("\"\\0022$\\0022\\#\\,\\#\\#0\\.00\""), "\"$\"#,##0.00");
+        assert_eq!(
+            css_value("\"\\0022$\\0022\\#\\,\\#\\#0\\.00\""),
+            "\"$\"#,##0.00"
+        );
         assert_eq!(mso_format("Percent").as_deref(), Some("0.00%"));
         assert_eq!(mso_format("General"), None);
         assert_eq!(mso_format("\"\\@\"").as_deref(), Some("@"));
@@ -1228,7 +1282,9 @@ mod tests {
 
     #[test]
     fn json() {
-        let j = parse_json(r#"{"1":2,"2":"a\"b\u00e9\ud83d\ude00","3":-1.5e3,"4":true,"x":[null,{}]}"#).unwrap();
+        let j =
+            parse_json(r#"{"1":2,"2":"a\"b\u00e9\ud83d\ude00","3":-1.5e3,"4":true,"x":[null,{}]}"#)
+                .unwrap();
         assert_eq!(j.get("2"), Some(&Json::Str("a\"bé😀".into())));
         assert_eq!(j.get("3"), Some(&Json::Num(-1500.0)));
         assert!(parse_json("{\"1\":").is_none());

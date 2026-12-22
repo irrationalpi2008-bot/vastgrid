@@ -174,7 +174,8 @@ impl Clipboard {
         if row >= self.rows || col >= self.cols {
             return None;
         }
-        self.cells.get((row * self.cols as u64 + col as u64) as usize)
+        self.cells
+            .get((row * self.cols as u64 + col as u64) as usize)
     }
     /// Sheet and top-left view cell the snapshot was copied from (None for external data).
     pub fn origin(&self) -> Option<(SheetId, CellRef)> {
@@ -754,7 +755,9 @@ impl Document {
         // Moved cells: formulas keep their text (only references into the moved range follow).
         for i in 0..clip.rows {
             for j in 0..clip.cols {
-                let Some(cell) = clip.cell(i, j) else { continue };
+                let Some(cell) = clip.cell(i, j) else {
+                    continue;
+                };
                 let (r, c) = (dest.r0 + i, dest.c0 + j);
                 let new = if let Some(f) = &cell.formula {
                     let f = adjust(f, sheet).unwrap_or_else(|| f.clone());
@@ -857,12 +860,7 @@ impl Document {
         dest: CellRange,
     ) -> Result<(), DocError> {
         for other in self.shared.sheet_list() {
-            let blocks = other
-                .state
-                .read()
-                .map_err(|_| poisoned())?
-                .blocks
-                .clone();
+            let blocks = other.state.read().map_err(|_| poisoned())?.blocks.clone();
             for b in &blocks {
                 if other.id == sheet && (overlaps(&b.range, &from) || overlaps(&b.range, &dest)) {
                     return Err(DocError::Unsupported(
@@ -964,7 +962,14 @@ fn block_reads(
             continue;
         }
         let sweep = |a: vg_formula::Axis, d: u64| {
-            (a.idx, if a.abs { a.idx } else { a.idx.saturating_add(d) })
+            (
+                a.idx,
+                if a.abs {
+                    a.idx
+                } else {
+                    a.idx.saturating_add(d)
+                },
+            )
         };
         let (rows, cols) = match r.kind {
             vg_formula::RefKind::Cell { row, col } => (sweep(row, dr), sweep(col, dc)),

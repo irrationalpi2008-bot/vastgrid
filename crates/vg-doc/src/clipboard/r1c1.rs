@@ -21,7 +21,9 @@ fn sheet_prefix(name: &str) -> String {
         .chars()
         .next()
         .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
         && !looks_like_ref(name);
     if plain {
         format!("{name}!")
@@ -38,7 +40,9 @@ fn looks_like_ref(name: &str) -> bool {
     }
     let letters = u.bytes().take_while(|b| b.is_ascii_uppercase()).count();
     let a1 = letters > 0 && letters <= 3 && u.bytes().skip(letters).all(|b| b.is_ascii_digit());
-    let r1c1 = u.starts_with(['R', 'C']) && u.bytes().all(|b| b == b'R' || b == b'C' || b.is_ascii_digit());
+    let r1c1 = u.starts_with(['R', 'C'])
+        && u.bytes()
+            .all(|b| b == b'R' || b == b'C' || b.is_ascii_digit());
     a1 || r1c1
 }
 
@@ -192,7 +196,11 @@ fn row_a1(c: Coord, at: CellRef) -> Option<String> {
 
 fn col_a1(c: Coord, at: CellRef) -> Option<String> {
     let (v, abs) = resolve(c, at.col as u64, MAX_COL)?;
-    Some(format!("{}{}", if abs { "$" } else { "" }, col_name(v as u32)))
+    Some(format!(
+        "{}{}",
+        if abs { "$" } else { "" },
+        col_name(v as u32)
+    ))
 }
 
 /// A1 text of a reference made of one or two parts; None when it leaves the grid or mixes
@@ -345,7 +353,10 @@ mod tests {
     #[test]
     fn off_grid_is_ref_error() {
         assert_eq!(r1c1_to_a1("=R[-1]C[0]+1", at(0, 0)).unwrap(), "#REF!+1");
-        assert_eq!(r1c1_to_a1("=SUM(R[-2]C:R[1]C)", at(0, 0)).unwrap(), "SUM(#REF!)");
+        assert_eq!(
+            r1c1_to_a1("=SUM(R[-2]C:R[1]C)", at(0, 0)).unwrap(),
+            "SUM(#REF!)"
+        );
         assert!(r1c1_to_a1("=SUM(", at(0, 0)).is_err());
     }
 
