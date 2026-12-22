@@ -1,5 +1,6 @@
 //! `XlsxBook`: workbook structure, lazy per-sheet loading and dropped-feature detection.
 use crate::book::{read_sst, read_structure, read_styles, SheetEntry, SheetKind, Styles};
+use crate::budget::{Budget, BudgetStop};
 use crate::opc::{Package, Source};
 use crate::sheet::{spawn_load, LoadErr, XlsxSheet};
 use crate::store::StringPool;
@@ -22,6 +23,8 @@ pub(crate) struct BookShared {
     pub date_system: DateSystem,
     pub max_cells: Option<u64>,
     pub cells: AtomicU64,
+    /// Workbook-wide memory budget (`ReadOptions::memory_budget`).
+    pub budget: Budget,
     pub notify: Arc<dyn Notifier>,
     pub cancel: Cancel,
     pub warnings: Mutex<Vec<String>>,
@@ -184,6 +187,8 @@ impl XlsxBook {
             }
             rel_features.push(f);
         }
+        let budget = Budget::new(opts.memory_budget);
+        budget.charge_pool(&mut pool);
         let shared = Arc::new(BookShared {
             src,
             pool: RwLock::new(pool),
@@ -192,6 +197,7 @@ impl XlsxBook {
             date_system: st.props.date_system,
             max_cells: opts.max_cells,
             cells: AtomicU64::new(0),
+            budget,
             notify,
             cancel: cancel.clone(),
             warnings: Mutex::new(warnings),
@@ -260,9 +266,30 @@ impl XlsxBook {
                 .sum::<usize>()
     }
 
-    /// Non-fatal problems found so far (over-long strings, sheets that failed to load, ...).
+    /// Non-fatal problems found so far (over-long strings, sheets that failed to load, sheets
+    /// truncated by the memory budget, ...), as user-facing sentences.
     pub fn warnings(&self) -> Vec<String> {
         self.shared.warnings.lock().clone()
+    }
+
+    /// The first sheet whose load was stopped by `ReadOptions::memory_budget`, if any. Once this
+    /// is `Some` the budget is exhausted: sheets still loading stop at their next row batch and
+    /// sheets opened later load no rows (each reports its own stop via
+    /// [`XlsxSheet::truncated`]).
+    pub fn budget_exceeded(&self) -> Option<BudgetStop> {
+        self.shared.budget.first_stop()
+    }
+
+    /// The memory budget this workbook was opened with (`None` = unlimited).
+    pub fn memory_budget(&self) -> Option<usize> {
+        self.shared.budget.limit()
+    }
+
+    /// Bytes currently charged against the memory budget: the string pool plus every sheet's
+    /// store (and, transiently, the estimates of row batches being applied). Once all loads have
+    /// finished it equals [`XlsxBook::memory_bytes`]. Tracked even when the budget is `None`.
+    pub fn budget_used(&self) -> usize {
+        self.shared.budget.used()
     }
 }
 
@@ -284,6 +311,10 @@ pub fn list_sheets(path: &Path) -> Result<Vec<SheetMeta>> {
 /// are readable; the remaining rows keep loading in the background (`info().rows_exact` flips to
 /// true, `notify.wake()` fires as rows grow, throttled to ~30/s). Other sheets load lazily on the
 /// first `sheet(i)` call. Cancelling `cancel` stops all loaders.
+///
+/// All sheets share `ReadOptions::memory_budget`; reaching it truncates sheets (see there and
+/// [`XlsxBook::budget_exceeded`]) but never fails the open, even when it is reached while the
+/// first rows of sheet 0 are read (sheet 0 then holds fewer rows, possibly none).
 ///
 /// Errors: `Unsupported` for macro-enabled/binary/encrypted workbooks and when
 /// `ReadOptions::max_cells` is exceeded, `Parse` for malformed packages, `Cancelled`.
@@ -352,6 +383,9 @@ impl WorkbookSource for XlsxBook {
                     t.info().rows,
                     e.name
                 ));
+            }
+            if let Some(stop) = t.truncated() {
+                v.push(stop.dropped());
             }
             let mut feats = self.rel_features[i].clone();
             for f in t.features() {

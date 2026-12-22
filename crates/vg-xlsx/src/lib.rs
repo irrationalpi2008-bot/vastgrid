@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use vg_core::{Cancel, DateSystem, DefinedName, Result, SheetFeed, StyleSheet};
 
 mod book;
+mod budget;
 mod datefmt;
 mod opc;
 mod reader;
@@ -36,17 +37,67 @@ mod store;
 mod util;
 mod writer;
 
+pub use budget::BudgetStop;
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
 pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};
 
-#[derive(Clone, Debug, Default)]
+/// Default [`ReadOptions::memory_budget`]: 2 GiB.
+///
+/// A fixed value rather than a share of physical RAM: it behaves the same on every machine and
+/// in CI, needs no platform-specific (unsafe/FFI) RAM query, and is far above what real
+/// workbooks need (the perf budget's 1,048,576 x 20 numeric sheet takes ~170 MB, so 2 GiB holds
+/// roughly 100-250 M populated cells) while leaving room on an 8 GB machine for the rest of the
+/// app (edit overlays, sort files, formula engine). Callers that know better (a "load anyway"
+/// action, a server with lots of RAM) set their own value or `None`.
+pub const DEFAULT_MEMORY_BUDGET: usize = 2 << 30;
+
+/// Options for [`open_workbook`] / [`open_workbook_bytes`]. Construct with
+/// `ReadOptions { field: .., ..Default::default() }`; new fields are added with defaults.
+#[derive(Clone, Debug)]
 pub struct ReadOptions {
     /// Refuse (CoreError::Unsupported) workbooks with more populated cells than this.
     pub max_cells: Option<u64>,
     /// Where to spill cold column chunks; None = std::env::temp_dir().
     /// Reserved: spilling is not implemented yet (the store is in memory, ~8-16 B per cell).
     pub spill_dir: Option<PathBuf>,
+    /// Cap, in bytes, on what one workbook's loaded data may hold in memory across ALL its
+    /// sheets: the shared string pool plus every sheet's cell store (cells, style runs, formula
+    /// side tables). `None` = unlimited. Default [`DEFAULT_MEMORY_BUDGET`] (2 GiB).
+    ///
+    /// Unlike `max_cells` this is not an error: when the next row batch of a sheet does not fit,
+    /// that sheet stops loading cleanly at a row boundary and keeps every row loaded so far.
+    /// From then on the budget is exhausted for the whole workbook: other sheets that are still
+    /// loading stop at their next batch, and sheets first opened later load no rows at all
+    /// (a partial "first rows" window would exceed the cap the caller asked for). A truncated
+    /// sheet:
+    /// * finishes normally: `wait_loaded()` is `Ok`, `load_error()` is `None`, `is_loaded()`
+    ///   is true; [`XlsxSheet::truncated`] / [`XlsxBook::budget_exceeded`] return a
+    ///   [`BudgetStop`];
+    /// * keeps `info().rows_exact == false` for good (the file has more rows than the table
+    ///   serves; `rows` is the number of rows actually loaded and no longer grows) and its
+    ///   `info().progress` stays below 1.0 (the share of the sheet XML read);
+    /// * is described in `XlsxBook::warnings()` ([`BudgetStop::message`]) and in
+    ///   `dropped_on_save()`, so saving it never silently loses the unloaded rows.
+    ///
+    /// Accounting is per row batch (at most 2,048 rows / 65,536 cells), never per cell. A batch
+    /// is admitted against an estimate of 32 bytes per cell plus its formula texts, then
+    /// charged exactly. The cap can therefore be exceeded only by how much batches being applied
+    /// at that moment outgrow their estimates (one batch per concurrently loading sheet; in
+    /// practice well under 1 MiB, at worst one container capacity doubling such as the formula
+    /// map's). The admission is conservative, so up to one batch's estimate (~2 MiB) of the
+    /// budget may stay unused. The budget is per workbook and is released when it is dropped.
+    pub memory_budget: Option<usize>,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        ReadOptions {
+            max_cells: None,
+            spill_dir: None,
+            memory_budget: Some(DEFAULT_MEMORY_BUDGET),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

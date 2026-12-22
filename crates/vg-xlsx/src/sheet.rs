@@ -1,6 +1,7 @@
 //! One worksheet: the streaming loader (quick-xml pull parser into the columnar store) and the
 //! `TableSource` implementation over the store.
 use crate::book::MAX_TEXT_BYTES;
+use crate::budget::{BudgetStop, ESTIMATE_PER_CELL, ESTIMATE_PER_FORMULA};
 use crate::datefmt::iso8601_to_serial;
 use crate::opc::{xml_err, xml_reader, Package};
 use crate::reader::BookShared;
@@ -14,7 +15,7 @@ use std::borrow::Cow;
 use std::io::Read;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use vg_core::{
     col_name, Cancel, Col, ColType, CoreError, ErrorKind, Progress, Raw, Result, Row, StyleId,
@@ -63,6 +64,10 @@ enum LoadState {
 
 /// A worksheet of an [`crate::XlsxBook`]. Rows become readable progressively while the
 /// background loader streams the sheet XML; `info().rows_exact` flips to true when it finishes.
+///
+/// `info().rows_exact` stays false for good when the load ended early: after an error
+/// (`load_error`) or when the workbook memory budget truncated the sheet (`truncated`). In both
+/// cases `rows` is final and counts the rows actually loaded, which are all readable.
 pub struct XlsxSheet {
     name: String,
     book: Arc<BookShared>,
@@ -74,6 +79,7 @@ pub struct XlsxSheet {
     state: Mutex<LoadState>,
     cv: Condvar,
     features: Mutex<Vec<&'static str>>,
+    truncated: OnceLock<BudgetStop>,
 }
 
 impl XlsxSheet {
@@ -89,6 +95,7 @@ impl XlsxSheet {
             state: Mutex::new(LoadState::Loading { first_rows: false }),
             cv: Condvar::new(),
             features: Mutex::new(Vec::new()),
+            truncated: OnceLock::new(),
         }
     }
 
@@ -108,6 +115,34 @@ impl XlsxSheet {
         *self.state.lock() = LoadState::Done(err);
         self.cv.notify_all();
         self.book.notify.wake();
+    }
+
+    /// Ends the load because the memory budget was reached: not an error, but the sheet never
+    /// claims to be complete (`rows_exact` stays false, progress stays below 1.0).
+    fn finish_truncated(&self, stop: BudgetStop) {
+        let total = self.progress_total.load(Ordering::Relaxed);
+        if total == 0 {
+            // Never started reading: 0 of 1.
+            self.progress_total.store(1, Ordering::Relaxed);
+            self.progress_done.store(0, Ordering::Relaxed);
+        } else {
+            let done = self.progress_done.load(Ordering::Relaxed);
+            self.progress_done
+                .store(done.min(total - 1), Ordering::Relaxed);
+        }
+        self.book.warnings.lock().push(stop.message());
+        self.book.budget.record_stop(&stop);
+        let _ = self.truncated.set(stop);
+        *self.state.lock() = LoadState::Done(None);
+        self.cv.notify_all();
+        self.book.notify.wake();
+    }
+
+    /// `Some` when `ReadOptions::memory_budget` stopped this sheet's load: the sheet holds only
+    /// `rows_loaded` rows of the file. Set when the load ends, so check it after `wait_loaded`
+    /// (or once `is_loaded`).
+    pub fn truncated(&self) -> Option<BudgetStop> {
+        self.truncated.get().cloned()
     }
 
     fn mark_first_rows(&self) {
@@ -134,7 +169,8 @@ impl XlsxSheet {
     }
 
     /// Blocks until the sheet has finished loading. Returns the error that stopped the load
-    /// (rows loaded before the error stay readable).
+    /// (rows loaded before the error stay readable). A stop by the memory budget is not an
+    /// error (`Ok`); see [`XlsxSheet::truncated`].
     pub fn wait_loaded(&self) -> Result<()> {
         let mut st = self.state.lock();
         loop {
@@ -206,8 +242,10 @@ impl TableSource for XlsxSheet {
     fn info(&self) -> TableInfo {
         // A load that ended in an error is incomplete: rows stay inexact for good, so consumers
         // never mistake a truncated sheet for the whole one (the error is in `load_error`,
-        // `wait_loaded` and `dropped_on_save`).
-        let done = matches!(*self.state.lock(), LoadState::Done(None));
+        // `wait_loaded` and `dropped_on_save`). So is one stopped by the memory budget
+        // (`truncated`).
+        let done =
+            matches!(*self.state.lock(), LoadState::Done(None)) && self.truncated.get().is_none();
         TableInfo {
             name: self.name.clone(),
             rows: self.rows.load(Ordering::Acquire),
@@ -378,19 +416,30 @@ pub(crate) fn spawn_load(sheet: Arc<XlsxSheet>, part: String) {
     let s2 = sheet.clone();
     let spawned = std::thread::Builder::new()
         .name("vg-xlsx-sheet".into())
-        .spawn(move || {
-            let r = load(&s2, &part);
-            s2.finish(r);
+        .spawn(move || match load(&s2, &part) {
+            Ok(None) => s2.finish(Ok(())),
+            Ok(Some(stop)) => s2.finish_truncated(stop),
+            Err(e) => s2.finish(Err(e)),
         });
     if let Err(e) = spawned {
         sheet.finish(Err(CoreError::Io(e)));
     }
 }
 
-fn load(sheet: &Arc<XlsxSheet>, part: &str) -> Result<()> {
+/// Loads the sheet; `Ok(Some(stop))` when the memory budget truncated it.
+fn load(sheet: &Arc<XlsxSheet>, part: &str) -> Result<Option<BudgetStop>> {
     let book = sheet.book.clone();
     if book.cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
+    }
+    if book.budget.is_exhausted() {
+        // Another sheet used up the budget: do not even open the part.
+        return Ok(Some(BudgetStop {
+            sheet: sheet.name.clone(),
+            rows_loaded: 0,
+            rows_estimate: None,
+            budget: book.budget.limit().unwrap_or(0),
+        }));
     }
     let mut pkg = Package::open(&book.src)?;
     let (r, size) = pkg
@@ -400,6 +449,20 @@ fn load(sheet: &Arc<XlsxSheet>, part: &str) -> Result<()> {
     let mut p = Parser::new(sheet);
     p.run(r)
 }
+
+/// Why the parser stopped early: an error, or the memory budget (a clean truncation).
+enum Stop {
+    Core(CoreError),
+    Budget,
+}
+
+impl From<CoreError> for Stop {
+    fn from(e: CoreError) -> Stop {
+        Stop::Core(e)
+    }
+}
+
+type PResult = std::result::Result<(), Stop>;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum CellT {
@@ -487,6 +550,8 @@ struct Parser<'a> {
     /// Shared-formula dependents whose master was not seen yet (resolved at the end).
     pending_deps: Vec<(u32, u32, u32)>,
     features: Vec<&'static str>,
+    /// Last row (1-based) of the `<dimension>` element, for the budget-stop estimate.
+    dim_rows: Option<u64>,
 }
 
 fn attr_u32(v: &[u8]) -> Option<u32> {
@@ -543,6 +608,7 @@ impl<'a> Parser<'a> {
             skip_row: false,
             pending_deps: Vec::new(),
             features: Vec::new(),
+            dim_rows: None,
         }
     }
 
@@ -553,23 +619,59 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses the whole sheet. On an error the rows staged so far are still committed (unless the
-    /// load was cancelled or hit the cell budget) and warnings and features are recorded, so the
-    /// sheet holds everything read before the failure.
-    pub(crate) fn run<R: Read>(&mut self, r: R) -> Result<()> {
-        let res = self.parse(r).and_then(|()| self.commit());
-        match &res {
-            Ok(()) => {}
-            Err(CoreError::Cancelled | CoreError::Unsupported(_)) => {}
-            Err(_) => self.apply(),
-        }
+    /// load was cancelled, hit the cell limit or the memory budget refuses them) and warnings and
+    /// features are recorded, so the sheet holds everything read before the failure. When the
+    /// memory budget refuses a batch, the rows committed before it stay and the stop is returned
+    /// as `Ok(Some(..))`.
+    pub(crate) fn run<R: Read>(&mut self, r: R) -> Result<Option<BudgetStop>> {
+        let res = match self.parse(r).and_then(|()| self.commit()) {
+            Ok(()) => Ok(None),
+            Err(Stop::Budget) => {
+                self.staged.clear();
+                self.fstaged.clear();
+                Ok(Some(self.budget_stop()))
+            }
+            Err(Stop::Core(e)) => {
+                if !matches!(e, CoreError::Cancelled | CoreError::Unsupported(_)) {
+                    self.apply_if_admitted();
+                }
+                Err(e)
+            }
+        };
         if !matches!(res, Err(CoreError::Cancelled)) {
             self.resolve_pending();
             self.finish_diagnostics();
         }
+        // Strings interned for rows that were not committed are still in the pool.
+        self.book.budget.charge_pool(&mut self.book.pool.write());
         res
     }
 
-    fn parse<R: Read>(&mut self, r: R) -> Result<()> {
+    /// Describes a budget stop after the rows committed so far.
+    fn budget_stop(&self) -> BudgetStop {
+        let loaded = self.sheet.rows.load(Ordering::Acquire);
+        let estimate = match self.dim_rows {
+            Some(d) => Some(d.max(loaded)),
+            None => {
+                // Extrapolate the rows parsed so far over the share of the part read.
+                let done = self.sheet.progress_done.load(Ordering::Relaxed);
+                let total = self.sheet.progress_total.load(Ordering::Relaxed);
+                let parsed = self.max_row.max(loaded);
+                (done > 0 && parsed > 0).then(|| {
+                    ((parsed as f64 * total as f64 / done as f64) as u64)
+                        .clamp(loaded, MAX_ROWS_XLSX)
+                })
+            }
+        };
+        BudgetStop {
+            sheet: self.sheet.name.clone(),
+            rows_loaded: loaded,
+            rows_estimate: estimate,
+            budget: self.book.budget.limit().unwrap_or(0),
+        }
+    }
+
+    fn parse<R: Read>(&mut self, r: R) -> PResult {
         let mut x = xml_reader(r);
         let mut buf = Vec::with_capacity(1 << 12);
         loop {
@@ -620,12 +722,14 @@ impl<'a> Parser<'a> {
         let mut lost = 0u64;
         {
             let mut d = self.sheet.data.write();
+            let b0 = d.bytes();
             for (row, col, si) in self.pending_deps.drain(..) {
                 match self.si_map.get(&si) {
                     Some(&g) => d.set_formula_group(row, col, g),
                     None => lost += 1,
                 }
             }
+            self.book.budget.charge(d.bytes() as isize - b0 as isize);
         }
         if lost > 0 {
             self.book.warnings.lock().push(format!(
@@ -690,7 +794,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn start(&mut self, e: &BytesStart<'_>, empty: bool) -> Result<()> {
+    fn start(&mut self, e: &BytesStart<'_>, empty: bool) -> PResult {
         let ln = e.local_name();
         match ln.as_ref() {
             b"c" => {
@@ -732,6 +836,19 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            b"dimension" => {
+                // `ref="A1:T1048576"` (or a single cell): the last row, 1-based.
+                if let Some(v) = e
+                    .attributes()
+                    .with_checks(false)
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == b"ref")
+                {
+                    let v = v.value.as_ref();
+                    let last = v.rsplit(|&b| b == b':').next().unwrap_or(v);
+                    self.dim_rows = parse_cell_ref(last).map(|(r, _)| r + 1);
+                }
+            }
             b"mergeCells" => self.feature("merged cells"),
             b"conditionalFormatting" | b"conditionalFormattings" => {
                 self.feature("conditional formatting")
@@ -747,7 +864,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn begin_row(&mut self, e: &BytesStart<'_>) -> Result<()> {
+    fn begin_row(&mut self, e: &BytesStart<'_>) -> PResult {
         let mut row = None;
         for a in e.attributes().with_checks(false).flatten() {
             match a.key.local_name().as_ref() {
@@ -778,7 +895,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn end_row(&mut self) -> Result<()> {
+    fn end_row(&mut self) -> PResult {
         self.rows_seen += 1;
         self.batch_rows += 1;
         let limit = if self.first_done {
@@ -792,7 +909,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn begin_cell(&mut self, e: &BytesStart<'_>) -> Result<()> {
+    fn begin_cell(&mut self, e: &BytesStart<'_>) -> PResult {
         let mut pos = None;
         let mut bad_ref = false;
         self.c_t = CellT::N;
@@ -894,7 +1011,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn end_cell(&mut self) -> Result<()> {
+    fn end_cell(&mut self) -> PResult {
         if !self.in_cell {
             return Ok(());
         }
@@ -993,10 +1110,47 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn commit(&mut self) -> Result<()> {
+    /// Admission estimate of the staged batch for the memory budget (0 = nothing staged).
+    fn estimate(&self) -> usize {
+        self.staged.len() * ESTIMATE_PER_CELL
+            + self
+                .fstaged
+                .iter()
+                .map(|(_, _, f)| {
+                    ESTIMATE_PER_FORMULA
+                        + match f {
+                            FStage::Own(t) | FStage::Master(_, t) => t.len(),
+                            FStage::Dep(_) => 0,
+                        }
+                })
+                .sum::<usize>()
+    }
+
+    /// Reserves the staged batch against the memory budget (one CAS per batch). An empty batch
+    /// is always admitted, so a sheet whose remaining rows are empty is not reported truncated.
+    fn admit(&self) -> Option<usize> {
+        let est = self.estimate();
+        (est == 0 || self.book.budget.try_reserve(est)).then_some(est)
+    }
+
+    /// Error path: commits the staged rows if the budget admits them, else drops them.
+    fn apply_if_admitted(&mut self) {
+        match self.admit() {
+            Some(est) => {
+                let actual = self.apply();
+                self.book.budget.settle(est, actual);
+            }
+            None => {
+                self.staged.clear();
+                self.fstaged.clear();
+            }
+        }
+    }
+
+    fn commit(&mut self) -> PResult {
         // Cancelled, or the book and every handle to this sheet were dropped.
         if self.cancel.is_cancelled() || Arc::strong_count(self.sheet) == 1 {
-            return Err(CoreError::Cancelled);
+            return Err(CoreError::Cancelled.into());
         }
         let n = self.staged.len() as u64;
         if let Some(max) = self.book.max_cells {
@@ -1004,10 +1158,18 @@ impl<'a> Parser<'a> {
             if total > max {
                 return Err(CoreError::Unsupported(format!(
                     "workbook has more than {max} populated cells (ReadOptions::max_cells)"
-                )));
+                ))
+                .into());
             }
         }
-        self.apply();
+        // Memory budget, per batch: charge the strings interned while parsing it, then admit
+        // the batch on an estimate and settle the exact store growth once applied.
+        self.book.budget.charge_pool(&mut self.book.pool.write());
+        let Some(est) = self.admit() else {
+            return Err(Stop::Budget);
+        };
+        let actual = self.apply();
+        self.book.budget.settle(est, actual);
         if !self.first_done {
             self.first_done = true;
             self.sheet.mark_first_rows();
@@ -1019,10 +1181,13 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Moves the staged cells and formulas into the sheet and publishes the new extent.
-    fn apply(&mut self) {
+    /// Moves the staged cells and formulas into the sheet and publishes the new extent. Returns
+    /// the store's growth in bytes.
+    fn apply(&mut self) -> isize {
+        let grown;
         {
             let mut d = self.sheet.data.write();
+            let b0 = d.bytes();
             for s in self.staged.drain(..) {
                 if s.val != EMPTY {
                     d.set(s.row, s.col, s.val);
@@ -1044,9 +1209,11 @@ impl<'a> Parser<'a> {
                     },
                 }
             }
+            grown = d.bytes() as isize - b0 as isize;
         }
         self.sheet.rows.fetch_max(self.max_row, Ordering::AcqRel);
         self.sheet.cols.fetch_max(self.max_col, Ordering::AcqRel);
         self.batch_rows = 0;
+        grown
     }
 }
