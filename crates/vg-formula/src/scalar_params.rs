@@ -73,23 +73,32 @@ const STAT: &[&str] = &[];
 
 /// text.rs
 const TEXT: &[&str] = &[
+    "ASC",
     "CHAR",
     "CLEAN",
     "CODE",
+    "DBCS",
     "DOLLAR",
     "EXACT",
     "FIND",
+    "FINDB",
     "FIXED",
     "LEFT",
+    "LEFTB",
     "LEN",
+    "LENB",
     "LOWER",
     "MID",
+    "MIDB",
     "NUMBERVALUE",
     "PROPER",
     "REPLACE",
+    "REPLACEB",
     "REPT",
     "RIGHT",
+    "RIGHTB",
     "SEARCH",
+    "SEARCHB",
     "SUBSTITUTE",
     "TEXT",
     "TRIM",
@@ -97,11 +106,13 @@ const TEXT: &[&str] = &[
     "UNICODE",
     "UPPER",
     "VALUE",
+    "VALUETOTEXT",
 ];
 
 /// info.rs
 const INFO: &[&str] = &[
     "ERROR.TYPE",
+    "INFO",
     "ISBLANK",
     "ISERR",
     "ISERROR",
