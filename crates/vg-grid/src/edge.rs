@@ -163,9 +163,8 @@ pub struct EdgeMove {
     pub target: Cursor,
 }
 
-/// A queued jump. `from == None` chains from the previous jump's target.
+/// A queued jump; its start is taken from the seeker state when it begins (see `State`).
 struct Job {
-    from: Option<Cursor>,
     key: NavKey,
     extend: bool,
 }
@@ -178,8 +177,11 @@ struct State {
     /// Generation and cancel token of the job the worker is running.
     running: Option<(u64, Cancel)>,
     results: VecDeque<EdgeMove>,
-    /// Where the last finished jump of the current generation ended (the chain start).
-    last_target: Option<Cursor>,
+    /// Where chained jumps start: plain (non-extending) jumps from `last_active`, extending ones
+    /// from `last_corner`. An extending jump moves only the corner; a plain jump sets both to
+    /// its target. Set from the caller's points when a push finds the seeker idle.
+    last_active: Cursor,
+    last_corner: Cursor,
     shutdown: bool,
 }
 
@@ -228,20 +230,22 @@ impl EdgeSeeker {
         }
     }
 
-    /// Queues a jump. When idle it starts from `from`; while earlier jumps are pending it starts
-    /// from the previous jump's target (so repeated Ctrl+Down walks block by block).
+    /// Queues a jump. `active` is the selection's active cell and `corner` its moving corner
+    /// (equal for a single-cell selection). When idle, a plain jump starts from `active` and an
+    /// extending one from `corner`; while earlier jumps are pending, a jump starts from where the
+    /// previous ones left that point: a plain jump from the active cell (set by the last plain
+    /// jump), an extending jump from the corner. So Ctrl+Shift+Right then Ctrl+Down walks down
+    /// from the unmoved active cell, and repeated Ctrl+Down walks block by block.
     ///
     /// "Pending" includes finished moves that have not been polled yet. Keys other than
     /// Ctrl+Arrow complete with `target == from`.
-    pub fn push(&mut self, from: Cursor, key: NavKey, extend: bool) {
+    pub fn push(&mut self, active: Cursor, corner: Cursor, key: NavKey, extend: bool) {
         let mut st = self.shared.state.lock();
-        let from = if st.busy() {
-            None
-        } else {
-            st.last_target = None;
-            Some(from)
-        };
-        st.queue.push_back(Job { from, key, extend });
+        if !st.busy() {
+            st.last_active = active;
+            st.last_corner = corner;
+        }
+        st.queue.push_back(Job { key, extend });
         drop(st);
         self.shared.work.notify_one();
     }
@@ -281,7 +285,6 @@ impl EdgeSeeker {
         st.gen = st.gen.wrapping_add(1);
         st.queue.clear();
         st.results.clear();
-        st.last_target = None;
         if let Some((_, c)) = st.running.take() {
             c.cancel();
         }
@@ -333,7 +336,11 @@ fn worker_loop(
                 }
                 shared.work.wait(&mut st);
             };
-            let from = job.from.or(st.last_target).unwrap_or_default();
+            let from = if job.extend {
+                st.last_corner
+            } else {
+                st.last_active
+            };
             let cancel = Cancel::new();
             st.running = Some((st.gen, cancel.clone()));
             (job, st.gen, from, cancel)
@@ -353,7 +360,10 @@ fn worker_loop(
             if st.gen == gen && !cancel.is_cancelled() {
                 // A fast path that gave up without being cancelled leaves the cursor in place.
                 let target = target.unwrap_or(from);
-                st.last_target = Some(target);
+                st.last_corner = target;
+                if !job.extend {
+                    st.last_active = target;
+                }
                 st.results.push_back(EdgeMove {
                     key: job.key,
                     extend: job.extend,

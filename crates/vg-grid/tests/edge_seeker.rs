@@ -261,14 +261,30 @@ fn chain(fast: bool) {
     assert!(!s.busy());
     assert_eq!(s.poll(Duration::ZERO), None);
     // Column 0 is blank at rows 0, 11, 22, ...
-    s.push(Cursor::new(1, 0), NavKey::CtrlDown, false);
+    s.push(
+        Cursor::new(1, 0),
+        Cursor::new(1, 0),
+        NavKey::CtrlDown,
+        false,
+    );
     // Later `from`s are ignored while busy: the chain continues from the previous target.
-    s.push(Cursor::new(90, 0), NavKey::CtrlDown, true);
-    s.push(Cursor::new(90, 0), NavKey::CtrlDown, false);
+    s.push(
+        Cursor::new(90, 0),
+        Cursor::new(90, 0),
+        NavKey::CtrlDown,
+        true,
+    );
+    s.push(
+        Cursor::new(90, 0),
+        Cursor::new(90, 0),
+        NavKey::CtrlDown,
+        false,
+    );
     assert!(s.busy());
     let got = poll_all(&mut s, 3);
     let targets: Vec<_> = got.iter().map(|m| (m.target.row, m.extend)).collect();
-    assert_eq!(targets, [(10, false), (12, true), (21, false)]);
+    // The extending jump moved only the corner: the plain jump chains from the active cell (10).
+    assert_eq!(targets, [(10, false), (12, true), (12, false)]);
     assert!(!s.busy());
     // `wake` runs right after a result is published, possibly just after we polled it.
     let t = Instant::now();
@@ -277,11 +293,49 @@ fn chain(fast: bool) {
     }
     assert_eq!(notify.0.load(Ordering::Relaxed), 3);
     // Idle again: the next push starts from its own `from`.
-    s.push(Cursor::new(23, 0), NavKey::CtrlUp, false);
+    s.push(
+        Cursor::new(23, 0),
+        Cursor::new(23, 0),
+        NavKey::CtrlUp,
+        false,
+    );
     assert_eq!(poll_all(&mut s, 1)[0].target, Cursor::new(21, 0));
     // Non-Ctrl keys complete in place.
-    s.push(Cursor::new(5, 2), NavKey::PageDown, false);
+    s.push(
+        Cursor::new(5, 2),
+        Cursor::new(5, 2),
+        NavKey::PageDown,
+        false,
+    );
     assert_eq!(poll_all(&mut s, 1)[0].target, Cursor::new(5, 2));
+}
+
+/// Ctrl+Shift+Right then Ctrl+Down, pushed back to back: the extending jump moves only the corner,
+/// so the plain jump starts at the unmoved active cell (A1) and lands on A10, not E10.
+#[test]
+fn plain_jump_after_extending_jump_starts_from_active_cell() {
+    let row = "#####.";
+    let lines: Vec<&str> = (0..10).map(|_| row).chain(["......"]).collect();
+    let a1 = Cursor::new(0, 0);
+    for extend_first in [true, false] {
+        let mut s = EdgeSeeker::new(Arc::new(Pic::new(&lines)), None, Arc::new(NoopNotifier));
+        s.push(a1, a1, NavKey::CtrlRight, extend_first);
+        s.push(a1, a1, NavKey::CtrlDown, false);
+        let got = poll_all(&mut s, 2);
+        assert_eq!(got[0].target, Cursor::new(0, 4));
+        let want = if extend_first {
+            Cursor::new(9, 0)
+        } else {
+            Cursor::new(9, 4)
+        };
+        assert_eq!(got[1].target, want, "extend_first={extend_first}");
+    }
+    // Extending jumps chain from the moved corner, plain pushes use the caller's active cell.
+    let mut s = EdgeSeeker::new(Arc::new(Pic::new(&lines)), None, Arc::new(NoopNotifier));
+    s.push(a1, a1, NavKey::CtrlRight, true);
+    s.push(a1, a1, NavKey::CtrlDown, true);
+    let got = poll_all(&mut s, 2);
+    assert_eq!(got[1].target, Cursor::new(9, 4));
 }
 
 #[test]
@@ -310,12 +364,22 @@ fn ui_calls_never_wait_for_a_slow_scan() {
     let model = slow_model();
     let gate = Arc::clone(&model.gate);
     let mut s = EdgeSeeker::new(model, None, Arc::new(NoopNotifier));
-    s.push(Cursor::new(0, 0), NavKey::CtrlDown, false);
+    s.push(
+        Cursor::new(0, 0),
+        Cursor::new(0, 0),
+        NavKey::CtrlDown,
+        false,
+    );
     // The worker is now blocked inside its first 5 s fetch.
     std::thread::sleep(Duration::from_millis(60));
     for _ in 0..20 {
         let t = Instant::now();
-        s.push(Cursor::new(0, 1), NavKey::CtrlDown, false);
+        s.push(
+            Cursor::new(0, 1),
+            Cursor::new(0, 1),
+            NavKey::CtrlDown,
+            false,
+        );
         assert!(s.busy());
         assert_eq!(s.poll(Duration::ZERO), None);
         assert!(t.elapsed() < UI_CALL, "{:?}", t.elapsed());
@@ -329,7 +393,12 @@ fn ui_calls_never_wait_for_a_slow_scan() {
     assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     assert!(!s.busy());
     // Let fetches return at once: the next scan walks the endless column chunk by chunk.
-    s.push(Cursor::new(0, 0), NavKey::CtrlDown, false);
+    s.push(
+        Cursor::new(0, 0),
+        Cursor::new(0, 0),
+        NavKey::CtrlDown,
+        false,
+    );
     gate.open();
     std::thread::sleep(Duration::from_millis(10));
     let t = Instant::now();
@@ -344,7 +413,12 @@ fn ui_calls_never_wait_for_a_slow_scan() {
 fn drop_never_waits_for_a_blocked_fetch() {
     let model = slow_model();
     let mut s = EdgeSeeker::new(model, None, Arc::new(NoopNotifier));
-    s.push(Cursor::new(0, 0), NavKey::CtrlDown, false);
+    s.push(
+        Cursor::new(0, 0),
+        Cursor::new(0, 0),
+        NavKey::CtrlDown,
+        false,
+    );
     // The worker is now blocked inside a 5 s fetch.
     std::thread::sleep(Duration::from_millis(60));
     let t = Instant::now();
@@ -363,7 +437,12 @@ fn panicking_scan_keeps_the_worker_alive() {
         Some(m.data_edge(from, key))
     });
     let mut s = EdgeSeeker::new(model, Some(fast), Arc::new(NoopNotifier));
-    s.push(Cursor::new(13, 0), NavKey::CtrlDown, false);
+    s.push(
+        Cursor::new(13, 0),
+        Cursor::new(13, 0),
+        NavKey::CtrlDown,
+        false,
+    );
     // The panic counts as "no movement" for that job.
     let got = s
         .poll(Duration::from_secs(10))
@@ -372,7 +451,12 @@ fn panicking_scan_keeps_the_worker_alive() {
     assert!(!s.busy());
     assert_eq!(s.poll(Duration::from_millis(50)), None);
     // The worker is still alive and chains on.
-    s.push(Cursor::new(1, 0), NavKey::CtrlDown, false);
+    s.push(
+        Cursor::new(1, 0),
+        Cursor::new(1, 0),
+        NavKey::CtrlDown,
+        false,
+    );
     assert_eq!(poll_all(&mut s, 1)[0].target, Cursor::new(10, 0));
 }
 
@@ -380,8 +464,18 @@ fn panicking_scan_keeps_the_worker_alive() {
 fn cancel_discards_queued_and_unpolled() {
     let model = Arc::new(DemoModel::new(100, 4));
     let mut s = EdgeSeeker::new(model, None, Arc::new(NoopNotifier));
-    s.push(Cursor::new(1, 0), NavKey::CtrlDown, false);
-    s.push(Cursor::new(1, 0), NavKey::CtrlDown, false);
+    s.push(
+        Cursor::new(1, 0),
+        Cursor::new(1, 0),
+        NavKey::CtrlDown,
+        false,
+    );
+    s.push(
+        Cursor::new(1, 0),
+        Cursor::new(1, 0),
+        NavKey::CtrlDown,
+        false,
+    );
     // Let both finish but do not poll them.
     std::thread::sleep(Duration::from_millis(100));
     assert!(s.busy());
@@ -389,7 +483,12 @@ fn cancel_discards_queued_and_unpolled() {
     assert!(!s.busy());
     assert_eq!(s.poll(Duration::from_millis(50)), None);
     // A fresh push after cancel starts from its own `from`, not the discarded chain.
-    s.push(Cursor::new(30, 0), NavKey::CtrlDown, false);
+    s.push(
+        Cursor::new(30, 0),
+        Cursor::new(30, 0),
+        NavKey::CtrlDown,
+        false,
+    );
     assert_eq!(poll_all(&mut s, 1)[0].target, Cursor::new(32, 0));
 }
 
@@ -400,13 +499,24 @@ fn fast_path_on_100m_rows() {
     let fast: EdgeFn =
         Arc::new(move |from, key, c: &Cancel| (!c.is_cancelled()).then(|| m.data_edge(from, key)));
     let mut s = EdgeSeeker::new(model.clone(), Some(fast), Arc::new(NoopNotifier));
-    s.push(Cursor::new(99_999_990, 1), NavKey::CtrlDown, false);
-    s.push(Cursor::new(0, 0), NavKey::CtrlUp, true);
-    s.push(Cursor::new(0, 0), NavKey::CtrlRight, false);
+    s.push(
+        Cursor::new(99_999_990, 1),
+        Cursor::new(99_999_990, 1),
+        NavKey::CtrlDown,
+        false,
+    );
+    s.push(Cursor::new(0, 0), Cursor::new(0, 0), NavKey::CtrlUp, true);
+    s.push(
+        Cursor::new(0, 0),
+        Cursor::new(0, 0),
+        NavKey::CtrlRight,
+        false,
+    );
     let got = poll_all(&mut s, 3);
     let want_down = model.data_edge(Cursor::new(99_999_990, 1), NavKey::CtrlDown);
     let want_up = model.data_edge(want_down, NavKey::CtrlUp);
-    let want_right = model.data_edge(want_up, NavKey::CtrlRight);
+    // The extending Ctrl+Up moved only the corner: the plain jump starts at the active cell.
+    let want_right = model.data_edge(want_down, NavKey::CtrlRight);
     assert_eq!(
         got.iter().map(|m| m.target).collect::<Vec<_>>(),
         [want_down, want_up, want_right]

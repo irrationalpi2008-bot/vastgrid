@@ -208,6 +208,8 @@ struct SlowModel {
     indexing: std::sync::atomic::AtomicBool,
     /// Added to the inner epoch (indexing progress bumps it).
     epoch_bump: AtomicU64,
+    /// While set, `SlowHost::copy` never finishes (shown as a running job until cancelled).
+    hang_copy: std::sync::atomic::AtomicBool,
 }
 
 impl GridModel for SlowModel {
@@ -258,6 +260,7 @@ impl SlowHost {
             callers: Mutex::new(Vec::new()),
             indexing: Default::default(),
             epoch_bump: AtomicU64::new(0),
+            hang_copy: Default::default(),
         });
         (
             SlowHost {
@@ -319,15 +322,24 @@ impl DocumentHost for SlowHost {
         self.inner.selection_summary(ranges)
     }
     fn copy(&mut self, sel: &Selection) {
-        self.inner.copy(sel)
+        if !self.model.hang_copy.load(Ordering::Relaxed) {
+            self.inner.copy(sel)
+        }
     }
     fn save(&mut self, path: &Path, kind: SaveKind) {
         self.inner.save(path, kind)
     }
     fn job_status(&self) -> Option<JobStatus> {
+        if self.model.hang_copy.load(Ordering::Relaxed) {
+            return Some(JobStatus {
+                label: "Copying",
+                fraction: None,
+            });
+        }
         self.inner.job_status()
     }
     fn cancel_jobs(&mut self) {
+        self.model.hang_copy.store(false, Ordering::Relaxed);
         self.inner.cancel_jobs()
     }
     fn poll(&mut self) -> Vec<HostEvent> {
@@ -359,20 +371,21 @@ fn ctrl_down_runs_on_the_seeker_and_frames_stay_responsive() {
     .expect("not cancelled");
     assert_eq!(want, Cursor::new(9, 1));
     ui.select_cell(1, 1);
-    model.delay_ms.store(250, Ordering::Relaxed);
+    // Each fetch takes 1 s: a UI that waited for the scan would need far more than 500 ms.
+    model.delay_ms.store(1000, Ordering::Relaxed);
     let ui_thread = std::thread::current().id();
 
     ui.h.press_key_modifiers(cmd(), Key::ArrowDown);
     let t = Instant::now();
     ui.h.step();
     assert!(
-        t.elapsed() < Duration::from_millis(150),
+        t.elapsed() < Duration::from_millis(500),
         "{:?}",
         t.elapsed()
     );
     assert!(
         ui.app().jump_pending(),
-        "a 250 ms scan cannot land in one frame"
+        "a 1 s scan cannot land in one frame"
     );
     assert_eq!(ui.active(), (1, 1));
 
@@ -391,7 +404,7 @@ fn ctrl_down_runs_on_the_seeker_and_frames_stay_responsive() {
     assert!(!ui.app().jump_pending());
     assert!(saw_notice, "busy notice after 150 ms");
     assert!(
-        slowest < Duration::from_millis(150),
+        slowest < Duration::from_millis(500),
         "slowest frame {slowest:?}"
     );
     assert_eq!(ui.active(), (want.row, want.col));
@@ -399,6 +412,27 @@ fn ctrl_down_runs_on_the_seeker_and_frames_stay_responsive() {
     assert!(
         !model.callers.lock().unwrap().contains(&ui_thread),
         "the UI thread must never fetch"
+    );
+}
+
+/// Cancelling a running copy drops its result: the cut waiting for it must not stay pending.
+#[test]
+fn cancelling_a_copy_clears_the_pending_cut() {
+    let (mut ui, model) = slow_app(1000, 8);
+    model.hang_copy.store(true, Ordering::Relaxed);
+    ui.range(1, 0, 2, 1);
+    ui.h.input_mut().events.push(Event::Cut);
+    ui.h.run_steps(4);
+    assert!(ui.app().cut_pending(), "the cut waits for its copy");
+    ui.h.get_by_label("Cancel").click();
+    ui.h.run_steps(4);
+    assert!(
+        !ui.app().cut_pending(),
+        "cancelling the copy cancels the cut"
+    );
+    assert!(
+        !model.hang_copy.load(Ordering::Relaxed),
+        "jobs were cancelled"
     );
 }
 
@@ -818,7 +852,7 @@ impl SystemClipboard for FakeClip {
     fn put(&mut self, _ctx: &egui::Context, tsv: &str, html: &str) {
         self.0.lock().unwrap().0.push((tsv.into(), html.into()));
     }
-    fn paste_html_as_tsv(&mut self) -> Option<String> {
+    fn paste_html_as_tsv(&mut self, _pasted_text: &str) -> Option<String> {
         self.0.lock().unwrap().1.clone()
     }
 }
@@ -1022,6 +1056,29 @@ fn opening_another_document_asks_before_discarding_edits() {
     assert_eq!(ui.app().host().unwrap().title(), "Demo 500 x 3");
 }
 
+/// Text typed into the cell editor makes a clean document dirty before an open replaces it.
+#[test]
+fn opening_with_text_in_the_editor_asks_before_discarding_it() {
+    let mut ui = app(Some((1000, 12)));
+    ui.select_cell(1, 1);
+    ui.type_text("typed");
+    assert!(ui.editor_text().is_some(), "the editor is open");
+    assert!(!ui.app().host().unwrap().is_dirty());
+    let title = ui.app().host().unwrap().title();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("other.csv");
+    std::fs::write(&file, "a\n1\n").unwrap();
+    ui.h.input_mut().dropped_files.push(egui::DroppedFile {
+        path: Some(file),
+        ..Default::default()
+    });
+    ui.h.run_steps(3);
+    ui.h.get_by_label("Discard unsaved changes?");
+    assert_eq!(ui.app().host().unwrap().title(), title, "nothing replaced");
+    assert!(ui.editor_text().is_none());
+    assert_eq!(ui.edit_text(1, 1), "typed", "the typed text was committed");
+}
+
 /// A clipboard without an HTML flavour (egui's) never gets HTML built for it.
 #[derive(Clone, Default)]
 struct TextOnlyClip(Arc<Mutex<Vec<(String, String)>>>);
@@ -1033,7 +1090,7 @@ impl SystemClipboard for TextOnlyClip {
     fn supports_html(&self) -> bool {
         false
     }
-    fn paste_html_as_tsv(&mut self) -> Option<String> {
+    fn paste_html_as_tsv(&mut self, _pasted_text: &str) -> Option<String> {
         None
     }
 }

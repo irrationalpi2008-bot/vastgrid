@@ -321,6 +321,22 @@ impl VastgridApp {
         self.clipboard = clipboard;
     }
 
+    /// A cut is waiting for its copy to finish or to be pasted (tests).
+    pub fn cut_pending(&self) -> bool {
+        self.cut.is_some()
+    }
+
+    /// Cancels the host's running jobs. A cancelled copy never reports back, so a cut waiting
+    /// for it is dropped here instead of staying in [`Cut::Copying`] forever.
+    fn cancel_host_jobs(&mut self) {
+        if matches!(self.cut, Some(Cut::Copying(_))) {
+            self.cut = None;
+        }
+        if let Some(h) = &mut self.host {
+            h.cancel_jobs();
+        }
+    }
+
     /// A Ctrl+Arrow jump is queued or running.
     pub fn jump_pending(&self) -> bool {
         self.seeker.as_ref().is_some_and(EdgeSeeker::busy)
@@ -410,6 +426,9 @@ impl VastgridApp {
         let Some(req) = self.pending_open.take() else {
             return;
         };
+        // Text typed into the cell editor counts as an edit: commit it first so the document is
+        // dirty (and the confirm dialog appears) instead of silently losing the text.
+        self.commit_open_editor(ctx);
         if self.host.as_ref().is_some_and(|h| h.is_dirty()) {
             // Ask first (drop, Open, Open Recent, Open Demo); the latest request wins.
             self.confirm_open = Some(req);
@@ -417,6 +436,17 @@ impl VastgridApp {
             return;
         }
         self.open_req(req, ctx);
+    }
+
+    /// Commits the open cell editor, as clicking away would, and applies the resulting edit now
+    /// (before an open or a save looks at the document's dirty state or content).
+    fn commit_open_editor(&mut self, ctx: &Context) {
+        if self.grid.editor.is_none() {
+            return;
+        }
+        let shape = self.shape();
+        self.grid.commit_edit(0, 0, shape, &mut self.actions);
+        self.apply_actions(ctx);
     }
 
     /// Opens `req` now, replacing the current document.
@@ -587,11 +617,7 @@ impl VastgridApp {
             return;
         };
         let sel = &self.grid.sel;
-        let from = if extend {
-            sel.active
-        } else {
-            sel.active_cell()
-        };
+        let (active, corner) = (sel.active_cell(), sel.active);
         if !seeker.busy() {
             self.jump_since = Some(Instant::now());
         }
@@ -600,7 +626,7 @@ impl VastgridApp {
             .svc
             .as_ref()
             .is_none_or(|s| s.model().shape().rows_exact);
-        seeker.push(from, key, extend);
+        seeker.push(active, corner, key, extend);
     }
 
     /// Applies finished Ctrl+Arrow jumps without waiting for running ones. A jump
@@ -814,7 +840,7 @@ impl VastgridApp {
     fn run_command(&mut self, cmd: Command, ctx: &Context) {
         match cmd {
             Command::Open => self.open_dialog(),
-            Command::Save => self.save_dialog(SaveKind::Csv),
+            Command::Save => self.save_dialog(SaveKind::Csv, ctx),
             _ if self.host.is_none() => {}
             Command::Find | Command::Replace | Command::GoTo => {
                 // The panel or dialog takes the keyboard: keep what was typed, like Excel.
@@ -1115,7 +1141,9 @@ impl VastgridApp {
         }
     }
 
-    fn save_dialog(&mut self, kind: SaveKind) {
+    fn save_dialog(&mut self, kind: SaveKind, ctx: &Context) {
+        // Save what the user sees, including text still in the cell editor.
+        self.commit_open_editor(ctx);
         let Some(host) = &mut self.host else {
             return;
         };
@@ -1267,11 +1295,11 @@ impl VastgridApp {
                     ui.separator();
                     if item(ui, has_doc, "Save As CSV…", label(Command::Save)) {
                         ui.close_menu();
-                        self.save_dialog(SaveKind::Csv);
+                        self.save_dialog(SaveKind::Csv, ctx);
                     }
                     if item(ui, has_doc, "Save As Excel Workbook…", "") {
                         ui.close_menu();
-                        self.save_dialog(SaveKind::Xlsx);
+                        self.save_dialog(SaveKind::Xlsx, ctx);
                     }
                     ui.separator();
                     if ui.button("Exit").clicked() {
@@ -1727,9 +1755,7 @@ impl VastgridApp {
                         }
                     }
                     if ui.small_button("Cancel").clicked() {
-                        if let Some(h) = &mut self.host {
-                            h.cancel_jobs();
-                        }
+                        self.cancel_host_jobs();
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2096,7 +2122,7 @@ impl VastgridApp {
                     row,
                     col,
                     // A richer clipboard flavour (HTML tables from other spreadsheets) wins.
-                    text: self.clipboard.paste_html_as_tsv().unwrap_or(text),
+                    text: self.clipboard.paste_html_as_tsv(&text).unwrap_or(text),
                 },
                 a => a,
             };
@@ -2257,9 +2283,7 @@ impl VastgridApp {
 
     /// Persist settings (called by eframe on exit).
     pub fn on_exit(&mut self) {
-        if let Some(h) = &mut self.host {
-            h.cancel_jobs();
-        }
+        self.cancel_host_jobs();
         self.save_settings();
     }
 

@@ -60,9 +60,10 @@ fn escape_cell(out: &mut String, cell: &str) {
 /// `colspan`/`rowspan` (spanned slots stay empty), `<br>` as an in-cell newline and HTML
 /// entities. `None` when the fragment holds no table.
 ///
-/// Whitespace collapses as in HTML and cells are trimmed; `&nbsp;` decodes to a plain space
-/// that is kept (a cell holding only `&nbsp;` is empty). `<p>`/`<div>` blocks inside a cell
-/// start a new line. Rows are padded to the widest row and each ends with `\r\n`, like
+/// Whitespace collapses as in HTML; `&nbsp;` decodes to a plain space that is kept (a cell
+/// holding only `&nbsp;` becomes spaces) and `<br>` line ends are kept even at the end of a cell,
+/// so `html_to_tsv(tsv_to_html(x))` reproduces `x` (an in-cell `\r\n` comes back as `\n`).
+/// `<p>`/`<div>` blocks inside a cell start a new line (a block's closing line end is dropped). Rows are padded to the widest row and each ends with `\r\n`, like
 /// `vg_grid::selection_to_tsv`. Nested tables contribute their text to the enclosing cell.
 ///
 /// Limits: the result is truncated to Excel's sheet size (16,384 columns, 1,048,576 rows) and
@@ -375,6 +376,8 @@ struct TableBuilder {
     buf: String,
     /// Collapsible whitespace seen since the last character of `buf`.
     space: bool,
+    /// The trailing `\n` of `buf` came from a block boundary rather than a `<br>`.
+    soft_nl: bool,
 }
 
 impl TableBuilder {
@@ -442,12 +445,12 @@ impl TableBuilder {
         };
         let mut text = std::mem::take(&mut self.buf);
         self.space = false;
-        while text.ends_with('\n') {
+        // A line end added by a closing block (`</p>`, `</div>`) is layout, not content; explicit
+        // `<br>` line ends and `&nbsp;`-only cells are content and are kept.
+        if self.soft_nl && text.ends_with('\n') {
             text.pop();
         }
-        if text.chars().all(|c| c == ' ') {
-            text.clear();
-        }
+        self.soft_nl = false;
         self.rows[row][idx].1 = text;
     }
 
@@ -480,6 +483,7 @@ impl TableBuilder {
             self.buf.push(' ');
         }
         self.space = false;
+        self.soft_nl = false;
         self.buf.push(ch);
     }
 
@@ -487,6 +491,7 @@ impl TableBuilder {
         if self.cell.is_some() {
             self.buf.push('\n');
             self.space = false;
+            self.soft_nl = false;
         }
     }
 
@@ -494,6 +499,7 @@ impl TableBuilder {
     fn block_break(&mut self) {
         if !self.buf.is_empty() && !self.buf.ends_with('\n') {
             self.line_break();
+            self.soft_nl = true;
         }
     }
 
@@ -533,9 +539,13 @@ pub trait SystemClipboard {
     fn supports_html(&self) -> bool {
         true
     }
-    /// The clipboard's HTML flavour converted to TSV, when the platform exposes one. Called
-    /// when a paste arrives; `None` falls back to the pasted plain text.
-    fn paste_html_as_tsv(&mut self) -> Option<String>;
+    /// The clipboard's HTML flavour converted to TSV, when the platform exposes one; `None`
+    /// falls back to `pasted_text`, the plain text the paste event delivered.
+    ///
+    /// Called on the UI thread when a paste arrives, so implementations must be bounded: they
+    /// skip HTML for large pastes, for text the app put on the clipboard itself, and when the
+    /// clipboard's HTML does not belong to `pasted_text`; see [`ArboardClipboard`].
+    fn paste_html_as_tsv(&mut self, pasted_text: &str) -> Option<String>;
 }
 
 /// Text-only clipboard through egui (`OutputCommand::CopyText`).
@@ -554,7 +564,7 @@ impl SystemClipboard for EguiClipboard {
     }
 
     /// egui exposes no HTML flavour: always `None`.
-    fn paste_html_as_tsv(&mut self) -> Option<String> {
+    fn paste_html_as_tsv(&mut self, _pasted_text: &str) -> Option<String> {
         None
     }
 }
@@ -565,8 +575,60 @@ impl SystemClipboard for EguiClipboard {
 ///
 /// Reading the HTML flavour asks the clipboard owner for it, which can take a moment on X11 when
 /// another application owns the clipboard; it happens only when the user pastes.
+///
+/// The HTML flavour is only consulted when it plausibly belongs to the pasted text: never for text
+/// this app put itself (its exact TSV is pasted; an HTML round trip is lossy), never above
+/// [`MAX_HTML_PASTE_TEXT`] bytes of pasted text, and only if arboard's text flavour equals the
+/// pasted text. HTML above [`MAX_HTML_PASTE_HTML`] bytes is ignored.
 pub struct ArboardClipboard {
     inner: arboard::Clipboard,
+    /// `(hash, length)` of the TSV last passed to `put`.
+    last_put: Option<(u64, usize)>,
+}
+
+/// Largest pasted plain text (bytes) for which the HTML flavour is read and parsed.
+pub const MAX_HTML_PASTE_TEXT: usize = 1 << 20;
+/// Largest HTML flavour (bytes) that is parsed.
+pub const MAX_HTML_PASTE_HTML: usize = 8 << 20;
+
+/// `s` without trailing `\r\n` / `\n` line ends.
+fn trim_line_ends(mut s: &str) -> &str {
+    while let Some(t) = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')) {
+        s = t;
+    }
+    s
+}
+
+/// Hash and length identifying a copied TSV without keeping it. Ignores trailing line ends and
+/// treats `\r\n` as `\n`, like the app's same-clipboard comparison.
+fn tsv_fingerprint(text: &str) -> (u64, usize) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut n = 0usize;
+    let mut it = trim_line_ends(text).chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\r' && it.peek() == Some(&'\n') {
+            continue;
+        }
+        c.hash(&mut h);
+        n += 1;
+    }
+    (h.finish(), n)
+}
+
+/// Whether the clipboard's HTML flavour may be read for a paste of `pasted` (the pasted plain
+/// text) when arboard's plain-text flavour is `clip_text` and `last_put` fingerprints the TSV this
+/// app copied last. False for the app's own copies (platforms may rewrite line ends, which the
+/// fingerprint ignores like the app's own same-clipboard check), for large pastes, and when the
+/// text flavour differs from the pasted text (the HTML may belong to another clipboard).
+fn html_paste_allowed(last_put: Option<(u64, usize)>, pasted: &str, clip_text: &str) -> bool {
+    if pasted.len() > MAX_HTML_PASTE_TEXT {
+        return false;
+    }
+    if last_put == Some(tsv_fingerprint(pasted)) {
+        return false;
+    }
+    trim_line_ends(clip_text) == trim_line_ends(pasted)
 }
 
 impl ArboardClipboard {
@@ -574,7 +636,10 @@ impl ArboardClipboard {
     pub fn new() -> Option<Self> {
         arboard::Clipboard::new()
             .ok()
-            .map(|inner| ArboardClipboard { inner })
+            .map(|inner| ArboardClipboard {
+                inner,
+                last_put: None,
+            })
     }
 }
 
@@ -582,6 +647,7 @@ impl SystemClipboard for ArboardClipboard {
     /// Stores `html` with `tsv` as its plain-text alternative, or just `tsv` when `html` is empty.
     /// Falls back to egui's text clipboard if the platform refuses.
     fn put(&mut self, ctx: &egui::Context, tsv: &str, html: &str) {
+        self.last_put = Some(tsv_fingerprint(tsv));
         let stored = if html.is_empty() {
             self.inner.set_text(tsv)
         } else {
@@ -592,8 +658,20 @@ impl SystemClipboard for ArboardClipboard {
         }
     }
 
-    fn paste_html_as_tsv(&mut self) -> Option<String> {
+    fn paste_html_as_tsv(&mut self, pasted_text: &str) -> Option<String> {
+        // Cheap checks first: no clipboard round trip for our own or huge pastes.
+        if !html_paste_allowed(self.last_put, pasted_text, pasted_text) {
+            return None;
+        }
+        let clip_text = self.inner.get().text().ok()?;
+        if !html_paste_allowed(self.last_put, pasted_text, &clip_text) {
+            return None;
+        }
+        drop(clip_text);
         let html = self.inner.get().html().ok()?;
+        if html.len() > MAX_HTML_PASTE_HTML {
+            return None;
+        }
         html_to_tsv(&html)
     }
 }
@@ -643,12 +721,48 @@ mod tests {
             &[&["", ""], &["", "z"]],
             &[&["=SUM(A1:A2)", "1.5", "'quoted"]],
             &[&["\u{A0}nbsp", "blank\n\nline"]],
+            &[&[" ", "   ", "a\n", "a\n\n"]],
+            &[&["\n", " x ", "\n a"]],
         ];
         for rows in cases {
             let src = tsv(rows);
             let html = tsv_to_html(&src);
             assert_eq!(html_to_tsv(&html).as_deref(), Some(src.as_str()), "{html}");
         }
+    }
+
+    #[test]
+    fn closing_block_newline_is_not_content() {
+        assert_eq!(
+            html_to_tsv("<table><tr><td><p>a</p></td><td><div>b</div>c<br></td></tr></table>")
+                .as_deref(),
+            Some("a\t\"b\nc\n\"\r\n")
+        );
+    }
+
+    #[test]
+    fn html_paste_decision() {
+        let ours = "a \t b\r\n";
+        let fp = Some(tsv_fingerprint(ours));
+        // Our own copy, even with rewritten line ends: never via HTML.
+        assert!(!html_paste_allowed(fp, ours, ours));
+        assert!(!html_paste_allowed(fp, "a \t b\n", "a \t b\n"));
+        let multi = "a\r\nb\r\n";
+        assert!(!html_paste_allowed(
+            Some(tsv_fingerprint(multi)),
+            "a\nb",
+            "a\nb"
+        ));
+        // Foreign copy whose text flavour matches (line-end differences ignored).
+        assert!(html_paste_allowed(fp, "x\ty\r\n", "x\ty\n"));
+        assert!(html_paste_allowed(None, "x", "x"));
+        // HTML from a different clipboard (text flavour differs).
+        assert!(!html_paste_allowed(None, "x", "y"));
+        // Large pastes skip HTML.
+        let big = "x".repeat(MAX_HTML_PASTE_TEXT + 1);
+        assert!(!html_paste_allowed(None, &big, &big));
+        let ok = "x".repeat(MAX_HTML_PASTE_TEXT);
+        assert!(html_paste_allowed(None, &ok, &ok));
     }
 
     #[test]
@@ -682,7 +796,7 @@ xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\r\n<head>\r\n\
         let want = tsv(&[
             &["Name", "Code  X", "1.5"],
             &["line1\nline2", "Fish & Chips <3 éé", ""],
-            &["", "", "z"],
+            &["", " ", "z"],
         ]);
         assert_eq!(html_to_tsv(html).as_deref(), Some(want.as_str()));
     }
@@ -808,8 +922,10 @@ xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\r\n<head>\r\n\
         let out = html_to_tsv(&html).expect("table");
         assert_eq!(out.matches("\r\n").count(), MAX_ROWS);
 
+        // Generous: the real caps are exercised (about 3 s in debug); the bound only catches
+        // super-linear behaviour, not a slow or loaded CI machine.
         let t = start.elapsed();
-        assert!(t < std::time::Duration::from_secs(10), "{t:?}");
+        assert!(t < std::time::Duration::from_secs(60), "{t:?}");
     }
 
     #[test]
@@ -830,6 +946,6 @@ xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\r\n<head>\r\n\
             .commands
             .iter()
             .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "a\tb\r\n")));
-        assert_eq!(cb.paste_html_as_tsv(), None);
+        assert_eq!(cb.paste_html_as_tsv("x"), None);
     }
 }
