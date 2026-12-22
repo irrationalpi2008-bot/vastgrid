@@ -462,8 +462,15 @@ fn source_values(
             col: key.1,
         };
         // Only cells that still store a formula of the source (not typed over, not covered
-        // by a formula block or someone's spill).
-        let v = if data.edit(key.0, key.1).is_some() || f.array_mode(sheet, at).is_none() {
+        // by a formula block or someone's spill) and whose formula the engine holds. The
+        // engine can hold a formula the overlay does not have yet (edits register theirs
+        // before the command that stores them runs): only the source's own text counts.
+        let stored = data
+            .src_cell(key.0, key.1)
+            .and_then(|(sr, sc)| data.src.formula(sr, sc))
+            .is_some_and(|t| f.formula_text(sheet, at).as_deref() == Some(&*t));
+        let v = if !stored || data.edit(key.0, key.1).is_some() || f.array_mode(sheet, at).is_none()
+        {
             None
         } else {
             f.value(sheet, at)
@@ -502,4 +509,68 @@ fn source_values(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Document;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use vg_core::{Cancel, CellRef, NoopNotifier, SheetId};
+
+    const S0: SheetId = SheetId(0);
+
+    /// Recalculates and writes back the way the worker does, while the engine holds a
+    /// formula at D2 that the overlay does not have yet: the window between an edit
+    /// registering a formula (`Document::set_cell` checks it parses) and the command that
+    /// stores it in the overlay.
+    fn write_back_in_the_gap(doc: &Document) {
+        let mut calc = doc.shared.calc.lock().unwrap();
+        calc.f
+            .set_formula(S0, CellRef { row: 1, col: 3 }, "C2*2")
+            .unwrap();
+        calc.any = true;
+        let p = doc.shared.provider();
+        while !calc.f.recalc(&p, Duration::from_secs(5), &Cancel::new()) {}
+        doc.shared.write_back(&mut calc, false);
+    }
+
+    #[test]
+    fn values_of_formulas_not_yet_in_the_overlay_are_never_published() {
+        let mut doc = Document::new_empty(Arc::new(NoopNotifier));
+        doc.set_cell(S0, 1, 2, "16").unwrap();
+        write_back_in_the_gap(&doc);
+        doc.set_cell(S0, 1, 3, "=C2*2").unwrap();
+        assert_eq!(doc.grid(S0).edit_text(1, 3), "=C2*2");
+        assert!(doc.undo());
+        assert_eq!(doc.grid(S0).edit_text(1, 3), "");
+        assert!(doc.redo());
+        assert_eq!(doc.grid(S0).edit_text(1, 3), "=C2*2");
+    }
+
+    #[test]
+    fn an_edit_and_its_undo_drop_the_cells_recalculated_source_value() {
+        // A stale entry in the derived map (whatever put it there) never outlives a change
+        // of the cell's content.
+        let mut doc = Document::new_empty(Arc::new(NoopNotifier));
+        let sh = doc.shared.sheet(S0).unwrap();
+        {
+            let _calc = doc.shared.calc.lock().unwrap();
+            let mut st = sh.state.write().unwrap();
+            st.update_overlay(|o| {
+                let cur = o.spill.clone();
+                let mut calc = (*cur.calc).clone();
+                calc.insert((1, 3), vg_core::Value::Number(32.0));
+                o.spill = Arc::new(
+                    crate::overlay::SpillCells::new(cur.map.clone())
+                        .with_anchors(cur.anchors.clone())
+                        .with_source(cur.fixed.clone(), Arc::new(calc), cur.masked.clone()),
+                );
+            });
+        }
+        assert_eq!(doc.grid(S0).edit_text(1, 3), "32");
+        doc.set_cell(S0, 1, 3, "5").unwrap();
+        assert!(doc.undo());
+        assert_eq!(doc.grid(S0).edit_text(1, 3), "");
+    }
 }

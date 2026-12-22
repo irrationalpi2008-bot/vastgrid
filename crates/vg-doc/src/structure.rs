@@ -778,6 +778,9 @@ fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
                 None => o.cells.remove(k),
             };
         }
+        // Their content changed: no value computed for what they held may show (keys and
+        // the calculated values are both still in the edited coordinates here).
+        o.forget_calc(d.cells.iter().map(|c| c.0));
         if let Some(ax) = d.shift {
             let inv = ax.inverse();
             rekey(&mut o.cells, inv);
@@ -818,6 +821,10 @@ fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
             calc,
             masked,
         ));
+    }
+    if forward {
+        // The rewritten cells (keys in the new coordinates, like the values now).
+        o.forget_calc(d.cells.iter().map(|c| c.0));
     }
 }
 

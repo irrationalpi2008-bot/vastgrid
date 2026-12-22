@@ -179,6 +179,7 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
                         for c in removed {
                             o.cells.remove(&c.key);
                         }
+                        o.forget_calc_in(block.range);
                     });
                     st.blocks.push(block.clone());
                     let _ = calc.f.set_block(*sheet, block.range, &block.anchor);
@@ -194,6 +195,7 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
                                 o.cells.insert(c.key, e.clone());
                             }
                         }
+                        o.forget_calc_in(block.range);
                     });
                     // Source formulas the block covered show again.
                     let (data, blocks) = (st.data.clone(), st.blocks.clone());
@@ -264,6 +266,7 @@ pub fn set_cells(
             if let Some(a) = appended {
                 o.appended = a;
             }
+            o.forget_calc(targets.iter().map(|t| t.0));
         });
         for ((k, e, _), was_formula) in targets.iter().zip(prev) {
             match e {

@@ -434,6 +434,44 @@ impl Overlay {
         }
     }
 
+    /// Drops the recalculated source values ([`SpillCells::calc`]) of `keys`: their content
+    /// changed (an edit, its undo or redo, a clear), so a value computed for what they held
+    /// before must not show; the next recalculation publishes what they hold now.
+    pub fn forget_calc(&mut self, keys: impl IntoIterator<Item = Key>) {
+        let cur = self.spill.clone();
+        if cur.calc.is_empty() {
+            return;
+        }
+        let mut calc = cur.calc.clone();
+        let mut any = false;
+        for k in keys {
+            if calc.contains_key(&k) {
+                Arc::make_mut(&mut calc).remove(&k);
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        let mut fresh = SpillCells::new(cur.map.clone())
+            .with_anchors(cur.anchors.clone())
+            .with_source(cur.fixed.clone(), calc, cur.masked.clone());
+        fresh.stale = cur.stale;
+        self.spill = Arc::new(fresh);
+    }
+
+    /// [`Overlay::forget_calc`] of every cell of `range` (walks the map, not the range).
+    pub fn forget_calc_in(&mut self, range: vg_core::CellRange) {
+        let keys: Vec<Key> = self
+            .spill
+            .calc
+            .keys()
+            .filter(|k| range.contains(vg_core::CellRef { row: k.0, col: k.1 }))
+            .copied()
+            .collect();
+        self.forget_calc(keys);
+    }
+
     /// Logical cells of the source array ranges other than their anchors (see
     /// [`SpillCells::masked`]), under the current axis maps.
     pub fn masked_keys(&self) -> FxHashSet<Key> {

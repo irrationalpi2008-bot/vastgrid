@@ -579,6 +579,42 @@ mod tests {
     }
 
     #[test]
+    fn a_formula_typed_over_a_stored_one_is_never_published_as_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = opened(dir.path());
+        let sh = doc.shared.sheet(S0).unwrap();
+        let src = sh.data().src.clone();
+        let list = formulas(&*src);
+        let epoch = doc.shared.calc_epoch.load(Ordering::Acquire);
+        assert!(register(&doc.shared, &sh, &src, &list, epoch).0);
+        let a1 = CellRef { row: 0, col: 0 };
+        let shown = |d: &Document| vg_core::GridModel::edit_text(&*d.grid(S0), 0, 0);
+        let value = |d: &Document| d.shared.sheet(S0).unwrap().data().value(0, 0);
+        assert_eq!(value(&doc), Value::Number(2.0));
+        // `set_cell` registers the typed formula before its command stores the edit; a
+        // recalculation and write-back in between must not publish its value as the stored
+        // formula's.
+        {
+            let mut calc = doc.shared.calc.lock().unwrap();
+            calc.f.set_formula(S0, a1, "B1*100").unwrap();
+            let p = doc.shared.provider();
+            while !calc.f.recalc(&p, Duration::from_secs(5), &Cancel::new()) {}
+            doc.shared.write_back(&mut calc, false);
+        }
+        assert_eq!(
+            value(&doc),
+            Value::Number(2.0),
+            "nothing published in the gap"
+        );
+        doc.set_cell(S0, 0, 0, "=B1*100").unwrap();
+        assert_eq!(shown(&doc), "=B1*100");
+        // Undone: the stored formula shows again with its value, never the typed one's.
+        assert!(doc.undo());
+        assert_eq!(shown(&doc), "=B1*2");
+        assert_eq!(value(&doc), Value::Number(2.0));
+    }
+
+    #[test]
     fn skipped_counts_per_reason() {
         let mut s = Skipped::default();
         s.add(Unsupported::DefinedName);
