@@ -200,10 +200,12 @@ struct Shared {
 /// Background Ctrl+Arrow worker. See the module docs.
 ///
 /// `push`, `busy` and `cancel` never wait for a running scan: they only take a short internal
-/// lock that the worker never holds while scanning. Dropping the seeker cancels the running scan
-/// and joins the thread.
+/// lock that the worker never holds while scanning. Dropping the seeker never waits either: it
+/// cancels the running scan, tells the worker to exit and detaches it (the worker stops at its
+/// next cancellation check, between fetched chunks, and then releases the model).
 pub struct EdgeSeeker {
     shared: Arc<Shared>,
+    /// Kept only so tests can tell when the detached worker has exited.
     worker: Option<JoinHandle<()>>,
 }
 
@@ -289,14 +291,26 @@ impl EdgeSeeker {
     }
 }
 
-impl Drop for EdgeSeeker {
-    fn drop(&mut self) {
+impl EdgeSeeker {
+    /// Shuts the worker down like `drop` does and returns its thread handle, so a caller (a
+    /// test) can join it to observe that it really exits.
+    pub fn shut_down(mut self) -> Option<JoinHandle<()>> {
+        self.stop();
+        self.worker.take()
+    }
+
+    fn stop(&mut self) {
         self.cancel();
         self.shared.state.lock().shutdown = true;
         self.shared.work.notify_all();
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
-        }
+    }
+}
+
+impl Drop for EdgeSeeker {
+    fn drop(&mut self) {
+        // Never join here: a model fetch blocked on slow IO would freeze the UI thread, which
+        // drops the seeker when another document is opened. Dropping the handle detaches.
+        self.stop();
     }
 }
 

@@ -333,9 +333,23 @@ fn ui_calls_never_wait_for_a_slow_scan() {
     gate.open();
     std::thread::sleep(Duration::from_millis(10));
     let t = Instant::now();
-    drop(s);
-    // Drop cancels the endless scan between chunks instead of waiting for it to finish.
+    let worker = s.shut_down().expect("worker thread");
+    assert!(t.elapsed() < UI_CALL, "{:?}", t.elapsed());
+    // Shutting down cancels the endless scan between chunks: the worker exits soon.
+    worker.join().expect("worker exits cleanly");
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}
+
+#[test]
+fn drop_never_waits_for_a_blocked_fetch() {
+    let model = slow_model();
+    let mut s = EdgeSeeker::new(model, None, Arc::new(NoopNotifier));
+    s.push(Cursor::new(0, 0), NavKey::CtrlDown, false);
+    // The worker is now blocked inside a 5 s fetch.
+    std::thread::sleep(Duration::from_millis(60));
+    let t = Instant::now();
+    drop(s);
+    assert!(t.elapsed() < UI_CALL, "{:?}", t.elapsed());
 }
 
 #[test]

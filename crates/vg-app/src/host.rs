@@ -4,6 +4,7 @@
 //!
 //! Every long-running call is non-blocking: it starts a background job and its result arrives
 //! later as a [`HostEvent`] from [`DocumentHost::poll`], after the notifier woke the UI.
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vg_core::{
@@ -34,8 +35,12 @@ pub enum HostEvent {
         hits: Vec<CellRef>,
         done: bool,
     },
-    /// Clipboard text for a copy request.
-    Copied(String),
+    /// Clipboard text for a copy request, built off the UI thread (shared so a pending cut can
+    /// keep it without copying), and the number of cells it holds.
+    Copied {
+        text: Arc<str>,
+        cells: u64,
+    },
     /// A replace-all finished: cells changed.
     Replaced(u64),
     Saved(PathBuf),
@@ -90,8 +95,9 @@ pub trait DocumentHost {
     fn set_cell(&mut self, row: u64, col: Col, input: &str) -> Result<(), String>;
     /// Pastes clipboard TSV with its top-left at `at`; one undo step.
     fn paste_tsv(&mut self, at: (u64, Col), tsv: &str) -> Result<(), String>;
-    /// Clears the contents of a range; one undo step.
-    /// Clears every range as one undo step (where the backend allows).
+    /// Clears the contents of every range. How many undo steps that takes is up to the
+    /// backend: [`DemoHost`] records one step for all ranges, the `vg-doc` host one step per
+    /// range (so undoing a multi-range clear takes one undo per range there).
     fn clear_ranges(&mut self, ranges: &[CellRange]) -> Result<(), String>;
     fn undo(&mut self) -> bool;
     fn redo(&mut self) -> bool;
@@ -104,10 +110,13 @@ pub trait DocumentHost {
     /// A sort or filter is active.
     fn view_active(&self) -> bool;
     fn search(&mut self, q: SearchQuery);
+    /// Stops the running search; hits it has not reported yet are never reported.
+    fn cancel_search(&mut self) {}
     fn column_stats(&mut self, col: Col);
     /// Count/sum/min/max over all `ranges` (answered by `Summary`); replaces a pending one.
     fn selection_summary(&mut self, ranges: &[CellRange]);
-    /// Builds clipboard TSV for the selection in the background (answered by `Copied`).
+    /// Builds clipboard TSV for the selection's primary range in the background (answered by
+    /// `Copied`, or `Error` above [`COPY_LIMIT`] cells).
     fn copy(&mut self, sel: &Selection);
     fn save(&mut self, path: &Path, kind: SaveKind);
     /// A fast model-specific Ctrl+Arrow search for `vg_grid::EdgeSeeker` (run on its thread);
@@ -225,7 +234,7 @@ enum JobOut {
     Hits(Vec<CellRef>),
     Stats(Box<ColumnStats>),
     Summary(RangeSummary),
-    Text(String),
+    Text(Arc<str>, u64),
     Saved(PathBuf),
     /// Replace-all plan: (source row, source column, edit text seen, replacement).
     Replace(Vec<(u64, Col, String, String)>),
@@ -237,12 +246,20 @@ struct Running {
     /// The host's `edit_seq` when the job started: a save only marks the document clean if
     /// nothing changed since its own start (concurrent saves each keep their own).
     seq: u64,
+    /// Superseded by a newer job of the same kind or cancelled by the user: whatever it still
+    /// returns (it may have finished just before the cancel) is discarded in `poll`.
+    dropped: bool,
 }
 
 /// Search hits reported at most (the Find panel shows "10,000+").
 pub const DEMO_SEARCH_LIMIT: usize = 10_000;
 /// Undo steps kept.
 const UNDO_LIMIT: usize = 1000;
+/// Cell changes kept across the undo and redo stacks; the oldest steps go first (the newest
+/// step is always kept).
+const UNDO_CELL_LIMIT: usize = 20_000_000;
+/// Largest copy, in cells (the clipboard text of more would not fit in memory comfortably).
+pub const COPY_LIMIT: u64 = 10_000_000;
 /// Largest paste (also fill and clear) the demo accepts, in cells.
 const PASTE_LIMIT: usize = 1_000_000;
 /// Most cells one demo replace-all changes; with more matches it fails without changing anything
@@ -255,8 +272,12 @@ pub struct DemoHost {
     rows: u64,
     cols: Col,
     notify: Arc<dyn Notifier>,
-    undo: Vec<Step>,
+    undo: VecDeque<Step>,
     redo: Vec<Step>,
+    /// Cell changes held by `undo` and `redo` together.
+    undo_cells: usize,
+    /// [`UNDO_CELL_LIMIT`] (lowered by tests).
+    undo_cell_limit: usize,
     dirty: bool,
     /// Bumped by every edit, undo and redo.
     edit_seq: u64,
@@ -275,8 +296,10 @@ impl DemoHost {
             rows,
             cols,
             notify,
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
+            undo_cells: 0,
+            undo_cell_limit: UNDO_CELL_LIMIT,
             dirty: false,
             edit_seq: 0,
             layout_seq: 0,
@@ -305,14 +328,18 @@ impl DemoHost {
         F: FnOnce(&vg_core::JobCtl) -> vg_core::Result<JobOut> + Send + 'static,
     {
         // A new job supersedes a running one of the same kind (sort/filter supersede each other).
-        for j in self.jobs.iter().filter(|j| same_slot(j.kind, kind)) {
+        // Its late result is dropped, except a sort/filter's: one that finished just before
+        // the cancel has installed its view, which the UI must hear about.
+        for j in self.jobs.iter_mut().filter(|j| same_slot(j.kind, kind)) {
             j.handle.cancel();
+            j.dropped |= j.kind != JobKind::View;
         }
         let handle = JobHandle::spawn(kind.label(), self.notify.clone(), f);
         self.jobs.push(Running {
             kind,
             handle,
             seq: self.edit_seq,
+            dropped: false,
         });
     }
 
@@ -328,12 +355,26 @@ impl DemoHost {
     }
 
     fn push_step(&mut self, step: Step) {
-        self.undo.push(step);
-        if self.undo.len() > UNDO_LIMIT {
-            self.undo.remove(0);
+        for s in self.redo.drain(..) {
+            self.undo_cells -= step_cells(&s);
         }
-        self.redo.clear();
+        self.push_undo(step);
         self.touched();
+    }
+
+    /// Pushes onto the undo stack, then drops the oldest steps beyond [`UNDO_LIMIT`] steps or
+    /// the cell budget.
+    fn push_undo(&mut self, step: Step) {
+        self.undo_cells += step_cells(&step);
+        self.undo.push_back(step);
+        while self.undo.len() > UNDO_LIMIT
+            || (self.undo_cells > self.undo_cell_limit && self.undo.len() > 1)
+        {
+            match self.undo.pop_front() {
+                Some(old) => self.undo_cells -= step_cells(&old),
+                None => break,
+            }
+        }
     }
 
     fn runs(&self) -> Runs {
@@ -360,7 +401,12 @@ impl DemoHost {
         rows: bool,
         f: impl FnOnce(&DemoModel) -> vg_core::Result<()>,
     ) -> Result<(), String> {
-        if rows && (self.model.has_view() || self.jobs.iter().any(|j| j.kind == JobKind::View)) {
+        // A cancelled sort/filter can no longer install its view (see `DemoModel::sort`).
+        let view_job = self
+            .jobs
+            .iter()
+            .any(|j| j.kind == JobKind::View && !j.handle.ctl().cancelled());
+        if rows && (self.model.has_view() || view_job) {
             return Err(
                 "Rows cannot be inserted or deleted while the table is sorted or filtered. \
                  Clear the sort/filter first."
@@ -441,6 +487,14 @@ impl DemoHost {
     fn in_table(&self, row: u64, col: Col) -> bool {
         let s = self.model.shape();
         row < s.rows && col < s.cols
+    }
+}
+
+/// Memory weight of an undo step, in cells (a layout step counts as one).
+fn step_cells(step: &Step) -> usize {
+    match step {
+        Step::Cells(c) => c.len(),
+        Step::Layout { .. } => 1,
     }
 }
 
@@ -540,7 +594,7 @@ impl DocumentHost for DemoHost {
     }
 
     fn undo(&mut self) -> bool {
-        let Some(step) = self.undo.pop() else {
+        let Some(step) = self.undo.pop_back() else {
             return false;
         };
         match &step {
@@ -570,7 +624,9 @@ impl DocumentHost for DemoHost {
             }
             Step::Layout { after, .. } => self.restore_runs(after),
         }
-        self.undo.push(step);
+        // Moves back from `redo`: the cells were already counted.
+        self.undo_cells -= step_cells(&step);
+        self.push_undo(step);
         self.touched();
         true
     }
@@ -613,6 +669,13 @@ impl DocumentHost for DemoHost {
         });
     }
 
+    fn cancel_search(&mut self) {
+        for j in self.jobs.iter_mut().filter(|j| j.kind == JobKind::Search) {
+            j.handle.cancel();
+            j.dropped = true;
+        }
+    }
+
     fn column_stats(&mut self, col: Col) {
         let m = self.model.clone();
         self.spawn(JobKind::Stats(col), move |ctl| {
@@ -639,23 +702,11 @@ impl DocumentHost for DemoHost {
     fn copy(&mut self, sel: &Selection) {
         let m = self.model.clone();
         let sel = sel.clone();
-        let cells = sel.range().rows().saturating_mul(sel.range().cols() as u64);
-        if cells > 10_000_000 {
-            self.jobs.push(Running {
-                seq: self.edit_seq,
-                kind: JobKind::Copy,
-                handle: JobHandle::spawn("copy", self.notify.clone(), move |_| {
-                    Err(CoreError::Unsupported(format!(
-                        "copying {} cells is not supported",
-                        crate::fmt::group_digits(cells)
-                    )))
-                }),
-            });
-            return;
-        }
+        let cells = copy_cells(&*m, &sel);
         self.spawn(JobKind::Copy, move |ctl| {
+            check_copy_size(cells)?;
             ctl.check()?;
-            Ok(JobOut::Text(selection_to_tsv(&*m, &sel)))
+            Ok(JobOut::Text(selection_to_tsv(&*m, &sel).into(), cells))
         });
     }
 
@@ -775,8 +826,11 @@ impl DocumentHost for DemoHost {
     }
 
     fn cancel_jobs(&mut self) {
-        for j in &self.jobs {
+        for j in &mut self.jobs {
             j.handle.cancel();
+            // A finished save happened and a finished sort/filter installed its view: those
+            // are still reported. Anything else that finished just before Cancel is dropped.
+            j.dropped |= !matches!(j.kind, JobKind::Save | JobKind::View);
         }
     }
 
@@ -788,14 +842,13 @@ impl DocumentHost for DemoHost {
                 None => i += 1,
                 Some(result) => {
                     let job = self.jobs.swap_remove(i);
+                    if job.dropped {
+                        continue;
+                    }
                     match result {
-                        Ok(JobOut::View) => {
-                            if job.seq < self.layout_seq {
-                                // Computed over a row layout that an undo/redo replaced.
-                                self.model.clear_view();
-                            }
-                            events.push(HostEvent::ViewChanged)
-                        }
+                        // `DemoModel` only installs a view computed over the current rows (and
+                        // never once its job was cancelled), so a finished view is valid.
+                        Ok(JobOut::View) => events.push(HostEvent::ViewChanged),
                         Ok(JobOut::Replace(_)) if job.seq < self.layout_seq => {
                             events.push(HostEvent::Error(
                                 "Replace all was cancelled because rows were inserted or deleted \
@@ -830,7 +883,9 @@ impl DocumentHost for DemoHost {
                             }
                         }
                         Ok(JobOut::Summary(s)) => events.push(HostEvent::Summary(s)),
-                        Ok(JobOut::Text(t)) => events.push(HostEvent::Copied(t)),
+                        Ok(JobOut::Text(text, cells)) => {
+                            events.push(HostEvent::Copied { text, cells })
+                        }
                         Ok(JobOut::Saved(p)) => {
                             // Clean only if no edit happened while the file was written.
                             if job.seq == self.edit_seq {
@@ -849,6 +904,30 @@ impl DocumentHost for DemoHost {
         }
         events
     }
+}
+
+/// Cells a copy of `sel` holds (its primary range, clipped to the table).
+fn copy_cells(model: &dyn GridModel, sel: &Selection) -> u64 {
+    let s = model.shape();
+    let (a, b) = sel.bounds();
+    if s.rows == 0 || s.cols == 0 || a.row >= s.rows || a.col >= s.cols {
+        return 0;
+    }
+    let rows = b.row.min(s.rows - 1) - a.row + 1;
+    let cols = (b.col.min(s.cols - 1) - a.col + 1) as u64;
+    rows.saturating_mul(cols)
+}
+
+/// Refuses copies above [`COPY_LIMIT`] cells.
+fn check_copy_size(cells: u64) -> vg_core::Result<()> {
+    if cells > COPY_LIMIT {
+        return Err(CoreError::Unsupported(format!(
+            "copying {} cells is not supported (limit {})",
+            crate::fmt::group_digits(cells),
+            crate::fmt::group_digits(COPY_LIMIT)
+        )));
+    }
+    Ok(())
 }
 
 /// Combines the summaries of two ranges (overlapping cells count twice, as in Excel).
@@ -884,7 +963,7 @@ pub mod doc {
         view_active: bool,
         indexing: Option<f32>,
         notify: Arc<dyn Notifier>,
-        copy_job: Option<JobHandle<String>>,
+        copy_job: Option<JobHandle<(Arc<str>, u64)>>,
         /// Outstanding per-range summary jobs and the merged result so far.
         summary_parts: (usize, Option<RangeSummary>),
     }
@@ -997,6 +1076,9 @@ pub mod doc {
             let id = self.doc.search(self.sheet, q);
             self.track(id, JobKind::Search);
         }
+        fn cancel_search(&mut self) {
+            self.cancel_kind(JobKind::Search);
+        }
         fn column_stats(&mut self, col: Col) {
             let id = self.doc.column_stats(self.sheet, col);
             self.track(id, JobKind::Stats(col));
@@ -1017,8 +1099,11 @@ pub mod doc {
             if let Some(j) = &self.copy_job {
                 j.cancel();
             }
-            self.copy_job = Some(JobHandle::spawn("copy", self.notify.clone(), move |_| {
-                Ok(selection_to_tsv(&*grid, &sel))
+            self.copy_job = Some(JobHandle::spawn("copy", self.notify.clone(), move |ctl| {
+                let cells = copy_cells(&*grid, &sel);
+                check_copy_size(cells)?;
+                ctl.check()?;
+                Ok((selection_to_tsv(&*grid, &sel).into(), cells))
             }));
         }
         fn save(&mut self, path: &Path, kind: SaveKind) {
@@ -1102,7 +1187,7 @@ pub mod doc {
             if let Some(r) = self.copy_job.as_ref().and_then(|j| j.try_take()) {
                 self.copy_job = None;
                 match r {
-                    Ok(t) => out.push(HostEvent::Copied(t)),
+                    Ok((text, cells)) => out.push(HostEvent::Copied { text, cells }),
                     Err(CoreError::Cancelled) => {}
                     Err(e) => out.push(HostEvent::Error(format!("Copy failed: {e}"))),
                 }
@@ -1437,7 +1522,10 @@ mod tests {
         assert!(ev
             .iter()
             .any(|e| matches!(e, HostEvent::Summary(s) if s.sum == 3.75)));
-        assert!(ev.contains(&HostEvent::Copied("row 1 col 3\r\n".into())));
+        assert!(ev.contains(&HostEvent::Copied {
+            text: "row 1 col 3\r\n".into(),
+            cells: 1
+        }));
         let edge = h.edge_fn().expect("demo has a fast edge search");
         assert_eq!(
             edge(Cursor::new(1, 0), NavKey::CtrlDown, &vg_core::Cancel::new()),
@@ -1715,6 +1803,82 @@ mod tests {
         assert!(h.redo());
         assert!(h.redo());
         assert_eq!(text(&h, 1, 0), "in new col");
+    }
+
+    #[test]
+    fn superseded_and_cancelled_results_are_dropped() {
+        let mut h = host();
+        h.search(q("row 7 col", false, false));
+        // Let it finish without polling: its result is waiting when the next search starts.
+        std::thread::sleep(Duration::from_millis(300));
+        h.search(q("row 8 col", false, false));
+        let ev = wait(&mut h);
+        let hits: Vec<&Vec<CellRef>> = ev
+            .iter()
+            .filter_map(|e| match e {
+                HostEvent::SearchHits { hits, .. } => Some(hits),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hits.len(), 1, "{ev:?}");
+        assert!(hits[0].iter().all(|c| c.row == 8), "{ev:?}");
+        // A finished job is dropped when the user cancels before it is polled.
+        h.column_stats(0);
+        h.search(q("row", false, false));
+        std::thread::sleep(Duration::from_millis(300));
+        h.cancel_jobs();
+        let ev = wait(&mut h);
+        assert!(ev.is_empty(), "{ev:?}");
+        // Same for an explicit search cancel.
+        h.search(q("row", false, false));
+        std::thread::sleep(Duration::from_millis(300));
+        h.cancel_search();
+        assert!(wait(&mut h).is_empty());
+    }
+
+    #[test]
+    fn cancelled_sort_never_installs_and_does_not_block_row_edits() {
+        let mut h = DemoHost::new(300_000, 2, Arc::new(NoopNotifier));
+        h.sort(vec![SortKey {
+            col: 0,
+            descending: true,
+            kind: SortKind::Auto,
+        }]);
+        h.clear_view();
+        // The cancelled job cannot install its view any more: rows can change at once.
+        h.insert_rows(0, 1).unwrap();
+        wait(&mut h);
+        assert!(!h.view_active());
+        assert_eq!(h.grid().shape().rows, 300_001);
+    }
+
+    #[test]
+    fn undo_history_is_capped_by_cells() {
+        let mut h = host();
+        h.undo_cell_limit = 10;
+        for v in ["1", "2", "3"] {
+            h.paste_tsv((0, 0), &format!("{v}\t{v}\r\n{v}\t{v}\r\n"))
+                .unwrap();
+        }
+        // 12 cells in three steps: the oldest step went.
+        assert_eq!(h.undo.len(), 2);
+        assert_eq!(h.undo_cells, 8);
+        assert!(h.undo());
+        assert!(h.undo());
+        assert!(!h.undo());
+        assert_eq!(text(&h, 0, 0), "1");
+        // Redo then a new edit: the redo steps are released from the budget.
+        assert!(h.redo());
+        h.set_cell(5, 0, "x").unwrap();
+        assert_eq!(h.undo_cells, 5);
+        // A single step above the budget is still kept (the newest step always is).
+        h.paste_tsv((10, 0), "a\tb\tc\r\nd\te\tf\r\ng\th\ti\r\nj\tk\tl\r\n")
+            .unwrap();
+        assert_eq!(h.undo.len(), 1);
+        assert_eq!(h.undo_cells, 12);
+        assert!(h.undo());
+        assert!(!h.undo());
+        assert_eq!(h.undo_cells, 12, "now held by the redo stack");
     }
 
     #[test]

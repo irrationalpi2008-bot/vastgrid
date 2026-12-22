@@ -5,9 +5,9 @@
 //! background and gridlines are one batched mesh, text is drawn only for visible cells with a
 //! per-column clip rect and a galley cache keyed by text.
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Galley, Id, Key, Mesh,
-    Modifiers, PointerButton, Pos2, Rect, Response, Sense, Shape as EShape, Stroke, StrokeKind, Ui,
-    Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Galley, Id, ImeEvent,
+    Key, Mesh, Modifiers, PointerButton, Pos2, Rect, Response, Sense, Shape as EShape, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -334,6 +334,9 @@ pub struct GridView {
     pub keys_blocked: bool,
     /// The user moved the selection or started editing: a pending Ctrl+Arrow jump is stale.
     cancel_jump: bool,
+    /// An IME composition (non-empty preedit) is in progress in the editor: Enter, Tab,
+    /// arrows and Esc belong to the IME, not to the editor's commit / cancel shortcuts.
+    ime_composing: bool,
 }
 
 impl Default for GridView {
@@ -379,6 +382,7 @@ impl GridView {
             wheel_lines: 0.0,
             keys_blocked: false,
             cancel_jump: false,
+            ime_composing: false,
         }
     }
 
@@ -442,8 +446,9 @@ impl GridView {
         headers[i].get_or_insert_with(|| svc.model().col_header(col))
     }
 
-    /// Selects the cell and scrolls it into view.
+    /// Selects the cell and scrolls it into view (a pending Ctrl+Arrow jump is dropped).
     pub fn go_to(&mut self, row: u64, col: Col, shape: Shape) {
+        self.cancel_jump = true;
         self.sel = Selection::cell(
             row.min(shape.rows.saturating_sub(1)),
             col.min(shape.cols.saturating_sub(1)),
@@ -525,6 +530,7 @@ impl GridView {
         actions: &mut Vec<GridAction>,
     ) {
         if let Some(ed) = self.editor.take() {
+            self.ime_composing = false;
             if ed.initial.as_deref() != Some(ed.text.as_str()) {
                 actions.push(GridAction::SetCell {
                     row: ed.row,
@@ -541,6 +547,7 @@ impl GridView {
 
     /// Drops the editor without applying it (Esc, or the rows under it moved).
     pub fn cancel_edit(&mut self) {
+        self.ime_composing = false;
         self.editor = None;
         self.pending_edit = None;
         self.pending_ticket = None;
@@ -778,11 +785,14 @@ impl GridView {
             }
             let add = mods.command;
             let extend = mods.shift;
-            match self.vp.hit_zone(&self.metrics, shape, x, y) {
+            let hit = self.vp.hit_zone(&self.metrics, shape, x, y);
+            if self.editor.is_some() && hit != Hit::Outside {
+                // Clicking away keeps the typed value, like Excel (also on headers and the
+                // corner, before the selection changes under the editor).
+                self.commit_edit(0, 0, shape, actions);
+            }
+            match hit {
                 Hit::Cell(r, c) => {
-                    if self.editor.is_some() {
-                        self.commit_edit(0, 0, shape, actions);
-                    }
                     self.sel.click(r, c, extend, add && !extend);
                     self.drag = Drag::Cells;
                 }
@@ -879,7 +889,8 @@ impl GridView {
         // An editor opened by typing this frame receives the rest of the frame's input: the
         // TextEdit only takes over from the next frame.
         let mut typing = false;
-        // Shift+Space / Ctrl+Space also arrive as a " " text event that must not start an edit.
+        // Shift+Space / Ctrl+Space also arrive as a " " text event that must not start an edit
+        // (a plain Space is no command: its " " starts editing like any typed character).
         let mut skip_space = false;
         for idx in 0..n {
             // Clone one event at a time (key events own no heap data).
@@ -910,12 +921,12 @@ impl GridView {
                     modifiers,
                     ..
                 } => {
-                    skip_space = key == Key::Space;
+                    skip_space = key == Key::Space && grid_command(key, modifiers, MAC).is_some();
                     self.key(key, modifiers, shape, page, actions);
                     // Backspace / Ctrl+; opened an editor: the rest of the frame types into it.
                     typing = self.editor.is_some();
                 }
-                Event::Text(t) => {
+                Event::Text(t) | Event::Ime(ImeEvent::Commit(t)) => {
                     if std::mem::take(&mut skip_space) && t == " " {
                         continue;
                     }
@@ -952,7 +963,9 @@ impl GridView {
             return;
         };
         match ev {
-            Event::Text(t) | Event::Paste(t) => ed.text.push_str(&t),
+            Event::Text(t) | Event::Paste(t) | Event::Ime(ImeEvent::Commit(t)) => {
+                ed.text.push_str(&t)
+            }
             Event::Key {
                 key,
                 pressed: true,
@@ -1024,17 +1037,28 @@ impl GridView {
         let Some(typed) = self.editor.as_ref().map(|e| e.typed) else {
             return;
         };
-        let has_key = ctx.input(|i| {
+        let relevant = ctx.input(|i| {
             i.events
                 .iter()
-                .any(|e| matches!(e, Event::Key { pressed: true, .. }))
+                .any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Ime(_)))
         });
-        if !has_key {
+        if !relevant {
             return;
         }
+        let mut composing = self.ime_composing;
         let cmds: Vec<(EditorCommand, Key)> = ctx.input_mut(|i| {
             let mut out = Vec::new();
             i.events.retain(|e| match e {
+                Event::Ime(ImeEvent::Preedit(t)) => {
+                    composing = !t.is_empty();
+                    true
+                }
+                Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled) => {
+                    composing = false;
+                    true
+                }
+                // While composing, Enter / Tab / arrows / Esc drive the IME candidate window.
+                Event::Key { .. } if composing => true,
                 Event::Key {
                     key,
                     pressed: true,
@@ -1051,6 +1075,7 @@ impl GridView {
             });
             out
         });
+        self.ime_composing = composing;
         for (cmd, key) in cmds {
             let Some(ed) = &mut self.editor else {
                 break;
@@ -1104,9 +1129,18 @@ impl GridView {
                 }
                 self.reveal_corner(shape);
             }
-            Command::SelectColumns => self.sel.select_entire_cols(shape),
-            Command::SelectRows => self.sel.select_entire_rows(shape),
-            Command::SelectAll => self.sel.select_all(shape),
+            Command::SelectColumns => {
+                self.cancel_jump = true;
+                self.sel.select_entire_cols(shape);
+            }
+            Command::SelectRows => {
+                self.cancel_jump = true;
+                self.sel.select_entire_rows(shape);
+            }
+            Command::SelectAll => {
+                self.cancel_jump = true;
+                self.sel.select_all(shape);
+            }
             Command::Advance { drow, dcol } => {
                 self.cancel_jump = true;
                 self.sel.advance(drow as i64, dcol as i64, shape);
@@ -1116,9 +1150,10 @@ impl GridView {
             Command::EditEmpty => self.begin_edit(String::new(), true),
             Command::ClearContents => actions.push(GridAction::Clear(selected_ranges(&self.sel))),
             Command::Cancel => {
+                // Like Excel, Esc keeps the selection: it only drops a pending Ctrl+Arrow jump
+                // and (in the app) the marquee of a pending cut.
                 self.cancel_jump = true;
-                let a = self.sel.active_cell();
-                self.sel = Selection::cell(a.row, a.col);
+                actions.push(GridAction::Command(Command::Cancel));
             }
             Command::InsertDate => self.begin_edit(clock::date_text(clock::now()), true),
             Command::InsertTime => self.begin_edit(clock::time_text(clock::now()), true),
@@ -1902,6 +1937,26 @@ impl GridView {
             || ui.input(|i| i.key_pressed(Key::Escape))
         {
             self.menu = None;
+        }
+    }
+
+    /// Commits the editor when keyboard focus moved to a widget other than the editor, the
+    /// formula bar or the grid (the name box, the Find panel, a dialog field, ...), as Excel
+    /// keeps the typed value when you click away. Call once per frame before the grid.
+    pub fn commit_if_focus_left(
+        &mut self,
+        ctx: &egui::Context,
+        shape: Shape,
+        actions: &mut Vec<GridAction>,
+    ) {
+        if self.editor.is_none() {
+            return;
+        }
+        let Some(f) = ctx.memory(|m| m.focused()) else {
+            return; // handled by the editor itself (focus went nowhere)
+        };
+        if f != Self::editor_id() && f != Self::formula_bar_id() && f != Self::id() {
+            self.commit_edit(0, 0, shape, actions);
         }
     }
 

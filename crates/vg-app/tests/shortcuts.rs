@@ -2,8 +2,11 @@
 //! cell editor's editing keys, Find & Replace, Fill, Insert/Delete, the Sort dialog, the
 //! clipboard adapter and the File menu (headless: accessibility tree + input events).
 use egui::{Event, Key, Modifiers};
+#[path = "common/keys.rs"]
+mod keys;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
+use keys::chord;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +15,7 @@ use std::time::{Duration, Instant};
 use vg_app::args::Args;
 use vg_app::clipboard::SystemClipboard;
 use vg_app::host::{DemoHost, DocumentHost, HostEvent, JobStatus, SaveKind};
+use vg_app::keymap::Command;
 use vg_app::settings::Settings;
 use vg_app::{AppOptions, VastgridApp};
 use vg_core::{
@@ -141,6 +145,56 @@ impl Ui {
     fn editor_text(&self) -> Option<String> {
         self.app().grid.editor.as_ref().map(|e| e.text.clone())
     }
+
+    /// Screen position of the centre of cell (row, col); the cell must be visible.
+    fn cell_pos(&self, row: u64, col: Col) -> egui::Pos2 {
+        let g = &self.app().grid;
+        let x = g.grid_rect.min.x + g.vp.col_left(&g.metrics, col) + g.metrics.col_width(col) / 2.0;
+        let y = g.grid_rect.min.y + g.vp.row_top(&g.metrics, row) + g.metrics.row_h / 2.0;
+        egui::pos2(x, y)
+    }
+
+    /// Screen position of the centre of column `col`'s header (left of its menu button).
+    fn header_pos(&self, col: Col) -> egui::Pos2 {
+        let g = &self.app().grid;
+        let x = g.grid_rect.min.x + g.vp.col_left(&g.metrics, col) + 20.0;
+        egui::pos2(x, g.grid_rect.min.y + g.metrics.header_h / 2.0)
+    }
+
+    fn pointer(&mut self, p: egui::Pos2, pressed: bool, modifiers: Modifiers) {
+        let input = self.h.input_mut();
+        input.modifiers = modifiers;
+        input.events.push(Event::PointerMoved(p));
+        input.events.push(Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        });
+        self.h.step();
+        self.h.input_mut().modifiers = Modifiers::NONE;
+    }
+
+    fn click_at(&mut self, p: egui::Pos2, modifiers: Modifiers) {
+        self.pointer(p, true, modifiers);
+        self.pointer(p, false, modifiers);
+        self.h.run_steps(3);
+    }
+
+    /// Presses on cell `from`, drags to `to` and releases.
+    fn drag_cells(&mut self, from: (u64, Col), to: (u64, Col)) {
+        let (a, b) = (self.cell_pos(from.0, from.1), self.cell_pos(to.0, to.1));
+        self.pointer(a, true, Modifiers::NONE);
+        for t in [0.5, 1.0] {
+            self.h
+                .input_mut()
+                .events
+                .push(Event::PointerMoved(a + (b - a) * t));
+            self.h.step();
+        }
+        self.pointer(b, false, Modifiers::NONE);
+        self.h.run_steps(3);
+    }
 }
 
 // ---- A host whose model is slow and records which threads read it --------------------------
@@ -150,17 +204,24 @@ struct SlowModel {
     inner: Arc<DemoModel>,
     delay_ms: AtomicU64,
     callers: Mutex<Vec<ThreadId>>,
+    /// Pretends the row count is still an estimate (a file being indexed).
+    indexing: std::sync::atomic::AtomicBool,
+    /// Added to the inner epoch (indexing progress bumps it).
+    epoch_bump: AtomicU64,
 }
 
 impl GridModel for SlowModel {
     fn shape(&self) -> Shape {
-        self.inner.shape()
+        Shape {
+            rows_exact: !self.indexing.load(Ordering::Relaxed),
+            ..self.inner.shape()
+        }
     }
     fn col_header(&self, col: Col) -> String {
         self.inner.col_header(col)
     }
     fn epoch(&self) -> u64 {
-        self.inner.epoch()
+        self.inner.epoch() + self.epoch_bump.load(Ordering::Relaxed)
     }
     fn fetch(&self, rows: std::ops::Range<u64>, cols: std::ops::Range<Col>, out: &mut CellWindow) {
         {
@@ -195,6 +256,8 @@ impl SlowHost {
             inner: inner.model().clone(),
             delay_ms: AtomicU64::new(0),
             callers: Mutex::new(Vec::new()),
+            indexing: Default::default(),
+            epoch_bump: AtomicU64::new(0),
         });
         (
             SlowHost {
@@ -445,19 +508,23 @@ fn ctrl_space_and_shift_space() {
     ui.key_mod(cmd(), Key::Space);
     assert_eq!(ui.app().grid.sel.cell_count(), 12_000);
     assert_eq!(ui.active(), (4, 5));
-    // Ctrl+A keeps the active cell too, Esc collapses to it.
+    // Ctrl+A keeps the active cell too; Esc keeps the selection (Excel's Esc does not
+    // collapse it).
     ui.select_cell(7, 7);
     ui.key_mod(cmd(), Key::A);
     assert_eq!(ui.app().grid.sel.cell_count(), 12_000);
     assert_eq!(ui.active(), (7, 7));
     ui.key(Key::Escape);
-    assert_eq!(ui.app().grid.sel, Selection::cell(7, 7));
+    assert_eq!(ui.app().grid.sel.cell_count(), 12_000);
+    assert_eq!(ui.active(), (7, 7));
 }
 
 #[test]
 fn enter_and_tab_cycle_inside_a_selection() {
     let mut ui = app(Some((1000, 12)));
-    ui.range(1, 1, 2, 2);
+    // A real mouse drag B2 -> C3: B2 stays the active cell, like Excel.
+    ui.drag_cells((1, 1), (2, 2));
+    assert_eq!(ui.active(), (1, 1));
     let mut seen = Vec::new();
     for _ in 0..4 {
         ui.key(Key::Enter);
@@ -468,9 +535,11 @@ fn enter_and_tab_cycle_inside_a_selection() {
             "the range stays selected"
         );
     }
-    // Starting on the bottom-right corner: column-major, wrapping to the top-left.
-    assert_eq!(seen, [(1, 1), (2, 1), (1, 2), (2, 2)]);
+    // Column-major from B2: B3, C2, C3, back to B2.
+    assert_eq!(seen, [(2, 1), (1, 2), (2, 2), (1, 1)]);
     ui.key(Key::Tab);
+    assert_eq!(ui.active(), (1, 2));
+    ui.key_mod(Modifiers::SHIFT, Key::Tab);
     assert_eq!(ui.active(), (1, 1));
     ui.key_mod(Modifiers::SHIFT, Key::Tab);
     assert_eq!(ui.active(), (2, 2));
@@ -483,6 +552,20 @@ fn enter_and_tab_cycle_inside_a_selection() {
     assert_eq!(ui.value(1, 1), Value::Number(5.0));
     assert_eq!(ui.active(), (2, 1));
     assert_eq!(ui.app().grid.sel.cell_count(), 4);
+    // Shift+Arrow from a single cell: the anchor stays active while the range grows.
+    ui.select_cell(5, 5);
+    ui.key_mod(Modifiers::SHIFT, Key::ArrowDown);
+    ui.key_mod(Modifiers::SHIFT, Key::ArrowRight);
+    assert_eq!(ui.active(), (5, 5));
+    assert_eq!(ui.app().grid.sel.cell_count(), 4);
+    ui.key(Key::Enter);
+    assert_eq!(ui.active(), (6, 5));
+    // Shift+click extends from the active cell and keeps it.
+    ui.select_cell(10, 1);
+    let p = ui.cell_pos(12, 3);
+    ui.click_at(p, Modifiers::SHIFT);
+    assert_eq!(ui.active(), (10, 1));
+    assert_eq!(ui.app().grid.sel.cell_count(), 9);
     // A single cell: Enter just moves down.
     ui.select_cell(5, 5);
     ui.key(Key::Enter);
@@ -553,7 +636,7 @@ fn ctrl_minus_deletes_whole_rows_and_undo_restores() {
     ui.settle();
     assert_eq!(ui.shape().cols, 14);
     assert_eq!(ui.value(5, 1), Value::Empty);
-    assert_eq!(ui.active(), (3, 2), "Enter went to the dialog only");
+    assert_eq!(ui.active(), (2, 1), "Enter went to the dialog only");
     assert!(ui.h.query_by_label("Entire row").is_none());
 }
 
@@ -563,7 +646,7 @@ fn ctrl_minus_deletes_whole_rows_and_undo_restores() {
 fn ctrl_semicolon_starts_editing_with_the_date() {
     let mut ui = app(Some((1000, 12)));
     ui.select_cell(2, 3);
-    ui.key_mod(cmd(), Key::Semicolon);
+    ui.key_mod(chord(Key::Semicolon, Command::InsertDate), Key::Semicolon);
     let text = ui.editor_text().expect("editing");
     let parts: Vec<&str> = text.split('/').collect();
     assert_eq!(parts.len(), 3, "{text}");
@@ -583,7 +666,7 @@ fn ctrl_semicolon_starts_editing_with_the_date() {
     // Ctrl+Shift+; inside the editor appends the time at the caret.
     ui.key(Key::Space);
     ui.type_text(" ");
-    ui.key_mod(cmd_shift(), Key::Semicolon);
+    ui.key_mod(chord(Key::Semicolon, Command::InsertTime), Key::Semicolon);
     let text = ui.editor_text().expect("editing");
     assert!(text.ends_with(" AM") || text.ends_with(" PM"), "{text}");
     ui.key(Key::Enter);
@@ -638,7 +721,7 @@ fn alt_enter_inserts_a_newline_and_enter_commits() {
 #[test]
 fn ctrl_h_replace_all_and_replace_one() {
     let mut ui = app(Some((1000, 12)));
-    ui.key_mod(cmd(), Key::H);
+    ui.key_mod(chord(Key::H, Command::Replace), Key::H);
     ui.h.get_by_label("Replace with");
     ui.type_text("row 5 col");
     ui.settle();
@@ -663,7 +746,7 @@ fn ctrl_h_replace_all_and_replace_one() {
     assert_eq!(ui.edit_text(5, 3), "row 5 col 3");
 
     // Replace one at a time: the current hit, then on to the next.
-    ui.key_mod(cmd(), Key::H);
+    ui.key_mod(chord(Key::H, Command::Replace), Key::H);
     ui.h.run_steps(2);
     ui.key(Key::Enter);
     ui.settle();
@@ -768,14 +851,14 @@ fn clipboard_puts_html_and_prefers_html_on_paste() {
 // ---- File menu and drag-and-drop -----------------------------------------------------------
 
 #[test]
-fn open_recent_prunes_missing_files() {
+fn open_recent_greys_out_missing_files() {
     let dir = tempfile::tempdir().unwrap();
     let kept = dir.path().join("kept.csv");
     std::fs::write(&kept, "a,b\n1,2\n").unwrap();
     let gone: PathBuf = dir.path().join("gone.csv");
     let mut ui = harness(AppOptions {
         settings: Settings {
-            recent: vec![gone, kept.clone()],
+            recent: vec![gone.clone(), kept.clone()],
             ..Settings::default()
         },
         ..AppOptions::default()
@@ -786,8 +869,20 @@ fn open_recent_prunes_missing_files() {
     ui.h.run_steps(2);
     ui.h.get_by_label("Open Recent").click();
     ui.h.run_steps(2);
-    assert_eq!(ui.app().settings.recent, vec![kept]);
-    assert!(ui.h.get_all_by_label("kept.csv").count() >= 1);
+    // The existence check runs off the UI thread; its answer arrives a few frames later.
+    let deadline = Instant::now() + T;
+    while ui.app().recent_missing().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        ui.h.run_steps(1);
+    }
+    ui.h.run_steps(2);
+    assert!(ui.app().recent_missing().contains(&gone));
+    assert!(!ui.app().recent_missing().contains(&kept));
+    // Nothing is removed: a file on an unplugged drive comes back when the drive does.
+    assert_eq!(ui.app().settings.recent, vec![gone.clone(), kept]);
+    // (The empty state lists recent files too; the menu entry is the disabled one.)
+    assert!(ui.h.get_all_by_label("gone.csv").any(|n| n.is_disabled()));
+    assert!(ui.h.get_all_by_label("kept.csv").all(|n| !n.is_disabled()));
     ui.h.get_by_label("Clear recent files");
 }
 
@@ -849,4 +944,399 @@ fn edit_menu_shows_shortcuts_and_runs_commands() {
     ui.key_mod(cmd_shift(), Key::L);
     ui.settle();
     assert!(!ui.app().host().unwrap().view_active());
+}
+
+// ---- Regression tests for review findings (second round) ----------------------------------
+
+#[test]
+fn ctrl_minus_and_ctrl_plus_do_not_zoom_the_ui() {
+    let mut ui = app(Some((1000, 12)));
+    let zoom = ui.h.ctx.zoom_factor();
+    ui.select_cell(3, 0);
+    ui.key_mod(Modifiers::SHIFT, Key::Space);
+    ui.key_mod(cmd(), Key::Minus);
+    ui.settle();
+    assert_eq!(ui.shape().rows, 999, "Ctrl+- deleted the row");
+    assert_eq!(ui.h.ctx.zoom_factor(), zoom, "egui's keyboard zoom is off");
+    ui.key_mod(cmd_shift(), Key::Equals);
+    ui.settle();
+    ui.key_mod(cmd(), Key::Plus);
+    ui.settle();
+    assert_eq!(ui.h.ctx.zoom_factor(), zoom);
+}
+
+#[test]
+fn header_click_selects_with_the_first_cell_active_and_commits_an_edit() {
+    let mut ui = app(Some((1000, 12)));
+    ui.select_cell(4, 1);
+    ui.type_text("typed");
+    ui.h.run_steps(2);
+    assert!(ui.app().grid.editor.is_some());
+    let p = ui.header_pos(2);
+    ui.click_at(p, Modifiers::NONE);
+    ui.settle();
+    assert!(ui.app().grid.editor.is_none());
+    assert_eq!(
+        ui.edit_text(4, 1),
+        "typed",
+        "clicking a header keeps the value"
+    );
+    assert!(ui.app().grid.sel.is_full_col(2, ui.shape()));
+    assert_eq!(ui.active(), (0, 2), "the column's first cell is active");
+    assert_eq!(ui.app().grid.vp.first_row, 0);
+}
+
+#[test]
+fn opening_another_document_asks_before_discarding_edits() {
+    let mut ui = app(Some((1000, 12)));
+    ui.select_cell(1, 1);
+    ui.type_text("dirty");
+    ui.key(Key::Enter);
+    ui.settle();
+    assert!(ui.app().host().unwrap().is_dirty());
+    let title = ui.app().host().unwrap().title();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("other.csv");
+    std::fs::write(&file, "a\n1\n").unwrap();
+    ui.h.input_mut().dropped_files.push(egui::DroppedFile {
+        path: Some(file),
+        ..Default::default()
+    });
+    ui.h.run_steps(3);
+    ui.h.get_by_label("Discard unsaved changes?");
+    assert_eq!(
+        ui.app().host().unwrap().title(),
+        title,
+        "nothing replaced yet"
+    );
+    ui.h.get_by_label("Cancel").click();
+    ui.h.run_steps(3);
+    assert!(ui.h.query_by_label("Discard unsaved changes?").is_none());
+    assert_eq!(ui.edit_text(1, 1), "dirty");
+    // Open Demo asks too; discarding opens it.
+    ui.h.state_mut().open_demo(500, 3);
+    ui.h.run_steps(3);
+    assert_eq!(ui.app().host().unwrap().title(), title);
+    ui.h.get_by_label("Discard and open").click();
+    ui.settle();
+    assert_eq!(ui.app().host().unwrap().title(), "Demo 500 x 3");
+}
+
+/// A clipboard without an HTML flavour (egui's) never gets HTML built for it.
+#[derive(Clone, Default)]
+struct TextOnlyClip(Arc<Mutex<Vec<(String, String)>>>);
+
+impl SystemClipboard for TextOnlyClip {
+    fn put(&mut self, _ctx: &egui::Context, tsv: &str, html: &str) {
+        self.0.lock().unwrap().push((tsv.into(), html.into()));
+    }
+    fn supports_html(&self) -> bool {
+        false
+    }
+    fn paste_html_as_tsv(&mut self) -> Option<String> {
+        None
+    }
+}
+
+#[test]
+fn copy_skips_html_for_text_only_clipboards_and_counts_cells() {
+    let mut ui = app(Some((1000, 12)));
+    let clip = TextOnlyClip::default();
+    ui.h.state_mut().set_clipboard(Box::new(clip.clone()));
+    ui.range(0, 0, 99, 11);
+    ui.h.input_mut().events.push(Event::Copy);
+    ui.settle();
+    let (tsv, html) = clip.0.lock().unwrap().last().cloned().expect("copied");
+    assert_eq!(tsv.matches("\r\n").count(), 100);
+    assert!(html.is_empty());
+    // 1,200 cells: the host's count drives the "Copied" notice.
+    assert!(ui.app().toast_texts().contains(&"Copied to the clipboard"));
+}
+
+#[test]
+fn name_box_enter_goes_to_the_cell_only() {
+    let mut ui = app(Some((1000, 12)));
+    ui.h.ctx
+        .memory_mut(|m| m.request_focus(egui::Id::new("vastgrid-name-box")));
+    ui.h.run_steps(2);
+    ui.key_mod(cmd(), Key::A);
+    ui.type_text("B12");
+    ui.key(Key::Enter);
+    ui.h.run_steps(2);
+    assert_eq!(ui.active(), (11, 1), "the grid must not also see the Enter");
+    assert!(ui
+        .h
+        .ctx
+        .memory(|m| m.has_focus(vg_app::grid_view::GridView::id())));
+    // A range selects it with its first cell active.
+    ui.h.ctx
+        .memory_mut(|m| m.request_focus(egui::Id::new("vastgrid-name-box")));
+    ui.h.run_steps(2);
+    ui.key_mod(cmd(), Key::A);
+    ui.type_text("C3:D5");
+    ui.key(Key::Enter);
+    ui.h.run_steps(2);
+    assert_eq!(ui.active(), (2, 2));
+    assert_eq!(ui.app().grid.sel.cell_count(), 6);
+}
+
+#[test]
+fn escape_keeps_the_selection_and_cancels_a_cut() {
+    let mut ui = app(Some((1000, 12)));
+    ui.range(1, 0, 2, 1);
+    let src = ui.app().grid.sel.clone();
+    ui.h.input_mut().events.push(Event::Cut);
+    ui.settle();
+    ui.key(Key::Escape);
+    assert_eq!(
+        ui.app().grid.sel,
+        src,
+        "Esc does not collapse the selection"
+    );
+    let text = vg_grid::selection_to_tsv(&*ui.model(), &src);
+    ui.select_cell(40, 6);
+    ui.h.input_mut().events.push(Event::Paste(text));
+    ui.settle();
+    assert_eq!(ui.value(1, 0), Value::Number(3.0), "the cut was cancelled");
+    assert_eq!(ui.value(40, 6), Value::Number(3.0), "the paste copied");
+    // Esc closing the Find panel does not reach the grid.
+    ui.range(5, 5, 6, 6);
+    let sel = ui.app().grid.sel.clone();
+    ui.key_mod(cmd(), Key::F);
+    ui.h.run_steps(2);
+    assert!(ui.app().find.panel.open);
+    ui.key(Key::Escape);
+    assert!(!ui.app().find.panel.open);
+    assert_eq!(ui.app().grid.sel, sel);
+}
+
+#[test]
+fn find_hits_are_dropped_after_edits_and_when_the_field_is_emptied() {
+    let mut ui = app(Some((1000, 12)));
+    ui.key_mod(cmd(), Key::F);
+    ui.h.run_steps(2);
+    ui.type_text("row 5 col");
+    ui.settle();
+    assert_eq!(ui.app().find.hits.len(), 3);
+    ui.h.state_mut()
+        .grid_action(vg_app::grid_view::GridAction::SetCell {
+            row: 5,
+            col: 3,
+            text: "x".into(),
+        });
+    ui.h.run_steps(2);
+    assert!(
+        ui.app().find.hits.is_empty(),
+        "hits were computed on old data"
+    );
+    assert!(ui.app().find.query.is_none());
+    // Next searches again over the new data.
+    ui.key(Key::Enter);
+    ui.settle();
+    assert_eq!(ui.app().find.hits.len(), 2);
+    // Emptying the field clears hits and status.
+    for _ in 0.."row 5 col".len() {
+        ui.key(Key::Backspace);
+    }
+    ui.settle();
+    assert!(ui.app().find.panel.find.is_empty());
+    assert!(ui.app().find.hits.is_empty());
+    assert_eq!(ui.app().find.status(), "");
+}
+
+#[test]
+fn stats_panel_follows_column_inserts_and_closes_on_delete() {
+    let mut ui = app(Some((1000, 12)));
+    use vg_app::grid_view::GridAction;
+    use vg_app::insert_delete::InsDelOp;
+    ui.h.state_mut().grid_action(GridAction::Stats(3));
+    ui.settle();
+    assert_eq!(ui.app().stats().map(|s| s.0), Some(3));
+    ui.h.state_mut()
+        .grid_action(GridAction::InsDel(InsDelOp::InsertCols { at: 0, count: 2 }));
+    ui.settle();
+    let (col, stats) = ui.app().stats().expect("still open");
+    assert_eq!(col, 5, "the panel stays on the same column");
+    assert!(stats.is_some(), "re-requested and answered");
+    ui.h.state_mut()
+        .grid_action(GridAction::InsDel(InsDelOp::DeleteCols { at: 4, count: 2 }));
+    ui.settle();
+    assert!(ui.app().stats().is_none(), "its column was deleted");
+}
+
+#[test]
+fn opening_a_document_closes_the_old_dialogs() {
+    let mut ui = app(Some((1000, 12)));
+    ui.key_mod(chord(Key::G, Command::GoTo), Key::G);
+    ui.h.run_steps(2);
+    ui.h.get_by_label("Go To");
+    ui.h.state_mut().open_demo(100, 3);
+    ui.settle();
+    assert!(ui.h.query_by_label("Go To").is_none());
+    assert_eq!(ui.shape().rows, 100);
+}
+
+#[test]
+fn ime_composition_keeps_enter_for_the_ime() {
+    let mut ui = app(Some((1000, 12)));
+    ui.select_cell(3, 3);
+    ui.type_text("a");
+    ui.h.run_steps(2);
+    let ime = |ui: &mut Ui, e: egui::ImeEvent| {
+        ui.h.input_mut().events.push(Event::Ime(e));
+        ui.h.run_steps(2);
+    };
+    ime(&mut ui, egui::ImeEvent::Enabled);
+    ime(&mut ui, egui::ImeEvent::Preedit("ka".into()));
+    ui.key(Key::Enter);
+    assert!(
+        ui.app().grid.editor.is_some(),
+        "Enter while composing picks the IME candidate"
+    );
+    ime(&mut ui, egui::ImeEvent::Commit("か".into()));
+    ui.key(Key::Enter);
+    ui.settle();
+    assert!(ui.app().grid.editor.is_none());
+    let text = ui.edit_text(3, 3);
+    assert!(text.starts_with('a') && text.contains('か'), "{text:?}");
+}
+
+#[test]
+fn plain_space_starts_editing() {
+    let mut ui = app(Some((1000, 12)));
+    ui.select_cell(2, 2);
+    let input = ui.h.input_mut();
+    input.events.push(Event::Key {
+        key: Key::Space,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    input.events.push(Event::Text(" ".into()));
+    ui.h.run_steps(3);
+    assert_eq!(ui.editor_text().as_deref(), Some(" "));
+}
+
+#[test]
+fn selection_shortcuts_cancel_a_pending_jump() {
+    let (mut ui, model) = slow_app(100_000, 8);
+    ui.select_cell(1, 1);
+    model.delay_ms.store(300, Ordering::Relaxed);
+    ui.h.press_key_modifiers(cmd(), Key::ArrowDown);
+    ui.h.step();
+    assert!(ui.app().jump_pending());
+    ui.h.press_key_modifiers(cmd(), Key::A);
+    ui.h.step();
+    assert!(!ui.app().jump_pending(), "Ctrl+A moved the selection");
+    model.delay_ms.store(0, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(400));
+    ui.h.run_steps(4);
+    assert_eq!(ui.app().grid.sel.cell_count(), 800_000);
+}
+
+#[test]
+fn ctrl_h_without_replace_support_offers_find_only() {
+    let (mut ui, _model) = slow_app(1000, 8);
+    ui.key_mod(chord(Key::H, Command::Replace), Key::H);
+    ui.h.run_steps(2);
+    assert!(ui.app().find.panel.open);
+    assert!(ui.h.query_by_label("Replace with").is_none());
+    assert!(ui.h.get_by_label("Replace mode").is_disabled());
+    assert!(ui.app().toast_texts().is_empty());
+}
+
+#[test]
+fn huge_or_multi_range_insert_delete_asks_or_refuses() {
+    let mut ui = app(Some((1000, 12)));
+    ui.key_mod(cmd(), Key::A);
+    ui.key_mod(cmd(), Key::Minus);
+    ui.h.run_steps(2);
+    ui.h.get_by_label("This will delete 1,000 rows (the whole table).");
+    assert_eq!(ui.shape().rows, 1000, "not before OK");
+    ui.key(Key::Escape);
+    ui.h.run_steps(2);
+    assert_eq!(ui.shape().rows, 1000);
+    // Ctrl+click multi-selection: Excel's refusal.
+    ui.select_cell(1, 1);
+    let p = ui.cell_pos(5, 5);
+    ui.click_at(p, cmd());
+    assert_eq!(ui.app().grid.sel.extra.len(), 1);
+    ui.key_mod(cmd(), Key::Minus);
+    ui.h.run_steps(2);
+    assert!(ui
+        .app()
+        .toast_texts()
+        .contains(&"This command cannot be used on multiple selections."));
+    assert_eq!(ui.shape().cols, 12);
+}
+
+#[test]
+fn global_shortcuts_wait_while_a_dialog_is_open() {
+    let mut ui = app(Some((1000, 12)));
+    ui.key_mod(chord(Key::G, Command::GoTo), Key::G);
+    ui.h.run_steps(2);
+    ui.h.get_by_label("Go To");
+    ui.key_mod(cmd(), Key::F);
+    assert!(!ui.app().find.panel.open);
+    ui.key(Key::Escape);
+    ui.h.run_steps(2);
+    ui.key_mod(cmd(), Key::F);
+    assert!(ui.app().find.panel.open);
+}
+
+#[test]
+fn a_jump_survives_indexing_finishing() {
+    let (mut ui, model) = slow_app(100_000, 8);
+    ui.select_cell(1, 1);
+    model.indexing.store(true, Ordering::Relaxed);
+    ui.h.run_steps(2);
+    model.delay_ms.store(200, Ordering::Relaxed);
+    ui.h.press_key_modifiers(cmd(), Key::ArrowDown);
+    ui.h.step();
+    assert!(ui.app().jump_pending());
+    // Indexing moves the epoch, then finishes while the jump is still running.
+    model.epoch_bump.store(5, Ordering::Relaxed);
+    ui.h.step();
+    model.indexing.store(false, Ordering::Relaxed);
+    model.epoch_bump.store(6, Ordering::Relaxed);
+    ui.h.step();
+    model.delay_ms.store(0, Ordering::Relaxed);
+    let deadline = Instant::now() + T;
+    while ui.app().jump_pending() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        ui.h.step();
+    }
+    assert_eq!(ui.active(), (9, 1), "the jump landed");
+    // Once the count is exact, an epoch change (an edit) still cancels a running jump.
+    model.delay_ms.store(300, Ordering::Relaxed);
+    ui.h.press_key_modifiers(cmd(), Key::ArrowDown);
+    ui.h.step();
+    assert!(ui.app().jump_pending());
+    model.epoch_bump.store(7, Ordering::Relaxed);
+    ui.h.step();
+    assert!(!ui.app().jump_pending());
+    model.delay_ms.store(0, Ordering::Relaxed);
+}
+
+#[test]
+fn header_marks_go_when_the_view_does() {
+    let mut ui = app(Some((1000, 12)));
+    ui.select_cell(3, 0);
+    ui.key_mod(Modifiers::SHIFT, Key::Space);
+    ui.key_mod(cmd_shift(), Key::Equals);
+    ui.settle();
+    assert_eq!(ui.shape().rows, 1001);
+    ui.h.state_mut()
+        .grid_action(vg_app::grid_view::GridAction::Sort {
+            col: 0,
+            descending: true,
+        });
+    ui.settle();
+    assert_eq!(ui.app().grid.sort_mark, Some((0, true)));
+    // Undoing the row insert removes the view (it was computed over those rows).
+    ui.key_mod(cmd(), Key::Z);
+    ui.settle();
+    assert!(!ui.app().host().unwrap().view_active());
+    assert_eq!(ui.app().grid.sort_mark, None);
 }

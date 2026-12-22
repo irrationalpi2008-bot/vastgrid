@@ -1051,13 +1051,18 @@ impl DemoModel {
             }
             Ordering::Equal
         });
-        self.publish_view(&s, rows.into_iter().map(|(s, _)| s).collect())
+        self.publish_view(&s, rows.into_iter().map(|(s, _)| s).collect(), ctl)
     }
 
     /// Installs `view` (computed from snapshot `s`) if the row layout and view are still the
     /// ones `s` saw, so a view never holds ids of rows deleted meanwhile; bumps the epoch.
-    fn publish_view(&self, s: &Snap, view: Vec<u64>) -> vg_core::Result<()> {
+    ///
+    /// `ctl` is checked under the view lock: a job cancelled before a concurrent
+    /// [`DemoModel::clear_view`] (or a newer sort) took that lock can never install its view
+    /// afterwards.
+    fn publish_view(&self, s: &Snap, view: Vec<u64>, ctl: &JobCtl) -> vg_core::Result<()> {
         let mut cur = self.view.write();
+        ctl.check()?;
         let layout = self.row_layout.read();
         let same_view = match (&*cur, &s.view) {
             (None, None) => true,
@@ -1225,7 +1230,7 @@ impl DemoModel {
                 keep.push(src);
             }
         }
-        self.publish_view(&s, keep)
+        self.publish_view(&s, keep, ctl)
     }
 
     /// Finds cells whose displayed text matches `q`, in view order, at most `limit` hits.
@@ -1868,20 +1873,28 @@ mod tests {
         let s = m.snap();
         m.delete_rows(0, 10).unwrap();
         let ids: Vec<u64> = (0..30).collect();
-        assert!(m.publish_view(&s, ids.clone()).is_err());
+        assert!(m.publish_view(&s, ids.clone(), &ctl()).is_err());
         assert!(!m.has_view());
         // Same for a layout restore (undo) and for a view replaced meanwhile.
         let s = m.snap();
         assert!(m.set_runs(&[(0, 30)], &[(0, 4)]));
-        assert!(m.publish_view(&s, ids.clone()).is_err());
+        assert!(m.publish_view(&s, ids.clone(), &ctl()).is_err());
         let s = m.snap();
         m.filter(&Pred::Blank(0, false), &ctl()).unwrap();
-        assert!(m.publish_view(&s, ids.clone()).is_err());
+        assert!(m.publish_view(&s, ids.clone(), &ctl()).is_err());
         assert_eq!(m.shape().rows, 27);
         // An unchanged snapshot publishes.
         let s = m.snap();
         let e = m.epoch();
-        m.publish_view(&s, vec![5, 6]).unwrap();
+        let cancelled = ctl();
+        cancelled.cancel();
+        assert!(m.publish_view(&s, vec![5, 6], &cancelled).is_err());
+        assert_eq!(
+            m.shape().rows,
+            27,
+            "a cancelled job never installs its view"
+        );
+        m.publish_view(&s, vec![5, 6], &ctl()).unwrap();
         assert_eq!(m.shape().rows, 2);
         assert!(m.epoch() > e);
     }

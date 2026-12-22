@@ -9,6 +9,8 @@ pub enum FindOutcome {
     None,
     /// The query changed (or Enter in the find field): (re)start the search.
     Search(SearchQuery),
+    /// The find text was emptied: forget the hits and stop the running search.
+    Cleared,
     Next,
     Prev,
     /// Replace the current hit, then move to the next one.
@@ -37,7 +39,13 @@ pub struct FindReplace {
     pub focus: bool,
     /// Status text the app sets ("3 of 1,204", "No matches", "Replaced 12 cells").
     pub status: String,
+    /// The document cannot replace: the replace row stays hidden and its toggle is disabled
+    /// (with a tooltip saying why) instead of offering buttons that only report an error.
+    pub replace_unavailable: bool,
 }
+
+/// Tooltip of the disabled "Replace mode" toggle when the document cannot replace.
+pub const REPLACE_UNAVAILABLE: &str = "Replace is not available for this document yet";
 
 /// Stable egui id of the "Find" text field (the app can focus or inspect it).
 pub fn find_field_id() -> Id {
@@ -91,6 +99,9 @@ impl FindReplace {
         let esc = ui.input(|i| i.key_pressed(Key::Escape));
         let shift = ui.input(|i| i.modifiers.shift);
         let enabled = !self.find.is_empty();
+        if self.replace_unavailable {
+            self.replace_mode = false;
+        }
 
         let mut lost_focus = false;
         let mut edited = false;
@@ -139,9 +150,13 @@ impl FindReplace {
                 if !self.status.is_empty() {
                     ui.label(&self.status);
                 }
-                let t = ui
-                    .toggle_value(&mut self.replace_mode, "Replace mode")
-                    .on_hover_text("Show or hide the replace row (Ctrl+H)");
+                let t = if self.replace_unavailable {
+                    ui.add_enabled(false, egui::Button::new("Replace mode").selected(false))
+                        .on_disabled_hover_text(REPLACE_UNAVAILABLE)
+                } else {
+                    ui.toggle_value(&mut self.replace_mode, "Replace mode")
+                        .on_hover_text("Show or hide the replace row (Ctrl+H)")
+                };
                 lost_focus |= t.lost_focus();
                 let c = ui.button("✕").on_hover_text("Close (Esc)");
                 close = c.clicked();
@@ -181,7 +196,7 @@ impl FindReplace {
             set_searched(query.clone());
             return match query {
                 Some(q) => FindOutcome::Search(q),
-                None => FindOutcome::None,
+                None => FindOutcome::Cleared,
             };
         }
         let Some(query) = query else {

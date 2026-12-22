@@ -69,7 +69,13 @@ pub struct InsDelDialog {
     /// dialog defaults to shifting cells, which is not supported, so a Delete dialog starts
     /// with nothing selected rather than silently deleting entire rows.
     pub chosen: bool,
+    /// A warning shown above the choices (a confirmation for a very large edit).
+    pub note: Option<String>,
 }
+
+/// Row or column counts above this are confirmed with the dialog even for whole-row or
+/// whole-column selections.
+pub const CONFIRM_LIMIT: u64 = 1_000_000;
 
 impl InsDelDialog {
     /// A dialog for `range`. Insert starts on "Entire row"; Delete starts with no choice made
@@ -80,6 +86,20 @@ impl InsDelDialog {
             range,
             rows: true,
             chosen: kind == InsDelKind::Insert,
+            note: None,
+        }
+    }
+
+    /// A dialog that confirms `op` (pre-chosen) with `note` as the warning: used for edits that
+    /// would otherwise run without asking but are very large (the whole table, millions of
+    /// rows).
+    pub fn confirm(kind: InsDelKind, range: CellRange, rows: bool, note: String) -> Self {
+        InsDelDialog {
+            kind,
+            range,
+            rows,
+            chosen: true,
+            note: Some(note),
         }
     }
 
@@ -103,6 +123,9 @@ impl InsDelDialog {
         };
         // As of the start of the frame: an Enter that makes the choice must not also apply it.
         let chosen = self.chosen;
+        if let Some(n) = &self.note {
+            ui.colored_label(ui.visuals().warn_fg_color, n);
+        }
         ui.label(verb);
         let mut focused = false;
         for (rows, label) in [(true, "Entire row"), (false, "Entire column")] {
@@ -169,6 +192,19 @@ mod tests {
         assert!(!d.chosen);
         let d = InsDelDialog::new(InsDelKind::Insert, range(9, 0, 9, 0));
         assert!(d.chosen && d.rows);
+    }
+
+    #[test]
+    fn confirm_is_pre_chosen() {
+        let d = InsDelDialog::confirm(
+            InsDelKind::Delete,
+            range(0, 0, 9, 3),
+            true,
+            "all rows".into(),
+        );
+        assert!(d.chosen && d.rows);
+        assert_eq!(d.op(), InsDelOp::DeleteRows { at: 0, count: 10 });
+        assert_eq!(d.note.as_deref(), Some("all rows"));
     }
 
     #[test]

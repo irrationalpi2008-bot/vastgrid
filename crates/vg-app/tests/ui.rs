@@ -2,6 +2,7 @@
 //! by a CPU rasterizer (see `common`), so they need no GPU and behave the same on every OS.
 mod common;
 
+use common::keys::chord;
 use common::{check_snapshot, render, CpuRenderer, TexStore};
 use egui::{pos2, Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::kittest::Queryable;
@@ -10,6 +11,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use vg_app::args::Args;
+use vg_app::keymap::Command;
 use vg_app::settings::{Settings, ThemeChoice};
 use vg_app::{AppOptions, VastgridApp};
 use vg_core::{Col, Value};
@@ -242,7 +244,7 @@ fn keyboard_navigation_and_goto() {
     ui.key(Key::PageDown);
     assert!(ui.app().grid.sel.active.row > 5);
     // Ctrl+G go to.
-    ui.key_mod(Modifiers::COMMAND, Key::G);
+    ui.key_mod(chord(Key::G, Command::GoTo), Key::G);
     ui.h.get_by_label("Go To");
     ui.type_text("D5000");
     ui.key(Key::Enter);

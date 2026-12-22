@@ -524,8 +524,14 @@ impl TableBuilder {
 
 /// The platform clipboard as the app uses it.
 pub trait SystemClipboard {
-    /// Puts a copy on the clipboard: plain `tsv` and, where supported, the `html` flavour.
+    /// Puts a copy on the clipboard: plain `tsv` and, where supported, the `html` flavour
+    /// (empty when [`SystemClipboard::supports_html`] is false or the copy is too large).
     fn put(&mut self, ctx: &egui::Context, tsv: &str, html: &str);
+    /// Whether `put` stores the HTML flavour; when false the app does not build it (it costs
+    /// time and memory proportional to the copy). Defaults to true.
+    fn supports_html(&self) -> bool {
+        true
+    }
     /// The clipboard's HTML flavour converted to TSV, when the platform exposes one. Called
     /// when a paste arrives; `None` falls back to the pasted plain text.
     fn paste_html_as_tsv(&mut self) -> Option<String>;
@@ -539,6 +545,11 @@ impl SystemClipboard for EguiClipboard {
     /// Copies `tsv` as plain text; egui has no HTML flavour, so `html` is dropped.
     fn put(&mut self, ctx: &egui::Context, tsv: &str, _html: &str) {
         ctx.copy_text(tsv.to_owned());
+    }
+
+    /// egui has no HTML flavour.
+    fn supports_html(&self) -> bool {
+        false
     }
 
     /// egui exposes no HTML flavour: always `None`.
@@ -563,6 +574,12 @@ mod tests {
             out.push_str("\r\n");
         }
         out
+    }
+
+    #[test]
+    fn egui_clipboard_has_no_html_flavour() {
+        let c = EguiClipboard;
+        assert!(!c.supports_html());
     }
 
     #[test]
