@@ -48,11 +48,17 @@ fn main() -> eframe::Result<()> {
         "vastgrid",
         options,
         Box::new(move |_cc| {
-            Ok(Box::new(VastgridApp::new(AppOptions {
+            let mut app = VastgridApp::new(AppOptions {
                 args,
                 settings,
                 settings_path,
-            })))
+            });
+            // The platform clipboard carries the HTML table flavour; without one (headless) the
+            // app keeps egui's text-only clipboard.
+            if let Some(clip) = vg_app::clipboard::ArboardClipboard::new() {
+                app.set_clipboard(Box::new(clip));
+            }
+            Ok(Box::new(app))
         }),
     )
 }

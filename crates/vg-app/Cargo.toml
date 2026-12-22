@@ -24,6 +24,7 @@ eframe = { workspace = true, features = ["accesskit"] }
 egui.workspace = true
 rfd.workspace = true
 directories.workspace = true
+arboard.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true
