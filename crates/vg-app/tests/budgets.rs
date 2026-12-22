@@ -50,12 +50,26 @@ fn slack() -> f64 {
     }
 }
 
-/// Longest single frame tolerated (a stall the user would notice).
-fn max_frame_cap_ms() -> f64 {
+/// A frame slower than this is a stall the user would notice. A few are tolerated (shared CI
+/// runners get descheduled); see [`MAX_STALLS`].
+fn stall_ms() -> f64 {
     if cfg!(debug_assertions) {
         100.0
     } else {
         33.0
+    }
+}
+
+/// Stalls (frames over [`stall_ms`]) tolerated per workload before the run fails.
+const MAX_STALLS: usize = 2;
+
+/// Longest single frame tolerated at all, generous enough for one scheduler hiccup on a
+/// loaded runner while still failing a multi-hundred-millisecond regression.
+fn max_frame_cap_ms() -> f64 {
+    if cfg!(debug_assertions) {
+        400.0
+    } else {
+        150.0
     }
 }
 
@@ -407,6 +421,13 @@ impl Run {
             "{label}: frame p99 {p99:.2} ms > {p99_cap} ms ({RELEASE_FRAME_MS} ms x {})",
             slack()
         );
+        let stall = stall_ms();
+        let stalls = self.frame.0.iter().filter(|&&f| f > stall).count();
+        println!("[budget]   {label}: {stalls} frame(s) over the {stall} ms stall threshold");
+        assert!(
+            stalls <= MAX_STALLS,
+            "{label}: {stalls} frames over {stall} ms (at most {MAX_STALLS} tolerated)"
+        );
         let max = self.frame.max();
         assert!(
             max <= max_cap,
@@ -609,7 +630,7 @@ fn csv_budgets() {
     let _serial = serial();
     let mb = env_u64("VG_BUDGET_MB", 1024).max(1);
     let frames = env_u64("VG_BUDGET_FRAMES", 300) as usize;
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ScratchDir::new();
     let path = dir.path().join("budget.csv");
     let t = Instant::now();
     let gen = csvgen::generate(&path, mb << 20, 0x0bad_5eed).expect("write CSV");
@@ -625,8 +646,87 @@ fn csv_budgets() {
     );
     measure_document_open(&path);
     csv_app(&path, gen, frames);
-    // The app (and its mmap) is gone before the directory is removed (Windows).
-    dir.close().expect("remove temp dir");
+    // The app is dropped by now, but its detached viewport worker may still hold the mmap
+    // for a moment (Windows refuses to delete a mapped file): retry, then warn.
+    dir.close();
+}
+
+/// A temporary directory removed on drop (including during a panic) with retries: on Windows
+/// a file stays undeletable while a detached worker still maps it, and a 1 GB CSV must not
+/// be leaked silently nor turn a passing run into a failure.
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    /// How long removal keeps retrying, and the pause between attempts.
+    const RETRY_FOR: Duration = Duration::from_secs(10);
+    const RETRY_EVERY: Duration = Duration::from_millis(50);
+
+    fn new() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("vg-budget-")
+            .tempdir()
+            .expect("tempdir");
+        ScratchDir { path: dir.keep() }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Removes the directory now (see [`ScratchDir::remove`]); dropping does the work.
+    fn close(self) {}
+
+    /// Best-effort removal: retries for [`Self::RETRY_FOR`], then prints a warning (never
+    /// panics). Returns whether the directory is gone.
+    fn remove(path: &Path) -> bool {
+        let start = Instant::now();
+        loop {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => return true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(e) if start.elapsed() >= Self::RETRY_FOR => {
+                    eprintln!(
+                        "[budget] WARNING: could not remove {} after {:.1} s: {e}; \
+                         delete it by hand",
+                        path.display(),
+                        start.elapsed().as_secs_f64()
+                    );
+                    return false;
+                }
+                Err(_) => std::thread::sleep(Self::RETRY_EVERY),
+            }
+        }
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        Self::remove(&self.path);
+    }
+}
+
+#[test]
+fn scratch_dir_is_removed_on_close_and_on_panic() {
+    let dir = ScratchDir::new();
+    let path = dir.path().to_path_buf();
+    std::fs::write(path.join("f"), b"x").expect("write");
+    dir.close();
+    assert!(!path.exists());
+
+    let path = std::panic::catch_unwind(|| {
+        let dir = ScratchDir::new();
+        std::fs::write(dir.path().join("f"), b"x").expect("write");
+        let path = dir.path().to_path_buf();
+        std::panic::panic_any(path);
+    })
+    .expect_err("panicked")
+    .downcast::<PathBuf>()
+    .expect("path payload");
+    assert!(!path.exists(), "removed while unwinding");
+    // Removing what is already gone is fine.
+    assert!(ScratchDir::remove(&path));
 }
 
 /// `vg_doc::Document::open` alone (warm: the file was just written), best and median of 3.

@@ -140,8 +140,15 @@ impl SortDialog {
 
     /// Draws the dialog body into `ui` (the app wraps it in an `egui::Window`).
     ///
-    /// Enter = OK (unless a picker is open or a column is duplicated), Esc = Cancel.
+    /// Enter = OK and Esc = Cancel, except while a picker list is open (egui then uses the key
+    /// to pick an item or close the list) and, for Enter, while one of the dialog's widgets has
+    /// keyboard focus (egui presses that widget instead). OK stays disabled while a column is
+    /// duplicated.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> SortOutcome {
+        // Read before drawing: a picker closes itself on Esc/Enter during this frame without
+        // consuming the key, so the state after drawing would no longer show it open.
+        let popup = ui.memory(|m| m.any_popup_open());
+        let mut focused = false;
         let ncols = self.ncols();
         let names: Vec<String> = (0..ncols).map(|c| self.name(c)).collect();
         egui::Grid::new("vastgrid-sort-levels")
@@ -150,13 +157,15 @@ impl SortDialog {
             .show(ui, |ui| {
                 for i in 0..self.levels.len() {
                     let title = if i == 0 { "Sort by" } else { "Then by" };
-                    if ui.selectable_label(self.selected == i, title).clicked() {
+                    let r = ui.selectable_label(self.selected == i, title);
+                    focused |= r.has_focus();
+                    if r.clicked() {
                         self.selected = i;
                     }
                     let cur = self.name(self.levels[i].col);
                     let key = &mut self.levels[i];
                     let mut touched = false;
-                    ComboBox::from_id_salt(("vastgrid-sort-col", i))
+                    let r = ComboBox::from_id_salt(("vastgrid-sort-col", i))
                         .width(160.0)
                         .selected_text(cur)
                         .show_ui(ui, |ui| {
@@ -165,7 +174,8 @@ impl SortDialog {
                                 touched |= ui.selectable_value(&mut key.col, c, n).changed();
                             }
                         });
-                    ComboBox::from_id_salt(("vastgrid-sort-order", i))
+                    focused |= r.response.has_focus();
+                    let r = ComboBox::from_id_salt(("vastgrid-sort-order", i))
                         .selected_text(order_label(key.descending))
                         .show_ui(ui, |ui| {
                             for d in [false, true] {
@@ -174,13 +184,15 @@ impl SortDialog {
                                     .changed();
                             }
                         });
-                    ComboBox::from_id_salt(("vastgrid-sort-kind", i))
+                    focused |= r.response.has_focus();
+                    let r = ComboBox::from_id_salt(("vastgrid-sort-kind", i))
                         .selected_text(kind_label(key.kind))
                         .show_ui(ui, |ui| {
                             for (k, l) in KINDS {
                                 touched |= ui.selectable_value(&mut key.kind, k, l).changed();
                             }
                         });
+                    focused |= r.response.has_focus();
                     if touched {
                         self.selected = i;
                     }
@@ -197,36 +209,40 @@ impl SortDialog {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let can_add = self.unused_col().is_some();
-            if ui.add_enabled(can_add, Button::new("Add level")).clicked() {
+            let r = ui.add_enabled(can_add, Button::new("Add level"));
+            focused |= r.has_focus();
+            if r.clicked() {
                 self.add_level();
             }
             let n = self.levels.len();
-            if ui.add_enabled(n > 1, Button::new("Delete level")).clicked() {
+            let r = ui.add_enabled(n > 1, Button::new("Delete level"));
+            focused |= r.has_focus();
+            if r.clicked() {
                 self.delete_level();
             }
-            if ui
-                .add_enabled(self.selected > 0, Button::new("Move up"))
-                .clicked()
-            {
+            let r = ui.add_enabled(self.selected > 0, Button::new("Move up"));
+            focused |= r.has_focus();
+            if r.clicked() {
                 self.move_level(true);
             }
-            if ui
-                .add_enabled(self.selected + 1 < n, Button::new("Move down"))
-                .clicked()
-            {
+            let r = ui.add_enabled(self.selected + 1 < n, Button::new("Move down"));
+            focused |= r.has_focus();
+            if r.clicked() {
                 self.move_level(false);
             }
         });
         ui.separator();
-        let popup = ui.memory(|m| m.any_popup_open());
         let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
         let mut out = SortOutcome::None;
         ui.horizontal(|ui| {
-            let ok = ui.add_enabled(dup.is_none(), Button::new("OK")).clicked();
-            if ok || (enter && !popup && dup.is_none()) {
+            let ok = ui.add_enabled(dup.is_none(), Button::new("OK"));
+            let cancel = ui.button("Cancel");
+            // A focused OK/Cancel is pressed by egui itself on Enter.
+            focused |= ok.has_focus() || cancel.has_focus();
+            if ok.clicked() || (enter && !popup && !focused && dup.is_none()) {
                 out = SortOutcome::Apply(self.keys());
             }
-            if ui.button("Cancel").clicked() || (esc && !popup) {
+            if cancel.clicked() || (esc && !popup) {
                 out = SortOutcome::Cancel;
             }
         });

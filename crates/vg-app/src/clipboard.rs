@@ -63,6 +63,11 @@ fn escape_cell(out: &mut String, cell: &str) {
 /// that is kept (a cell holding only `&nbsp;` is empty). `<p>`/`<div>` blocks inside a cell
 /// start a new line. Rows are padded to the widest row and each ends with `\r\n`, like
 /// `vg_grid::selection_to_tsv`. Nested tables contribute their text to the enclosing cell.
+///
+/// Limits: the result is truncated to Excel's sheet size (16,384 columns, 1,048,576 rows) and
+/// to 16,777,216 padded cells in total (rows past that are dropped); `colspan`/`rowspan` are
+/// capped at 1,000 and at the space left. Work and memory stay linear in the input plus the
+/// output.
 pub fn html_to_tsv(html: &str) -> Option<String> {
     let mut b = TableBuilder::default();
     let mut lex = Lexer { s: html, pos: 0 };
@@ -90,6 +95,9 @@ pub fn html_to_tsv(html: &str) -> Option<String> {
                 }
                 if depth == 0 {
                     continue;
+                }
+                if b.full {
+                    break;
                 }
                 if depth > 1 {
                     // Nested table: keep its text, flatten its structure.
@@ -195,15 +203,24 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Skips to just past `</name ...>` (case-insensitive) or the end of input.
+    /// Skips to just past `</name ...>` (ASCII case-insensitive) or the end of input.
+    ///
+    /// Allocation-free and linear in the bytes skipped, so a fragment holding many
+    /// `<script></script>` pairs stays linear overall.
     fn skip_raw_text(&mut self, name: &str) {
-        let rest = &self.s[self.pos..];
-        let needle = format!("</{name}");
-        let lower = rest.to_ascii_lowercase();
-        match lower.find(&needle) {
+        let hay = &self.s.as_bytes()[self.pos..];
+        let name = name.as_bytes();
+        let n = name.len() + 2;
+        let found = (0..hay.len().saturating_sub(n - 1)).find(|&i| {
+            hay[i] == b'<' && hay[i + 1] == b'/' && hay[i + 2..i + n].eq_ignore_ascii_case(name)
+        });
+        match found {
             Some(i) => {
-                let after = &rest[i..];
-                self.pos += i + after.find('>').map_or(after.len(), |j| j + 1);
+                let after = &hay[i..];
+                self.pos += i + after
+                    .iter()
+                    .position(|&c| c == b'>')
+                    .map_or(after.len(), |j| j + 1);
             }
             None => self.pos = self.s.len(),
         }
@@ -325,17 +342,34 @@ fn decode_entity(s: &str) -> Option<(char, usize)> {
     Some((ch, semi + 1))
 }
 
+/// Most columns a pasted table can produce (Excel's sheet width); cells beyond are dropped.
+const MAX_COLS: usize = 16_384;
+/// Most rows a pasted table can produce (Excel's sheet height); rows beyond are dropped.
+const MAX_ROWS: usize = 1_048_576;
+/// Most padded cells (rows × width) the TSV may hold; rows past the budget are dropped so a
+/// tiny hostile fragment (one very wide row followed by many short ones) cannot expand into
+/// gigabytes of padding.
+const MAX_CELLS: usize = 1 << 24;
+
 /// Accumulates the table grid while the tokenizer walks it.
+///
+/// Rows are stored sparsely (only cells that start there), so memory is O(cells read) and
+/// spans cost nothing; padding happens in [`TableBuilder::into_tsv`].
 #[derive(Default)]
 struct TableBuilder {
-    rows: Vec<Vec<String>>,
+    /// Per row: `(column, text)` of the cells starting in it, in increasing column order.
+    rows: Vec<Vec<(usize, String)>>,
+    /// Widest row so far (one past the last column covered by a cell).
+    width: usize,
     /// Remaining rows each column is still covered by a `rowspan` from above.
     pending: Vec<usize>,
     /// Columns of the current row already taken by a `rowspan` from above.
     occupied: Vec<bool>,
     in_row: bool,
+    /// No further rows fit the limits: everything after is ignored.
+    full: bool,
     col: usize,
-    /// The cell being filled: (row index, column).
+    /// The cell being filled: (row index, index into that row's cells).
     cell: Option<(usize, usize)>,
     buf: String,
     /// Collapsible whitespace seen since the last character of `buf`.
@@ -345,10 +379,20 @@ struct TableBuilder {
 impl TableBuilder {
     fn start_row(&mut self) {
         self.end_row();
+        if self.full {
+            return;
+        }
+        let next = self.rows.len() + 1;
+        if next > MAX_ROWS || next.saturating_mul(self.width.max(1)) > MAX_CELLS {
+            self.full = true;
+            return;
+        }
         self.rows.push(Vec::new());
         self.in_row = true;
         self.col = 0;
-        self.occupied = self.pending.iter().map(|&n| n > 0).collect();
+        // O(width) per row; bounded by the MAX_CELLS budget checked above.
+        self.occupied.clear();
+        self.occupied.extend(self.pending.iter().map(|&n| n > 0));
         for n in &mut self.pending {
             *n = n.saturating_sub(1);
         }
@@ -364,26 +408,35 @@ impl TableBuilder {
         if !self.in_row {
             self.start_row();
         }
+        if self.full {
+            return;
+        }
         while self.occupied.get(self.col).copied().unwrap_or(false) {
             self.col += 1;
         }
+        if self.col >= MAX_COLS {
+            // Past the last column: drop the cell (its text is ignored).
+            return;
+        }
         let row = self.rows.len() - 1;
-        let end = self.col + colspan;
-        if self.pending.len() < end {
-            self.pending.resize(end, 0);
+        let end = self.col + colspan.clamp(1, MAX_COLS - self.col);
+        let below = rowspan.clamp(1, MAX_ROWS - row) - 1;
+        if below > 0 {
+            if self.pending.len() < end {
+                self.pending.resize(end, 0);
+            }
+            for c in self.col..end {
+                self.pending[c] = self.pending[c].max(below);
+            }
         }
-        for c in self.col..end {
-            self.pending[c] = self.pending[c].max(rowspan - 1);
-        }
-        if self.rows[row].len() < end {
-            self.rows[row].resize(end, String::new());
-        }
-        self.cell = Some((row, self.col));
+        self.width = self.width.max(end);
+        self.rows[row].push((self.col, String::new()));
+        self.cell = Some((row, self.rows[row].len() - 1));
         self.col = end;
     }
 
     fn end_cell(&mut self) {
-        let Some((row, col)) = self.cell.take() else {
+        let Some((row, idx)) = self.cell.take() else {
             return;
         };
         let mut text = std::mem::take(&mut self.buf);
@@ -394,11 +447,7 @@ impl TableBuilder {
         if text.chars().all(|c| c == ' ') {
             text.clear();
         }
-        let cells = &mut self.rows[row];
-        if cells.len() <= col {
-            cells.resize(col + 1, String::new());
-        }
-        cells[col] = text;
+        self.rows[row][idx].1 = text;
     }
 
     /// Source text inside the table.
@@ -454,14 +503,16 @@ impl TableBuilder {
 
     fn into_tsv(mut self) -> String {
         self.end_row();
-        let width = self.rows.iter().map(Vec::len).max().unwrap_or(0);
+        let width = self.width;
+        let keep = self.rows.len().min(MAX_ROWS).min(MAX_CELLS / width.max(1));
         let mut out = String::new();
-        for row in &self.rows {
+        for row in &self.rows[..keep] {
+            let mut cells = row.iter().peekable();
             for c in 0..width {
                 if c > 0 {
                     out.push('\t');
                 }
-                if let Some(field) = row.get(c) {
+                if let Some((_, field)) = cells.next_if(|(col, _)| *col == c) {
                     push_tsv_field(&mut out, field);
                 }
             }
@@ -635,6 +686,73 @@ xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\r\n<head>\r\n\
         assert_eq!(rows[0].len(), 2 + MAX_SPAN);
         assert_eq!(rows[0][0], "q");
         assert_eq!(rows[0][2], "r");
+    }
+
+    #[test]
+    fn many_raw_text_elements_are_linear() {
+        // Used to lowercase the whole remaining input per `<script>`: quadratic.
+        let mut html = String::from("<table><tr><td>a</td></tr></table>");
+        for _ in 0..100_000 {
+            html.push_str("<script></script><STYLE>x</Style >");
+        }
+        let unclosed = format!("<table><tr><td>a<script>{}", "<td>x</td>".repeat(100_000));
+        let start = std::time::Instant::now();
+        assert_eq!(html_to_tsv(&html).as_deref(), Some("a\r\n"));
+        assert_eq!(html_to_tsv(&unclosed).as_deref(), Some("a\r\n"));
+        let t = start.elapsed();
+        assert!(t < std::time::Duration::from_secs(1), "{t:?}");
+    }
+
+    #[test]
+    fn raw_text_close_tag_is_case_insensitive_and_non_ascii_safe() {
+        let html = "<table><tr><td>a<ScRiPt>é</td>ü</sCrIpT\n>b</td></tr></table>";
+        assert_eq!(html_to_tsv(html).as_deref(), Some("ab\r\n"));
+        assert_eq!(
+            html_to_tsv("<table><tr><td>x<style>ü</st").as_deref(),
+            Some("x\r\n")
+        );
+    }
+
+    #[test]
+    fn hostile_spans_are_bounded() {
+        let start = std::time::Instant::now();
+        // One row of 1000 colspan=1000 cells (1M columns before the fix) + 2000 short rows.
+        let mut html = String::from("<table><tr>");
+        html.push_str(&"<td colspan=1000>w</td>".repeat(1000));
+        html.push_str(&"<tr><td>x".repeat(2000));
+        let out = html_to_tsv(&html).expect("table");
+        let first = out.split("\r\n").next().expect("row");
+        assert_eq!(first.split('\t').count(), MAX_COLS);
+        assert_eq!(out.matches("\r\n").count(), 2001.min(MAX_CELLS / MAX_COLS));
+        assert!(out.len() <= MAX_CELLS + 2 * (MAX_CELLS / MAX_COLS) + 17 * 1000);
+
+        // Very many tiny rows after a full-width row: truncated to the cell budget.
+        let mut html = String::from("<table><tr><td colspan=1000>a</td>");
+        html.push_str(&"<td colspan=1000></td>".repeat(20));
+        html.push_str(&"<tr>".repeat(1_000_000));
+        let out = html_to_tsv(&html).expect("table");
+        assert_eq!(out.matches("\r\n").count(), MAX_CELLS / MAX_COLS);
+        assert!(out.len() <= MAX_CELLS + 2 * (MAX_CELLS / MAX_COLS));
+
+        // Rowspans: a full-width row spanning down, many empty rows.
+        let mut html = String::from("<table><tr>");
+        html.push_str(&"<td rowspan=1000 colspan=1000>r</td>".repeat(17));
+        html.push_str(&"<tr><td>z".repeat(5000));
+        let out = html_to_tsv(&html).expect("table");
+        let rows = out.matches("\r\n").count();
+        assert_eq!(rows, MAX_CELLS / MAX_COLS);
+        // While the rowspan covers every column, `z` cells fall past the last column.
+        let lines: Vec<&str> = out.split("\r\n").collect();
+        assert!(lines[..1000].iter().all(|l| !l.contains('z')));
+        assert!(lines[1000].starts_with("z\t"));
+
+        // Many rows but narrow: the row cap applies.
+        let html = format!("<table>{}", "<tr><td>1".repeat(MAX_ROWS + 10));
+        let out = html_to_tsv(&html).expect("table");
+        assert_eq!(out.matches("\r\n").count(), MAX_ROWS);
+
+        let t = start.elapsed();
+        assert!(t < std::time::Duration::from_secs(10), "{t:?}");
     }
 
     #[test]

@@ -620,10 +620,14 @@ impl DemoModel {
     }
 
     /// Writes typed text at a VIEW row (empty text makes the cell blank) and bumps the epoch.
-    /// Returns the previously displayed edit text.
+    /// Returns the previously displayed edit text. A position outside the table is ignored
+    /// (nothing stored, epoch unchanged).
     pub fn set(&self, view_row: u64, col: Col, text: &str) -> String {
         let old = self.edit_text(view_row, col);
         let (src, col) = (self.source_row(view_row), self.source_col(col));
+        if src == NO_ROW || col == NO_COL {
+            return old;
+        }
         self.edits.write().insert(
             (src, col),
             Edit {
@@ -645,8 +649,13 @@ impl DemoModel {
     }
 
     /// Sets (`Some(text)`) or removes (`None`) the overlay entry at a SOURCE row and SOURCE
-    /// column id and bumps the epoch.
+    /// column id and bumps the epoch. The out-of-table sentinels (`u64::MAX` / `Col::MAX`,
+    /// what [`DemoModel::source_row`] / [`DemoModel::source_col`] return past the end) are
+    /// ignored.
     pub fn restore_at_source(&self, src_row: u64, col: Col, edit: Option<&str>) {
+        if src_row == NO_ROW || col == NO_COL {
+            return;
+        }
         {
             let mut edits = self.edits.write();
             match edit {
@@ -1000,10 +1009,15 @@ impl DemoModel {
 
     /// Stable multi-key sort of the current view (Excel ordering, blanks last in both
     /// directions). Checks `ctl` for cancellation.
+    ///
+    /// The result is published only if the rows did not change while sorting (a concurrent
+    /// [`DemoModel::delete_rows`], [`DemoModel::set_runs`], sort or filter); otherwise this
+    /// returns an error and leaves the view as it is.
     pub fn sort(&self, keys: &[SortKey], ctl: &JobCtl) -> vg_core::Result<()> {
-        let n = self.check_query_size()?;
-        ctl.set_total(n);
         let s = self.snap();
+        self.check_query_size()?;
+        let n = s.rows_len();
+        ctl.set_total(n);
         let key_cols: Vec<Col> = keys.iter().map(|k| s.col(k.col)).collect();
         let mut rows: Vec<(u64, Vec<Value>)> = Vec::with_capacity(n as usize);
         for v in 0..n {
@@ -1037,7 +1051,27 @@ impl DemoModel {
             }
             Ordering::Equal
         });
-        *self.view.write() = Some(Arc::new(rows.into_iter().map(|(s, _)| s).collect()));
+        self.publish_view(&s, rows.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// Installs `view` (computed from snapshot `s`) if the row layout and view are still the
+    /// ones `s` saw, so a view never holds ids of rows deleted meanwhile; bumps the epoch.
+    fn publish_view(&self, s: &Snap, view: Vec<u64>) -> vg_core::Result<()> {
+        let mut cur = self.view.write();
+        let layout = self.row_layout.read();
+        let same_view = match (&*cur, &s.view) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same_view || !Arc::ptr_eq(&layout, &s.rows) {
+            return Err(CoreError::Unsupported(
+                "the rows changed while sorting or filtering; run it again".into(),
+            ));
+        }
+        drop(layout);
+        *cur = Some(Arc::new(view));
+        drop(cur);
         self.bump();
         Ok(())
     }
@@ -1171,12 +1205,14 @@ impl DemoModel {
         }
     }
 
-    /// Filters the current view (filter-then-filter narrows further).
+    /// Filters the current view (filter-then-filter narrows further). Like
+    /// [`DemoModel::sort`], the result is dropped with an error if the rows changed meanwhile.
     pub fn filter(&self, pred: &Pred, ctl: &JobCtl) -> vg_core::Result<()> {
-        let n = self.check_query_size()?;
+        let s = self.snap();
+        self.check_query_size()?;
+        let n = s.rows_len();
         ctl.set_total(n);
         let prepared = self.prepare(pred, n, ctl)?;
-        let s = self.snap();
         let mut keep = Vec::new();
         let mut buf = String::new();
         for v in 0..n {
@@ -1189,9 +1225,7 @@ impl DemoModel {
                 keep.push(src);
             }
         }
-        *self.view.write() = Some(Arc::new(keep));
-        self.bump();
-        Ok(())
+        self.publish_view(&s, keep)
     }
 
     /// Finds cells whose displayed text matches `q`, in view order, at most `limit` hits.
@@ -1210,7 +1244,7 @@ impl DemoModel {
             q.needle.to_lowercase()
         };
         let cols = match q.col {
-            Some(c) => c..(c + 1).min(s.cols_len()),
+            Some(c) => c..c.saturating_add(1).min(s.cols_len()),
             None => 0..s.cols_len(),
         };
         let mut hits = Vec::new();
@@ -1618,7 +1652,12 @@ impl GridModel for DemoModel {
                 .take(ncols);
             for c in col_ids {
                 buf.clear();
-                let (flags, edited) = match edits.get(&(src, c)) {
+                let edit = if src == NO_ROW || c == NO_COL {
+                    None
+                } else {
+                    edits.get(&(src, c))
+                };
+                let (flags, edited) = match edit {
                     Some(e) => (display(&e.value, &mut buf), true),
                     None => (self.synthetic_display(src, c, &mut buf), false),
                 };
@@ -1751,6 +1790,30 @@ mod tests {
     }
 
     #[test]
+    fn edits_outside_the_table_are_ignored() {
+        let m = DemoModel::new(10, 3);
+        let e0 = m.epoch();
+        m.set(2, 7, "ghost");
+        m.set(50, 1, "ghost");
+        m.restore_at_source(NO_ROW, 0, Some("ghost"));
+        m.restore_at_source(1, NO_COL, Some("ghost"));
+        assert_eq!(m.edit_count(), 0);
+        assert_eq!(m.epoch(), e0);
+        let mut w = CellWindow::default();
+        m.fetch(0..10, 0..9, &mut w);
+        for r in 0..10 {
+            for c in 0..9 {
+                let (t, cell) = w.get(r, c).unwrap();
+                assert_ne!(t, "ghost", "{r},{c}");
+                assert!(!cell.flags.contains(CellFlags::EDITED));
+            }
+        }
+        // In-table edits still work.
+        m.set(2, 2, "real");
+        assert_eq!(m.edit_count(), 1);
+    }
+
+    #[test]
     fn number_formatting() {
         let f = |n: f64| {
             let mut s = String::new();
@@ -1796,6 +1859,45 @@ mod tests {
         assert_eq!(m.shape().rows, 30);
         let big = DemoModel::new(DEMO_QUERY_MAX_ROWS + 1, 1);
         assert!(big.sort(&[key], &ctl()).is_err());
+    }
+
+    #[test]
+    fn stale_sort_or_filter_is_not_published() {
+        let m = DemoModel::new(30, 4);
+        // A job snapshots the rows, then rows are deleted before it publishes.
+        let s = m.snap();
+        m.delete_rows(0, 10).unwrap();
+        let ids: Vec<u64> = (0..30).collect();
+        assert!(m.publish_view(&s, ids.clone()).is_err());
+        assert!(!m.has_view());
+        // Same for a layout restore (undo) and for a view replaced meanwhile.
+        let s = m.snap();
+        assert!(m.set_runs(&[(0, 30)], &[(0, 4)]));
+        assert!(m.publish_view(&s, ids.clone()).is_err());
+        let s = m.snap();
+        m.filter(&Pred::Blank(0, false), &ctl()).unwrap();
+        assert!(m.publish_view(&s, ids.clone()).is_err());
+        assert_eq!(m.shape().rows, 27);
+        // An unchanged snapshot publishes.
+        let s = m.snap();
+        let e = m.epoch();
+        m.publish_view(&s, vec![5, 6]).unwrap();
+        assert_eq!(m.shape().rows, 2);
+        assert!(m.epoch() > e);
+    }
+
+    #[test]
+    fn search_last_column_does_not_overflow() {
+        let m = DemoModel::new(5, 4);
+        let q = SearchQuery {
+            needle: "row".into(),
+            case_sensitive: false,
+            whole_cell: false,
+            col: Some(Col::MAX),
+        };
+        assert_eq!(m.search(&q, 10, &ctl()).unwrap(), vec![]);
+        let q = SearchQuery { col: Some(3), ..q };
+        assert!(!m.search(&q, 10, &ctl()).unwrap().is_empty());
     }
 
     #[test]

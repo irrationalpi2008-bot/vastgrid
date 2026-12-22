@@ -52,11 +52,35 @@ impl GridModel for Pic {
     }
 }
 
-/// Every cell filled; optionally sleeps in `fetch` or cancels a token after some fetches.
+/// A gate `fetch` waits on: closed, each fetch blocks until it opens or `hold` elapses.
+#[derive(Default)]
+struct Gate {
+    open: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl Gate {
+    fn wait(&self, hold: Duration) {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .cv
+            .wait_timeout_while(open, hold, |open| !*open)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Every cell filled; optionally blocks in `fetch` (up to `sleep`, or until `gate` opens) or
+/// cancels a token after some fetches.
 struct Filled {
     rows: u64,
     cols: Col,
     sleep: Duration,
+    gate: Arc<Gate>,
     fetches: AtomicU64,
     cancel_after: Option<(u64, Cancel)>,
 }
@@ -67,6 +91,7 @@ impl Filled {
             rows,
             cols,
             sleep: Duration::ZERO,
+            gate: Arc::default(),
             fetches: AtomicU64::new(0),
             cancel_after: None,
         }
@@ -94,7 +119,9 @@ impl GridModel for Filled {
                 c.cancel();
             }
         }
-        std::thread::sleep(self.sleep);
+        if !self.sleep.is_zero() {
+            self.gate.wait(self.sleep);
+        }
         out.clear();
         for _ in rows {
             for _ in cols.clone() {
@@ -267,40 +294,72 @@ fn chaining_keeps_push_order_fast() {
     chain(true);
 }
 
+/// Each fetch blocks for 5 s (or until the gate opens) on an endless column.
 fn slow_model() -> Arc<Filled> {
     let mut m = Filled::new(u64::MAX / 2, 3);
-    m.sleep = Duration::from_millis(40);
+    m.sleep = Duration::from_secs(5);
     Arc::new(m)
 }
 
+/// Generous bound for a call that must not wait for the worker: far below the 5 s fetch, far
+/// above scheduler noise on a loaded CI runner.
+const UI_CALL: Duration = Duration::from_millis(50);
+
 #[test]
 fn ui_calls_never_wait_for_a_slow_scan() {
-    let mut s = EdgeSeeker::new(slow_model(), None, Arc::new(NoopNotifier));
+    let model = slow_model();
+    let gate = Arc::clone(&model.gate);
+    let mut s = EdgeSeeker::new(model, None, Arc::new(NoopNotifier));
     s.push(Cursor::new(0, 0), NavKey::CtrlDown, false);
+    // The worker is now blocked inside its first 5 s fetch.
     std::thread::sleep(Duration::from_millis(60));
     for _ in 0..20 {
         let t = Instant::now();
         s.push(Cursor::new(0, 1), NavKey::CtrlDown, false);
         assert!(s.busy());
         assert_eq!(s.poll(Duration::ZERO), None);
-        assert!(t.elapsed() < Duration::from_millis(5), "{:?}", t.elapsed());
+        assert!(t.elapsed() < UI_CALL, "{:?}", t.elapsed());
     }
     let t = Instant::now();
     s.cancel();
-    assert!(t.elapsed() < Duration::from_millis(5));
-    // Cancelled: nothing comes out, even after the running fetch returns.
+    assert!(t.elapsed() < UI_CALL, "{:?}", t.elapsed());
+    // Cancelled: nothing comes out.
+    let t = Instant::now();
     assert_eq!(s.poll(Duration::from_millis(150)), None);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     assert!(!s.busy());
+    // Let fetches return at once: the next scan walks the endless column chunk by chunk.
     s.push(Cursor::new(0, 0), NavKey::CtrlDown, false);
+    gate.open();
     std::thread::sleep(Duration::from_millis(10));
     let t = Instant::now();
     drop(s);
-    // Drop cancels first, so it waits at most for the one fetch in flight.
-    assert!(
-        t.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        t.elapsed()
-    );
+    // Drop cancels the endless scan between chunks instead of waiting for it to finish.
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}
+
+#[test]
+fn panicking_scan_keeps_the_worker_alive() {
+    let model = Arc::new(DemoModel::new(100, 4));
+    let m = Arc::clone(&model);
+    let fast: EdgeFn = Arc::new(move |from: Cursor, key, _c: &Cancel| {
+        if from.row == 13 {
+            panic!("edge fast path exploded (expected by the test)");
+        }
+        Some(m.data_edge(from, key))
+    });
+    let mut s = EdgeSeeker::new(model, Some(fast), Arc::new(NoopNotifier));
+    s.push(Cursor::new(13, 0), NavKey::CtrlDown, false);
+    // The panic counts as "no movement" for that job.
+    let got = s
+        .poll(Duration::from_secs(10))
+        .expect("a move despite the panic");
+    assert_eq!(got.target, Cursor::new(13, 0));
+    assert!(!s.busy());
+    assert_eq!(s.poll(Duration::from_millis(50)), None);
+    // The worker is still alive and chains on.
+    s.push(Cursor::new(1, 0), NavKey::CtrlDown, false);
+    assert_eq!(poll_all(&mut s, 1)[0].target, Cursor::new(10, 0));
 }
 
 #[test]
