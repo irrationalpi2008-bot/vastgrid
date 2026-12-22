@@ -252,12 +252,19 @@ impl TableSource for XlsxSheet {
         // never mistake a truncated sheet for the whole one (the error is in `load_error`,
         // `wait_loaded` and `dropped_on_save`). So is one stopped by the memory budget
         // (`truncated`).
-        let done =
-            matches!(*self.state.lock(), LoadState::Done(None)) && self.truncated.get().is_none();
+        let (exact, finished) = {
+            let st = self.state.lock();
+            (
+                matches!(*st, LoadState::Done(None)) && self.truncated.get().is_none(),
+                // Finished, failed, cancelled or stopped by the memory budget: no more growth.
+                matches!(*st, LoadState::Done(_)),
+            )
+        };
         TableInfo {
             name: self.name.clone(),
             rows: self.rows.load(Ordering::Acquire),
-            rows_exact: done,
+            rows_exact: exact,
+            done: finished,
             cols: self.cols.load(Ordering::Acquire),
             has_header: false,
             date_system: self.book.date_system,

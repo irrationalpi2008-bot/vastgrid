@@ -159,6 +159,7 @@ impl SheetFeed for TableFeed<'_> {
                             .formula(r, c as Col)
                             .map(|f| Cow::Owned(f.into_owned())),
                         style: self.table.style(r, c as Col),
+                        array: None,
                     })
                     .collect();
                 f(r, &out);

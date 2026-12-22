@@ -80,6 +80,7 @@ impl SheetFeed for GenFeed {
                     value,
                     formula: None,
                     style: 0,
+                    array: None,
                 });
             }
             f(r, &cells);

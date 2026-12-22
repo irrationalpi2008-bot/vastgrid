@@ -129,6 +129,7 @@ impl SheetFeed for VecFeed {
                     value: v.clone(),
                     formula: None,
                     style: 0,
+                    array: None,
                 })
                 .collect();
             f(i as Row, &cells);
@@ -166,6 +167,7 @@ impl SheetFeed for TableFeed<'_> {
                     value: v.clone(),
                     formula: None,
                     style: 0,
+                    array: None,
                 })
                 .collect();
             f(r, &cells);

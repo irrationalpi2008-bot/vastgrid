@@ -162,7 +162,7 @@ fn max_row_index_and_limits() {
     ] {
         let b = open_all(Book::new().sheet("S", sheet_xml(bad, "")).build());
         let t = sheet0(&b);
-        assert!(t.info().rows_exact, "{bad}");
+        assert!(t.info().rows_exact && t.info().done, "{bad}");
         assert_eq!(grid(&*t), vec![vec![Value::Empty], vec![n(2.0)]], "{bad}");
         assert!(
             b.warnings().iter().any(|w| w.contains("were skipped")),
@@ -514,6 +514,7 @@ fn cancel_before_open_and_during_load() {
     let t = b.sheet_table(1);
     assert!(matches!(t.wait_loaded(), Err(CoreError::Cancelled)));
     assert!(!t.info().rows_exact, "a cancelled load is incomplete");
+    assert!(t.info().done, "a cancelled load has ended");
     assert!(t.load_error().is_some());
     // scan_col honours its own cancel token.
     let c2 = Cancel::new();
@@ -658,6 +659,7 @@ fn failed_load_is_incomplete_and_keeps_parsed_rows() {
     assert!(matches!(r, Err(CoreError::Parse(_))), "{r:?}");
     let info = t.info();
     assert!(!info.rows_exact, "a failed load must not look complete");
+    assert!(info.done, "a failed load has ended");
     assert_eq!(
         info.rows, 3000,
         "staged rows are committed before the error"
