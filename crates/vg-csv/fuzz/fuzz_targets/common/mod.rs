@@ -133,11 +133,14 @@ pub fn raw_text(c: &vg_core::Raw<'_>) -> Option<String> {
 /// leak check runs (`-detect_leaks`, on by default, also in the nightly workflow):
 /// * glibc allocates the TLS destructor list of short-lived std threads (scoped search workers)
 ///   with `calloc` in `__cxa_thread_atexit_impl` and frees it only as the thread ends;
+/// * `std::thread::scope` returns once its workers' closures finished, before each worker has
+///   dropped its own `Thread` handle in TLS teardown;
 /// * a dropped rayon `ThreadPool` (one per background index run) does not join its workers,
 ///   so their `Thread` handles and names are freed a moment after the input finished.
 ///
 /// Both are freed once the threads exit; nothing is lost per table.
 #[no_mangle]
 pub extern "C" fn __lsan_default_suppressions() -> *const std::os::raw::c_char {
-    c"leak:__cxa_thread_atexit_impl\nleak:rayon_core::registry\n".as_ptr()
+    c"leak:__cxa_thread_atexit_impl\nleak:rayon_core::registry\nleak:std/src/thread/scoped.rs\n"
+        .as_ptr()
 }
