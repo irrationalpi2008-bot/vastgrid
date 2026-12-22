@@ -34,6 +34,8 @@ database instead:
   around the visible window; the grid is painted from the last fetched window, so scrolling never
   stalls on I/O. The grid uses 64-bit row positions, not pixel offsets, so it does not break down
   past ~17 million rows the way float-based scroll views do.
+- **Responsive jumps.** `Ctrl+Arrow` edge-of-data searches run off the UI thread, so jumping
+  across a huge sheet never freezes the window.
 - **Bounded memory for sort, filter, search and stats.** Sort is an external parallel merge sort
   into a memory-mapped permutation file; filters are compressed (roaring) bitmaps; search runs
   directly on the mapped bytes in parallel; column statistics are a single streaming pass. Every
@@ -56,6 +58,8 @@ What works today on `main`:
 - Save as CSV or as an Excel workbook (`.xlsx`). Saves are streamed to a temporary file and
   atomically renamed, and run in the background with progress.
 - Asks before closing a window with unsaved edits.
+- The CSV reader/indexer, the XLSX reader, the formula parser and the number-format and date code
+  have cargo-fuzz targets that run nightly in CI.
 
 **Grid**
 - Virtualized grid that stays smooth at 100M+ rows; live row count while a CSV is still indexing.
@@ -69,7 +73,10 @@ What works today on `main`:
 - Filter a column by up to two conditions combined with AND/OR: equals, not equals, `>`, `>=`,
   `<`, `<=`, contains, does not contain, begins with, wildcard (`*`, `?`), blank, not blank,
   top N, bottom N. Sort and filter combine; *Clear sort & filter* restores the file order.
-- Find across the whole file with *Match case* and *Whole cell*, next/previous hit.
+- Find (`Ctrl+F`) and Replace (`Ctrl+H`) with Excel wildcards (`*`, `?`, `~` escapes), *Match case*
+  and *Whole cell*, next/previous hit, Replace all. The search runs in the background over the
+  current sheet and also covers formulas; the document layer additionally supports Values/Formulas
+  look-in and Sheet/Workbook scope, which the find panel does not expose yet.
 - Column statistics panel: type, count, blanks, distinct count, min, max, mean, standard deviation,
   quantiles, top values and a histogram.
 - Go To a cell (`Ctrl+G`, or type a reference such as `B12` or `A1:C10` in the name box).
@@ -77,21 +84,41 @@ What works today on `main`:
 **Editing and formulas**
 - Edit cells in place or in the formula bar; Excel data-entry rules (`50%`, `1/2/2020`, `$5`,
   `(5)`, `1 1/2`, ...). Edits are an overlay: the source file is never modified until you save.
-- Undo/redo, cut/copy/paste as tab-separated text (interoperates with Excel and Google Sheets),
-  clear contents.
+- Undo/redo, clear contents.
+- Cut/copy/paste through the system clipboard as tab-separated text plus an HTML table
+  (interoperates with Excel and Google Sheets); formulas keep working when pasted inside vastgrid
+  (references are adjusted). The document layer has paste modes (All, Values, Formulas, Formats);
+  the app currently always pastes everything.
+- Fill down (`Ctrl+D`) and fill right (`Ctrl+R`). Fill series (numbers, dates, text with numbers)
+  is implemented in the document layer; there is no fill handle to drag in the grid yet.
+- Insert and delete rows and columns anywhere in a sheet (`Ctrl+Shift+=` / `Ctrl+-`), with
+  Excel's formula reference updates (`#REF!` for deleted references) and undo.
 - Formulas with Excel semantics: operators and precedence, A1/range/whole-column references,
   array constants, error values and propagation, 15-significant-digit comparison and display, and
-  about 160 functions (math, statistics, text, logical, lookup including `XLOOKUP`/`XMATCH`,
-  date and time, information). Dependency tracking with incremental recalculation.
+  431 registered worksheet functions (math, statistics and distributions, text, logical, lookup
+  including `XLOOKUP`/`XMATCH`, date and time, information, financial, engineering, database)
+  plus the evaluator's own forms (`IF`, `OFFSET`, `INDIRECT`, ...). Dependency tracking with
+  incremental recalculation; a "Calculating…" indicator in the status bar while it runs.
+- Excel 365 dynamic arrays: `SEQUENCE`, `FILTER`, `SORT`, `SORTBY`, `UNIQUE` and friends spill into
+  the cells below and to the right, and report `#SPILL!` when the target is blocked. `LET`,
+  `LAMBDA` and the lambda helpers (`MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, `MAKEARRAY`) work.
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 
-**Known gaps** (see the [roadmap](docs/index.md#roadmap)): no insert/delete of rows or columns yet,
-no find & replace, no charts or pivot tables; saving as XLSX drops charts, pivots, macros, images,
-comments and conditional formats without a warning yet, and fails above 1,048,576 rows (save as
-CSV instead); dynamic-array spill and `LET`/`LAMBDA` return
-`#NAME?`, CJK/emoji glyphs are not in the bundled font, no native macOS menu bar, partial
-screen-reader support.
+**Known gaps** (see the [roadmap](docs/index.md#roadmap)): no charts or pivot tables; saving as
+XLSX drops charts, pivots, macros, images, comments and conditional formats without a warning yet,
+fails above 1,048,576 rows (save as CSV instead), and writes spilled dynamic-array results as plain
+values rather than dynamic-array formulas ([#23](https://github.com/irrationalpi2008-bot/vastgrid/issues/23));
+undoing a column insert/delete does not restore custom column widths; CJK/emoji glyphs are not in the bundled font, no native macOS menu
+bar, partial screen-reader support.
+
+**Limits worth knowing**
+- The XLSX memory budget (`ReadOptions::memory_budget`, 2 GiB recommended) is opt-in and off by
+  default: without it a very large workbook is read fully into memory. With it, a sheet that does
+  not fit is truncated at a row boundary and a warning says so.
+- Copy and cut of up to 100,000 cells are built on the UI thread (so formulas and formats can be
+  pasted back); larger copies are built on a worker as plain text.
+- An XLSX file's first rows appear only after its `sharedStrings.xml` has been parsed.
 
 ## Install
 
@@ -164,7 +191,9 @@ handy for trying the grid. Numbers accept `_`, `,` and `k`/`M` suffixes.
 |---|---|
 | Open file | `Ctrl+O` |
 | Save as CSV | `Ctrl+S` |
-| Find | `Ctrl+F`, then `Enter` for the next hit |
+| Find / Replace | `Ctrl+F` / `Ctrl+H`, then `Enter` for the next hit |
+| Fill down / right | `Ctrl+D` / `Ctrl+R` |
+| Insert / delete cells, rows or columns | `Ctrl+Shift+=` / `Ctrl+-` |
 | Go to cell | `Ctrl+G` |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` |
 | Cut / Copy / Paste | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
