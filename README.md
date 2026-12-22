@@ -226,7 +226,7 @@ Cells: time of the measured operation · peak RSS of its process (decimal MB/GB;
 | filter | xlsx | 36 ms · 235 MB | 27 ms · 2.09 GB | skipped[^1] |
 | stats | csv | 81 ms · 135 MB | 471 ms · 1.03 GB | 2.6 s · 5.03 GB |
 | stats | xlsx | 72 ms · 267 MB | 53 ms · 2.12 GB | skipped[^1] |
-| save | csv | 1.4 s · 108 MB | 13.6 s · 1.01 GB | 64.3 s · 5.02 GB |
+| save | csv | 658 ms · 110 MB | 6.7 s · 1.01 GB | 32.3 s · 5.02 GB |
 | save | xlsx | 9.6 s · 371 MB | 101 s · 3.16 GB | skipped[^1] |
 
 [^1]: 5G as XLSX = 1048575 rows x 596 cols = 625M cells (the row limit forces width); the reader keeps every cell in RAM (~16 B/cell => ~10.0 GB) which exceeds the memory budget of 9.8 GB
