@@ -386,9 +386,16 @@ fn classify(s: &FillSeed) -> Class {
 enum Rule {
     Copy,
     /// `y0 + step * x` (exact arithmetic sequence).
-    Linear { y0: f64, step: f64 },
+    Linear {
+        y0: f64,
+        step: f64,
+    },
     /// Least-squares line through the seeds: `ym + slope * (x - xm)`.
-    Trend { xm: f64, ym: f64, slope: f64 },
+    Trend {
+        xm: f64,
+        ym: f64,
+        slope: f64,
+    },
     /// Dates stepping by whole months from `base` (EDATE clamping), time part kept.
     Months {
         base: f64,
@@ -397,7 +404,11 @@ enum Rule {
         sys: DateSystem,
     },
     /// Text with a number: `round(a + b * x)` rendered with the pattern.
-    Text { pat: TextPat, a: f64, b: f64 },
+    Text {
+        pat: TextPat,
+        a: f64,
+        b: f64,
+    },
     /// Built-in list item `(i0 + step * x) mod len`.
     List {
         list: usize,
@@ -555,13 +566,9 @@ impl Plan {
                 let joins = match (&classes[i], &classes[j]) {
                     (Class::Num(a, _), Class::Num(b, _)) => a == b,
                     (Class::Text(a, _), Class::Text(b, _)) => a.same_series(b),
-                    (Class::List(..), Class::List(m, _)) => {
-                        if mask & m != 0 {
-                            mask &= m;
-                            true
-                        } else {
-                            false
-                        }
+                    (Class::List(..), Class::List(m, _)) if mask & m != 0 => {
+                        mask &= m;
+                        true
                     }
                     _ => false,
                 };
@@ -833,15 +840,27 @@ mod tests {
         assert_eq!(fwd(&[t("a1"), t("a3")], 2), ["a5", "a7"]);
         assert_eq!(fwd(&[t("Qtr3")], 3), ["Qtr4", "Qtr1", "Qtr2"]);
         assert_eq!(fwd(&[t("Q4")], 1), ["Q1"]);
-        assert_eq!(fwd(&[t("1st Period")], 3), ["2nd Period", "3rd Period", "4th Period"]);
+        assert_eq!(
+            fwd(&[t("1st Period")], 3),
+            ["2nd Period", "3rd Period", "4th Period"]
+        );
         assert_eq!(fwd(&[t("10TH")], 2), ["11TH", "12TH"]);
         assert_eq!(fwd(&[t("001")], 1), ["002"]);
         assert_eq!(fwd(&[t("a1b")], 1), ["a1b"]);
         assert_eq!(
-            texts(&series_preview(&[t("Item 1")], 2, FillMode::Auto, true, SYS)),
+            texts(&series_preview(
+                &[t("Item 1")],
+                2,
+                FillMode::Auto,
+                true,
+                SYS
+            )),
             ["Item 0", "Item 1"]
         );
-        assert_eq!(fwd(&[t("text1"), t("textA")], 4), ["text2", "textA", "text3", "textA"]);
+        assert_eq!(
+            fwd(&[t("text1"), t("textA")], 4),
+            ["text2", "textA", "text3", "textA"]
+        );
     }
 
     #[test]
@@ -945,6 +964,7 @@ mod tests {
             let s0 = serial(y, m, day);
             let idx1 = i64::from(y) * 12 + i64::from(m) - 1 + step;
             let (y1, m1) = (idx1.div_euclid(12) as i32, (idx1.rem_euclid(12) + 1) as u8);
+            prop_assume!((1900..=9999).contains(&y1));
             // Second seed must keep the day of month (else it is a day series).
             prop_assume!(day <= vg_datetime::days_in_month(y1, m1));
             let s1 = serial(y1, m1, day);

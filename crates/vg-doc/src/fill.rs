@@ -72,21 +72,14 @@ fn direction(source: CellRange, target: CellRange) -> Result<Option<FillDir>, Do
         (true, true) => None,
         (false, true) if target.r0 == source.r0 && target.r1 > source.r1 => Some(FillDir::Down),
         (false, true) if target.r1 == source.r1 && target.r0 < source.r0 => Some(FillDir::Up),
-        (true, false) if target.c0 == source.c0 && target.c1 > source.c1 => {
-            Some(FillDir::Right)
-        }
+        (true, false) if target.c0 == source.c0 && target.c1 > source.c1 => Some(FillDir::Right),
         (true, false) if target.c1 == source.c1 && target.c0 < source.c0 => Some(FillDir::Left),
         _ => return Err(bad()),
     })
 }
 
 /// Typed-input text for a generated number (what the editor shows for the cell).
-fn number_input(
-    n: f64,
-    kind: NumKind,
-    doc: &Document,
-    sys: DateSystem,
-) -> Arc<str> {
+fn number_input(n: f64, kind: NumKind, doc: &Document, sys: DateSystem) -> Arc<str> {
     let whole_minutes = ((n * 1440.0) - (n * 1440.0).round()).abs() < 1e-6;
     let code = match kind {
         NumKind::Plain => None,
@@ -98,11 +91,7 @@ fn number_input(
         _ => None,
     };
     if let Some(code) = code {
-        let t = doc
-            .shared
-            .backend
-            .format(&Value::Number(n), code, sys)
-            .text;
+        let t = doc.shared.backend.format(&Value::Number(n), code, sys).text;
         if !t.is_empty() && !t.starts_with('#') {
             return t.into();
         }
@@ -349,10 +338,18 @@ impl Document {
         let targets: Vec<(i64, u64)> = (0..n)
             .map(|t| {
                 if dir.backward() {
-                    let p = if vertical { seed.r0 } else { u64::from(seed.c0) };
+                    let p = if vertical {
+                        seed.r0
+                    } else {
+                        u64::from(seed.c0)
+                    };
                     (-1 - t as i64, p - 1 - t)
                 } else {
-                    let p = if vertical { seed.r1 } else { u64::from(seed.c1) };
+                    let p = if vertical {
+                        seed.r1
+                    } else {
+                        u64::from(seed.c1)
+                    };
                     (k as i64 + t as i64, p + 1 + t)
                 }
             })
@@ -427,8 +424,7 @@ impl Document {
                                 formula: false,
                             }),
                             Value::Text(t) => {
-                                let plain =
-                                    matches!(backend.parse_entry(t, sys), Entry::Text(ref p) if p == &**t);
+                                let plain = matches!(backend.parse_entry(t, sys), Entry::Text(ref p) if p == &**t);
                                 Some(CellEdit {
                                     input: if plain {
                                         t.clone()

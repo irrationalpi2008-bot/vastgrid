@@ -3,9 +3,7 @@ use super::*;
 use crate::testkit::{mock_document, mock_from_table, shift};
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
-use vg_core::{
-    CellWindow, CmpOp, MemTable, NoopNotifier, Notifier, Pred, TableSource,
-};
+use vg_core::{CellWindow, CmpOp, MemTable, NoopNotifier, Notifier, Pred, TableSource};
 
 const S0: SheetId = SheetId(0);
 
@@ -32,13 +30,28 @@ fn col_edits(doc: &Document, col: Col, rows: std::ops::Range<u64>) -> Vec<String
     rows.map(|r| edit(doc, r, col)).collect()
 }
 
-type Snapshot = (Vec<((Row, Col), CellEdit)>, Vec<((Row, Col), Arc<str>)>, u64);
+type Snapshot = (
+    Vec<((Row, Col), CellEdit)>,
+    Vec<((Row, Col), Arc<str>)>,
+    u64,
+);
 
 fn snapshot(doc: &Document) -> Snapshot {
     let sh = doc.shared.sheet(S0).unwrap();
     let st = sh.state.read().unwrap();
     let o = &st.data.overlay;
-    let mut cells: Vec<_> = o.cells.iter().map(|(k, v)| (*k, v.clone())).collect();
+    // Cached results of formula cells are written back by the recalc worker at any time.
+    let mut cells: Vec<_> = o
+        .cells
+        .iter()
+        .map(|(k, v)| {
+            let mut v = v.clone();
+            if v.formula {
+                v.value = Value::Empty;
+            }
+            (*k, v)
+        })
+        .collect();
     cells.sort_by_key(|x| x.0);
     let mut fmt: Vec<_> = o.fmt.iter().map(|(k, v)| (*k, v.clone())).collect();
     fmt.sort_by_key(|x| x.0);
@@ -150,7 +163,10 @@ fn fill_series_rejects_bad_targets() {
         rng(3, 2, 5, 3),
         rng(2, 1, 3, 2),
     ] {
-        assert!(doc.fill_series(S0, src, t, FillMode::Auto).is_err(), "{t:?}");
+        assert!(
+            doc.fill_series(S0, src, t, FillMode::Auto).is_err(),
+            "{t:?}"
+        );
     }
     assert!(doc.fill_series(S0, src, src, FillMode::Auto).is_ok());
     assert!(doc.undo.is_empty());
