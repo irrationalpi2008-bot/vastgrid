@@ -402,3 +402,16 @@ fn scalar() -> impl Strategy<Value = TVal> {
         any::<bool>().prop_map(TVal::Bool),
     ]
 }
+
+/// Regression (PR #16 CI): shifting a union off the grid turns its references into #REF!
+/// permanently (as Excel does), so the shift is not invertible there; on-grid it is.
+#[test]
+fn shift_union_off_grid_is_not_invertible() {
+    let src = "(A1:A1,A1)";
+    let off = shift_formula(src, -1, 0).unwrap();
+    assert_eq!(off, "(#REF!,#REF!)");
+    assert_eq!(shift_formula(&off, 1, 0).unwrap(), "(#REF!,#REF!)");
+    let on = shift_formula(src, 2, 3).unwrap();
+    assert_eq!(on, "(D3:D3,D3)");
+    assert_eq!(shift_formula(&on, -2, -3).unwrap(), src);
+}
