@@ -10,7 +10,7 @@
 //!
 //! ## Memory budget
 //! All sheets of a workbook can share one memory budget ([`ReadOptions::memory_budget`],
-//! opt-in; recommended [`DEFAULT_MEMORY_BUDGET`] = 2 GiB) covering the string pool and every
+//! default [`DEFAULT_MEMORY_BUDGET`] = 2 GiB; `None` = unlimited) covering the string pool and every
 //! sheet store. Loaders account in steps (one compare-and-swap per 256 KiB or row batch, never an
 //! atomic per cell). When a sheet's next rows do not fit, it stops at the previous row boundary
 //! and keeps the rows loaded so far; the budget is then exhausted for the whole workbook (other
@@ -57,8 +57,7 @@ pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
 pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};
 
-/// Recommended value for [`ReadOptions::memory_budget`]: 2 GiB. Not the default (the budget is
-/// opt-in, see there).
+/// Default value of [`ReadOptions::memory_budget`]: 2 GiB.
 ///
 /// A fixed value rather than a share of physical RAM: it behaves the same on every machine and
 /// in CI, needs no platform-specific (unsafe/FFI) RAM query, and is far above what real
@@ -69,7 +68,7 @@ pub const DEFAULT_MEMORY_BUDGET: usize = 2 << 30;
 
 /// Options for [`open_workbook`] / [`open_workbook_bytes`]. Construct with
 /// `ReadOptions { field: .., ..Default::default() }`; new fields are added with defaults.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ReadOptions {
     /// Refuse (CoreError::Unsupported) workbooks with more populated cells than this.
     pub max_cells: Option<u64>,
@@ -78,15 +77,12 @@ pub struct ReadOptions {
     pub spill_dir: Option<PathBuf>,
     /// Cap, in bytes, on what one workbook's loaded data may hold in memory across ALL its
     /// sheets: the shared string pool and shared-string table plus every sheet's cell store
-    /// (cells, style runs, formula side tables). Default `None` = unlimited;
-    /// [`DEFAULT_MEMORY_BUDGET`] (2 GiB) is the recommended value.
+    /// (cells, style runs, formula side tables). Default `Some(`[`DEFAULT_MEMORY_BUDGET`]`)`
+    /// (2 GiB); `None` = unlimited.
     ///
-    /// **Opt-in.** Only enable it once the caller treats "load finished but truncated" as done:
-    /// a truncated sheet keeps `info().rows_exact == false` for good, and the frozen
-    /// `TableInfo` has no way yet to say "finished, but incomplete", so a consumer that waits for
-    /// `rows_exact` (vg-doc's whole-sheet save, view relaunch, "still loading" checks) would wait
-    /// forever. A `TableInfo` completion flag is tracked in an "API change" issue; until it
-    /// lands, callers must check [`XlsxSheet::is_loaded`] + [`XlsxSheet::truncated`] themselves.
+    /// A truncated sheet keeps `info().rows_exact == false` for good, but reports
+    /// `info().done == true` once its load has ended, so consumers that wait for `done` (rather
+    /// than for `rows_exact`) never wait forever; [`XlsxSheet::truncated`] says why it stopped.
     ///
     /// Unlike `max_cells` this is not an error: when a sheet's next rows do not fit, that sheet
     /// stops loading cleanly at a row boundary and keeps every row loaded so far. From then on
@@ -127,6 +123,16 @@ pub struct ReadOptions {
     /// conservative, so up to ~2 MiB of the budget may stay unused. The budget is per workbook
     /// and is released when it is dropped.
     pub memory_budget: Option<usize>,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        ReadOptions {
+            max_cells: None,
+            spill_dir: None,
+            memory_budget: Some(DEFAULT_MEMORY_BUDGET),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

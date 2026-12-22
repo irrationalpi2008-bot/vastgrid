@@ -101,10 +101,13 @@ fn assert_consistent(b: &XlsxBook) {
 }
 
 #[test]
-fn budget_is_opt_in_with_a_recommended_value() {
-    assert_eq!(ReadOptions::default().memory_budget, None);
+fn budget_defaults_to_the_recommended_value() {
+    assert_eq!(
+        ReadOptions::default().memory_budget,
+        Some(vg_xlsx::DEFAULT_MEMORY_BUDGET)
+    );
     assert_eq!(vg_xlsx::DEFAULT_MEMORY_BUDGET, 2 << 30);
-    // Without a budget nothing is ever truncated, but bytes are still tracked.
+    // Explicitly without a budget nothing is ever truncated, but bytes are still tracked.
     let b = open_with(
         Book::new().sheet("S", sheet(3000, true, false)).build(),
         None,

@@ -53,6 +53,22 @@ const SST_DEDUPE_BYTES: usize = 192 << 20;
 const SST_ENTRY_OVERHEAD: usize = 40;
 const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+/// `xl/metadata.xml` exactly as Excel writes it for dynamic arrays: one `XLDAPR` metadata type,
+/// one future-metadata record (`fDynamic="1"`) and one cell-metadata record pointing at it
+/// (cells reference it with `cm="1"`).
+const METADATA_XML: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+    "<metadata xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" ",
+    "xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\">",
+    "<metadataTypes count=\"1\"><metadataType name=\"XLDAPR\" minSupportedVersion=\"120000\" ",
+    "copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" rowColShift=\"1\" ",
+    "clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\" cellMeta=\"1\"/></metadataTypes>",
+    "<futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst>",
+    "<ext uri=\"{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}\" ",
+    "xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\">",
+    "<xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata>",
+    "<cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>"
+);
 const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 
 /// Sanitises a sheet name to Excel's rules: at most 31 characters, none of `[ ] : * ? / \`,
@@ -152,14 +168,22 @@ impl SheetFeed for TableFeed<'_> {
                 let out: Vec<OutCell<'_>> = cells
                     .iter()
                     .enumerate()
-                    .map(|(c, v)| OutCell {
-                        value: v.clone(),
-                        formula: self
+                    .map(|(c, v)| {
+                        let formula = self
                             .table
                             .formula(r, c as Col)
-                            .map(|f| Cow::Owned(f.into_owned())),
-                        style: self.table.style(r, c as Col),
-                        array: None,
+                            .map(|f| Cow::Owned(f.into_owned()));
+                        let formula_present = formula.is_some();
+                        OutCell {
+                            value: v.clone(),
+                            formula,
+                            style: self.table.style(r, c as Col),
+                            array: if formula_present {
+                                self.table.array_formula(r, c as Col)
+                            } else {
+                                None
+                            },
+                        }
                     })
                     .collect();
                 f(r, &out);
@@ -432,6 +456,8 @@ struct Writer<'a> {
     widths: Vec<Option<f32>>,
     done_rows: u64,
     total_rows: u64,
+    /// Some cell carries `cm="1"`: `xl/metadata.xml` must be written.
+    uses_dynamic: bool,
 }
 
 fn opts_for(est_bytes: u64) -> SimpleFileOptions {
@@ -693,7 +719,37 @@ impl Writer<'_> {
                 _ => None,
             };
             self.cell_open(row1, c, style, t);
-            self.buf.extend_from_slice(b"<f>");
+            let array = cell.array;
+            match array {
+                Some(a) => {
+                    if a.dynamic {
+                        // `cm="1"`: the first (only) cellMetadata record, see `METADATA_XML`.
+                        self.buf.pop();
+                        self.buf.extend_from_slice(b" cm=\"1\">");
+                        self.uses_dynamic = true;
+                    }
+                    // Extent relative to the anchor (so a part split keeps the shape), clamped
+                    // to the part and the grid.
+                    let last_row1 =
+                        (row1 + (a.last_row - a.first_row)).min(self.cap() + self.header_rows());
+                    let last_col = (c as u64 + (a.last_col - a.first_col) as u64)
+                        .min(MAX_COLS_XLSX as u64 - 1) as Col;
+                    self.buf.extend_from_slice(b"<f t=\"array\" ref=\"");
+                    self.buf.extend_from_slice(&self.col_names[c as usize]);
+                    self.buf
+                        .extend_from_slice(itoa::Buffer::new().format(row1).as_bytes());
+                    if (last_row1, last_col) != (row1, c) {
+                        self.buf.push(b':');
+                        self.col_name(last_col);
+                        self.buf
+                            .extend_from_slice(&self.col_names[last_col as usize]);
+                        self.buf
+                            .extend_from_slice(itoa::Buffer::new().format(last_row1).as_bytes());
+                    }
+                    self.buf.extend_from_slice(b"\">");
+                }
+                None => self.buf.extend_from_slice(b"<f>"),
+            }
             let f = restore_xlfn(&strip_xlfn(f));
             push_ooxml_text(&mut self.buf, &f);
             self.buf.extend_from_slice(b"</f>");
@@ -869,6 +925,7 @@ fn write_inner(
         widths: Vec::new(),
         done_rows: 0,
         total_rows,
+        uses_dynamic: false,
     };
     let feeds: &[&dyn SheetFeed] = book.sheets;
     for (fi, feed) in feeds.iter().enumerate() {
@@ -1029,6 +1086,9 @@ fn write_inner(
     w.small("xl/workbook.xml", &wb)?;
 
     let n = w.sheets.len();
+    if w.uses_dynamic {
+        w.small("xl/metadata.xml", METADATA_XML.as_bytes())?;
+    }
     let mut rels = String::with_capacity(512);
     rels.push_str(XML_DECL);
     rels.push_str(
@@ -1045,6 +1105,12 @@ fn write_inner(
         "<Relationship Id=\"rId{}\" Type=\"{NS_R}/sharedStrings\" Target=\"sharedStrings.xml\"/>",
         n + 2
     ));
+    if w.uses_dynamic {
+        rels.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"{NS_R}/sheetMetadata\" Target=\"metadata.xml\"/>",
+            n + 3
+        ));
+    }
     rels.push_str("</Relationships>");
     w.small("xl/_rels/workbook.xml.rels", rels.as_bytes())?;
 
@@ -1059,6 +1125,9 @@ fn write_inner(
     }
     ct.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
     ct.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>");
+    if w.uses_dynamic {
+        ct.push_str("<Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/>");
+    }
     ct.push_str("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>");
     ct.push_str("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>");
     ct.push_str("</Types>");

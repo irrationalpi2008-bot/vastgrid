@@ -1,5 +1,7 @@
 //! `XlsxBook`: workbook structure, lazy per-sheet loading and dropped-feature detection.
-use crate::book::{read_sst, read_structure, read_styles, SheetEntry, SheetKind, Styles};
+use crate::book::{
+    read_dynamic_cm, read_sst, read_structure, read_styles, SheetEntry, SheetKind, Styles,
+};
 use crate::budget::{Budget, BudgetStop};
 use crate::opc::{Package, Source};
 use crate::sheet::{spawn_load, LoadErr, XlsxSheet};
@@ -22,6 +24,8 @@ pub(crate) struct BookShared {
     /// False when the memory budget stopped reading sharedStrings.xml.
     pub sst_complete: bool,
     pub styles: Styles,
+    /// Per `cm` value (1-based): does it point at a dynamic-array metadata record?
+    pub dynamic_cm: Vec<bool>,
     pub date_system: DateSystem,
     pub max_cells: Option<u64>,
     pub cells: AtomicU64,
@@ -142,6 +146,14 @@ impl XlsxBook {
             },
             None => Styles::empty(),
         };
+        // A broken metadata part only means no dynamic-array flags, never a failed open.
+        let dynamic_cm = match &st.metadata_part {
+            Some(p) => match pkg.open_part(p, None) {
+                Ok(Some((r, _))) => read_dynamic_cm(r).unwrap_or_default(),
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
         let mut pool = StringPool::default();
         let budget = Budget::new(opts.memory_budget);
         let mut sst_complete = true;
@@ -207,6 +219,7 @@ impl XlsxBook {
             sst,
             sst_complete,
             styles,
+            dynamic_cm,
             date_system: st.props.date_system,
             max_cells: opts.max_cells,
             cells: AtomicU64::new(0),

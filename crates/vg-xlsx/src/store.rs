@@ -325,6 +325,8 @@ pub(crate) struct SheetData {
     formulas: FxHashMap<u64, u32>,
     pub ftexts: Vec<Box<str>>,
     pub groups: Vec<SharedGroup>,
+    /// Array-formula anchors: key = [`fkey`], value = (last row, last col, dynamic).
+    arrays: FxHashMap<u64, (u32, u32, bool)>,
     /// [`SheetData::recompute_bytes`], maintained incrementally by every mutator.
     bytes: usize,
 }
@@ -332,6 +334,11 @@ pub(crate) struct SheetData {
 #[inline]
 fn add(total: &mut usize, d: isize) {
     *total = total.saturating_add_signed(d);
+}
+
+#[inline]
+pub(crate) fn unkey(k: u64) -> (u32, u32) {
+    ((k >> 16) as u32, (k & 0xffff) as u32)
 }
 
 #[inline]
@@ -383,6 +390,7 @@ impl SheetData {
         self.formulas.capacity() * 16
             + self.ftexts.capacity() * size_of::<Box<str>>()
             + self.groups.capacity() * size_of::<SharedGroup>()
+            + self.arrays.capacity() * size_of::<(u64, (u32, u32, bool))>()
     }
 
     /// Runs a side-table mutation and accounts for its container growth.
@@ -420,6 +428,25 @@ impl SheetData {
         if (group as usize) < self.groups.len() {
             self.side(|d| d.formulas.insert(fkey(row, col), group | SHARED_BIT));
         }
+    }
+
+    /// Marks the formula at (row, col) as the anchor of an array formula.
+    pub fn set_array(&mut self, row: u32, col: u32, last_row: u32, last_col: u32, dynamic: bool) {
+        self.side(|d| {
+            d.arrays
+                .insert(fkey(row, col), (last_row, last_col, dynamic))
+        });
+    }
+
+    pub fn array(&self, row: u32, col: u32) -> Option<(u32, u32, bool)> {
+        self.arrays.get(&fkey(row, col)).copied()
+    }
+
+    /// Positions of all formula cells, row-major.
+    pub fn formula_positions(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.formulas.keys().copied().collect();
+        v.sort_unstable();
+        v
     }
 
     pub fn formula(&self, row: u32, col: u32) -> Option<FormulaRef<'_>> {
