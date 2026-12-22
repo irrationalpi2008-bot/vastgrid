@@ -195,9 +195,10 @@ fn lambda_form(inner: BoxedStrategy<Expr>) -> impl Strategy<Value = Expr> {
     let lam1 = inner
         .clone()
         .prop_map(|b| call("LAMBDA", vec![name("x"), b]));
-    let lam2 = inner
-        .clone()
-        .prop_map(|b| call("LAMBDA", vec![name("x"), name("_xlpm.y"), b]));
+    let lam2 = (inner.clone(), any::<bool>()).prop_map(|(b, opt)| {
+        let y = if opt { "[_xlpm.y]" } else { "_xlpm.y" };
+        call("LAMBDA", vec![name("x"), name(y), b])
+    });
     prop_oneof![
         (inner.clone(), inner.clone()).prop_map(|(v, b)| call("LET", vec![name("x"), v, b])),
         (inner.clone(), inner.clone(), inner.clone())
@@ -208,6 +209,12 @@ fn lambda_form(inner: BoxedStrategy<Expr>) -> impl Strategy<Value = Expr> {
             .prop_map(|(f, args)| Expr::Invoke(Box::new(f), args)),
         lam2.clone()
             .prop_map(|f| Expr::Invoke(Box::new(f), vec![Expr::Num(1.0), Expr::Missing])),
+        lam2.clone()
+            .prop_map(|f| Expr::Invoke(Box::new(f), vec![Expr::Num(1.0)])),
+        (inner.clone(), lam1.clone(), lam2.clone()).prop_map(|(c, f, g)| Expr::Invoke(
+            Box::new(call("IF", vec![c, f, g])),
+            vec![Expr::Num(2.0)]
+        )),
         inner
             .clone()
             .prop_map(|b| call("LAMBDA", vec![name("x"), call("ISOMITTED", vec![b])])),
@@ -320,9 +327,13 @@ fn shift_inverse() {
     run_big_stack(strat, |(e, dr, dc)| {
         // Shift only formulas whose relative refs stay on the grid both ways.
         let s = print(&e);
-        let fwd = shift_formula(&s, dr, dc).unwrap();
-        prop_assume!(!fwd.contains("#REF!") || s.contains("#REF!"));
-        let back = shift_formula(&fwd, -dr, -dc).unwrap();
+        let fwd = shift_formula(&s, dr, dc);
+        prop_assert!(fwd.is_ok(), "{s}: {fwd:?}");
+        let fwd = fwd.unwrap();
+        prop_assume!(fwd.matches("#REF!").count() == s.matches("#REF!").count());
+        let back = shift_formula(&fwd, -dr, -dc);
+        prop_assert!(back.is_ok(), "{s} -> {fwd}: {back:?}");
+        let back = back.unwrap();
         prop_assert_eq!(back, s);
         // Text and AST shifting agree.
         prop_assert_eq!(parse(&fwd, &ctx()).unwrap(), shift_expr(&e, dr, dc));

@@ -39,9 +39,11 @@ pub(crate) struct Binding {
 /// A lambda value.
 #[derive(Debug)]
 pub(crate) enum Closure {
-    /// `LAMBDA(params..., body)` with the bindings in scope where it was created.
+    /// `LAMBDA(params..., body)` with the bindings in scope where it was created. The first
+    /// `required` parameters must be passed; the rest were written `[name]` and may be left out.
     Lambda {
         params: Vec<String>,
+        required: usize,
         body: Expr,
         env: Vec<Binding>,
     },
@@ -50,14 +52,39 @@ pub(crate) enum Closure {
 }
 
 impl Closure {
-    /// Number of parameters; None = any.
-    fn arity(&self) -> Option<usize> {
+    /// Can the closure be called with `n` arguments?
+    fn accepts(&self, n: usize) -> bool {
         match self {
-            Closure::Lambda { params, .. } => Some(params.len()),
-            Closure::Builtin(_) => None,
+            Closure::Lambda {
+                params, required, ..
+            } => (*required..=params.len()).contains(&n),
+            Closure::Builtin(_) => true,
         }
     }
 }
+
+/// Names the evaluator handles itself (not in the vg-fn registry).
+const SPECIAL_FORMS: [&str; 19] = [
+    "IF",
+    "IFS",
+    "IFERROR",
+    "IFNA",
+    "CHOOSE",
+    "SWITCH",
+    "SINGLE",
+    "OFFSET",
+    "INDIRECT",
+    "ANCHORARRAY",
+    "LET",
+    "LAMBDA",
+    "MAP",
+    "REDUCE",
+    "SCAN",
+    "BYROW",
+    "BYCOL",
+    "MAKEARRAY",
+    "ISOMITTED",
+];
 
 /// Maximum number of nested lambda invocations (recursion through a lambda passed to itself).
 const MAX_DEPTH: u32 = 1000;
@@ -146,6 +173,9 @@ fn key_eq(stored: &str, name: &str) -> bool {
 /// Microsoft's `MAKEARRAY(3,3,LAMBDA(r,c,r*c))`) or a boolean.
 fn param_name(e: &Expr) -> Option<String> {
     let Expr::Name(n) = e else { return None };
+    if n.starts_with('[') {
+        return None;
+    }
     let b = bare(n);
     let mut chars = b.chars();
     let first = chars.next()?;
@@ -163,6 +193,17 @@ fn param_name(e: &Expr) -> Option<String> {
         return None;
     }
     Some(b.to_uppercase())
+}
+
+/// A LAMBDA parameter: its key and whether it is optional (written `[name]`).
+fn lambda_param(e: &Expr) -> Option<(String, bool)> {
+    match e {
+        Expr::Name(n) if n.starts_with('[') => {
+            let inner = n.strip_prefix('[')?.strip_suffix(']')?;
+            param_name(&Expr::Name(inner.to_string())).map(|k| (k, true))
+        }
+        e => param_name(e).map(|k| (k, false)),
+    }
 }
 
 /// Element (r, c) of an array with broadcasting (1-wide axes repeat, else #N/A).
@@ -211,12 +252,21 @@ impl Ev<'_> {
     }
 
     /// A call whose name is bound to a lambda in scope (`LET(f, LAMBDA(x, x+1), f(2))`); None
-    /// when the name is not bound to a lambda.
+    /// when the name is not bound or names a worksheet function shadowed by a value binding
+    /// (`LET(sum, 1, SUM(sum, 2))`). Calling any other value is its error, else #VALUE!.
     pub(crate) fn call_bound(&self, name: &str, args: &[Expr], sc: bool) -> Option<R> {
         match self.lookup(name)? {
             Bound::Fn(c) => Some(to_r(self.apply_exprs(&c, args, sc))),
-            _ => None,
+            _ if self.is_function(name) => None,
+            Bound::Val(R::V(Value::Error(k))) => Some(R::V(err(k))),
+            _ => Some(R::V(err(ErrorKind::Value))),
         }
+    }
+
+    /// True for a worksheet function or an evaluator special form.
+    fn is_function(&self, name: &str) -> bool {
+        let up = bare(name).to_ascii_uppercase();
+        self.reg.get(&up).is_some() || SPECIAL_FORMS.contains(&up.as_str())
     }
 
     /// `callee(args)`: invocation of the lambda an expression evaluates to.
@@ -267,15 +317,133 @@ impl Ev<'_> {
                 if let Some(Bound::Fn(c)) = self.lookup(name) {
                     return self.apply_exprs(&c, args, sc);
                 }
-                match bare(name) {
-                    n if n.eq_ignore_ascii_case("LAMBDA") => self.make_lambda(args),
-                    n if n.eq_ignore_ascii_case("LET") => self.let_any(args, sc),
-                    _ => Bound::Val(self.eval(e, sc, false)),
+                let up = bare(name).to_ascii_uppercase();
+                let picked = match up.as_str() {
+                    "LAMBDA" => return self.make_lambda(args),
+                    "LET" => return self.let_any(args, sc),
+                    "IF" => self.pick_if(args),
+                    "IFS" => self.pick_ifs(args),
+                    "CHOOSE" => self.pick_choose(args),
+                    "SWITCH" => self.pick_switch(args),
+                    _ => None,
+                };
+                match picked {
+                    Some(Ok(Some(branch))) => self.eval_any(branch, sc),
+                    Some(Ok(None)) => Bound::Val(self.eval(e, sc, false)),
+                    Some(Err(v)) => one(v),
+                    None => Bound::Val(self.eval(e, sc, false)),
                 }
             }
             Expr::Invoke(f, args) => self.invoke_any(f, args, sc),
             _ => Bound::Val(self.eval(e, sc, false)),
         }
+    }
+
+    /// A scalar value of an expression (first element of an array or multi-cell reference);
+    /// None for an array or multi-cell value, which a conditional form lifts elementwise.
+    fn single(&self, e: &Expr) -> Option<Value> {
+        match self.eval(e, false, false) {
+            R::V(Value::Array(a)) => {
+                (a.rows == 1 && a.cols == 1).then(|| first_of(Value::Array(a)))
+            }
+            R::V(v) => Some(v),
+            R::Ref(sr) if sr.range.r0 == sr.range.r1 && sr.range.c0 == sr.range.c1 => {
+                Some(self.ref_array_full(&sr))
+            }
+            R::Ref(_) => None,
+            R::Union(_) => Some(err(ErrorKind::Value)),
+        }
+    }
+
+    /// The branch of IF(condition, then, [else]) a lambda may come from: Ok(Some(branch)),
+    /// Ok(None) when the ordinary evaluation must handle it (array condition, missing branch),
+    /// Err(value) for an error or the value of an absent branch.
+    fn pick_if<'e>(&self, args: &'e [Expr]) -> Option<Result<Option<&'e Expr>, Value>> {
+        if args.is_empty() || args.len() > 3 {
+            return None;
+        }
+        let Some(c) = self.single(&args[0]) else {
+            return Some(Ok(None));
+        };
+        let b = match vg_core::coerce::to_bool(&c) {
+            Ok(b) => b,
+            Err(k) => return Some(Err(err(k))),
+        };
+        Some(match args.get(if b { 1 } else { 2 }) {
+            None => Err(Value::Bool(false)),
+            Some(Expr::Missing) => Err(Value::Number(0.0)),
+            Some(x) => Ok(Some(x)),
+        })
+    }
+
+    /// The selected value expression of IFS(condition1, value1, ...).
+    fn pick_ifs<'e>(&self, args: &'e [Expr]) -> Option<Result<Option<&'e Expr>, Value>> {
+        if args.len() < 2 || args.len() % 2 != 0 {
+            return None;
+        }
+        for pair in args.chunks(2) {
+            let Some(c) = self.single(&pair[0]) else {
+                return Some(Ok(None));
+            };
+            match vg_core::coerce::to_bool(&c) {
+                Err(k) => return Some(Err(err(k))),
+                Ok(true) => return Some(Ok(Some(&pair[1]))),
+                Ok(false) => {}
+            }
+        }
+        Some(Err(err(ErrorKind::NA)))
+    }
+
+    /// The selected value expression of CHOOSE(index, value1, ...).
+    fn pick_choose<'e>(&self, args: &'e [Expr]) -> Option<Result<Option<&'e Expr>, Value>> {
+        if args.len() < 2 {
+            return None;
+        }
+        let Some(i) = self.single(&args[0]) else {
+            return Some(Ok(None));
+        };
+        let i = match to_number(&i, Locale::en_us()) {
+            Ok(i) => i.trunc(),
+            Err(k) => return Some(Err(err(k))),
+        };
+        if i < 1.0 || i >= args.len() as f64 {
+            return Some(Err(err(ErrorKind::Value)));
+        }
+        Some(match &args[i as usize] {
+            Expr::Missing => Err(Value::Number(0.0)),
+            x => Ok(Some(x)),
+        })
+    }
+
+    /// The selected result expression of SWITCH(expression, value1, result1, ..., [default]).
+    fn pick_switch<'e>(&self, args: &'e [Expr]) -> Option<Result<Option<&'e Expr>, Value>> {
+        if args.len() < 3 {
+            return None;
+        }
+        let Some(x) = self.single(&args[0]) else {
+            return Some(Ok(None));
+        };
+        if let Value::Error(k) = x {
+            return Some(Err(err(k)));
+        }
+        let rest = &args[1..];
+        for k in 0..rest.len() / 2 {
+            let Some(v) = self.single(&rest[2 * k]) else {
+                return Some(Ok(None));
+            };
+            if let Value::Error(e) = v {
+                return Some(Err(err(e)));
+            }
+            if crate::eval::compare(&x, &v) == Ok(std::cmp::Ordering::Equal)
+                && !matches!(v, Value::Empty)
+            {
+                return Some(Ok(Some(&rest[2 * k + 1])));
+            }
+        }
+        if rest.len() % 2 == 1 {
+            return Some(Ok(rest.last()));
+        }
+        Some(Err(err(ErrorKind::NA)))
     }
 
     /// LET(name1, value1, [name2, value2, ...], calculation).
@@ -310,14 +478,22 @@ impl Ev<'_> {
             return verr(ErrorKind::Value);
         };
         let mut params: Vec<String> = Vec::with_capacity(ps.len());
+        let mut required = 0;
         for p in ps {
-            match param_name(p) {
-                Some(k) if !params.contains(&k) => params.push(k),
+            match lambda_param(p) {
+                // Optional parameters come after the required ones.
+                Some((k, opt)) if !params.contains(&k) && (opt || required == params.len()) => {
+                    if !opt {
+                        required += 1;
+                    }
+                    params.push(k);
+                }
                 _ => return verr(ErrorKind::Value),
             }
         }
         Bound::Fn(Rc::new(Closure::Lambda {
             params,
+            required,
             body: body.clone(),
             env: self.scope.borrow().clone(),
         }))
@@ -326,7 +502,7 @@ impl Ev<'_> {
     /// Invokes `c` with argument expressions evaluated in the current scope; an omitted
     /// argument binds as [`Bound::Omitted`].
     fn apply_exprs(&self, c: &Closure, args: &[Expr], sc: bool) -> Bound {
-        if c.arity().is_some_and(|n| n != args.len()) {
+        if !c.accepts(args.len()) {
             return verr(ErrorKind::Value);
         }
         let vals = args
@@ -339,18 +515,23 @@ impl Ev<'_> {
         self.apply(c, vals, sc)
     }
 
-    /// Invokes a closure. Wrong argument count => #VALUE!; too deep recursion => #NUM!.
+    /// Invokes a closure. Fewer arguments than required parameters or more than all parameters
+    /// => #VALUE!; too deep recursion => #NUM!.
     fn apply(&self, c: &Closure, vals: Vec<Bound>, sc: bool) -> Bound {
-        if c.arity().is_some_and(|n| n != vals.len()) {
+        if !c.accepts(vals.len()) {
             return verr(ErrorKind::Value);
         }
         let Some(_guard) = DepthGuard::enter() else {
             return verr(ErrorKind::Num);
         };
         match c {
-            Closure::Lambda { params, body, env } => {
+            Closure::Lambda {
+                params, body, env, ..
+            } => {
                 let mut scope = Vec::with_capacity(env.len() + params.len());
                 scope.extend(env.iter().cloned());
+                // Trailing optional parameters the caller left out are omitted.
+                let vals = vals.into_iter().chain(std::iter::repeat(Bound::Omitted));
                 scope.extend(params.iter().zip(vals).map(|(p, v)| Binding {
                     name: p.clone(),
                     val: v,
@@ -387,7 +568,7 @@ impl Ev<'_> {
     /// The lambda argument of a helper function.
     fn fn_arg(&self, e: &Expr, arity: usize) -> Result<Rc<Closure>, ErrorKind> {
         match self.eval_any(e, false) {
-            Bound::Fn(c) if c.arity().is_none_or(|n| n == arity) => Ok(c),
+            Bound::Fn(c) if c.accepts(arity) => Ok(c),
             Bound::Val(R::V(Value::Error(k))) => Err(k),
             _ => Err(ErrorKind::Value),
         }
@@ -499,8 +680,10 @@ impl Ev<'_> {
             [init, arr, f] => (Some(init), arr, f),
             _ => return Err(ErrorKind::Value),
         };
+        // An omitted initial value is an omitted argument: ISOMITTED(acc) is TRUE on the first
+        // call and it reads as empty (0 in arithmetic).
         let acc = match init {
-            None | Some(Expr::Missing) => one(Value::Empty),
+            None | Some(Expr::Missing) => Bound::Omitted,
             Some(e) => self.eval_any(e, false),
         };
         let a = self.array_arg(arr)?;
@@ -726,13 +909,64 @@ mod tests {
         assert_eq!(ev("LAMBDA()"), e(ErrorKind::Value));
         assert_eq!(ev("(1)(2)"), e(ErrorKind::Value));
         assert_eq!(ev("(#N/A)(2)"), e(ErrorKind::NA));
-        assert_eq!(ev("LET(x,5,x(1))"), e(ErrorKind::Name));
+        assert_eq!(ev("LET(x,5,x(1))"), e(ErrorKind::Value));
+        assert_eq!(ev("LET(x,#N/A,x(1))"), e(ErrorKind::NA));
+        assert_eq!(ev("LET(if,1,IF(if,2,3))"), n(2.0));
         // A LET name shadows nothing when it is not a lambda: SUM stays the function.
         assert_eq!(ev("LET(sum,1,SUM(sum,2))"), n(3.0));
         assert_eq!(ev("LET(x,1,x+LET(x,10,x)+x)"), n(12.0));
         // Bindings never leak out of their LET or lambda.
         assert_eq!(ev("LET(x,1,x)+IFERROR(x,100)"), n(101.0));
         assert_eq!(ev("LAMBDA(q,q)(1)+IFERROR(q,100)"), n(101.0));
+    }
+
+    #[test]
+    fn optional_parameters() {
+        let f = "LAMBDA(x,[y],[z],IF(ISOMITTED(y),0,y)+IF(ISOMITTED(z),0,z)+x)";
+        assert_eq!(ev(&format!("{f}(1)")), n(1.0));
+        assert_eq!(ev(&format!("{f}(1,2)")), n(3.0));
+        assert_eq!(ev(&format!("{f}(1,,3)")), n(4.0));
+        assert_eq!(ev(&format!("{f}(1,2,3)")), n(6.0));
+        assert_eq!(ev(&format!("{f}()")), e(ErrorKind::Value));
+        assert_eq!(ev(&format!("{f}(1,2,3,4)")), e(ErrorKind::Value));
+        assert_eq!(ev("LAMBDA([x],x,1)(1,2)"), e(ErrorKind::Value));
+        assert_eq!(ev("LAMBDA([A1],1)()"), e(ErrorKind::Value));
+        assert_eq!(ev("LAMBDA([x],[_xlpm.x],1)()"), e(ErrorKind::Value));
+        assert_eq!(ev("LET([x],1,2)"), e(ErrorKind::Value));
+        assert_eq!(ev("[x]"), e(ErrorKind::Name));
+        // Helpers accept a lambda whose extra parameters are optional.
+        assert_eq!(ev("REDUCE(0,A1:A3,LAMBDA(a,b,[c],a+b))"), n(6.0));
+        assert_eq!(ev("MAKEARRAY(1,1,LAMBDA(r,[c],[d],r))"), n(1.0));
+        assert_eq!(ev("MAP(A1:A3,LAMBDA(a,b,a))"), e(ErrorKind::Value));
+    }
+
+    #[test]
+    fn lambdas_through_conditionals() {
+        assert_eq!(ev("LET(f,IF(A1=1,LAMBDA(x,x),LAMBDA(x,-x)),f(5))"), n(5.0));
+        // An array condition is evaluated elementwise, which cannot yield a lambda: f is a
+        // value, and calling a value is #VALUE!.
+        assert_eq!(
+            ev("LET(f,IF(A1:A3>9,LAMBDA(x,x)),f(5))"),
+            e(ErrorKind::Value)
+        );
+        assert_eq!(ev("LET(f,IF(FALSE,LAMBDA(x,x)),f)"), Value::Bool(false));
+        assert_eq!(ev("LET(f,IF(FALSE,LAMBDA(x,x),),f)"), n(0.0));
+        assert_eq!(ev("LET(f,IF(\"x\",LAMBDA(x,x)),f)"), e(ErrorKind::Value));
+        assert_eq!(ev("IFS(FALSE,LAMBDA(x,x))(1)"), e(ErrorKind::NA));
+        assert_eq!(
+            ev("CHOOSE(3,LAMBDA(x,x),LAMBDA(x,x))(1)"),
+            e(ErrorKind::Value)
+        );
+        assert_eq!(ev("CHOOSE(A1,LAMBDA(x,x+1))(1)"), n(2.0));
+        assert_eq!(ev("SWITCH(2,1,LAMBDA(x,1),LAMBDA(x,9))(0)"), n(9.0));
+        assert_eq!(ev("SWITCH(#N/A,1,LAMBDA(x,1))(0)"), e(ErrorKind::NA));
+        assert_eq!(
+            ev("SWITCH(3,1,LAMBDA(x,1),2,LAMBDA(x,2))(0)"),
+            e(ErrorKind::NA)
+        );
+        // Non-lambda branches still evaluate normally.
+        assert_eq!(ev("LET(v,IF(TRUE,A1:A3),SUM(v))"), n(6.0));
+        assert_eq!(ev("LET(v,CHOOSE(2,1,A1:A3),ROWS(v))"), n(3.0));
     }
 
     #[test]
@@ -743,6 +977,10 @@ mod tests {
         assert_eq!(ev("ISOMITTED(1,2)"), e(ErrorKind::Value));
         assert_eq!(ev("LET(f,SUM,f(1,2,3))"), n(6.0));
         assert_eq!(ev("REDUCE(0,A1:A3,MAX)"), n(3.0));
+        assert_eq!(
+            ev("REDUCE(,A1:A3,LAMBDA(a,b,IF(ISOMITTED(a),b*10,a+b)))"),
+            n(15.0)
+        );
         assert_eq!(ev("LET(f,NOSUCHFN,f(1))"), e(ErrorKind::Name));
     }
 

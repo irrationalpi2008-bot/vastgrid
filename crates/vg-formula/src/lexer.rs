@@ -7,7 +7,8 @@ pub(crate) enum Tok {
     Num(f64),
     Str(String),
     Err(ErrorKind),
-    /// Identifier-like run: cell refs, names, function names, TRUE/FALSE, `$A`, `$1`.
+    /// Identifier-like run: cell refs, names, function names, TRUE/FALSE, `$A`, `$1`, and a
+    /// bracketed optional LAMBDA parameter `[name]` (brackets included).
     Word(String),
     /// Sheet prefix (`Sheet1!` or `'My Sheet'!`), unquoted/unescaped name.
     Sheet(String),
@@ -140,6 +141,21 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                     Tok::Op('#')
                 }
             }
+        } else if c == '[' {
+            // `[name]`: an optional LAMBDA parameter (`LAMBDA(x,[y],...)`).
+            let mut j = i + 1;
+            while let Some(ch) = src[j..].chars().next() {
+                if is_word_char(ch) && ch != '$' && ch != '?' {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if j == i + 1 || b.get(j) != Some(&b']') {
+                return Err(err("expected a name in brackets", start));
+            }
+            i = j + 1;
+            Tok::Word(src[start..i].to_string())
         } else if is_word_start(c) {
             let mut j = i;
             while let Some(ch) = src[j..].chars().next() {

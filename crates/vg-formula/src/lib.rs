@@ -117,6 +117,8 @@ pub enum Expr {
     Bool(bool),
     Err(ErrorKind),
     Ref(RefExpr),
+    /// A name as written: a LET/LAMBDA name, or `[name]` (brackets included) for an optional
+    /// LAMBDA parameter.
     Name(String),
     Unary(UnOp, Box<Expr>),
     Percent(Box<Expr>),
