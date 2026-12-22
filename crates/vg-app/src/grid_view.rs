@@ -5,18 +5,25 @@
 //! background and gridlines are one batched mesh, text is drawn only for visible cells with a
 //! per-column clip rect and a galley cache keyed by text.
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Galley, Id, Key, Mesh,
-    Modifiers, PointerButton, Pos2, Rect, Response, Sense, Shape as EShape, Stroke, StrokeKind, Ui,
-    Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Galley, Id, ImeEvent,
+    Key, Mesh, Modifiers, PointerButton, Pos2, Rect, Response, Sense, Shape as EShape, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use vg_core::{CellFlags, CellRange, CellRef, CellWindow, Col, Shape};
 use vg_grid::{
-    autofit_from_window, Cursor, GridMetrics, Hit, NavKey, ScrollbarGeom, Selection, Viewport,
-    ViewportService,
+    autofit_from_window, toggle_reference, Cursor, GridMetrics, Hit, NavKey, ScrollbarGeom,
+    Selection, Viewport, ViewportService,
 };
+
+use crate::clock;
+use crate::insert_delete::InsDelOp;
+use crate::keymap::{editor_command, grid_command, Command, EditorCommand};
+
+/// Whether shortcuts follow macOS conventions (Cmd for Ctrl, Control+; for the date, ...).
+pub const MAC: bool = cfg!(target_os = "macos");
 
 /// Scrollbar thickness in points.
 pub const SCROLLBAR_W: f32 = 14.0;
@@ -55,6 +62,15 @@ pub enum GridAction {
     OpenFilter(Col),
     ClearFilter,
     Stats(Col),
+    /// Ctrl+Arrow (`extend` = Shift held): the app runs the data-edge search off the UI thread.
+    Jump {
+        key: NavKey,
+        extend: bool,
+    },
+    /// A shortcut the application handles (undo, fill, find, insert/delete, ...).
+    Command(Command),
+    /// Insert or delete rows/columns (header menu).
+    InsDel(InsDelOp),
 }
 
 /// Every range of a (possibly Ctrl+click multi-range) selection, primary range last.
@@ -88,6 +104,9 @@ pub struct Editor {
     /// The cell's own edit text when editing started from it (F2, double-click, formula bar);
     /// committing it unchanged is a no-op. `None` when typing replaced the content.
     pub initial: Option<String>,
+    /// The edit began by typing over the cell (Excel's Enter mode: arrows commit and move)
+    /// rather than with F2, a double-click or the formula bar (Edit mode).
+    pub typed: bool,
 }
 
 impl Editor {
@@ -99,6 +118,7 @@ impl Editor {
             place_cursor: true,
             focus: true,
             initial: None,
+            typed: true,
         }
     }
 }
@@ -204,11 +224,15 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
-/// Galleys keyed by (text, font size): one layout per distinct string, evicted when unused.
+/// Galleys keyed by (text, font size), kept for two generations: a lookup takes the galley
+/// from this frame's map, else moves it over from last frame's, else lays it out. At the end of
+/// a frame last frame's map is cleared (keeping its capacity) and becomes the next frame's map,
+/// so memory stays at about two screens of text and eviction costs at most one screen per frame
+/// (no periodic bulk `retain` stalls while jumping through 100M rows).
 #[derive(Default)]
 struct GalleyCache {
-    map: HashMap<u64, (Arc<Galley>, u32)>,
-    frame: u32,
+    cur: HashMap<u64, Arc<Galley>>,
+    old: HashMap<u64, Arc<Galley>>,
 }
 
 impl GalleyCache {
@@ -221,28 +245,30 @@ impl GalleyCache {
 
     fn get(&mut self, ui: &Ui, text: &str, font: &FontId) -> Arc<Galley> {
         let key = Self::key(text, font);
-        if let Some((g, used)) = self.map.get_mut(&key) {
+        if let Some(g) = self.cur.get(&key) {
             if g.text() == text {
-                *used = self.frame;
                 return g.clone();
             }
         }
+        if let Some(g) = self.old.remove(&key) {
+            if g.text() == text {
+                self.cur.insert(key, g.clone());
+                return g;
+            }
+        }
         let g = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER));
-        self.map.insert(key, (g.clone(), self.frame));
+        self.cur.insert(key, g.clone());
         g
     }
 
     fn end_frame(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-        if self.frame % 240 == 0 || self.map.len() > 50_000 {
-            let now = self.frame;
-            self.map
-                .retain(|_, (_, used)| now.wrapping_sub(*used) < 240);
-        }
+        std::mem::swap(&mut self.cur, &mut self.old);
+        self.cur.clear();
     }
 
     fn clear(&mut self) {
-        self.map.clear();
+        self.cur.clear();
+        self.old.clear();
     }
 }
 
@@ -304,6 +330,13 @@ pub struct GridView {
     pending_typed: String,
     /// Fractional mouse-wheel lines not yet scrolled.
     wheel_lines: f32,
+    /// The grid ignores the keyboard this frame (a dialog has key priority).
+    pub keys_blocked: bool,
+    /// The user moved the selection or started editing: a pending Ctrl+Arrow jump is stale.
+    cancel_jump: bool,
+    /// An IME composition (non-empty preedit) is in progress in the editor: Enter, Tab,
+    /// arrows and Esc belong to the IME, not to the editor's commit / cancel shortcuts.
+    ime_composing: bool,
 }
 
 impl Default for GridView {
@@ -347,6 +380,9 @@ impl GridView {
             pending_ticket: None,
             pending_typed: String::new(),
             wheel_lines: 0.0,
+            keys_blocked: false,
+            cancel_jump: false,
+            ime_composing: false,
         }
     }
 
@@ -370,8 +406,32 @@ impl GridView {
         Id::new("vastgrid-grid")
     }
 
-    fn editor_id() -> Id {
+    /// The id of the in-cell editor's text field.
+    pub fn editor_id() -> Id {
         Id::new("vastgrid-cell-editor")
+    }
+
+    /// The id of the formula bar's text field.
+    pub fn formula_bar_id() -> Id {
+        Id::new("vastgrid-formula-bar")
+    }
+
+    /// True once after the user moved the selection, clicked a cell or started editing, so the
+    /// app cancels a pending Ctrl+Arrow jump.
+    pub fn take_cancel_jump(&mut self) -> bool {
+        std::mem::take(&mut self.cancel_jump)
+    }
+
+    /// Scrolls the `active` corner of the selection into view (the end keyboard moves follow).
+    pub fn reveal_corner(&mut self, shape: Shape) {
+        let c = self.sel.active;
+        self.vp.ensure_visible(&self.metrics, shape, c.row, c.col);
+    }
+
+    /// Scrolls the active cell into view.
+    pub fn reveal_active(&mut self, shape: Shape) {
+        let c = self.sel.active_cell();
+        self.vp.ensure_visible(&self.metrics, shape, c.row, c.col);
     }
 
     fn header_name<'a>(
@@ -386,8 +446,9 @@ impl GridView {
         headers[i].get_or_insert_with(|| svc.model().col_header(col))
     }
 
-    /// Selects the cell and scrolls it into view.
+    /// Selects the cell and scrolls it into view (a pending Ctrl+Arrow jump is dropped).
     pub fn go_to(&mut self, row: u64, col: Col, shape: Shape) {
+        self.cancel_jump = true;
         self.sel = Selection::cell(
             row.min(shape.rows.saturating_sub(1)),
             col.min(shape.cols.saturating_sub(1)),
@@ -402,8 +463,10 @@ impl GridView {
 
     /// Starts editing the active cell with typed `text` that replaces its content.
     pub fn begin_edit(&mut self, text: String, focus_cell: bool) {
-        let mut ed = Editor::new(self.sel.active.row, self.sel.active.col, text);
+        let at = self.sel.active_cell();
+        let mut ed = Editor::new(at.row, at.col, text);
         ed.focus = focus_cell;
+        self.cancel_jump = true;
         self.editor = Some(ed);
         self.pending_edit = None;
         self.pending_ticket = None;
@@ -416,6 +479,7 @@ impl GridView {
         self.begin_edit(text.clone(), focus_cell);
         if let Some(ed) = &mut self.editor {
             ed.initial = Some(text);
+            ed.typed = false;
         }
     }
 
@@ -423,7 +487,8 @@ impl GridView {
     /// double-click). The UI thread never asks the model directly.
     pub fn request_edit(&mut self) {
         self.editor = None;
-        self.pending_edit = Some(self.sel.active);
+        self.cancel_jump = true;
+        self.pending_edit = Some(self.sel.active_cell());
         self.pending_ticket = None;
         self.pending_typed.clear();
     }
@@ -437,7 +502,7 @@ impl GridView {
         let Some(at) = self.pending_edit else {
             return;
         };
-        if self.sel.active != at {
+        if self.sel.active_cell() != at {
             self.cancel_edit();
             return;
         }
@@ -454,8 +519,9 @@ impl GridView {
         }
     }
 
-    /// Commits the editor, emitting `SetCell` unless the text is unchanged, then moves by
-    /// (`drow`, `dcol`).
+    /// Commits the editor, emitting `SetCell` unless the text is unchanged, then advances by
+    /// (`drow`, `dcol`) like Enter / Tab: inside a multi-cell selection the active cell walks
+    /// within it, otherwise it moves and the selection collapses.
     pub fn commit_edit(
         &mut self,
         drow: i64,
@@ -464,6 +530,7 @@ impl GridView {
         actions: &mut Vec<GridAction>,
     ) {
         if let Some(ed) = self.editor.take() {
+            self.ime_composing = false;
             if ed.initial.as_deref() != Some(ed.text.as_str()) {
                 actions.push(GridAction::SetCell {
                     row: ed.row,
@@ -471,12 +538,16 @@ impl GridView {
                     text: ed.text,
                 });
             }
-            self.move_active(drow, dcol, shape);
+            if (drow, dcol) != (0, 0) && shape.rows > 0 && shape.cols > 0 {
+                self.sel.advance(drow, dcol, shape);
+                self.reveal_active(shape);
+            }
         }
     }
 
     /// Drops the editor without applying it (Esc, or the rows under it moved).
     pub fn cancel_edit(&mut self) {
+        self.ime_composing = false;
         self.editor = None;
         self.pending_edit = None;
         self.pending_ticket = None;
@@ -487,20 +558,19 @@ impl GridView {
         if shape.rows == 0 || shape.cols == 0 {
             return;
         }
-        let a = self.sel.active;
+        let a = self.sel.active_cell();
         let r = (a.row as i128 + drow as i128).clamp(0, shape.rows as i128 - 1) as u64;
         let c = (a.col as i64 + dcol).clamp(0, shape.cols as i64 - 1) as Col;
         self.go_to(r, c, shape);
     }
 
-    /// Draws the grid in `rect` and handles its input. `edge` answers Ctrl+Arrow jumps; edit
-    /// texts come from the viewport worker.
+    /// Draws the grid in `rect` and handles its input. Ctrl+Arrow jumps are emitted as
+    /// [`GridAction::Jump`]; edit texts come from the viewport worker.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
         svc: &ViewportService,
-        edge: &dyn Fn(Cursor, NavKey) -> Cursor,
         pal: &Palette,
         actions: &mut Vec<GridAction>,
     ) -> Response {
@@ -556,8 +626,8 @@ impl GridView {
             pos2(grid_rect.max.x, rect.max.y),
         );
         self.scrollbars(ui, vbar, hbar, svc, shape, pal);
-        if response.has_focus() && self.editor.is_none() {
-            self.handle_keys(ui, shape, edge, actions);
+        if response.has_focus() && self.editor.is_none() && !self.keys_blocked {
+            self.handle_keys(ui, shape, actions);
         }
         self.resolve_pending_edit(svc);
 
@@ -704,6 +774,7 @@ impl GridView {
 
         if pressed && inside {
             response.request_focus();
+            self.cancel_jump = true;
             if let Some(c) = edge_col {
                 self.drag = Drag::Resize {
                     col: c,
@@ -714,11 +785,14 @@ impl GridView {
             }
             let add = mods.command;
             let extend = mods.shift;
-            match self.vp.hit_zone(&self.metrics, shape, x, y) {
+            let hit = self.vp.hit_zone(&self.metrics, shape, x, y);
+            if self.editor.is_some() && hit != Hit::Outside {
+                // Clicking away keeps the typed value, like Excel (also on headers and the
+                // corner, before the selection changes under the editor).
+                self.commit_edit(0, 0, shape, actions);
+            }
+            match hit {
                 Hit::Cell(r, c) => {
-                    if self.editor.is_some() {
-                        self.commit_edit(0, 0, shape, actions);
-                    }
                     self.sel.click(r, c, extend, add && !extend);
                     self.drag = Drag::Cells;
                 }
@@ -784,7 +858,7 @@ impl GridView {
                         let r = r.min(shape.rows.saturating_sub(1));
                         let c = c.min(shape.cols.saturating_sub(1));
                         match self.drag {
-                            Drag::Cells => self.sel.active = Cursor::new(r, c),
+                            Drag::Cells => self.sel.click(r, c, true, false),
                             Drag::Rows => {
                                 let r0 = self.sel.anchor.row;
                                 self.sel.select_rows(r0, r, shape);
@@ -806,13 +880,7 @@ impl GridView {
         }
     }
 
-    fn handle_keys(
-        &mut self,
-        ui: &Ui,
-        shape: Shape,
-        edge: &dyn Fn(Cursor, NavKey) -> Cursor,
-        actions: &mut Vec<GridAction>,
-    ) {
+    fn handle_keys(&mut self, ui: &Ui, shape: Shape, actions: &mut Vec<GridAction>) {
         let n = ui.input(|i| i.events.len());
         if n == 0 || shape.rows == 0 || shape.cols == 0 {
             return;
@@ -821,6 +889,9 @@ impl GridView {
         // An editor opened by typing this frame receives the rest of the frame's input: the
         // TextEdit only takes over from the next frame.
         let mut typing = false;
+        // Shift+Space / Ctrl+Space also arrive as a " " text event that must not start an edit
+        // (a plain Space is no command: its " " starts editing like any typed character).
+        let mut skip_space = false;
         for idx in 0..n {
             // Clone one event at a time (key events own no heap data).
             let Some(ev) = ui.input(|i| i.events.get(idx).cloned()) else {
@@ -850,11 +921,15 @@ impl GridView {
                     modifiers,
                     ..
                 } => {
-                    self.key(key, modifiers, shape, page, edge, actions);
-                    // Backspace opened an empty editor: the rest of the frame types into it.
+                    skip_space = key == Key::Space && grid_command(key, modifiers, MAC).is_some();
+                    self.key(key, modifiers, shape, page, actions);
+                    // Backspace / Ctrl+; opened an editor: the rest of the frame types into it.
                     typing = self.editor.is_some();
                 }
-                Event::Text(t) => {
+                Event::Text(t) | Event::Ime(ImeEvent::Commit(t)) => {
+                    if std::mem::take(&mut skip_space) && t == " " {
+                        continue;
+                    }
                     if !t.is_empty() && !t.chars().all(char::is_control) {
                         self.begin_edit(t, true);
                         typing = true;
@@ -888,100 +963,201 @@ impl GridView {
             return;
         };
         match ev {
-            Event::Text(t) | Event::Paste(t) => ed.text.push_str(&t),
+            Event::Text(t) | Event::Paste(t) | Event::Ime(ImeEvent::Commit(t)) => {
+                ed.text.push_str(&t)
+            }
             Event::Key {
                 key,
                 pressed: true,
                 modifiers,
                 ..
-            } => match key {
-                Key::Enter => {
-                    let d = if modifiers.shift { -1 } else { 1 };
-                    self.commit_edit(d, 0, shape, actions);
-                    *typing = false;
-                }
-                Key::Tab => {
-                    let d = if modifiers.shift { -1 } else { 1 };
-                    self.commit_edit(0, d, shape, actions);
-                    *typing = false;
-                }
-                Key::Escape => {
-                    self.cancel_edit();
-                    *typing = false;
-                }
-                // Arrows commit and move, like Excel's Enter mode.
-                Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
-                    let (dr, dc) = match key {
-                        Key::ArrowUp => (-1, 0),
-                        Key::ArrowDown => (1, 0),
-                        Key::ArrowLeft => (0, -1),
-                        _ => (0, 1),
-                    };
-                    self.commit_edit(dr, dc, shape, actions);
-                    *typing = false;
-                }
-                Key::Backspace => {
+            } => {
+                if key == Key::Backspace && modifiers.is_none() {
                     ed.text.pop();
+                    return;
                 }
-                _ => {}
-            },
+                let Some(cmd) = editor_command(key, modifiers, MAC, ed.typed) else {
+                    return;
+                };
+                let end = ed.text.chars().count();
+                match cmd {
+                    EditorCommand::Newline => ed.text.push('\n'),
+                    EditorCommand::InsertDate => ed.text.push_str(&clock::date_text(clock::now())),
+                    EditorCommand::InsertTime => ed.text.push_str(&clock::time_text(clock::now())),
+                    EditorCommand::ToggleReference => {
+                        if let Some((t, _)) = toggle_reference(&ed.text, end) {
+                            ed.text = t;
+                        }
+                    }
+                    EditorCommand::Cancel | EditorCommand::Commit { .. } => {
+                        self.finish_edit(cmd, key, shape, actions);
+                        *typing = false;
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Ends the edit for an editor `Commit` (pressed with `key`) or `Cancel`.
+    fn finish_edit(
+        &mut self,
+        cmd: EditorCommand,
+        key: Key,
+        shape: Shape,
+        actions: &mut Vec<GridAction>,
+    ) {
+        match cmd {
+            EditorCommand::Cancel => self.cancel_edit(),
+            EditorCommand::Commit { drow, dcol } => {
+                if matches!(key, Key::Enter | Key::Tab) {
+                    self.commit_edit(drow as i64, dcol as i64, shape, actions);
+                } else {
+                    // Arrows in Enter mode commit, collapse the selection and move.
+                    self.commit_edit(0, 0, shape, actions);
+                    self.move_active(drow as i64, dcol as i64, shape);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Editor shortcuts for the text field `id` (the in-cell editor or the formula bar):
+    /// Enter/Tab (and arrows in Enter mode) commit, Esc cancels, Alt+Enter inserts a newline,
+    /// F4 toggles `$` anchoring of the reference at the caret, Ctrl+; / Ctrl+Shift+; insert the
+    /// date / time. Their key events are consumed here, so call this before showing the field.
+    /// Moves keyboard focus back to the grid when the edit ends.
+    pub fn editor_keys(
+        &mut self,
+        ctx: &egui::Context,
+        id: Id,
+        shape: Shape,
+        actions: &mut Vec<GridAction>,
+    ) {
+        let Some(typed) = self.editor.as_ref().map(|e| e.typed) else {
+            return;
+        };
+        let relevant = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Ime(_)))
+        });
+        if !relevant {
+            return;
+        }
+        let mut composing = self.ime_composing;
+        let cmds: Vec<(EditorCommand, Key)> = ctx.input_mut(|i| {
+            let mut out = Vec::new();
+            i.events.retain(|e| match e {
+                Event::Ime(ImeEvent::Preedit(t)) => {
+                    composing = !t.is_empty();
+                    true
+                }
+                Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled) => {
+                    composing = false;
+                    true
+                }
+                // While composing, Enter / Tab / arrows / Esc drive the IME candidate window.
+                Event::Key { .. } if composing => true,
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => match editor_command(*key, *modifiers, MAC, typed) {
+                    Some(c) => {
+                        out.push((c, *key));
+                        false
+                    }
+                    None => true,
+                },
+                _ => true,
+            });
+            out
+        });
+        self.ime_composing = composing;
+        for (cmd, key) in cmds {
+            let Some(ed) = &mut self.editor else {
+                break;
+            };
+            match cmd {
+                EditorCommand::Newline => insert_at_caret(ctx, id, &mut ed.text, "\n"),
+                EditorCommand::InsertDate => {
+                    insert_at_caret(ctx, id, &mut ed.text, &clock::date_text(clock::now()))
+                }
+                EditorCommand::InsertTime => {
+                    insert_at_caret(ctx, id, &mut ed.text, &clock::time_text(clock::now()))
+                }
+                EditorCommand::ToggleReference => {
+                    let (lo, _) = caret(ctx, id, &ed.text);
+                    if let Some((t, c)) = toggle_reference(&ed.text, lo) {
+                        ed.text = t;
+                        set_caret(ctx, id, c);
+                    }
+                }
+                EditorCommand::Cancel | EditorCommand::Commit { .. } => {
+                    self.finish_edit(cmd, key, shape, actions);
+                    ctx.memory_mut(|m| m.request_focus(Self::id()));
+                }
+            }
+        }
+    }
+
     fn key(
         &mut self,
         key: Key,
         mods: Modifiers,
         shape: Shape,
         page: u64,
-        edge: &dyn Fn(Cursor, NavKey) -> Cursor,
         actions: &mut Vec<GridAction>,
     ) {
-        let cmd = mods.command;
-        let nav = match key {
-            Key::ArrowUp => Some(if cmd { NavKey::CtrlUp } else { NavKey::Up }),
-            Key::ArrowDown => Some(if cmd { NavKey::CtrlDown } else { NavKey::Down }),
-            Key::ArrowLeft => Some(if cmd { NavKey::CtrlLeft } else { NavKey::Left }),
-            Key::ArrowRight => Some(if cmd {
-                NavKey::CtrlRight
-            } else {
-                NavKey::Right
-            }),
-            Key::PageUp => Some(NavKey::PageUp),
-            Key::PageDown => Some(NavKey::PageDown),
-            Key::Home => Some(if cmd { NavKey::CtrlHome } else { NavKey::Home }),
-            Key::End => Some(if cmd { NavKey::CtrlEnd } else { NavKey::End }),
-            _ => None,
-        };
-        if let Some(k) = nav {
-            self.sel.handle_key(k, mods.shift, shape, page, edge);
-            if matches!(k, NavKey::PageUp | NavKey::PageDown) {
-                let dy = page as f32 * self.metrics.row_h;
-                let dy = if k == NavKey::PageUp { -dy } else { dy };
-                self.vp.scroll_by(0.0, dy, &self.metrics, shape);
-            }
-            self.vp.ensure_visible(
-                &self.metrics,
-                shape,
-                self.sel.active.row,
-                self.sel.active.col,
-            );
+        let Some(cmd) = grid_command(key, mods, MAC) else {
             return;
-        }
-        match key {
-            Key::Enter => self.move_active(if mods.shift { -1 } else { 1 }, 0, shape),
-            Key::Tab => self.move_active(0, if mods.shift { -1 } else { 1 }, shape),
-            Key::F2 => self.request_edit(),
-            Key::Delete => actions.push(GridAction::Clear(selected_ranges(&self.sel))),
-            Key::Backspace => self.begin_edit(String::new(), true),
-            Key::A if cmd => self.sel.select_all(shape),
-            Key::Escape => {
-                let a = self.sel.active;
-                self.sel = Selection::cell(a.row, a.col);
+        };
+        match cmd {
+            Command::Nav {
+                key: k @ (NavKey::CtrlUp | NavKey::CtrlDown | NavKey::CtrlLeft | NavKey::CtrlRight),
+                extend,
+            } => actions.push(GridAction::Jump { key: k, extend }),
+            Command::Nav { key: k, extend } => {
+                self.cancel_jump = true;
+                self.sel.handle_key(k, extend, shape, page, &|c, _| c);
+                if matches!(k, NavKey::PageUp | NavKey::PageDown) {
+                    let dy = page as f32 * self.metrics.row_h;
+                    let dy = if k == NavKey::PageUp { -dy } else { dy };
+                    self.vp.scroll_by(0.0, dy, &self.metrics, shape);
+                }
+                self.reveal_corner(shape);
             }
-            _ => {}
+            Command::SelectColumns => {
+                self.cancel_jump = true;
+                self.sel.select_entire_cols(shape);
+            }
+            Command::SelectRows => {
+                self.cancel_jump = true;
+                self.sel.select_entire_rows(shape);
+            }
+            Command::SelectAll => {
+                self.cancel_jump = true;
+                self.sel.select_all(shape);
+            }
+            Command::Advance { drow, dcol } => {
+                self.cancel_jump = true;
+                self.sel.advance(drow as i64, dcol as i64, shape);
+                self.reveal_active(shape);
+            }
+            Command::EditCell => self.request_edit(),
+            Command::EditEmpty => self.begin_edit(String::new(), true),
+            Command::ClearContents => actions.push(GridAction::Clear(selected_ranges(&self.sel))),
+            Command::Cancel => {
+                // Like Excel, Esc keeps the selection: it only drops a pending Ctrl+Arrow jump
+                // and (in the app) the marquee of a pending cut.
+                self.cancel_jump = true;
+                actions.push(GridAction::Command(Command::Cancel));
+            }
+            Command::InsertDate => self.begin_edit(clock::date_text(clock::now()), true),
+            Command::InsertTime => self.begin_edit(clock::time_text(clock::now()), true),
+            other => actions.push(GridAction::Command(other)),
         }
     }
 
@@ -1211,7 +1387,7 @@ impl GridView {
             }
         }
         // The active cell stays unfilled, as in desktop spreadsheets.
-        let act = self.sel.active;
+        let act = self.sel.active_cell();
         for rc in self.range_rects(grid_rect, data_rect, act, act) {
             let fill = win
                 .get(act.row, act.col)
@@ -1270,6 +1446,8 @@ impl GridView {
                                 );
                             }
                         }
+                        // Rows have a fixed height: a multi-line value shows its first line.
+                        let text = text.split('\n').next().unwrap_or_default();
                         if text.is_empty() {
                             continue;
                         }
@@ -1330,7 +1508,7 @@ impl GridView {
                     .rect_stroke(rc, 0.0, outline, StrokeKind::Inside);
             }
         }
-        let act = self.sel.active;
+        let act = self.sel.active_cell();
         if let Some(rc) = self
             .range_rects(grid_rect, data_rect, act, act)
             .into_iter()
@@ -1595,6 +1773,16 @@ impl GridView {
         shape: Shape,
         actions: &mut Vec<GridAction>,
     ) {
+        if self.editor.is_none() {
+            return;
+        }
+        let id = Self::editor_id();
+        let focused = ui.memory(|m| m.focused());
+        if focused.is_none() || focused == Some(id) {
+            // The formula bar handles its own keys while it has focus.
+            self.editor_keys(ui.ctx(), id, shape, actions);
+        }
+        let line_h = ui.fonts(|f| f.row_height(&self.font));
         let Some(ed) = &mut self.editor else {
             return;
         };
@@ -1602,7 +1790,10 @@ impl GridView {
         let top = grid_rect.min.y + self.vp.row_top(m, ed.row);
         let left = grid_rect.min.x + self.vp.col_left(m, ed.col);
         let w = m.col_width(ed.col).max(120.0);
-        let rect = Rect::from_min_size(pos2(left, top), vec2(w, m.row_h)).expand(1.0);
+        // Rows keep their height; a multi-line value grows the editor downwards.
+        let lines = ed.text.split('\n').count().max(1);
+        let h = m.row_h + (lines - 1) as f32 * line_h;
+        let rect = Rect::from_min_size(pos2(left, top), vec2(w, h)).expand(1.0);
         let data_rect =
             Rect::from_min_max(grid_rect.min + vec2(m.gutter_w, m.header_h), grid_rect.max);
         // A TextEdit that is not shown loses keyboard focus, so when the edited cell scrolls
@@ -1624,53 +1815,35 @@ impl GridView {
             Rect::from_min_size(pos2(x, y), rect.size())
         };
         let visible = data_rect.width() > 0.0 && data_rect.height() > 0.0;
-        let id = Self::editor_id();
         if ed.place_cursor {
-            let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-            let end = egui::text::CCursor::new(ed.text.chars().count());
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(ui.ctx(), id);
+            set_caret(ui.ctx(), id, ed.text.chars().count());
             ed.place_cursor = false;
         }
         let mut lost = false;
         if visible {
             let resp = ui.put(
                 rect,
-                egui::TextEdit::singleline(&mut ed.text)
+                egui::TextEdit::multiline(&mut ed.text)
                     .id(id)
                     .font(self.font.clone())
                     .margin(vec2(CELL_PAD - 1.0, 3.0))
-                    .desired_width(w),
+                    .desired_width(w)
+                    .desired_rows(1)
+                    // Plain Enter commits (see `editor_keys`); Alt+Enter inserts the newline.
+                    .return_key(None)
+                    .lock_focus(true),
             );
             if ed.focus {
                 resp.request_focus();
                 ed.focus = false;
             }
+            lock_editor_keys(ui.ctx(), id);
             lost = resp.lost_focus();
         }
-        if lost {
-            let (enter, tab, esc, shift) = ui.input(|i| {
-                (
-                    i.key_pressed(Key::Enter),
-                    i.key_pressed(Key::Tab),
-                    i.key_pressed(Key::Escape),
-                    i.modifiers.shift,
-                )
-            });
-            if esc {
-                self.editor = None;
-            } else if enter {
-                self.commit_edit(if shift { -1 } else { 1 }, 0, shape, actions);
-            } else if tab {
-                self.commit_edit(0, if shift { -1 } else { 1 }, shape, actions);
-            } else if ui.memory(|mem| mem.focused().is_none()) {
-                self.commit_edit(0, 0, shape, actions);
-            }
-            if self.editor.is_none() {
-                ui.memory_mut(|mem| mem.request_focus(Self::id()));
-            }
+        if lost && ui.memory(|mem| mem.focused().is_none()) {
+            // Focus went nowhere (a click on empty space): keep the value, like Excel.
+            self.commit_edit(0, 0, shape, actions);
+            ui.memory_mut(|mem| mem.request_focus(Self::id()));
         }
     }
 
@@ -1716,6 +1889,19 @@ impl GridView {
                         chosen = Some(GridAction::ClearFilter);
                     }
                     ui.separator();
+                    if item(ui, "Insert column") {
+                        chosen = Some(GridAction::InsDel(InsDelOp::InsertCols {
+                            at: col,
+                            count: 1,
+                        }));
+                    }
+                    if item(ui, "Delete column") {
+                        chosen = Some(GridAction::InsDel(InsDelOp::DeleteCols {
+                            at: col,
+                            count: 1,
+                        }));
+                    }
+                    ui.separator();
                     if item(ui, "Column statistics") {
                         chosen = Some(GridAction::Stats(col));
                     }
@@ -1754,6 +1940,26 @@ impl GridView {
         }
     }
 
+    /// Commits the editor when keyboard focus moved to a widget other than the editor, the
+    /// formula bar or the grid (the name box, the Find panel, a dialog field, ...), as Excel
+    /// keeps the typed value when you click away. Call once per frame before the grid.
+    pub fn commit_if_focus_left(
+        &mut self,
+        ctx: &egui::Context,
+        shape: Shape,
+        actions: &mut Vec<GridAction>,
+    ) {
+        if self.editor.is_none() {
+            return;
+        }
+        let Some(f) = ctx.memory(|m| m.focused()) else {
+            return; // handled by the editor itself (focus went nowhere)
+        };
+        if f != Self::editor_id() && f != Self::formula_bar_id() && f != Self::id() {
+            self.commit_edit(0, 0, shape, actions);
+        }
+    }
+
     /// Auto-fits column `col` from the cells currently fetched (never touches the model).
     pub fn autofit(&mut self, svc: &ViewportService, col: Col) {
         let header = Self::header_name(&mut self.headers, svc, col).to_owned();
@@ -1766,6 +1972,53 @@ impl GridView {
     pub fn menu_col(&self) -> Option<Col> {
         self.menu.map(|m| m.0)
     }
+}
+
+/// Keeps Tab, arrows and Esc inside the editor text field `id` (egui would otherwise move or
+/// drop focus before the editor's own shortcuts run).
+pub fn lock_editor_keys(ctx: &egui::Context, id: Id) {
+    ctx.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        )
+    });
+}
+
+/// The caret / selection of the text field `id` as sorted char indices into `text`.
+fn caret(ctx: &egui::Context, id: Id, text: &str) -> (usize, usize) {
+    let n = text.chars().count();
+    egui::text_edit::TextEditState::load(ctx, id)
+        .and_then(|s| s.cursor.char_range())
+        .map_or((n, n), |r| {
+            let (a, b) = (r.primary.index.min(n), r.secondary.index.min(n));
+            (a.min(b), a.max(b))
+        })
+}
+
+/// Places the caret of the text field `id` at char index `at`.
+fn set_caret(ctx: &egui::Context, id: Id, at: usize) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(at),
+        )));
+    state.store(ctx, id);
+}
+
+/// Replaces the selection (or inserts at the caret) of the text field `id` with `ins`.
+fn insert_at_caret(ctx: &egui::Context, id: Id, text: &mut String, ins: &str) {
+    let (lo, hi) = caret(ctx, id, text);
+    let byte = |i: usize| text.char_indices().nth(i).map_or(text.len(), |(b, _)| b);
+    let (b0, b1) = (byte(lo), byte(hi));
+    text.replace_range(b0..b1, ins);
+    set_caret(ctx, id, lo + ins.chars().count());
 }
 
 #[cfg(test)]
@@ -1818,6 +2071,7 @@ mod tests {
             active: Cursor::new(40_000_010, 5),
             anchor: Cursor::new(40_000_002, 0),
             extra: vec![(Cursor::new(39_999_990, 4), Cursor::new(40_000_020, 8))],
+            cursor: Some(Cursor::new(40_000_005, 3)),
         };
         let grid_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0));
         let data_rect =
@@ -1834,7 +2088,7 @@ mod tests {
                     acc += rc.width();
                 }
             }
-            let act = g.sel.active;
+            let act = g.sel.active_cell();
             for rc in g.range_rects(grid_rect, data_rect, act, act) {
                 acc += rc.height();
             }

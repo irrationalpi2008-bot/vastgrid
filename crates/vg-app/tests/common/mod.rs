@@ -1,6 +1,7 @@
 //! Test support: a deterministic CPU rasterizer for egui output (no GPU needed, identical on
 //! Linux, Windows and macOS CI runners) and a tiny PNG codec for committed snapshots.
 #![allow(dead_code)]
+pub mod keys;
 use egui::epaint::{ClippedPrimitive, ImageData, Primitive, TextureId};
 use egui::{Color32, TexturesDelta};
 use std::cell::RefCell;

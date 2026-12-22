@@ -190,6 +190,7 @@ mod tests {
             anchor: Cursor::new(1, 1),
             active: Cursor::new(2, 3),
             extra: Vec::new(),
+            cursor: None,
         };
         let tsv = selection_to_tsv(&m, &sel);
         let rows = parse_tsv(&tsv);
