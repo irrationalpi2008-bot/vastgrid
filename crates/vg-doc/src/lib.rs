@@ -306,7 +306,7 @@ pub struct Document {
     views: Vec<ViewSpec>,
     jobs: Vec<Job>,
     next_job: u64,
-    /// Per sheet: (rows, rows_exact, last reported index fraction).
+    /// Per sheet: (rows, done, last reported index fraction).
     seen_rows: Vec<(u64, bool, f32)>,
     xlsx_split: bool,
     active: SheetId,
@@ -443,6 +443,22 @@ impl Document {
         if let Some(book) = &self.keep {
             v.extend(book.dropped_on_save());
         }
+        // Sheets that stopped loading short of their file lose the missing rows on save,
+        // whether or not the source's own warnings say so.
+        let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
+        for sh in self.shared.sheet_list() {
+            let info = sh.data().src.info();
+            if info.done && !info.rows_exact {
+                let name = names.get(sh.id.0 as usize).map_or("", |n| n.as_str());
+                let msg = format!(
+                    "{name}: {} rows loaded; the file has more; saving will lose rows",
+                    info.rows
+                );
+                if !v.contains(&msg) {
+                    v.push(msg);
+                }
+            }
+        }
         v
     }
 
@@ -576,7 +592,7 @@ impl Document {
         if r < data.src_rows() + data.overlay.appended {
             return Ok(data.overlay.appended);
         }
-        if !data.src.info().rows_exact {
+        if !data.src.info().done {
             return Err(DocError::Unsupported(
                 "rows can be added below the data once the file has finished loading".into(),
             ));
@@ -1077,7 +1093,7 @@ impl Document {
         };
         let data = sh.data();
         let src: Arc<dyn TableSource> = data.clone();
-        let partial = !data.src.info().rows_exact;
+        let partial = !data.src.info().done;
         self.views[sheet.0 as usize].partial = partial;
         let spec = self.views[sheet.0 as usize].clone();
         let notify = self.shared.notify.clone();
@@ -1250,7 +1266,7 @@ impl Document {
                         .into(),
                 );
             }
-            if sheets.iter().any(|s| !s.data().src.info().rows_exact) {
+            if sheets.iter().any(|s| !s.data().src.info().done) {
                 return Err(
                     "the file is still loading; export the view when it has finished".into(),
                 );
@@ -1302,6 +1318,10 @@ impl Document {
             SaveFormat::Csv { .. } => Some(self.active),
             SaveFormat::Xlsx => None,
         };
+        let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
+        if let Some(msg) = incomplete_save(&sheets, &names, csv_sheet) {
+            return Err(msg);
+        }
         if matches!(format, SaveFormat::Xlsx) && !self.xlsx_split {
             for s in &sheets {
                 let st = s.state.read().map_err(|_| "poisoned".to_string())?;
@@ -1327,7 +1347,6 @@ impl Document {
             && (same_path || csv_sheet.is_none() || sheets.len() == 1);
         let shared = self.shared.clone();
         let target = path.to_path_buf();
-        let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
         let defined = self.names.clone();
         let split = self.xlsx_split;
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
@@ -1678,12 +1697,12 @@ impl Document {
                 continue;
             };
             let id = SheetId(i as u32);
-            if seen.0 != u64::MAX && (info.rows != seen.0 || info.rows_exact != seen.1) {
+            if seen.0 != u64::MAX && (info.rows != seen.0 || info.done != seen.1) {
                 sh.bump();
                 out.push(DocEvent::RowsGrown(id));
             }
-            if !info.rows_exact || !seen.1 {
-                let f = if info.rows_exact {
+            if !info.done || !seen.1 {
+                let f = if info.done {
                     1.0
                 } else {
                     info.progress.fraction()
@@ -1696,12 +1715,12 @@ impl Document {
                     seen.2 = f;
                 }
             }
-            if info.rows_exact && !seen.1 {
+            if info.done && !seen.1 {
                 just_loaded.push(id);
             }
             seen.0 = info.rows;
-            seen.1 = info.rows_exact;
-            if info.rows_exact
+            seen.1 = info.done;
+            if info.done
                 && self
                     .views
                     .get(i)
@@ -1974,12 +1993,17 @@ fn save_job(
                 .sheet_list()
                 .iter()
                 .filter(|s| csv_sheet.is_none_or(|c| c == s.id))
-                .any(|s| !s.data().src.info().rows_exact);
+                .any(|s| !s.data().src.info().done);
             if !loading {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+    // The source stopped growing but is missing rows of the file: refuse rather than
+    // write a file that silently lacks them.
+    if let Some(msg) = incomplete_save(&shared.sheet_list(), names, csv_sheet) {
+        return Err(CoreError::Unsupported(msg));
     }
     // Bring every formula value up to date first (slices, so the UI keeps the engine).
     loop {
@@ -2098,6 +2122,29 @@ fn save_job(
             backend.write_xlsx(out, &book, ctl.cancel_token(), &progress)
         }
     }
+}
+
+/// Why saving would lose rows: a sheet (of those the save writes) whose source stopped
+/// loading (`done`) without holding every row of its file (`!rows_exact`).
+fn incomplete_save(
+    sheets: &[Arc<Sheet>],
+    names: &[String],
+    only: Option<SheetId>,
+) -> Option<String> {
+    for s in sheets {
+        if only.is_some_and(|o| o != s.id) {
+            continue;
+        }
+        let info = s.data().src.info();
+        if info.done && !info.rows_exact {
+            let name = names.get(s.id.0 as usize).map_or("", |n| n.as_str());
+            return Some(format!(
+                "{name}: {} rows loaded; the file has more; saving will lose rows",
+                info.rows
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

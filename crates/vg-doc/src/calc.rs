@@ -231,9 +231,10 @@ impl DocShared {
                 .map(|c| c.iter().filter(|x| x.0 == sheet.id).map(|x| x.1).collect())
                 .unwrap_or_default();
             let rebuild = changed.is_none() || !ranges.is_empty() || old.stale;
-            let loaded = data.src.info().rows_exact;
+            let loaded = data.src.info().done;
             let src_rows = data.src_rows();
             let mut spill: FxHashMap<(u64, u32), Value> = FxHashMap::default();
+            let mut anchors: FxHashMap<(u64, u32), (u64, u32)> = FxHashMap::default();
             for (&(r, c), e) in &data.overlay.cells {
                 if !e.formula {
                     continue;
@@ -251,6 +252,9 @@ impl DocShared {
                     continue;
                 };
                 let last = (range.r1, range.c1);
+                if (range.r0, range.c0) != last {
+                    anchors.insert((r, c), last);
+                }
                 // An anchor no change touched keeps its (already computed) cells.
                 let untouched = !old.stale
                     && changed.is_some()
@@ -280,7 +284,7 @@ impl DocShared {
                     }
                 }
             }
-            let same_spill = !rebuild || (!old.stale && old.map == spill);
+            let same_spill = !rebuild || (!old.stale && old.map == spill && old.anchors == anchors);
             if updates.is_empty() && same_spill {
                 continue;
             }
@@ -297,7 +301,7 @@ impl DocShared {
                     }
                 }
                 if !same_spill {
-                    o.set_spill(spill);
+                    o.set_spill_anchored(spill, anchors);
                 }
             });
         }

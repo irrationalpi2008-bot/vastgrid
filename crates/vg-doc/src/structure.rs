@@ -72,7 +72,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use vg_core::{CellRange, CellRef, Col, DefinedName, Row, SheetId, TableSource, Value};
+use vg_core::{Cancel, CellRange, CellRef, Col, DefinedName, Row, SheetId, TableSource, Value};
 use vg_formula::{Axis, Expr, ParseCtx, RefKind};
 
 /// Largest source (rows x columns of one sheet) scanned for stored formulas; sources that may
@@ -155,7 +155,7 @@ impl Document {
         let (edata, eblocks) = snaps
             .get(sheet.0 as usize)
             .ok_or_else(|| DocError::Unsupported(format!("no sheet {}", sheet.0)))?;
-        if ax.rows && !edata.src.info().rows_exact {
+        if ax.rows && !edata.src.info().done {
             return Err(DocError::Unsupported(
                 "rows can be inserted or deleted once the file has finished loading".into(),
             ));
@@ -252,7 +252,7 @@ impl Document {
         for sh in self.shared.sheet_list() {
             let src = sh.data().src.clone();
             let info = src.info();
-            if !info.rows_exact {
+            if !info.done {
                 continue;
             }
             let Ok(mut state) = sh.src_formulas.lock() else {
@@ -301,7 +301,7 @@ impl Document {
             let mut out = Vec::with_capacity(sheets.len());
             for (sh, (data, _)) in sheets.iter().zip(snaps) {
                 let src = &data.src;
-                if !src.info().rows_exact {
+                if !src.info().done {
                     return Err(DocError::Unsupported(
                         "rows and columns can be inserted or deleted once the workbook has \
                          finished loading"
@@ -395,7 +395,7 @@ fn scan_thread(sheet: Weak<Sheet>, src: Arc<dyn TableSource>, done: Arc<AtomicU6
             .upgrade()
             .is_some_and(|s| std::ptr::addr_eq(Arc::as_ptr(&s.data().src), Arc::as_ptr(&src)))
     };
-    let found = probe_source_formulas(&*src, &alive, &done);
+    let found = scan_source_formulas(&*src, &alive, &done);
     let Some(sh) = sheet.upgrade() else { return };
     let Ok(mut state) = sh.src_formulas.lock() else {
         return;
@@ -412,8 +412,37 @@ fn scan_thread(sheet: Weak<Sheet>, src: Arc<dyn TableSource>, done: Arc<AtomicU6
 
 /// Source cells that store a formula (SOURCE coordinates), or None when `alive` turned false.
 ///
-/// Probes every cell, O(rows x cols). Issue #22 (vg-core `TableSource::for_each_formula`)
-/// makes this O(formulas); adopting it only changes this function.
+/// Asks the source to enumerate its formulas (O(formulas)); a source that cannot
+/// (`for_each_formula` returns None) or fails is probed cell by cell instead.
+fn scan_source_formulas(
+    src: &dyn TableSource,
+    alive: &dyn Fn() -> bool,
+    done: &AtomicU64,
+) -> Option<Vec<(Row, Col)>> {
+    if !alive() {
+        return None;
+    }
+    let cancel = Cancel::new();
+    let mut out = Vec::new();
+    let mut gone = false;
+    let r = src.for_each_formula(&cancel, &mut |r, c, _| {
+        out.push((r, c));
+        if out.len() % 1024 == 0 && !alive() {
+            gone = true;
+            cancel.cancel();
+        }
+    });
+    match r {
+        Some(Ok(())) if !gone => Some(out),
+        Some(_) if gone || !alive() => None,
+        // Cannot enumerate (or failed): probe.
+        _ => probe_source_formulas(src, alive, done),
+    }
+}
+
+/// Source cells that store a formula (SOURCE coordinates), or None when `alive` turned false.
+///
+/// Probes every cell, O(rows x cols): the fallback for sources without `for_each_formula`.
 fn probe_source_formulas(
     src: &dyn TableSource,
     alive: &dyn Fn() -> bool,

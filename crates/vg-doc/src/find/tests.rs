@@ -351,6 +351,7 @@ impl TableSource for Growing {
         let mut i = self.inner.info();
         i.rows = self.rows();
         i.rows_exact = self.exact.load(Ordering::SeqCst);
+        i.done = i.rows_exact;
         i
     }
     fn header(&self, col: Col) -> Cow<'_, str> {

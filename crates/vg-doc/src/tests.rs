@@ -793,6 +793,8 @@ struct Loading {
     inner: MemTable,
     visible: std::sync::atomic::AtomicU64,
     exact: std::sync::atomic::AtomicBool,
+    /// Stopped short of the file (budget): `done` without `rows_exact`.
+    stopped: std::sync::atomic::AtomicBool,
     scan_delay: Duration,
 }
 
@@ -802,6 +804,7 @@ impl Loading {
             inner: MemTable::from_rows(None, rows),
             visible: visible.into(),
             exact: false.into(),
+            stopped: false.into(),
             scan_delay,
         })
     }
@@ -809,6 +812,11 @@ impl Loading {
         self.visible
             .store(self.inner.info().rows, std::sync::atomic::Ordering::SeqCst);
         self.exact.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Stops loading with only the visible rows (the file has more).
+    fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     fn rows(&self) -> u64 {
         self.visible.load(std::sync::atomic::Ordering::SeqCst)
@@ -820,6 +828,7 @@ impl TableSource for Loading {
         let mut i = self.inner.info();
         i.rows = self.rows();
         i.rows_exact = self.exact.load(std::sync::atomic::Ordering::SeqCst);
+        i.done = i.rows_exact || self.stopped.load(std::sync::atomic::Ordering::SeqCst);
         i
     }
     fn header(&self, col: Col) -> Cow<'_, str> {
@@ -1244,4 +1253,155 @@ fn spill_over_a_loading_source_is_clipped_then_blocked_by_late_rows() {
     assert_eq!(col(20)[1], "");
     assert_eq!(col(20)[12], "late");
     assert_eq!(g.shape().rows, 20);
+}
+
+/// A source that stopped loading short of its file (`done`, not `rows_exact`): waiting ends,
+/// but a save refuses instead of dropping the missing rows.
+#[test]
+fn stopped_short_source_ends_loading_but_refuses_to_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = Loading::new(num_rows(10), 5, Duration::ZERO);
+    let mut doc = mock_from_table(src.clone(), noop());
+    // A sort started while loading is redone once the source stops (finished_loading).
+    let id = doc.sort(
+        S0,
+        vec![SortKey {
+            col: 0,
+            descending: true,
+            kind: SortKind::Number,
+        }],
+    );
+    wait_job(&mut doc, id);
+    assert_eq!(text_at(&doc, 0, 0).0, "4");
+    // Whole-sheet save started while loading waits for `done`, then refuses.
+    let out = dir.path().join("out.csv");
+    let save = doc.save(&out, csv(), SaveScope::WholeSheet);
+    std::thread::sleep(Duration::from_millis(60));
+    src.stop();
+    let evs = pump(
+        &mut doc,
+        |e| matches!(e, DocEvent::JobDone { id, .. } if *id == save),
+    );
+    assert!(evs.iter().any(|e| matches!(e, DocEvent::RowsGrown(_))));
+    let msg = evs
+        .into_iter()
+        .find_map(|e| match e {
+            DocEvent::JobDone {
+                id,
+                result: JobResult::Failed(m),
+            } if id == save => Some(m),
+            _ => None,
+        })
+        .expect("the save fails");
+    assert!(
+        msg.contains("5 rows loaded; the file has more; saving will lose rows"),
+        "{msg}"
+    );
+    assert!(!out.exists());
+    // The view relaunches at the stop (finished_loading) and covers the 5 rows.
+    let id = doc.sort(
+        S0,
+        vec![SortKey {
+            col: 0,
+            descending: true,
+            kind: SortKind::Number,
+        }],
+    );
+    wait_job(&mut doc, id);
+    assert_eq!(doc.grid(S0).shape().rows, 5);
+    // Direct refusals, nothing written either.
+    for (name, scope) in [
+        ("w.csv", SaveScope::WholeSheet),
+        ("v.csv", SaveScope::CurrentView),
+    ] {
+        let p = dir.path().join(name);
+        let id = doc.save(&p, csv(), scope);
+        assert!(matches!(
+            wait_job(&mut doc, id),
+            JobResult::Failed(m) if m.contains("saving will lose rows")
+        ));
+        assert!(!p.exists());
+    }
+    // The truncation is listed for the user before saving.
+    assert!(doc
+        .dropped_on_save()
+        .iter()
+        .any(|m| m.contains("5 rows loaded; the file has more")));
+}
+
+/// A dynamic-array anchor is written as an array formula over its spill extent; the other
+/// spill cells carry values only.
+#[test]
+fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
+    use vg_core::{OutCell, SheetFeed};
+    let rows: Vec<Vec<Value>> = (0..6).map(|r| vec![Value::Number(r as f64)]).collect();
+    let src = MemTable::from_rows(None, rows);
+    let (backend, notify) = (Arc::new(crate::backend::RealBackend::default()), noop());
+    let opened = Opened {
+        sheets: vec![(
+            SheetMeta {
+                name: "s".into(),
+                hidden: false,
+            },
+            Arc::new(src) as Arc<dyn TableSource>,
+        )],
+        styles: Arc::default(),
+        props: Default::default(),
+        names: Vec::new(),
+        dropped: Vec::new(),
+        kind: SourceKind::New,
+        keep: None,
+    };
+    let mut doc = Document::build(backend.clone(), notify, opened, (10, 3));
+    // B2 (row 1, col 1) = SEQUENCE(3): spills B2:B4; the source column A is untouched.
+    doc.set_cell(S0, 1, 1, "=SEQUENCE(3)").unwrap();
+    let t = Instant::now();
+    while doc.is_recalculating() {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    doc.poll();
+    let sh = doc.shared.sheet(S0).unwrap();
+    let data = sh.data();
+    let feed = crate::feed::SaveFeed {
+        name: "s".into(),
+        sheet: S0,
+        data,
+        order: crate::feed::Order::All,
+        blocks: Vec::new(),
+        calc: None,
+        provider: None,
+        styles: None,
+        backend: &*backend,
+        with_header: false,
+    };
+    let mut seen: Vec<(u64, u32, bool, Option<vg_core::ArrayFormula>)> = Vec::new();
+    feed.for_each_row(&Cancel::new(), &mut |r, cells: &[OutCell<'_>]| {
+        for (c, cell) in cells.iter().enumerate() {
+            seen.push((r, c as u32, cell.formula.is_some(), cell.array));
+        }
+    })
+    .unwrap();
+    let arrays: Vec<_> = seen.iter().filter(|s| s.3.is_some()).collect();
+    assert_eq!(arrays.len(), 1, "{seen:?}");
+    assert_eq!(
+        (arrays[0].0, arrays[0].1, arrays[0].2),
+        (1, 1, true),
+        "anchor B2 carries the formula"
+    );
+    assert_eq!(
+        arrays[0].3,
+        Some(vg_core::ArrayFormula {
+            first_row: 1,
+            first_col: 1,
+            last_row: 3,
+            last_col: 1,
+            dynamic: true,
+        })
+    );
+    // The rest of the spill: cached values, no formula, no array.
+    for r in [2u64, 3] {
+        let c = seen.iter().find(|s| (s.0, s.1) == (r, 1)).unwrap();
+        assert!(!c.2 && c.3.is_none(), "{c:?}");
+    }
 }
