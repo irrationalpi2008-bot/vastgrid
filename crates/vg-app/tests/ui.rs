@@ -505,6 +505,7 @@ fn cut_moves_on_paste_and_copy_cancels_it() {
         active: vg_grid::Cursor::new(2, 1),
         anchor: vg_grid::Cursor::new(1, 0),
         extra: Vec::new(),
+        cursor: None,
     };
     ui.select(src.clone());
     ui.h.input_mut().events.push(Event::Cut);
@@ -616,6 +617,7 @@ fn summary_tracks_edits_and_multi_range_delete() {
         active: vg_grid::Cursor::new(2, 1),
         anchor: vg_grid::Cursor::new(1, 1),
         extra: Vec::new(),
+        cursor: None,
     });
     ui.settle();
     assert_eq!(ui.app().summary().map(|s| s.sum), Some(9.5));
@@ -632,6 +634,7 @@ fn summary_tracks_edits_and_multi_range_delete() {
         active: vg_grid::Cursor::new(6, 4),
         anchor: vg_grid::Cursor::new(5, 4),
         extra: vec![(vg_grid::Cursor::new(1, 1), vg_grid::Cursor::new(2, 1))],
+        cursor: None,
     });
     ui.settle();
     let s = ui.app().summary().expect("summary").clone();
@@ -711,6 +714,7 @@ fn cut_paste_that_does_not_fit_is_refused() {
         active: vg_grid::Cursor::new(2, 2),
         anchor: vg_grid::Cursor::new(1, 1),
         extra: Vec::new(),
+        cursor: None,
     };
     ui.select(src.clone());
     ui.h.input_mut().events.push(Event::Cut);

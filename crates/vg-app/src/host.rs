@@ -10,7 +10,7 @@ use vg_core::{
     CellRange, CellRef, Col, ColumnStats, CoreError, GridModel, JobHandle, Notifier, Pred,
     RangeSummary, SearchQuery, SortKey,
 };
-use vg_grid::{parse_tsv, selection_to_tsv, Cursor, DemoModel, NavKey, Selection};
+use vg_grid::{parse_tsv, selection_to_tsv, DemoModel, Selection};
 
 /// File format for "Save As".
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -110,8 +110,6 @@ pub trait DocumentHost {
     /// Builds clipboard TSV for the selection in the background (answered by `Copied`).
     fn copy(&mut self, sel: &Selection);
     fn save(&mut self, path: &Path, kind: SaveKind);
-    /// Ctrl+Arrow target (Excel data-edge semantics).
-    fn data_edge(&self, from: Cursor, key: NavKey) -> Cursor;
     /// A fast model-specific Ctrl+Arrow search for `vg_grid::EdgeSeeker` (run on its thread);
     /// `None` uses the generic `vg_grid::scan_edge` over the grid model.
     fn edge_fn(&self) -> Option<vg_grid::EdgeFn> {
@@ -241,7 +239,7 @@ struct Running {
     seq: u64,
 }
 
-/// Search hits reported at most (the find bar shows "10,000+").
+/// Search hits reported at most (the Find panel shows "10,000+").
 pub const DEMO_SEARCH_LIMIT: usize = 10_000;
 /// Undo steps kept.
 const UNDO_LIMIT: usize = 1000;
@@ -687,10 +685,6 @@ impl DocumentHost for DemoHost {
         });
     }
 
-    fn data_edge(&self, from: Cursor, key: NavKey) -> Cursor {
-        self.model.data_edge(from, key)
-    }
-
     fn edge_fn(&self) -> Option<vg_grid::EdgeFn> {
         let m = self.model.clone();
         Some(Arc::new(move |from, key, cancel| {
@@ -1083,17 +1077,6 @@ pub mod doc {
             // TODO(vg-doc): wire `Document::delete_cols(sheet, at, count)`.
             Err(unsupported(EditOp::InsertDelete))
         }
-        fn data_edge(&self, from: Cursor, key: NavKey) -> Cursor {
-            let s = self.grid().shape();
-            let last = Cursor::new(s.rows.saturating_sub(1), s.cols.saturating_sub(1));
-            match key {
-                NavKey::CtrlUp => Cursor::new(0, from.col),
-                NavKey::CtrlDown => Cursor::new(last.row, from.col),
-                NavKey::CtrlLeft => Cursor::new(from.row, 0),
-                NavKey::CtrlRight => Cursor::new(from.row, last.col),
-                _ => from,
-            }
-        }
         fn job_status(&self) -> Option<JobStatus> {
             if let Some(f) = self.indexing {
                 return Some(JobStatus {
@@ -1346,6 +1329,7 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use vg_core::{CmpOp, NoopNotifier, SortKind, Value};
+    use vg_grid::{Cursor, NavKey};
 
     fn host() -> DemoHost {
         DemoHost::new(100, 5, Arc::new(NoopNotifier))
@@ -1454,9 +1438,10 @@ mod tests {
             .iter()
             .any(|e| matches!(e, HostEvent::Summary(s) if s.sum == 3.75)));
         assert!(ev.contains(&HostEvent::Copied("row 1 col 3\r\n".into())));
+        let edge = h.edge_fn().expect("demo has a fast edge search");
         assert_eq!(
-            h.data_edge(Cursor::new(1, 0), NavKey::CtrlDown),
-            Cursor::new(10, 0)
+            edge(Cursor::new(1, 0), NavKey::CtrlDown, &vg_core::Cancel::new()),
+            Some(Cursor::new(10, 0))
         );
     }
 
@@ -1547,7 +1532,11 @@ mod tests {
                     NavKey::CtrlRight,
                 ] {
                     let from = Cursor::new(row, col);
-                    assert_eq!(f(from, key, &cancel), Some(h.data_edge(from, key)));
+                    let model: &dyn GridModel = &**h.model();
+                    assert_eq!(
+                        f(from, key, &cancel),
+                        vg_grid::scan_edge(model, from, key, &cancel)
+                    );
                 }
             }
         }

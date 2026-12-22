@@ -537,8 +537,8 @@ fn scroll_workload(b: &mut Bench, frames: usize, seed: u64) -> Run {
 
 // ---- tests -----------------------------------------------------------------------------------
 
-/// Frame budgets on the procedural 100M x 30 demo (Ctrl+Down scans the model on the UI thread
-/// there).
+/// Frame budgets on the procedural 100M x 30 demo (Ctrl+Down / Ctrl+Up run on the background
+/// edge seeker; the frame that pushes a jump waits at most 1 ms for it).
 #[test]
 fn demo_100m_budgets() {
     let _serial = serial();

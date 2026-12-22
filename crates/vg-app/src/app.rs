@@ -1,31 +1,32 @@
-//! The application shell: menu bar, formula bar, find bar, grid, stats panel, status bar,
-//! dialogs and toasts. Presentation and wiring only; all data work goes through
-//! [`DocumentHost`] and [`ViewportService`].
+//! The application shell: menu bar, formula bar, Find & Replace panel, grid, stats panel,
+//! status bar, dialogs and toasts. Presentation and wiring only; all data work goes through
+//! [`DocumentHost`], [`ViewportService`] and the Ctrl+Arrow [`EdgeSeeker`].
 use crate::args::Args;
+use crate::clipboard::{tsv_to_html, EguiClipboard, SystemClipboard};
 use crate::filter::{FilterDialog, FilterOutcome};
+use crate::find_replace::{FindOutcome, FindReplace};
 use crate::fmt::{group_digits, short_number};
-use crate::grid_view::{selected_ranges, GridAction, GridView, Palette};
-use crate::host::{DemoHost, DocumentHost, HostEvent, SaveKind};
+use crate::grid_view::{selected_ranges, GridAction, GridView, Palette, MAC};
+use crate::host::{unsupported, DemoHost, DocumentHost, EditOp, HostEvent, SaveKind};
+use crate::insert_delete::{direct_op, InsDelDialog, InsDelKind, InsDelOp, InsDelOutcome};
+use crate::keymap::{grid_command, shortcut_label, Command};
 use crate::notifier::EguiNotifier;
 use crate::settings::{Settings, ThemeChoice};
-use egui::{vec2, Color32, Context, Key, KeyboardShortcut, Modifiers, RichText};
+use crate::sort_dialog::{SortDialog, SortOutcome};
+use egui::{vec2, Color32, Context, Event, Key, RichText};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{a1, parse_a1, CellRange, CellRef, Col, ColumnStats, RangeSummary, SearchQuery};
 use vg_core::{Notifier, SortKey, SortKind};
-use vg_grid::{Cursor, ViewportService};
+use vg_grid::{Cursor, EdgeSeeker, NavKey, ViewportService};
 
-const SC_OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
-const SC_SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
-const SC_FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
-const SC_GOTO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
-const SC_UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
-const SC_REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
-const SC_REDO2: KeyboardShortcut =
-    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 const TOAST_TIME: Duration = Duration::from_secs(5);
+/// A Ctrl+Arrow jump running longer than this shows "Searching for data edge…".
+const JUMP_STATUS_AFTER: Duration = Duration::from_millis(150);
+/// How long the frame that pushed a Ctrl+Arrow jump waits for it, so short jumps land at once.
+const JUMP_WAIT: Duration = Duration::from_millis(1);
 /// Demo sizes offered in the UI.
 pub const DEMO_BIG: (u64, Col) = (100_000_000, 30);
 pub const DEMO_SMALL: (u64, Col) = (1_000_000, 26);
@@ -66,18 +67,60 @@ struct Toast {
     until: Instant,
 }
 
-/// Find bar state (Ctrl+F).
+/// Find & Replace state: the panel (Ctrl+F / Ctrl+H) and the hits of the last search.
 #[derive(Default)]
-pub struct FindBar {
-    pub open: bool,
-    pub text: String,
-    pub case_sensitive: bool,
-    pub whole_cell: bool,
+pub struct FindState {
+    pub panel: FindReplace,
+    /// Hits of `query`, in the order the host reported them.
     pub hits: Vec<CellRef>,
+    /// Index of the hit the grid is on.
     pub current: Option<usize>,
+    /// More hits may still arrive.
     pub searching: bool,
-    searched: Option<(String, bool, bool)>,
-    focus: bool,
+    /// The query `hits` answer; `None` before the first search or once the data changed.
+    pub query: Option<SearchQuery>,
+    /// After Replace, continue at the first refreshed hit after this cell.
+    resume_after: Option<CellRef>,
+    /// Shown instead of the hit count until the next search ("Replaced 12 cells").
+    note: Option<String>,
+}
+
+impl FindState {
+    /// Forgets the hits (the rows moved or the data changed); the next Enter searches again.
+    fn reset_hits(&mut self) {
+        self.hits.clear();
+        self.current = None;
+        self.searching = false;
+        self.query = None;
+        self.resume_after = None;
+    }
+
+    /// Status text for the panel: "3 of 1,204", "10,000+" when capped, "No matches".
+    pub fn status(&self) -> String {
+        if let Some(n) = &self.note {
+            return n.clone();
+        }
+        if self.query.is_none() {
+            return String::new();
+        }
+        if self.searching && self.hits.is_empty() {
+            return "Searching…".into();
+        }
+        let n = self.hits.len();
+        if n == 0 {
+            return "No matches".into();
+        }
+        let more = if n >= crate::host::DEMO_SEARCH_LIMIT {
+            "+"
+        } else {
+            ""
+        };
+        format!(
+            "{} of {}{more}",
+            self.current.map_or(0, |c| c + 1),
+            group_digits(n as u64)
+        )
+    }
 }
 
 struct StatsView {
@@ -93,11 +136,23 @@ pub struct VastgridApp {
     svc: Option<ViewportService>,
     notifier: Option<Arc<EguiNotifier>>,
     pending_open: Option<OpenReq>,
+    /// A host handed in by [`VastgridApp::open_host`], installed on the next frame.
+    pending_host: Option<Box<dyn DocumentHost>>,
+    /// Ctrl+Arrow searches of the open document, off the UI thread.
+    seeker: Option<EdgeSeeker>,
+    /// When the running jump started (status-bar notice) and the model epoch it started on.
+    jump_since: Option<Instant>,
+    jump_epoch: u64,
+    clipboard: Box<dyn SystemClipboard>,
     pub settings: Settings,
     settings_path: Option<PathBuf>,
-    pub find: FindBar,
+    pub find: FindState,
     goto: Option<(String, bool)>,
     filter: Option<FilterDialog>,
+    sort: Option<SortDialog>,
+    insdel: Option<InsDelDialog>,
+    /// Open Recent pruned missing files since its menu last opened.
+    recent_checked: bool,
     stats: Option<StatsView>,
     summary: Option<RangeSummary>,
     /// Hash of the selected ranges and model epoch the current summary answers.
@@ -132,11 +187,19 @@ impl VastgridApp {
             svc: None,
             notifier: None,
             pending_open,
+            pending_host: None,
+            seeker: None,
+            jump_since: None,
+            jump_epoch: 0,
+            clipboard: Box::new(EguiClipboard),
             settings: opts.settings,
             settings_path: opts.settings_path,
-            find: FindBar::default(),
+            find: FindState::default(),
             goto: None,
             filter: None,
+            sort: None,
+            insdel: None,
+            recent_checked: false,
             stats: None,
             summary: None,
             summary_for: None,
@@ -184,6 +247,21 @@ impl VastgridApp {
         self.pending_open = Some(OpenReq::File(path));
     }
 
+    /// Queues installing an already opened document (embedders and tests with custom hosts).
+    pub fn open_host(&mut self, host: Box<dyn DocumentHost>) {
+        self.pending_host = Some(host);
+    }
+
+    /// Replaces the system clipboard adapter (platform integrations and tests).
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn SystemClipboard>) {
+        self.clipboard = clipboard;
+    }
+
+    /// A Ctrl+Arrow jump is queued or running.
+    pub fn jump_pending(&self) -> bool {
+        self.seeker.as_ref().is_some_and(EdgeSeeker::busy)
+    }
+
     /// Recent toast texts (tests).
     pub fn toast_texts(&self) -> Vec<&str> {
         self.toasts.iter().map(|t| t.text.as_str()).collect()
@@ -209,12 +287,14 @@ impl VastgridApp {
     fn install(&mut self, host: Box<dyn DocumentHost>, ctx: &Context) {
         let notify: Arc<dyn Notifier> = self.notifier(ctx);
         self.svc = None; // detaches the old worker (it exits once its fetch returns)
-        self.svc = Some(ViewportService::new(host.grid(), notify));
+        self.seeker = None; // cancels a running jump and joins its thread
+        self.svc = Some(ViewportService::new(host.grid(), notify.clone()));
+        self.seeker = Some(EdgeSeeker::new(host.grid(), host.edge_fn(), notify));
+        self.jump_since = None;
         self.host = Some(host);
         self.grid.reset();
-        self.find.hits.clear();
-        self.find.current = None;
-        self.find.searched = None;
+        self.find.reset_hits();
+        self.find.note = None;
         self.stats = None;
         self.summary = None;
         self.summary_for = None;
@@ -234,10 +314,9 @@ impl VastgridApp {
         self.formula = None;
         self.formula_req = None;
         self.summary_for = None;
-        self.find.hits.clear();
-        self.find.current = None;
-        self.find.searched = None;
+        self.find.reset_hits();
         self.cut = None;
+        self.cancel_jump();
         if self.grid.editor.is_some() {
             self.grid.cancel_edit();
             self.toast(
@@ -248,6 +327,9 @@ impl VastgridApp {
     }
 
     fn process_open(&mut self, ctx: &Context) {
+        if let Some(host) = self.pending_host.take() {
+            self.install(host, ctx);
+        }
         let Some(req) = self.pending_open.take() else {
             return;
         };
@@ -334,16 +416,23 @@ impl VastgridApp {
         self.apply_theme(ctx);
         self.process_open(ctx);
         self.poll(ctx);
+        self.drain_jumps(ctx, Duration::ZERO);
         self.global_shortcuts(ctx);
         self.dropped_files(ctx);
         self.close_guard(ctx);
         let pal = Palette::new(ctx.style().visuals.dark_mode);
+        // Open dialogs get the keyboard: Enter / Esc must not also reach the grid.
+        self.grid.keys_blocked = self.goto.is_some()
+            || self.filter.is_some()
+            || self.sort.is_some()
+            || self.insdel.is_some()
+            || self.confirm_close;
 
         self.menu_bar(ctx);
         if self.host.is_some() {
             self.formula_bar(ctx);
-            if self.find.open {
-                self.find_bar(ctx);
+            if self.find.panel.open {
+                self.find_panel(ctx);
             }
         }
         self.status_bar(ctx, &pal);
@@ -353,15 +442,16 @@ impl VastgridApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(pal.bg))
             .show(ctx, |ui| {
-                if let (Some(svc), Some(host)) = (&self.svc, &self.host) {
+                if let Some(svc) = &self.svc {
                     let rect = ui.available_rect_before_wrap();
-                    let edge = |c: Cursor, k| host.data_edge(c, k);
-                    self.grid
-                        .show(ui, rect, svc, &edge, &pal, &mut self.actions);
+                    self.grid.show(ui, rect, svc, &pal, &mut self.actions);
                 } else {
                     self.empty_state(ui);
                 }
             });
+        if self.grid.take_cancel_jump() {
+            self.cancel_jump();
+        }
         self.dialogs(ctx);
         self.show_toasts(ctx);
         self.apply_actions(ctx);
@@ -372,6 +462,74 @@ impl VastgridApp {
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        if let Some(t) = self.jump_since {
+            // Wake up to show the "Searching for data edge…" notice.
+            ctx.request_repaint_after(JUMP_STATUS_AFTER.saturating_sub(t.elapsed()));
+        }
+    }
+
+    /// Queues a Ctrl+Arrow jump on the background seeker. Without Shift it starts from the
+    /// active cell, with Shift from the selection's moving corner.
+    fn push_jump(&mut self, key: NavKey, extend: bool) {
+        let epoch = self.svc.as_ref().map_or(0, |s| s.model().epoch());
+        let Some(seeker) = &mut self.seeker else {
+            return;
+        };
+        let sel = &self.grid.sel;
+        let from = if extend {
+            sel.active
+        } else {
+            sel.active_cell()
+        };
+        if !seeker.busy() {
+            self.jump_since = Some(Instant::now());
+        }
+        self.jump_epoch = epoch;
+        seeker.push(from, key, extend);
+    }
+
+    /// Applies finished Ctrl+Arrow jumps, waiting at most `wait` for the first one. A jump
+    /// started on an older model epoch is cancelled (not while a file is still indexing, when
+    /// the epoch moves constantly and the target stays meaningful).
+    fn drain_jumps(&mut self, ctx: &Context, wait: Duration) {
+        let Some(svc) = &self.svc else {
+            return;
+        };
+        let shape = svc.model().shape();
+        let epoch = svc.model().epoch();
+        let Some(seeker) = &mut self.seeker else {
+            return;
+        };
+        if self.jump_since.is_none() {
+            return;
+        }
+        if shape.rows_exact && epoch != self.jump_epoch {
+            seeker.cancel();
+        }
+        let mut wait = wait;
+        let mut moved = false;
+        while let Some(m) = seeker.poll(wait) {
+            wait = Duration::ZERO;
+            self.grid.sel.jump_to(m.target, m.extend, shape);
+            moved = true;
+        }
+        if moved {
+            self.grid.reveal_corner(shape);
+            ctx.request_repaint();
+        }
+        if !seeker.busy() {
+            self.jump_since = None;
+        }
+    }
+
+    /// Drops queued and running Ctrl+Arrow jumps (Esc, a click, an edit, a view change).
+    fn cancel_jump(&mut self) {
+        if let Some(s) = &mut self.seeker {
+            if self.jump_since.is_some() {
+                s.cancel();
+            }
+        }
+        self.jump_since = None;
     }
 
     fn poll(&mut self, ctx: &Context) {
@@ -391,13 +549,29 @@ impl VastgridApp {
                 }
                 HostEvent::Summary(s) => self.summary = Some(s),
                 HostEvent::SearchHits { hits, done } => {
-                    self.find.hits.extend(hits);
-                    self.find.searching = !done;
-                    if self.find.current.is_none() && !self.find.hits.is_empty() {
-                        self.find.current = Some(0);
-                        let h = self.find.hits[0];
-                        let shape = self.shape();
-                        self.grid.go_to(h.row, h.col, shape);
+                    if self.find.query.is_none() {
+                        continue; // results of a search that no longer applies
+                    }
+                    let f = &mut self.find;
+                    f.hits.extend(hits);
+                    f.searching = !done;
+                    if f.current.is_none() && !f.hits.is_empty() {
+                        f.current = match f.resume_after {
+                            // After a replace: the first hit past the replaced cell, wrapping
+                            // to the top once every hit is known.
+                            Some(after) => f
+                                .hits
+                                .iter()
+                                .position(|h| (h.row, h.col) > (after.row, after.col))
+                                .or(done.then_some(0)),
+                            None => Some(0),
+                        };
+                        if let Some(i) = f.current {
+                            f.resume_after = None;
+                            let h = f.hits[i];
+                            let shape = self.svc.as_ref().map(|s| s.model().shape());
+                            self.grid.go_to(h.row, h.col, shape.unwrap_or_default());
+                        }
                     }
                 }
                 HostEvent::Copied(text) => {
@@ -412,10 +586,19 @@ impl VastgridApp {
                     } else if cells > 1000 {
                         self.toast("Copied to the clipboard", false);
                     }
-                    ctx.copy_text(text);
+                    let html = tsv_to_html(&text);
+                    self.clipboard.put(ctx, &text, &html);
                 }
                 HostEvent::Replaced(n) => {
-                    self.toast(format!("Replaced {n} cells"), false);
+                    let msg = format!(
+                        "Replaced {} cell{}",
+                        group_digits(n),
+                        if n == 1 { "" } else { "s" }
+                    );
+                    self.find.reset_hits();
+                    self.find.note = Some(msg.clone());
+                    self.formula = None;
+                    self.toast(msg, false);
                 }
                 HostEvent::Saved(p) => {
                     self.toast(format!("Saved {}", p.display()), false);
@@ -446,31 +629,83 @@ impl VastgridApp {
             .is_some_and(|id| id != GridView::id())
     }
 
+    /// Shortcuts that work wherever the keyboard focus is (and with no document open): Open,
+    /// Save, Find, Replace, Go To, and Undo / Redo unless a text field has focus (text fields
+    /// have their own undo). Their key events are consumed so the grid does not see them.
     fn global_shortcuts(&mut self, ctx: &Context) {
-        if ctx.input_mut(|i| i.consume_shortcut(&SC_OPEN)) {
-            self.open_dialog();
+        let has_doc = self.host.is_some();
+        let text_focus = Self::text_focus(ctx);
+        let cmds: Vec<Command> = ctx.input_mut(|i| {
+            let mut out = Vec::new();
+            if i.events.is_empty() {
+                return out;
+            }
+            i.events.retain(|e| {
+                let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = e
+                else {
+                    return true;
+                };
+                let cmd = grid_command(*key, *modifiers, MAC);
+                let global = match cmd {
+                    Some(Command::Open | Command::Save) => true,
+                    Some(Command::Find | Command::Replace | Command::GoTo) => has_doc,
+                    Some(Command::Undo | Command::Redo) => has_doc && !text_focus,
+                    _ => false,
+                };
+                if let (true, Some(c)) = (global, cmd) {
+                    out.push(c);
+                }
+                !global
+            });
+            out
+        });
+        for c in cmds {
+            self.run_command(c, ctx);
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&SC_SAVE)) {
-            self.save_dialog(SaveKind::Csv);
+    }
+
+    /// Runs an application-level shortcut or menu command.
+    fn run_command(&mut self, cmd: Command, ctx: &Context) {
+        match cmd {
+            Command::Open => self.open_dialog(),
+            Command::Save => self.save_dialog(SaveKind::Csv),
+            _ if self.host.is_none() => {}
+            Command::Find => self.find.panel.show(false),
+            Command::Replace => self.find.panel.show(true),
+            Command::GoTo => self.goto = Some((String::new(), true)),
+            Command::Undo => self.undo(),
+            Command::Redo => self.redo(),
+            Command::FillDown => self.fill(true),
+            Command::FillRight => self.fill(false),
+            Command::InsertCells => self.insert_delete(InsDelKind::Insert),
+            Command::DeleteCells => self.insert_delete(InsDelKind::Delete),
+            Command::ToggleFilter => {
+                if self.host.as_ref().is_some_and(|h| h.view_active()) {
+                    self.actions.push(GridAction::ClearFilter);
+                } else {
+                    let col = self.grid.sel.active_cell().col;
+                    self.actions.push(GridAction::OpenFilter(col));
+                }
+            }
+            // Grid-local commands (navigation, editing) are handled by the grid itself.
+            _ => {}
         }
-        if self.host.is_none() {
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&SC_FIND)) {
-            self.find.open = true;
-            self.find.focus = true;
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&SC_GOTO)) {
-            self.goto = Some((String::new(), true));
-        }
-        if Self::text_focus(ctx) {
-            return; // text fields have their own undo
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&SC_REDO2) || i.consume_shortcut(&SC_REDO)) {
-            self.redo();
-        } else if ctx.input_mut(|i| i.consume_shortcut(&SC_UNDO)) {
-            self.undo();
-        }
+        ctx.request_repaint();
+    }
+
+    /// The data changed under view coordinates without a sort/filter (edit, fill, insert or
+    /// delete, undo): cached texts and search hits are stale.
+    fn data_changed(&mut self) {
+        self.formula = None;
+        self.cut = None;
+        self.summary_for = None;
+        self.find.reset_hits();
+        self.cancel_jump();
     }
 
     fn undo(&mut self) {
@@ -478,8 +713,8 @@ impl VastgridApp {
             if !h.undo() {
                 self.toast("Nothing to undo", false);
             }
-            self.formula = None;
-            self.cut = None;
+            self.data_changed();
+            self.grid.clear_header_cache();
         }
     }
 
@@ -488,9 +723,118 @@ impl VastgridApp {
             if !h.redo() {
                 self.toast("Nothing to redo", false);
             }
-            self.formula = None;
-            self.cut = None;
+            self.data_changed();
+            self.grid.clear_header_cache();
         }
+    }
+
+    /// Ctrl+D (`down`) / Ctrl+R. As in Excel, a single-row selection copies the row above it
+    /// into the selection and a taller one copies its top row down (columns likewise for
+    /// Ctrl+R); the host gets the source and target rows together.
+    fn fill(&mut self, down: bool) {
+        let op = if down {
+            EditOp::FillDown
+        } else {
+            EditOp::FillRight
+        };
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        if !host.supports(op) {
+            self.toast(unsupported(op), true);
+            return;
+        }
+        let r = self.grid.sel.range();
+        let range = if down && r.rows() == 1 {
+            if r.r0 == 0 {
+                return; // nothing above the first row
+            }
+            CellRange { r0: r.r0 - 1, ..r }
+        } else if !down && r.cols() == 1 {
+            if r.c0 == 0 {
+                return;
+            }
+            CellRange { c0: r.c0 - 1, ..r }
+        } else {
+            r
+        };
+        let result = if down {
+            host.fill_down(range)
+        } else {
+            host.fill_right(range)
+        };
+        match result {
+            Ok(()) => self.data_changed(),
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Ctrl++ / Ctrl+-: whole-row or whole-column selections are inserted / deleted at once,
+    /// anything else asks with the Insert / Delete dialog.
+    fn insert_delete(&mut self, kind: InsDelKind) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        if !host.supports(EditOp::InsertDelete) {
+            self.toast(unsupported(EditOp::InsertDelete), true);
+            return;
+        }
+        let shape = self.shape();
+        if shape.rows == 0 || shape.cols == 0 {
+            return;
+        }
+        let r = self.grid.sel.range();
+        let full_rows = r.c0 == 0 && r.c1 + 1 >= shape.cols;
+        let full_cols = r.r0 == 0 && r.r1 + 1 >= shape.rows;
+        match direct_op(kind, r, full_rows, full_cols) {
+            Some(op) => self.apply_insdel(op),
+            None => self.insdel = Some(InsDelDialog::new(kind, r)),
+        }
+    }
+
+    /// Applies an insert/delete of rows or columns and keeps the selection on the same place.
+    fn apply_insdel(&mut self, op: InsDelOp) {
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        if self.grid.editor.is_some() {
+            self.grid.cancel_edit();
+        }
+        let result = match op {
+            InsDelOp::InsertRows { at, count } => host.insert_rows(at, count),
+            InsDelOp::DeleteRows { at, count } => host.delete_rows(at, count),
+            InsDelOp::InsertCols { at, count } => host.insert_cols(at, count),
+            InsDelOp::DeleteCols { at, count } => host.delete_cols(at, count),
+        };
+        if let Err(e) = result {
+            self.toast(e, true);
+            return;
+        }
+        self.data_changed();
+        let widths = &mut self.grid.metrics.col_w;
+        match op {
+            InsDelOp::InsertCols { at, count } if (at as usize) < widths.len() => {
+                let w = self.grid.metrics.default_col_w;
+                let at = at as usize;
+                widths.splice(at..at, std::iter::repeat_n(w, count as usize));
+            }
+            InsDelOp::DeleteCols { at, count } if (at as usize) < widths.len() => {
+                let end = (at as usize)
+                    .saturating_add(count as usize)
+                    .min(widths.len());
+                widths.drain(at as usize..end);
+            }
+            _ => {}
+        }
+        if matches!(
+            op,
+            InsDelOp::InsertCols { .. } | InsDelOp::DeleteCols { .. }
+        ) {
+            self.grid.clear_header_cache();
+            self.grid.sort_mark = None;
+        }
+        let shape = self.shape();
+        self.grid.sel.clamp(shape);
     }
 
     fn open_dialog(&mut self) {
@@ -525,9 +869,27 @@ impl VastgridApp {
     }
 
     fn dropped_files(&mut self, ctx: &Context) {
-        let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
-        if let Some(p) = dropped {
-            self.pending_open = Some(OpenReq::File(p));
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(p) = dropped.first() {
+            self.pending_open = Some(OpenReq::File(p.clone()));
+            if dropped.len() > 1 {
+                let name = p
+                    .file_name()
+                    .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into());
+                self.toast(
+                    format!(
+                        "{} files were dropped; only the first ({name}) was opened.",
+                        dropped.len()
+                    ),
+                    false,
+                );
+            }
             ctx.request_repaint();
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -557,20 +919,43 @@ impl VastgridApp {
     }
 
     fn menu_bar(&mut self, ctx: &Context) {
+        let label = |c: Command| shortcut_label(c, MAC).unwrap_or_default();
+        let clip = |k: &str| {
+            if MAC {
+                format!("Cmd+{k}")
+            } else {
+                format!("Ctrl+{k}")
+            }
+        };
         egui::TopBottomPanel::top("menu").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 let has_doc = self.host.is_some();
-                ui.menu_button("File", |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new("Open…").shortcut_text(ctx.format_shortcut(&SC_OPEN)),
-                        )
+                let supports = |op| self.host.as_ref().is_some_and(|h| h.supports(op));
+                let (can_replace, can_fill_down, can_fill_right, can_insdel) = (
+                    supports(EditOp::Replace),
+                    supports(EditOp::FillDown),
+                    supports(EditOp::FillRight),
+                    supports(EditOp::InsertDelete),
+                );
+                let item = |ui: &mut egui::Ui, enabled: bool, text: &str, sc: &str| {
+                    ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(sc))
                         .clicked()
-                    {
+                };
+                ui.menu_button("File", |ui| {
+                    if item(ui, true, "Open…", label(Command::Open)) {
                         ui.close_menu();
                         self.open_dialog();
                     }
-                    ui.menu_button("Open Recent", |ui| {
+                    let recent = ui.menu_button("Open Recent", |ui| {
+                        if !self.recent_checked {
+                            // Once per opening: drop files that were moved or deleted.
+                            self.recent_checked = true;
+                            let n = self.settings.recent.len();
+                            self.settings.recent.retain(|p| p.exists());
+                            if self.settings.recent.len() != n {
+                                self.save_settings();
+                            }
+                        }
                         if self.settings.recent.is_empty() {
                             ui.weak("No recent files");
                         }
@@ -601,6 +986,9 @@ impl VastgridApp {
                             self.pending_open = Some(OpenReq::File(p));
                         }
                     });
+                    if recent.inner.is_none() {
+                        self.recent_checked = false;
+                    }
                     ui.menu_button("Open Demo", |ui| {
                         if ui.button("1,000,000 rows × 26 columns").clicked() {
                             ui.close_menu();
@@ -612,21 +1000,11 @@ impl VastgridApp {
                         }
                     });
                     ui.separator();
-                    if ui
-                        .add_enabled(
-                            has_doc,
-                            egui::Button::new("Save As CSV…")
-                                .shortcut_text(ctx.format_shortcut(&SC_SAVE)),
-                        )
-                        .clicked()
-                    {
+                    if item(ui, has_doc, "Save As CSV…", label(Command::Save)) {
                         ui.close_menu();
                         self.save_dialog(SaveKind::Csv);
                     }
-                    if ui
-                        .add_enabled(has_doc, egui::Button::new("Save As Excel Workbook…"))
-                        .clicked()
-                    {
+                    if item(ui, has_doc, "Save As Excel Workbook…", "") {
                         ui.close_menu();
                         self.save_dialog(SaveKind::Xlsx);
                     }
@@ -637,74 +1015,87 @@ impl VastgridApp {
                     }
                 });
                 ui.menu_button("Edit", |ui| {
-                    ui.add_enabled_ui(has_doc, |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new("Undo")
-                                    .shortcut_text(ctx.format_shortcut(&SC_UNDO)),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.undo();
+                    let mut run = None;
+                    for (cmd, text, enabled) in [
+                        (Command::Undo, "Undo", has_doc),
+                        (Command::Redo, "Redo", has_doc),
+                    ] {
+                        if item(ui, enabled, text, label(cmd)) {
+                            run = Some(cmd);
                         }
-                        if ui
-                            .add(
-                                egui::Button::new("Redo")
-                                    .shortcut_text(ctx.format_shortcut(&SC_REDO)),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.redo();
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, "Cut", &clip("X")) {
+                        ui.close_menu();
+                        self.actions.push(GridAction::Cut);
+                    }
+                    if item(ui, has_doc, "Copy", &clip("C")) {
+                        ui.close_menu();
+                        self.actions.push(GridAction::Copy);
+                    }
+                    if item(ui, has_doc, "Paste", &clip("V")) {
+                        ui.close_menu();
+                        ctx.memory_mut(|m| m.request_focus(GridView::id()));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    }
+                    if item(ui, has_doc, "Clear Contents", label(Command::ClearContents)) {
+                        ui.close_menu();
+                        self.actions
+                            .push(GridAction::Clear(selected_ranges(&self.grid.sel)));
+                    }
+                    ui.separator();
+                    for (cmd, text, enabled) in [
+                        (Command::FillDown, "Fill Down", can_fill_down),
+                        (Command::FillRight, "Fill Right", can_fill_right),
+                    ] {
+                        if item(ui, enabled, text, label(cmd)) {
+                            run = Some(cmd);
                         }
-                        ui.separator();
-                        if ui.button("Cut").clicked() {
-                            ui.close_menu();
-                            self.actions.push(GridAction::Cut);
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, "Select All", label(Command::SelectAll)) {
+                        ui.close_menu();
+                        let shape = self.shape();
+                        self.grid.sel.select_all(shape);
+                    }
+                    for (cmd, text, enabled) in [
+                        (Command::Find, "Find…", has_doc),
+                        (Command::Replace, "Replace…", has_doc && can_replace),
+                        (Command::GoTo, "Go To…", has_doc),
+                    ] {
+                        if item(ui, enabled, text, label(cmd)) {
+                            run = Some(cmd);
                         }
-                        if ui.button("Copy").clicked() {
-                            ui.close_menu();
-                            self.actions.push(GridAction::Copy);
+                    }
+                    ui.separator();
+                    for (cmd, text) in [
+                        (Command::InsertCells, "Insert…"),
+                        (Command::DeleteCells, "Delete…"),
+                    ] {
+                        if item(ui, can_insdel, text, label(cmd)) {
+                            run = Some(cmd);
                         }
-                        if ui.button("Paste").clicked() {
-                            ui.close_menu();
-                            ctx.memory_mut(|m| m.request_focus(GridView::id()));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                        }
-                        if ui.button("Clear Contents").clicked() {
-                            ui.close_menu();
-                            self.actions
-                                .push(GridAction::Clear(selected_ranges(&self.grid.sel)));
-                        }
-                        ui.separator();
-                        if ui.button("Select All").clicked() {
-                            ui.close_menu();
-                            let shape = self.shape();
-                            self.grid.sel.select_all(shape);
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new("Find…")
-                                    .shortcut_text(ctx.format_shortcut(&SC_FIND)),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.find.open = true;
-                            self.find.focus = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new("Go To…")
-                                    .shortcut_text(ctx.format_shortcut(&SC_GOTO)),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.goto = Some((String::new(), true));
-                        }
-                    });
+                    }
+                    if let Some(cmd) = run {
+                        ui.close_menu();
+                        self.run_command(cmd, ctx);
+                    }
+                });
+                ui.menu_button("Data", |ui| {
+                    if item(ui, has_doc, "Sort…", "") {
+                        ui.close_menu();
+                        self.open_sort_dialog();
+                    }
+                    if item(ui, has_doc, "Filter…", label(Command::ToggleFilter)) {
+                        ui.close_menu();
+                        let col = self.grid.sel.active_cell().col;
+                        self.actions.push(GridAction::OpenFilter(col));
+                    }
+                    let active = self.host.as_ref().is_some_and(|h| h.view_active());
+                    if item(ui, active, "Clear sort/filter", "") {
+                        ui.close_menu();
+                        self.actions.push(GridAction::ClearFilter);
+                    }
                 });
                 ui.menu_button("View", |ui| {
                     ui.label(RichText::new("Theme").weak());
@@ -727,7 +1118,7 @@ impl VastgridApp {
                         let mut show = self.stats.is_some();
                         if ui.checkbox(&mut show, "Column statistics").changed() {
                             if show {
-                                let col = self.grid.sel.active.col;
+                                let col = self.grid.sel.active_cell().col;
                                 self.actions.push(GridAction::Stats(col));
                             } else {
                                 self.stats = None;
@@ -749,9 +1140,19 @@ impl VastgridApp {
         });
     }
 
+    /// Data > Sort…: a multi-level sort dialog over every column, starting on the active one.
+    fn open_sort_dialog(&mut self) {
+        let Some(svc) = &self.svc else {
+            return;
+        };
+        let m = svc.model();
+        let headers = (0..m.shape().cols).map(|c| m.col_header(c)).collect();
+        self.sort = Some(SortDialog::new(self.grid.sel.active_cell().col, headers));
+    }
+
     fn formula_bar(&mut self, ctx: &Context) {
         let shape = self.shape();
-        let active = self.grid.sel.active;
+        let active = self.grid.sel.active_cell();
         // The viewport worker answers edit-text requests: the UI thread never reads the model.
         // Ask again when the cell or the model's epoch changes; keep showing the last answer
         // for the same cell meanwhile (a file still indexing changes its epoch constantly).
@@ -782,7 +1183,13 @@ impl VastgridApp {
             .filter(|(c, _, _)| *c == active)
             .map(|f| f.2.clone());
         let name_id = egui::Id::new("vastgrid-name-box");
-        let bar_id = egui::Id::new("vastgrid-formula-bar");
+        let bar_id = GridView::formula_bar_id();
+        if self.grid.editor.is_some() && ctx.memory(|m| m.has_focus(bar_id)) {
+            self.grid.editor_keys(ctx, bar_id, shape, &mut self.actions);
+            if self.grid.editor.is_none() {
+                self.formula = None;
+            }
+        }
         egui::TopBottomPanel::top("formula").show(ctx, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -810,51 +1217,37 @@ impl VastgridApp {
                 ui.separator();
                 ui.label(RichText::new("fx").italics().weak());
                 let width = ui.available_width();
-                let resp = match &mut self.grid.editor {
-                    Some(ed) => ui.add(
-                        egui::TextEdit::singleline(&mut ed.text)
-                            .id(bar_id)
-                            .desired_width(width),
-                    ),
+                // Multi-line values: Alt+Enter adds a line (see `GridView::editor_keys`), plain
+                // Enter commits.
+                fn field(text: &mut String, bar_id: egui::Id, width: f32) -> egui::TextEdit<'_> {
+                    egui::TextEdit::multiline(text)
+                        .id(bar_id)
+                        .desired_width(width)
+                        .desired_rows(1)
+                        .return_key(None)
+                        .lock_focus(true)
+                }
+                match &mut self.grid.editor {
+                    Some(ed) => {
+                        ui.add(field(&mut ed.text, bar_id, width));
+                    }
                     None => {
                         // Until the worker has answered for this cell the bar is read-only, so
                         // an edit can never start from a blank stand-in for the real text.
                         let ready = fresh_formula.is_some();
                         let original = fresh_formula.unwrap_or_default();
                         let mut text = original.clone();
-                        let r = ui.add_enabled(
-                            ready,
-                            egui::TextEdit::singleline(&mut text)
-                                .id(bar_id)
-                                .desired_width(width),
-                        );
+                        let r = ui.add_enabled(ready, field(&mut text, bar_id, width));
                         if r.gained_focus() || r.changed() {
                             self.grid.begin_edit(text, false);
                             if let Some(ed) = &mut self.grid.editor {
                                 ed.initial = Some(original);
+                                ed.typed = false;
                             }
                         }
-                        r
-                    }
-                };
-                if resp.lost_focus() && self.grid.editor.is_some() {
-                    let (enter, esc, tab) = ui.input(|i| {
-                        (
-                            i.key_pressed(Key::Enter),
-                            i.key_pressed(Key::Escape),
-                            i.key_pressed(Key::Tab),
-                        )
-                    });
-                    if esc {
-                        self.grid.cancel_edit();
-                    } else if enter || tab {
-                        let (dr, dc) = if tab { (0, 1) } else { (1, 0) };
-                        self.grid.commit_edit(dr, dc, shape, &mut self.actions);
-                    }
-                    if self.grid.editor.is_none() {
-                        ctx.memory_mut(|m| m.request_focus(GridView::id()));
                     }
                 }
+                crate::grid_view::lock_editor_keys(ctx, bar_id);
             });
             ui.add_space(2.0);
         });
@@ -881,7 +1274,7 @@ impl VastgridApp {
         let digits: String = t.chars().filter(|c| *c != ',' && *c != '_').collect();
         if let Ok(n) = digits.parse::<u64>() {
             if n >= 1 {
-                let col = self.grid.sel.active.col;
+                let col = self.grid.sel.active_cell().col;
                 self.grid.go_to(n - 1, col, shape);
                 return;
             }
@@ -889,99 +1282,92 @@ impl VastgridApp {
         self.toast(format!("“{t}” is not a cell reference or row number"), true);
     }
 
-    fn find_bar(&mut self, ctx: &Context) {
+    /// The Find & Replace panel (Ctrl+F / Ctrl+H) as a top panel.
+    fn find_panel(&mut self, ctx: &Context) {
+        self.find.panel.status = self.find.status();
+        let mut outcome = FindOutcome::None;
         egui::TopBottomPanel::top("find").show(ctx, |ui| {
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label("Find");
-                let id = egui::Id::new("vastgrid-find");
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.find.text)
-                        .id(id)
-                        .hint_text("Search all cells")
-                        .desired_width(240.0),
-                );
-                if self.find.focus {
-                    r.request_focus();
-                    self.find.focus = false;
-                }
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let shift = ui.input(|i| i.modifiers.shift);
-                ui.checkbox(&mut self.find.case_sensitive, "Match case");
-                ui.checkbox(&mut self.find.whole_cell, "Whole cell");
-                let key = (
-                    self.find.text.clone(),
-                    self.find.case_sensitive,
-                    self.find.whole_cell,
-                );
-                let fresh = self.find.searched.as_ref() == Some(&key);
-                let prev = ui
-                    .button("▲")
-                    .on_hover_text("Previous match (Shift+Enter)")
-                    .clicked();
-                let next = ui.button("▼").on_hover_text("Next match (Enter)").clicked();
-                if (enter || next || prev) && !fresh && !self.find.text.is_empty() {
-                    self.find.hits.clear();
-                    self.find.current = None;
-                    self.find.searching = true;
-                    self.find.searched = Some(key);
-                    if let Some(h) = &mut self.host {
-                        h.search(SearchQuery {
-                            needle: self.find.text.clone(),
-                            case_sensitive: self.find.case_sensitive,
-                            whole_cell: self.find.whole_cell,
-                            col: None,
-                        });
-                    }
-                } else if (enter || next || prev) && fresh && !self.find.hits.is_empty() {
-                    let n = self.find.hits.len();
-                    let back = prev || (enter && shift);
-                    let cur = self.find.current.unwrap_or(0);
-                    let i = if back {
-                        (cur + n - 1) % n
-                    } else {
-                        (cur + 1) % n
-                    };
-                    self.find.current = Some(i);
-                    let h = self.find.hits[i];
-                    let shape = self.shape();
-                    self.grid.go_to(h.row, h.col, shape);
-                    if enter {
-                        r.request_focus();
-                    }
-                }
-                if self.find.searching {
-                    ui.spinner();
-                    ui.weak("Searching…");
-                } else if self.find.searched.is_some() {
-                    let n = self.find.hits.len();
-                    let more = if n >= crate::host::DEMO_SEARCH_LIMIT {
-                        "+"
-                    } else {
-                        ""
-                    };
-                    if n == 0 {
-                        ui.weak("No results");
-                    } else {
-                        ui.weak(format!(
-                            "{} of {}{more}",
-                            self.find.current.map_or(0, |c| c + 1),
-                            group_digits(n as u64)
-                        ));
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("✕").on_hover_text("Close (Esc)").clicked()
-                        || (ctx.memory(|m| m.has_focus(id))
-                            && ui.input(|i| i.key_pressed(Key::Escape)))
-                    {
-                        self.find.open = false;
-                        ctx.memory_mut(|m| m.request_focus(GridView::id()));
-                    }
-                });
-            });
+            outcome = self.find.panel.ui(ui);
             ui.add_space(2.0);
         });
+        match outcome {
+            FindOutcome::None => {}
+            FindOutcome::Search(q) => self.start_search(q),
+            FindOutcome::Next | FindOutcome::Prev => {
+                let back = outcome == FindOutcome::Prev;
+                match self.find.panel.query() {
+                    // The data changed since the last search: search again first.
+                    Some(q) if self.find.query.as_ref() != Some(&q) => self.start_search(q),
+                    _ => self.step_hit(back),
+                }
+            }
+            FindOutcome::ReplaceOne { query, with } => self.replace_one(query, &with),
+            FindOutcome::ReplaceAll { query, with } => {
+                if let Some(h) = &mut self.host {
+                    if let Err(e) = h.replace_all(query, with) {
+                        self.toast(e, true);
+                    }
+                }
+            }
+            FindOutcome::Close => {
+                self.find.panel.open = false;
+                ctx.memory_mut(|m| m.request_focus(GridView::id()));
+            }
+        }
+    }
+
+    fn start_search(&mut self, q: SearchQuery) {
+        self.find.reset_hits();
+        self.find.note = None;
+        self.find.searching = true;
+        self.find.query = Some(q.clone());
+        if let Some(h) = &mut self.host {
+            h.search(q);
+        }
+    }
+
+    /// Next (`back` = previous) search hit, wrapping around.
+    fn step_hit(&mut self, back: bool) {
+        let n = self.find.hits.len();
+        if n == 0 {
+            return;
+        }
+        self.find.note = None;
+        let i = match self.find.current {
+            None => 0,
+            Some(c) if back => (c + n - 1) % n,
+            Some(c) => (c + 1) % n,
+        };
+        self.find.current = Some(i);
+        let h = self.find.hits[i];
+        let shape = self.shape();
+        self.grid.go_to(h.row, h.col, shape);
+    }
+
+    /// Replace: replaces the matches in the current hit's cell, then searches again and moves to
+    /// the next hit after it. Without a current hit for this query it searches first.
+    fn replace_one(&mut self, query: SearchQuery, with: &str) {
+        let hit = self
+            .find
+            .current
+            .filter(|_| self.find.query.as_ref() == Some(&query))
+            .and_then(|i| self.find.hits.get(i).copied());
+        let Some(h) = hit else {
+            self.start_search(query);
+            return;
+        };
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        match host.replace_in_cell(h.row, h.col, &query, with) {
+            Ok(_) => {
+                self.data_changed();
+                self.start_search(query);
+                self.find.resume_after = Some(h);
+            }
+            Err(e) => self.toast(e, true),
+        }
     }
 
     fn status_bar(&mut self, ctx: &Context, pal: &Palette) {
@@ -1007,6 +1393,14 @@ impl VastgridApp {
                             .desired_width(120.0)
                             .text(format!("Indexing {:.0}%", f * 100.0)),
                     );
+                }
+                if self
+                    .jump_since
+                    .is_some_and(|t| t.elapsed() >= JUMP_STATUS_AFTER)
+                {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label("Searching for data edge…");
                 }
                 let status = self.host.as_ref().and_then(|h| h.job_status());
                 if let Some(js) = status {
@@ -1195,6 +1589,52 @@ impl VastgridApp {
                 FilterOutcome::Open => {}
             }
         }
+        if let Some(dlg) = &mut self.sort {
+            let mut open = true;
+            let mut outcome = SortOutcome::None;
+            egui::Window::new("Sort")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 80.0))
+                .open(&mut open)
+                .show(ctx, |ui| outcome = dlg.ui(ui));
+            match outcome {
+                SortOutcome::Apply(keys) => {
+                    self.sort = None;
+                    if let (Some(h), Some(first)) = (&mut self.host, keys.first().copied()) {
+                        h.sort(keys);
+                        self.grid.sort_mark = Some((first.col, first.descending));
+                    }
+                    ctx.memory_mut(|m| m.request_focus(GridView::id()));
+                }
+                SortOutcome::Cancel => self.sort = None,
+                SortOutcome::None if !open => self.sort = None,
+                SortOutcome::None => {}
+            }
+        }
+        if let Some(dlg) = &mut self.insdel {
+            let mut open = true;
+            let mut outcome = InsDelOutcome::None;
+            let title = match dlg.kind {
+                InsDelKind::Insert => "Insert",
+                InsDelKind::Delete => "Delete",
+            };
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 80.0))
+                .open(&mut open)
+                .show(ctx, |ui| outcome = dlg.ui(ui));
+            match outcome {
+                InsDelOutcome::Apply(op) => {
+                    self.insdel = None;
+                    self.apply_insdel(op);
+                }
+                InsDelOutcome::Cancel => self.insdel = None,
+                InsDelOutcome::None if !open => self.insdel = None,
+                InsDelOutcome::None => {}
+            }
+        }
         if self.show_about {
             egui::Window::new("About vastgrid")
                 .collapsible(false)
@@ -1277,10 +1717,35 @@ impl VastgridApp {
                 GridAction::SetCell { .. } | GridAction::Clear(_) | GridAction::Paste { .. }
             )
         }) {
-            // The formula bar must not offer the pre-edit text as the cell's content.
+            // The formula bar must not offer the pre-edit text as the cell's content, and a
+            // pending Ctrl+Arrow jump was computed over the old data.
             self.formula = None;
+            self.cancel_jump();
         }
+        let mut jumped = false;
         for a in actions {
+            let a = match a {
+                GridAction::Jump { key, extend } => {
+                    self.push_jump(key, extend);
+                    jumped = true;
+                    continue;
+                }
+                GridAction::Command(c) => {
+                    self.run_command(c, ctx);
+                    continue;
+                }
+                GridAction::InsDel(op) => {
+                    self.apply_insdel(op);
+                    continue;
+                }
+                GridAction::Paste { row, col, text } => GridAction::Paste {
+                    row,
+                    col,
+                    // A richer clipboard flavour (HTML tables from other spreadsheets) wins.
+                    text: self.clipboard.paste_html_as_tsv().unwrap_or(text),
+                },
+                a => a,
+            };
             let Some(host) = &mut self.host else {
                 continue;
             };
@@ -1349,6 +1814,7 @@ impl VastgridApp {
                     self.view_changed();
                     Ok(())
                 }
+                GridAction::Jump { .. } | GridAction::Command(_) | GridAction::InsDel(_) => Ok(()),
                 GridAction::Stats(col) => {
                     host.column_stats(col);
                     let name = self
@@ -1367,7 +1833,12 @@ impl VastgridApp {
                 self.toast(e, true);
             }
         }
+        let shape = self.shape();
         self.grid.sel.clamp(shape);
+        if jumped {
+            // Short jumps land in this frame.
+            self.drain_jumps(ctx, JUMP_WAIT);
+        }
         ctx.request_repaint();
     }
 

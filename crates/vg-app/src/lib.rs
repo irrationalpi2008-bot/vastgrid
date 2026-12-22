@@ -1,7 +1,7 @@
 //! vastgrid desktop application (egui/eframe): presentation and wiring only, no data logic.
 //!
-//! - [`app::VastgridApp`]: menu bar, formula bar, find bar, grid, stats panel, status bar,
-//!   dialogs and toasts.
+//! - [`app::VastgridApp`]: menu bar, formula bar, Find & Replace panel, grid, stats panel,
+//!   status bar, dialogs and toasts.
 //! - [`grid_view::GridView`]: the custom painted, virtualized grid widget.
 //! - [`host::DocumentHost`]: the only door to data, with a demo implementation over
 //!   `vg_grid::DemoModel` and (feature `doc`) one over `vg_doc::Document`.
