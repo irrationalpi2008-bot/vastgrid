@@ -966,6 +966,16 @@ impl<'a> Ev<'a> {
         if self.aborted.get() {
             return R::V(verr(ErrorKind::Calc));
         }
+        if self.dynamic && !sc && LOOKUPS.contains(&name) {
+            // Array context of a spilling formula: a multi-cell lookup value is lifted (one
+            // result per cell) instead of implicitly intersected, so pass it as an array.
+            if let Some(Arg::Ref(sr)) = av.first() {
+                if sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1 {
+                    let sr = *sr;
+                    av[0] = Arg::Val(self.ref_array_full(&sr));
+                }
+            }
+        }
         if sc && !spec.flags.contains(FnFlags::ARRAY_NATIVE) {
             // Scalar context: multi-cell references passed to scalar parameters are implicitly
             // intersected with the formula's cell instead of being lifted to an array.
@@ -1437,6 +1447,9 @@ impl EvalCtx for SkipSubtotals<'_, '_> {
         self.ev.cancelled()
     }
 }
+
+/// Lookup functions whose first argument (the lookup value) lifts over arrays.
+const LOOKUPS: [&str; 6] = ["VLOOKUP", "HLOOKUP", "LOOKUP", "MATCH", "XLOOKUP", "XMATCH"];
 
 /// Strips the `_xlfn.` / `_xlws.` file prefixes kept on names the parser does not know, so a
 /// function registered later still evaluates.

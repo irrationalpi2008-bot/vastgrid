@@ -1993,8 +1993,15 @@ note = "wildcard first-to-last"
 formula = "XLOOKUP(D1:D2,A1:A5,B1:B5)"
 inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50, D1 = "cherry", D2 = "banana" }
 array = '{30;20}'
-status = "unverified"
-note = "range lookup_value lifts in a spilling formula; depends on vg-formula passing multi-cell lookup-value references as arrays in dynamic context (the function cannot tell legacy implicit intersection from spilling)"
+status = "verified"
+note = "range lookup_value lifts in a spilling formula (one result per lookup cell)"
+
+[[case]]
+formula = "MATCH(D1:D2,A1:A5,0)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", D1 = "cherry", D2 = "banana" }
+array = '{3;2}'
+status = "verified"
+note = "range lookup_value lifts in a spilling formula"
 
 [[case]]
 formula = "XLOOKUP(D1:D5,A1:A5,B1:B5)"
