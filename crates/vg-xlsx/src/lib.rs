@@ -8,6 +8,21 @@
 //! formula groups). Sheet 0 starts loading immediately and `open_workbook` returns as soon as its
 //! first rows are readable; other sheets load on their first `sheet(i)` call.
 //!
+//! ## Memory budget
+//! All sheets of a workbook can share one memory budget ([`ReadOptions::memory_budget`],
+//! opt-in; recommended [`DEFAULT_MEMORY_BUDGET`] = 2 GiB) covering the string pool and every
+//! sheet store. Loaders account in steps (one compare-and-swap per 256 KiB or row batch, never an
+//! atomic per cell). When a sheet's next rows do not fit, it stops at the previous row boundary
+//! and keeps the rows loaded so far; the budget is then exhausted for the whole workbook (other
+//! loaders stop at their next batch, sheets opened later are not read). This is a truncation,
+//! not an error: `wait_loaded` is `Ok`, but `info().rows_exact` stays false and progress stays
+//! below 1.0, a [`BudgetStop`] is available from [`XlsxSheet::truncated`] /
+//! [`XlsxBook::budget_exceeded`], and the loss is spelled out in [`XlsxBook::warnings`] and
+//! `dropped_on_save()`. Enable it only if the caller treats a loaded-but-truncated sheet as
+//! finished (until `TableInfo` gains a completion flag, consumers waiting for `rows_exact` would
+//! wait forever). `max_cells`, by contrast, is a hard limit that fails with
+//! `CoreError::Unsupported`.
+//!
 //! # Writer
 //! [`write_workbook`] streams `SheetFeed`s into `<out>.tmp` and renames it over `out`. Memory is
 //! constant apart from the shared-string dedupe map (bounded), see [`WriteReport`].
@@ -27,6 +42,7 @@ use std::path::{Path, PathBuf};
 use vg_core::{Cancel, DateSystem, DefinedName, Result, SheetFeed, StyleSheet};
 
 mod book;
+mod budget;
 mod datefmt;
 mod opc;
 mod reader;
@@ -36,10 +52,23 @@ mod store;
 mod util;
 mod writer;
 
+pub use budget::BudgetStop;
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
 pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};
 
+/// Recommended value for [`ReadOptions::memory_budget`]: 2 GiB. Not the default (the budget is
+/// opt-in, see there).
+///
+/// A fixed value rather than a share of physical RAM: it behaves the same on every machine and
+/// in CI, needs no platform-specific (unsafe/FFI) RAM query, and is far above what real
+/// workbooks need (the perf budget's 1,048,576 x 20 numeric sheet takes ~170 MB, so 2 GiB holds
+/// roughly 100-250 M populated cells) while leaving room on an 8 GB machine for the rest of the
+/// app (edit overlays, sort files, formula engine).
+pub const DEFAULT_MEMORY_BUDGET: usize = 2 << 30;
+
+/// Options for [`open_workbook`] / [`open_workbook_bytes`]. Construct with
+/// `ReadOptions { field: .., ..Default::default() }`; new fields are added with defaults.
 #[derive(Clone, Debug, Default)]
 pub struct ReadOptions {
     /// Refuse (CoreError::Unsupported) workbooks with more populated cells than this.
@@ -47,6 +76,57 @@ pub struct ReadOptions {
     /// Where to spill cold column chunks; None = std::env::temp_dir().
     /// Reserved: spilling is not implemented yet (the store is in memory, ~8-16 B per cell).
     pub spill_dir: Option<PathBuf>,
+    /// Cap, in bytes, on what one workbook's loaded data may hold in memory across ALL its
+    /// sheets: the shared string pool and shared-string table plus every sheet's cell store
+    /// (cells, style runs, formula side tables). Default `None` = unlimited;
+    /// [`DEFAULT_MEMORY_BUDGET`] (2 GiB) is the recommended value.
+    ///
+    /// **Opt-in.** Only enable it once the caller treats "load finished but truncated" as done:
+    /// a truncated sheet keeps `info().rows_exact == false` for good, and the frozen
+    /// `TableInfo` has no way yet to say "finished, but incomplete", so a consumer that waits for
+    /// `rows_exact` (vg-doc's whole-sheet save, view relaunch, "still loading" checks) would wait
+    /// forever. A `TableInfo` completion flag is tracked in an "API change" issue; until it
+    /// lands, callers must check [`XlsxSheet::is_loaded`] + [`XlsxSheet::truncated`] themselves.
+    ///
+    /// Unlike `max_cells` this is not an error: when a sheet's next rows do not fit, that sheet
+    /// stops loading cleanly at a row boundary and keeps every row loaded so far. From then on
+    /// the budget is exhausted for the whole workbook: other sheets that are still loading stop
+    /// at their next batch, and sheets first opened later are not read (except parts under
+    /// 2 KB, which are parsed so that an empty sheet is not reported as lost). A truncated
+    /// sheet:
+    /// * finishes normally: `wait_loaded()` is `Ok`, `load_error()` is `None`, `is_loaded()`
+    ///   is true; [`XlsxSheet::truncated`] / [`XlsxBook::budget_exceeded`] return a
+    ///   [`BudgetStop`];
+    /// * keeps `info().rows_exact == false` for good (the file has more rows than the table
+    ///   serves; `rows` is the number of rows actually loaded and no longer grows) and its
+    ///   `info().progress` stays below 1.0 (the share of the sheet XML read);
+    /// * is described in `XlsxBook::warnings()` ([`BudgetStop::message`]) and in
+    ///   `dropped_on_save()`, so saving it never silently loses the unloaded rows.
+    ///
+    /// If a load fails with an error and the budget refuses the rows parsed before the error,
+    /// the sheet reports both the error and a [`BudgetStop`]. If the budget stops reading
+    /// sharedStrings.xml at open, a warning says so and no sheet rows are loaded.
+    ///
+    /// Accounting never costs an atomic per cell. Loaders add an estimate (32 bytes per cell
+    /// plus formula texts) to a local counter and reserve it with one compare-and-swap every
+    /// 256 KiB and when a batch (at most 2,048 rows / 65,536 cells) is committed; the store's
+    /// exact growth then replaces the estimate. New strings are reserved before they are added
+    /// whenever the pool's uncharged growth reaches 256 KiB. With several sheets loading at once,
+    /// a reservation is judged against the others' unsettled (over-)estimates too, so the exact
+    /// stop row can differ between runs by up to one batch. Slack: the cap can be exceeded by
+    /// at most
+    /// * per concurrently loading sheet, how much its batch being applied outgrows its estimate
+    ///   (normally negative: dense cells cost 8 bytes; at worst one container capacity doubling
+    ///   such as the formula map's), plus
+    /// * under 256 KiB of not-yet-charged string-pool growth for the whole workbook, plus
+    /// * memory that is not accounted at all: per loader, the parse buffers of the current cell
+    ///   (its text, at most 16 MiB in a pathological file, normally bytes) and the XML/zip read
+    ///   buffers (tens of KiB).
+    ///
+    /// The tests assert peak usage <= budget + 1 MiB with two loaders in parallel. Admission is
+    /// conservative, so up to ~2 MiB of the budget may stay unused. The budget is per workbook
+    /// and is released when it is dropped.
+    pub memory_budget: Option<usize>,
 }
 
 #[derive(Clone, Debug)]

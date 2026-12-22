@@ -7,6 +7,7 @@
 //! about 8 bytes per cell plus the style runs.
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::hash::BuildHasher;
+use std::mem::size_of;
 use vg_core::{ErrorKind, StyleId};
 
 pub(crate) const CHUNK_BITS: u32 = 12;
@@ -104,10 +105,15 @@ impl Chunk {
         }
     }
 
-    fn set(&mut self, off: usize, val: u64) {
+    /// Stores `val`; returns the change in [`Chunk::bytes`].
+    fn set(&mut self, off: usize, val: u64) -> isize {
         match self {
-            Chunk::Dense(d) => d[off] = val,
+            Chunk::Dense(d) => {
+                d[off] = val;
+                0
+            }
             Chunk::Sparse(v) => {
+                let cap0 = v.capacity();
                 let o = off as u16;
                 match v.last() {
                     Some(&(last, _)) if last < o => v.push((o, val)),
@@ -123,11 +129,14 @@ impl Chunk {
                         d[o as usize] = x;
                     }
                     *self = Chunk::Dense(d);
+                    return (CHUNK * 8) as isize - (cap0 * 16) as isize;
                 }
+                (v.capacity() as isize - cap0 as isize) * 16
             }
         }
     }
 
+    #[cfg(test)]
     fn bytes(&self) -> usize {
         match self {
             Chunk::Dense(_) => CHUNK * 8,
@@ -184,9 +193,13 @@ impl Column {
         }
     }
 
-    pub fn set(&mut self, row: u32, v: u64) {
+    /// Stores `v` at `row`; returns the change in [`Column::bytes`] (kept incrementally by
+    /// [`SheetData`] so the memory budget costs no per-cell scan).
+    pub fn set(&mut self, row: u32, v: u64) -> isize {
         let ci = row >> CHUNK_BITS;
         let off = row as usize & (CHUNK - 1);
+        let cap0 = self.chunks.capacity();
+        let n0 = self.chunks.len();
         // Fast path: sequential loading writes into the last chunk or appends a new one.
         let i = match self.chunks.last() {
             Some(&(k, _)) if k == ci => self.chunks.len() - 1,
@@ -207,7 +220,11 @@ impl Column {
                 self.chunks.len() - 1
             }
         };
-        self.chunks[i].1.set(off, v);
+        let d = self.chunks[i].1.set(off, v);
+        // A new chunk starts as an empty sparse Vec with capacity 1 (16 bytes).
+        let new_chunk = (self.chunks.len() - n0) as isize * 16;
+        d + new_chunk
+            + (self.chunks.capacity() as isize - cap0 as isize) * size_of::<(u32, Chunk)>() as isize
     }
 
     pub fn style(&self, row: u32) -> StyleId {
@@ -283,11 +300,12 @@ impl Column {
         }
     }
 
-    /// Approximate heap bytes.
+    /// Approximate heap bytes (the reference for `SheetData`'s incremental count).
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self.chunks.iter().map(|(_, c)| c.bytes()).sum::<usize>()
-            + self.chunks.capacity() * std::mem::size_of::<(u32, Chunk)>()
-            + self.styles.capacity() * std::mem::size_of::<StyleRun>()
+            + self.chunks.capacity() * size_of::<(u32, Chunk)>()
+            + self.styles.capacity() * size_of::<StyleRun>()
     }
 }
 
@@ -307,6 +325,13 @@ pub(crate) struct SheetData {
     formulas: FxHashMap<u64, u32>,
     pub ftexts: Vec<Box<str>>,
     pub groups: Vec<SharedGroup>,
+    /// [`SheetData::recompute_bytes`], maintained incrementally by every mutator.
+    bytes: usize,
+}
+
+#[inline]
+fn add(total: &mut usize, d: isize) {
+    *total = total.saturating_add_signed(d);
 }
 
 #[inline]
@@ -324,13 +349,16 @@ impl SheetData {
     fn col_mut(&mut self, col: u32) -> &mut Column {
         let c = col as usize;
         if self.cols.len() <= c {
+            let cap0 = self.cols.capacity();
             self.cols.resize_with(c + 1, Column::default);
+            self.bytes += (self.cols.capacity() - cap0) * size_of::<Column>();
         }
         &mut self.cols[c]
     }
 
     pub fn set(&mut self, row: u32, col: u32, v: u64) {
-        self.col_mut(col).set(row, v);
+        let d = self.col_mut(col).set(row, v);
+        add(&mut self.bytes, d);
     }
 
     #[inline]
@@ -339,32 +367,58 @@ impl SheetData {
     }
 
     pub fn set_style(&mut self, row: u32, col: u32, s: StyleId) {
-        self.col_mut(col).set_style(row, s);
+        let c = self.col_mut(col);
+        let cap0 = c.styles.capacity();
+        c.set_style(row, s);
+        let d = (c.styles.capacity() as isize - cap0 as isize) * size_of::<StyleRun>() as isize;
+        add(&mut self.bytes, d);
     }
 
     pub fn style(&self, row: u32, col: u32) -> StyleId {
         self.cols.get(col as usize).map_or(0, |c| c.style(row))
     }
 
+    /// Bytes of the formula side tables' containers (texts excluded).
+    fn side_bytes(&self) -> usize {
+        self.formulas.capacity() * 16
+            + self.ftexts.capacity() * size_of::<Box<str>>()
+            + self.groups.capacity() * size_of::<SharedGroup>()
+    }
+
+    /// Runs a side-table mutation and accounts for its container growth.
+    fn side<T>(&mut self, f: impl FnOnce(&mut SheetData) -> T) -> T {
+        let b0 = self.side_bytes();
+        let r = f(self);
+        let b1 = self.side_bytes();
+        add(&mut self.bytes, b1 as isize - b0 as isize);
+        r
+    }
+
     pub fn set_formula_text(&mut self, row: u32, col: u32, text: Box<str>) {
-        let id = self.ftexts.len() as u32;
-        self.ftexts.push(text);
-        self.formulas.insert(fkey(row, col), id);
+        self.bytes += text.len();
+        self.side(|d| {
+            let id = d.ftexts.len() as u32;
+            d.ftexts.push(text);
+            d.formulas.insert(fkey(row, col), id);
+        })
     }
 
     /// Registers a shared-formula master; returns the group id.
     pub fn add_group(&mut self, row: u32, col: u32, text: Box<str>) -> u32 {
-        let t = self.ftexts.len() as u32;
-        self.ftexts.push(text);
-        let g = self.groups.len() as u32;
-        self.groups.push(SharedGroup { row, col, text: t });
-        self.formulas.insert(fkey(row, col), g | SHARED_BIT);
-        g
+        self.bytes += text.len();
+        self.side(|d| {
+            let t = d.ftexts.len() as u32;
+            d.ftexts.push(text);
+            let g = d.groups.len() as u32;
+            d.groups.push(SharedGroup { row, col, text: t });
+            d.formulas.insert(fkey(row, col), g | SHARED_BIT);
+            g
+        })
     }
 
     pub fn set_formula_group(&mut self, row: u32, col: u32, group: u32) {
         if (group as usize) < self.groups.len() {
-            self.formulas.insert(fkey(row, col), group | SHARED_BIT);
+            self.side(|d| d.formulas.insert(fkey(row, col), group | SHARED_BIT));
         }
     }
 
@@ -382,12 +436,20 @@ impl SheetData {
         }
     }
 
-    /// Approximate heap bytes (for budgets and the PR's bytes-per-cell numbers).
+    /// Approximate heap bytes (for the memory budget and the bytes-per-cell numbers). O(1): kept
+    /// up to date by every mutator; equal to [`SheetData::recompute_bytes`].
+    #[inline]
     pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Heap bytes computed from scratch (column chunks, style runs, formula side tables).
+    #[cfg(test)]
+    pub fn recompute_bytes(&self) -> usize {
         self.cols.iter().map(Column::bytes).sum::<usize>()
-            + self.cols.capacity() * std::mem::size_of::<Column>()
-            + self.formulas.capacity() * 16
-            + self.ftexts.iter().map(|t| t.len() + 16).sum::<usize>()
+            + self.cols.capacity() * size_of::<Column>()
+            + self.side_bytes()
+            + self.ftexts.iter().map(|t| t.len()).sum::<usize>()
     }
 }
 
@@ -398,27 +460,71 @@ pub(crate) struct StringPool {
     heads: FxHashMap<u64, u32>,
     next: Vec<u32>,
     bytes: usize,
+    /// `bytes()` already charged to the workbook's memory budget.
+    charged: usize,
 }
 
 const NONE: u32 = u32::MAX;
 
 impl StringPool {
+    #[cfg(test)]
     pub fn intern(&mut self, s: &str) -> u32 {
+        self.intern_checked(s, |_, _| true).unwrap_or(0)
+    }
+
+    /// Like [`StringPool::intern`], but a string that is not in the pool yet is only added if
+    /// `admit(pool, bound)` agrees, where `bound` is an upper bound of the bytes it will add to
+    /// [`StringPool::bytes`] (text plus any index reallocation). `None` when refused.
+    pub fn intern_checked(
+        &mut self,
+        s: &str,
+        admit: impl FnOnce(&mut StringPool, usize) -> bool,
+    ) -> Option<u32> {
         let h = FxBuildHasher.hash_one(s);
         let mut cur = self.heads.get(&h).copied().unwrap_or(NONE);
         let head = cur;
         while cur != NONE {
             if &*self.strs[cur as usize] == s {
-                return cur;
+                return Some(cur);
             }
             cur = self.next[cur as usize];
+        }
+        let bound = self.growth_bound(s.len());
+        if !admit(self, bound) {
+            return None;
         }
         let id = self.strs.len() as u32;
         self.strs.push(s.into());
         self.next.push(head);
         self.heads.insert(h, id);
         self.bytes += s.len();
-        id
+        Some(id)
+    }
+
+    /// Upper bound of the growth of [`StringPool::bytes`] when a new string of `len` bytes is
+    /// added: its text plus the reallocation of any index structure that is full.
+    fn growth_bound(&self, len: usize) -> usize {
+        fn vec_growth(len: usize, cap: usize, elem: usize) -> usize {
+            if len < cap {
+                0
+            } else {
+                ((cap * 2).max(cap + 1).max(4) - cap) * elem
+            }
+        }
+        let map = if self.heads.len() >= self.heads.capacity() {
+            // hashbrown at most doubles its buckets: new capacity <= 2 * cap + 3.
+            (self.heads.capacity() + 8) * 16
+        } else {
+            0
+        };
+        len + vec_growth(self.strs.len(), self.strs.capacity(), size_of::<Box<str>>())
+            + vec_growth(self.next.len(), self.next.capacity(), 4)
+            + map
+    }
+
+    /// Growth of [`StringPool::bytes`] not charged to the memory budget yet.
+    pub fn uncharged(&self) -> usize {
+        self.bytes().saturating_sub(self.charged)
     }
 
     #[inline]
@@ -431,8 +537,20 @@ impl StringPool {
         self.strs.len()
     }
 
+    /// Bytes added since the last call (the pool never shrinks); for the memory budget.
+    pub fn take_uncharged(&mut self) -> usize {
+        let b = self.bytes();
+        let d = b.saturating_sub(self.charged);
+        self.charged = b;
+        d
+    }
+
+    /// Heap bytes: string bytes plus the capacity of the index structures.
     pub fn bytes(&self) -> usize {
-        self.bytes + self.strs.len() * 28
+        self.bytes
+            + self.strs.capacity() * size_of::<Box<str>>()
+            + self.next.capacity() * 4
+            + self.heads.capacity() * 16
     }
 }
 
@@ -507,13 +625,21 @@ mod tests {
             Some(FormulaRef::Shared { row: 1, col: 0, .. })
         ));
         assert!(d.formula(3, 0).is_none());
+        assert_eq!(d.bytes(), d.recompute_bytes());
         let mut p = StringPool::default();
         let a = p.intern("x");
         let b = p.intern("y");
+        for i in 0..1000 {
+            let before = p.bytes();
+            let t = format!("s{i}");
+            let bound = p.growth_bound(t.len());
+            p.intern(&t);
+            assert!(p.bytes() - before <= bound, "string {i}");
+        }
         assert_eq!(p.intern("x"), a);
         assert_ne!(a, b);
         assert_eq!(p.get(b), "y");
-        assert_eq!(p.len(), 2);
+        assert_eq!(p.len(), 1002);
     }
 
     #[test]
@@ -526,6 +652,7 @@ mod tests {
         }
         let bytes = d.bytes();
         assert!(bytes < 4 << 20, "store uses {bytes} bytes");
+        assert_eq!(bytes, d.recompute_bytes());
         for c in [0, 1, 8_000, 16_383] {
             assert_eq!(
                 Cell::decode(d.get(1_048_575, c)),
@@ -616,6 +743,12 @@ mod tests {
                 }
                 .encode();
                 d.set(row, col, v);
+                if step % 7 == 0 {
+                    d.set_style(row, col, (step % 5) as StyleId);
+                }
+                if step % 11 == 0 {
+                    d.set_formula_text(row, col, format!("A{step}").into());
+                }
                 model.insert((row, col), v);
                 written.push((row, col));
                 if step % 997 == 0 {
@@ -626,6 +759,7 @@ mod tests {
             for (&(r, c), &v) in &model {
                 assert_eq!(d.get(r, c), v, "seed {seed} row {r} col {c}");
             }
+            assert_eq!(d.bytes(), d.recompute_bytes(), "seed {seed}: tracked bytes");
             for col in &d.cols {
                 assert!(col.chunks.windows(2).all(|w| w[0].0 < w[1].0));
             }

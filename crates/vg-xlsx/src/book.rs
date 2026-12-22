@@ -1,5 +1,6 @@
 //! Workbook-level parts: workbook.xml (sheets, props, defined names), styles.xml and
 //! sharedStrings.xml.
+use crate::budget::Budget;
 use crate::datefmt::numfmt_is_date;
 use crate::opc::{attr, truthy, xml_err, xml_reader, Package, Rel};
 use crate::shift::strip_xlfn;
@@ -461,9 +462,13 @@ pub(crate) struct SstInfo {
     pub rich: usize,
     pub too_long: usize,
     pub truncated: usize,
+    /// The memory budget refused a string: `ids` holds only the strings read before it.
+    pub budget_stopped: bool,
 }
 
-pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool) -> Result<SstInfo> {
+/// Reads sharedStrings.xml into `pool` within `budget` (strings and the index -> id table are
+/// charged as they grow; reading stops at the first string the budget refuses).
+pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool, budget: &Budget) -> Result<SstInfo> {
     let mut x = xml_reader(r);
     let mut buf = Vec::new();
     let mut info = SstInfo {
@@ -471,6 +476,15 @@ pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool) -> Result<SstInfo> 
         rich: 0,
         too_long: 0,
         truncated: 0,
+        budget_stopped: false,
+    };
+    let mut ids_cap = 0usize;
+    // Charges the growth of the index -> id table (4 bytes per slot).
+    let mut charge_ids = |ids: &Vec<u32>| {
+        if ids.capacity() != ids_cap {
+            budget.charge((ids.capacity() as isize - ids_cap as isize) * 4);
+            ids_cap = ids.capacity();
+        }
     };
     let mut text: Vec<u8> = Vec::new();
     let (mut in_si, mut in_t, mut rph, mut rich) = (false, false, 0u32, false);
@@ -483,6 +497,7 @@ pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool) -> Result<SstInfo> 
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0);
                     info.ids.reserve(n.min(1 << 20));
+                    charge_ids(&info.ids);
                 }
                 b"si" => {
                     in_si = true;
@@ -496,7 +511,12 @@ pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool) -> Result<SstInfo> 
             },
             Event::Empty(ref e) => match e.local_name().as_ref() {
                 b"si" => {
-                    info.ids.push(pool.intern(""));
+                    let Some(id) = budget.intern(pool, "") else {
+                        info.budget_stopped = true;
+                        break;
+                    };
+                    info.ids.push(id);
+                    charge_ids(&info.ids);
                 }
                 b"rPr" if in_si => rich = true,
                 _ => {}
@@ -524,7 +544,12 @@ pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool) -> Result<SstInfo> 
                         info.too_long += 1;
                     }
                     info.rich += rich as usize;
-                    info.ids.push(pool.intern(&s));
+                    let Some(id) = budget.intern(pool, &s) else {
+                        info.budget_stopped = true;
+                        break;
+                    };
+                    info.ids.push(id);
+                    charge_ids(&info.ids);
                     in_si = false;
                     in_t = false;
                 }
@@ -603,7 +628,7 @@ mod tests {
 <si><t>plain</t></si>
 </sst>"#;
         let mut pool = StringPool::default();
-        let info = read_sst(&xml[..], &mut pool).unwrap();
+        let info = read_sst(&xml[..], &mut pool, &Budget::new(None)).unwrap();
         let got: Vec<&str> = info.ids.iter().map(|&i| pool.get(i)).collect();
         assert_eq!(
             got,
