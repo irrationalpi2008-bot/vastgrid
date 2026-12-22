@@ -1143,6 +1143,10 @@ fn collect_refs<'e>(e: &'e Expr, out: &mut Vec<&'e vg_formula::RefExpr>) {
         }
         Expr::Call { args, .. } => args.iter().for_each(|a| collect_refs(a, out)),
         Expr::Array(rows) => rows.iter().flatten().for_each(|a| collect_refs(a, out)),
+        Expr::Invoke(f, args) => {
+            collect_refs(f, out);
+            args.iter().for_each(|a| collect_refs(a, out));
+        }
         _ => {}
     }
 }

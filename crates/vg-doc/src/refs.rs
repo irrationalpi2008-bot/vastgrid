@@ -95,6 +95,10 @@ fn walk(e: &Expr, ctx: &RefCtx<'_>, edit: &RefEdit, changed: &mut bool) -> Expr 
                 .map(|r| r.iter().map(|x| walk(x, ctx, edit, changed)).collect())
                 .collect(),
         ),
+        Expr::Invoke(f, args) => Expr::Invoke(
+            Box::new(walk(f, ctx, edit, changed)),
+            args.iter().map(|a| walk(a, ctx, edit, changed)).collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -398,6 +402,11 @@ mod tests {
         assert_eq!(adj("SUM(A1:A3)", DEL_R3_4), "SUM(A1:A2)");
         assert_eq!(adj("SUM(3:4)", DEL_R3_4), "SUM(#REF!)");
         assert_eq!(adj("SUM(B:B)", DEL_R3_4), "SUM(B:B)");
+    }
+
+    #[test]
+    fn references_inside_invoked_lambdas_move() {
+        assert_eq!(adj("LAMBDA(x,x+A3)(A4)", INS_R3), "LAMBDA(x,x+A5)(A6)");
     }
 
     #[test]
