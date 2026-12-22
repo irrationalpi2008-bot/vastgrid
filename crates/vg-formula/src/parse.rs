@@ -465,9 +465,10 @@ impl P<'_> {
 /// (vg-fn registry entries with a prefixed `file_name`, plus the evaluator's special forms).
 /// Only these lose the prefix when parsed; any other prefixed name (FILTER, LET, LAMBDA, ...)
 /// keeps it so the formula prints back unchanged.
-const KNOWN_PREFIXED: [&str; 52] = [
+const KNOWN_PREFIXED: [&str; 57] = [
     "AGGREGATE",
     "ANCHORARRAY",
+    "ARRAYTOTEXT",
     "CEILING.MATH",
     "CHOOSECOLS",
     "CHOOSEROWS",
@@ -494,6 +495,8 @@ const KNOWN_PREFIXED: [&str; 52] = [
     "RANK.AVG",
     "RANK.EQ",
     "SEQUENCE",
+    "SHEET",
+    "SHEETS",
     "SINGLE",
     "SORT",
     "SORTBY",
@@ -504,11 +507,13 @@ const KNOWN_PREFIXED: [&str; 52] = [
     "TEXTAFTER",
     "TEXTBEFORE",
     "TEXTJOIN",
+    "TEXTSPLIT",
     "TOCOL",
     "TOROW",
     "UNICHAR",
     "UNICODE",
     "UNIQUE",
+    "VALUETOTEXT",
     "VAR.P",
     "VAR.S",
     "VSTACK",
