@@ -36,31 +36,31 @@ Cells: time of the measured operation · peak RSS of its process (decimal MB/GB;
 
 | scenario | format | 100M | 1G | 5G |
 |---|---|---|---|---|
-| first-rows | csv | 2 ms · 58 MB | 2 ms · 59 MB | 2 ms · 59 MB |
-| first-rows | xlsx | 5.0 s · 234 MB | 49.4 s · 2.09 GB | skipped[^1] |
-| load | csv | 23 ms · 107 MB | 217 ms · 1.01 GB | 991 ms · 5.01 GB |
-| load | xlsx | 4.9 s · 234 MB | 48.8 s · 2.09 GB | skipped[^1] |
-| sort | csv | 102 ms · 145 MB | 1.5 s · 1.13 GB | 8.9 s · 5.14 GB |
-| sort | xlsx | 84 ms · 299 MB | 72 ms · 2.15 GB | skipped[^1] |
-| filter | csv | 53 ms · 107 MB | 404 ms · 1.01 GB | 1.9 s · 5.02 GB |
-| filter | xlsx | 25 ms · 234 MB | 20 ms · 2.09 GB | skipped[^1] |
-| stats | csv | 89 ms · 131 MB | 481 ms · 1.03 GB | 2.4 s · 5.03 GB |
-| stats | xlsx | 59 ms · 268 MB | 49 ms · 2.12 GB | skipped[^1] |
-| save | csv | 1.0 s · 109 MB | 9.7 s · 1.01 GB | 45.1 s · 5.02 GB |
-| save | xlsx | 13.3 s · 470 MB | 138 s · 4.17 GB | skipped[^1] |
+| first-rows | csv | 2 ms · 58 MB | 4 ms · 59 MB | 8 ms · 59 MB |
+| first-rows | xlsx | 809 ms · 133 MB | 9.7 s · 1.08 GB | skipped[^1] |
+| load | csv | 20 ms · 107 MB | 201 ms · 1.01 GB | 1.2 s · 5.01 GB |
+| load | xlsx | 4.7 s · 234 MB | 49.1 s · 2.09 GB | skipped[^1] |
+| sort | csv | 95 ms · 145 MB | 1.6 s · 1.14 GB | 8.8 s · 5.14 GB |
+| sort | xlsx | 87 ms · 299 MB | 72 ms · 2.15 GB | skipped[^1] |
+| filter | csv | 55 ms · 107 MB | 421 ms · 1.01 GB | 2.0 s · 5.02 GB |
+| filter | xlsx | 36 ms · 235 MB | 27 ms · 2.09 GB | skipped[^1] |
+| stats | csv | 81 ms · 135 MB | 471 ms · 1.03 GB | 2.6 s · 5.03 GB |
+| stats | xlsx | 72 ms · 267 MB | 53 ms · 2.12 GB | skipped[^1] |
+| save | csv | 1.4 s · 108 MB | 13.6 s · 1.01 GB | 64.3 s · 5.02 GB |
+| save | xlsx | 9.6 s · 371 MB | 101 s · 3.16 GB | skipped[^1] |
 
 | scenario | cells | full recalc | after editing A1 | setup (enter formulas) | peak RSS |
 |---|---|---|---|---|---|
-| recalc | 1000000 | 2.5 s | 0.08 ms | 1.8 s | 1.95 GB |
-| recalc-chain | 1000000 | 2.1 s | 2.1 s | 1.4 s | 1.73 GB |
+| recalc | 1000000 | 2.6 s | 0.19 ms | 2.0 s | 1.95 GB |
+| recalc-chain | 1000000 | 2.3 s | 2.3 s | 1.6 s | 1.73 GB |
 
 | file | rows x cols | on disk | CSV-equivalent | sheet XML | generated in |
 |---|---|---|---|---|---|
-| csv 100M | 1039964 x 12 | 100 MB | 100 MB | - | 213 ms |
-| xlsx 100M | 1039964 x 12 | 94 MB | 100 MB | 445 MB | 7.3 s |
-| csv 1G | 10192262 x 12 | 1.00 GB | 1000 MB | - | 1.8 s |
-| xlsx 1G | 1048575 x 120 | 952 MB | 1.01 GB | 4.40 GB | 74.8 s |
-| csv 5G | 50075029 x 12 | 5.00 GB | 5.00 GB | - | 9.4 s |
+| csv 100M | 1039964 x 12 | 100 MB | 100 MB | - | reused |
+| xlsx 100M | 1039964 x 12 | 94 MB | 100 MB | 445 MB | reused |
+| csv 1G | 10192262 x 12 | 1.00 GB | 1000 MB | - | reused |
+| xlsx 1G | 1048575 x 120 | 952 MB | 1.01 GB | 4.40 GB | reused |
+| csv 5G | 50075029 x 12 | 5.00 GB | 5.00 GB | - | reused |
 
 [^1]: 5G as XLSX = 1048575 rows x 596 cols = 625M cells (the row limit forces width); the reader keeps every cell in RAM (~16 B/cell => ~10.0 GB) which exceeds the memory budget of 9.8 GB
 
@@ -68,15 +68,20 @@ Cells: time of the measured operation · peak RSS of its process (decimal MB/GB;
 
 Run on 2026-12-22 on a quiet cloud VM (Intel Xeon @ 2.10 GHz, 4 vCPUs, 16.9 GB RAM, Linux
 6.18 x86_64, stable Rust, release build with fat LTO), warm page cache, against `main` at
-e419a77 (vg-formula with dynamic arrays). No sanity warnings were raised.
+d59e7c6 (vg-formula with dynamic arrays; vg-doc with lazy `dropped_on_save`, structure edits and
+spills). No sanity warnings were raised. Data files were reused from an identical run on e419a77
+an hour earlier. Compared with that run, XLSX first rows dropped from 5.0 s to 0.81 s (100M) and
+from 49 s to 9.7 s (1G) because vg-doc no longer waits for the whole workbook, and XLSX save got
+about 27% faster. CSV save got about 35-43% slower (1.0 to 1.4 s, 9.7 to 13.6 s, 45 to 64 s);
+that change came with vg-doc's save feed in d59e7c6, not with vg-csv.
 
 Reading the table:
 - CSV peak RSS includes the resident pages of the memory-mapped file, so it grows to roughly the
   file size for scenarios that touch every row; those pages are reclaimable cache, not heap
   (heap-only figures are `rss_anon_mb` in the JSON).
-- XLSX first-rows equals the full load because vg-doc waits for every sheet inside
-  `Document::open` (see "Known issues"). `vg_xlsx::open_workbook` alone returns its first 256
-  rows in under a second on the 100 MB file.
+- XLSX first-rows is the time to the first painted window. For the 1G XLSX it is 9.7 s because
+  the first rows of a 120-column sheet sit in a 4.4 GB sheet XML stream that also has to be
+  inflated; load is the time until the whole sheet is in memory.
 - XLSX sort/filter/stats are about as fast at "1G" as at "100M": both tables have about 1M rows
   and the operation touches a single column; "1G" XLSX is wider (120 columns), not longer.
 - 5G as XLSX is `skipped`: the 1,048,576-row limit forces 596 columns, which is 625M cells or
@@ -154,9 +159,9 @@ object: CPU model, logical CPUs, RAM, OS, kernel, arch). Builds use stable Rust 
 
 ## Known issues found while building the suite
 
-- `vg-doc` `RealBackend::open` calls `XlsxBook::dropped_on_save()`, which waits for every sheet
-  to finish loading, so `Document::open` on an XLSX blocks for the full load and first-rows is
-  no faster than load.
+- (Fixed in d59e7c6) `vg-doc` `RealBackend::open` used to call `XlsxBook::dropped_on_save()`
+  eagerly, which made `Document::open` on an XLSX wait for the full load.
+- CSV save through vg-doc is about 40% slower since d59e7c6 (see the note under the results).
 - XLSX save through vg-doc re-opens the saved file while the previous store is still referenced,
   doubling peak memory during save.
 - The vg-formula engine uses roughly 1.5-1.7 KB of RAM per formula cell (1M simple formulas peak
