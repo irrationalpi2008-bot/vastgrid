@@ -431,8 +431,15 @@ impl Document {
     }
 
     /// Features the file has that this version will drop when saving as XLSX (show before save).
+    ///
+    /// For an XLSX source this waits until every sheet has finished loading (sheet-level
+    /// features are only known then), so call it when the user saves, not while opening.
     pub fn dropped_on_save(&self) -> Vec<String> {
-        self.dropped.clone()
+        let mut v = self.dropped.clone();
+        if let Some(book) = &self.keep {
+            v.extend(book.dropped_on_save());
+        }
+        v
     }
 
     /// XLSX saves above 1,048,576 rows: true = continue in extra sheets, false = fail the save.
@@ -965,6 +972,18 @@ impl Document {
         }
     }
 
+    /// True while formulas are still being recalculated after an edit, undo or redo (values
+    /// shown may be stale). The notifier is woken when it turns false.
+    pub fn is_recalculating(&self) -> bool {
+        self.recalc.busy()
+    }
+
+    /// Counts completed recalculations: it increases each time the document finishes
+    /// recalculating with nothing left pending (compare with a value read earlier).
+    pub fn recalc_generation(&self) -> u64 {
+        self.recalc.generation()
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.clean != Some(self.undo.len())
     }
@@ -1388,7 +1407,11 @@ impl Document {
             return JobResult::Saved(done.target);
         }
         if done.reopen {
-            return self.reopen_after_save(&done.target, None);
+            // Release the old sources before re-opening, so the old and the new copy of a
+            // large workbook are never in memory together (the edits are parked, and put back
+            // over the saved file if re-opening fails).
+            let parked = self.park();
+            return self.reopen_after_save(&done.target, Some(parked));
         }
         JobResult::Saved(done.target)
     }
@@ -2046,3 +2069,5 @@ fn save_job(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wave2_tests;

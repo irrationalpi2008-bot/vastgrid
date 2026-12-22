@@ -27,6 +27,8 @@ pub struct Opened {
     pub styles: Arc<StyleSheet>,
     pub props: WorkbookProps,
     pub names: Vec<DefinedName>,
+    /// Features known at open to be dropped on save. For a workbook reader in `keep`,
+    /// `Document::dropped_on_save` also asks the reader itself (lazily).
     pub dropped: Vec<String>,
     pub kind: SourceKind,
     /// Keeps a workbook reader alive while its sheets are in use.
@@ -223,7 +225,9 @@ impl Backend for RealBackend {
                 styles: book.styles(),
                 props: book.props(),
                 names: book.defined_names(),
-                dropped: book.dropped_on_save(),
+                // Asked lazily (`Document::dropped_on_save`): the reader's answer waits for
+                // every sheet to finish loading, which must not delay the first paint.
+                dropped: Vec::new(),
                 kind: SourceKind::Xlsx,
                 keep: Some(book),
             });
