@@ -8,7 +8,7 @@ use crate::find_replace::{FindOutcome, FindReplace};
 use crate::fmt::{group_digits, short_number};
 use crate::grid_view::{selected_ranges, GridAction, GridView, Palette, MAC};
 use crate::host::{
-    same_clipboard, unsupported, DemoHost, DocumentHost, EditOp, HostEvent, SaveKind,
+    same_clipboard, unsupported, DemoHost, DocumentHost, EditOp, HostEvent, PasteKind, SaveKind,
     HTML_CLIPBOARD_LIMIT,
 };
 use crate::insert_delete::{
@@ -16,6 +16,8 @@ use crate::insert_delete::{
 };
 use crate::keymap::{grid_command, shortcut_label, Command};
 use crate::notifier::EguiNotifier;
+use crate::paste_special::{PasteSpecialDialog, PasteSpecialOutcome};
+use crate::save_guard::{open_warning, save_action, SaveAction};
 use crate::settings::{Settings, ThemeChoice};
 use crate::sort_dialog::{SortDialog, SortOutcome};
 use egui::{vec2, Color32, Context, Event, Key, Modifiers, RichText};
@@ -76,6 +78,9 @@ pub struct FindState {
     pub panel: FindReplace,
     /// Hits of `query`, in the order the host reported them.
     pub hits: Vec<CellRef>,
+    /// The sheet of each hit (parallel to `hits`) for a Workbook-scope search; empty when
+    /// every hit is on the active sheet.
+    pub hit_sheets: Vec<u32>,
     /// Index of the hit the grid is on.
     pub current: Option<usize>,
     /// More hits may still arrive.
@@ -84,6 +89,8 @@ pub struct FindState {
     pub query: Option<SearchQuery>,
     /// After Replace, continue at the first refreshed hit after this cell.
     resume_after: Option<CellRef>,
+    /// The sheet `resume_after` is on.
+    resume_sheet: u32,
     /// Shown instead of the hit count until the next search ("Replaced 12 cells").
     note: Option<String>,
 }
@@ -92,6 +99,7 @@ impl FindState {
     /// Forgets the hits (the rows moved or the data changed); the next Enter searches again.
     fn reset_hits(&mut self) {
         self.hits.clear();
+        self.hit_sheets.clear();
         self.current = None;
         self.searching = false;
         self.query = None;
@@ -125,6 +133,18 @@ impl FindState {
         )
     }
 }
+
+/// A save waiting for the user's answer about what it would drop or lose.
+struct SavePrompt {
+    kind: SaveKind,
+    action: SaveAction,
+}
+
+/// Lines of a dialog list shown before "and N more".
+const LIST_LINES: usize = 8;
+
+/// A paste-special choice not answered by a paste event within this long is forgotten.
+const PASTE_KIND_TTL: Duration = Duration::from_secs(5);
 
 struct StatsView {
     col: Col,
@@ -195,6 +215,24 @@ pub struct VastgridApp {
     /// The formula bar's text field while not editing (reused, refilled on change).
     formula_buf: String,
     cut: Option<Cut>,
+    /// The Paste Special dialog.
+    paste_special: Option<PasteSpecialDialog>,
+    /// What the next paste event pastes (set by the Paste Special dialog, which then asks the
+    /// system for the clipboard).
+    paste_kind: Option<(PasteKind, Instant)>,
+    /// Give the grid the keyboard and ask the system for the clipboard once no modal covers
+    /// it (a modal layer keeps focus off the widgets under it), after Paste Special's OK.
+    paste_request: bool,
+    /// Give the grid the keyboard back once a closed dialog no longer covers it.
+    refocus_grid: bool,
+    /// Frames spent asking for that focus.
+    focus_tries: u8,
+    /// Dismissible yellow info bar lines (what the opened file loses or cannot recalculate).
+    info_bar: Option<Vec<String>>,
+    /// Save waiting for "Save anyway" / "Save As…".
+    save_prompt: Option<SavePrompt>,
+    /// Tooltip of the fill drag: what it was computed for and the text.
+    fill_tip: Option<((CellRange, CellRange, bool), Option<String>)>,
     title: String,
     applied_theme: Option<ThemeChoice>,
     index_progress: Option<f32>,
@@ -245,6 +283,14 @@ impl VastgridApp {
             name_box: String::new(),
             formula_buf: String::new(),
             cut: None,
+            paste_special: None,
+            paste_kind: None,
+            paste_request: false,
+            refocus_grid: false,
+            focus_tries: 0,
+            info_bar: None,
+            save_prompt: None,
+            fill_tip: None,
             title: String::new(),
             applied_theme: None,
             index_progress: None,
@@ -346,6 +392,12 @@ impl VastgridApp {
         self.sort = None;
         self.insdel = None;
         self.confirm_open = None;
+        self.paste_special = None;
+        self.paste_kind = None;
+        self.paste_request = false;
+        self.info_bar = None;
+        self.save_prompt = None;
+        self.fill_tip = None;
         self.svc = Some(ViewportService::new(host.grid(), notify.clone()));
         self.seeker = Some(EdgeSeeker::new(host.grid(), host.edge_fn(), notify));
         self.jump_since = None;
@@ -507,6 +559,8 @@ impl VastgridApp {
             || self.filter.is_some()
             || self.sort.is_some()
             || self.insdel.is_some()
+            || self.paste_special.is_some()
+            || self.save_prompt.is_some()
             || self.confirm_close
             || self.confirm_open.is_some()
     }
@@ -539,7 +593,26 @@ impl VastgridApp {
         // Open dialogs get the keyboard: Enter / Esc must not also reach the grid.
         self.grid.keys_blocked = self.modal_open();
 
+        if (self.paste_request || self.refocus_grid) && !self.modal_open() {
+            // A closing modal keeps focus off the grid for a frame or two: ask until it sticks.
+            if ctx.memory(|m| m.has_focus(GridView::id())) || self.focus_tries >= 10 {
+                self.refocus_grid = false;
+                self.focus_tries = 0;
+                if std::mem::take(&mut self.paste_request) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+            } else {
+                self.focus_tries += 1;
+                ctx.memory_mut(|m| m.request_focus(GridView::id()));
+                ctx.request_repaint();
+            }
+        }
         self.menu_bar(ctx);
+        self.info_bar(ctx);
+        self.grid.fill_enabled = self
+            .host
+            .as_ref()
+            .is_some_and(|h| h.supports(EditOp::FillSeries) && !h.view_active());
         if self.host.is_some() {
             self.formula_bar(ctx);
             if self.find.panel.open {
@@ -547,6 +620,7 @@ impl VastgridApp {
             }
         }
         self.status_bar(ctx, &pal);
+        self.sheet_tabs(ctx);
         if self.stats.is_some() {
             self.stats_panel(ctx, &pal);
         }
@@ -563,8 +637,11 @@ impl VastgridApp {
         if self.grid.take_cancel_jump() {
             self.cancel_jump();
         }
+        self.fill_tooltip(ctx);
         self.dialogs(ctx);
         self.confirm_open_dialog(ctx);
+        self.paste_special_dialog(ctx);
+        self.save_prompt_dialog(ctx);
         self.show_toasts(ctx);
         self.apply_actions(ctx);
         self.refresh_stats();
@@ -669,29 +746,33 @@ impl VastgridApp {
                     }
                 }
                 HostEvent::Summary(s) => self.summary = Some(s),
-                HostEvent::SearchHits { hits, done } => {
+                HostEvent::SearchHits { hits, sheets, done } => {
                     if self.find.query.is_none() {
                         continue; // results of a search that no longer applies
                     }
                     let f = &mut self.find;
                     f.hits.extend(hits);
+                    f.hit_sheets.extend(sheets);
                     f.searching = !done;
                     if f.current.is_none() && !f.hits.is_empty() {
+                        let sheet_of = |f: &FindState, i: usize| {
+                            f.hit_sheets.get(i).copied().unwrap_or(f.resume_sheet)
+                        };
                         f.current = match f.resume_after {
                             // After a replace: the first hit past the replaced cell, wrapping
                             // to the top once every hit is known.
-                            Some(after) => f
-                                .hits
-                                .iter()
-                                .position(|h| (h.row, h.col) > (after.row, after.col))
+                            Some(after) => (0..f.hits.len())
+                                .find(|&i| {
+                                    let h = f.hits[i];
+                                    (sheet_of(f, i), h.row, h.col)
+                                        > (f.resume_sheet, after.row, after.col)
+                                })
                                 .or(done.then_some(0)),
                             None => Some(0),
                         };
                         if let Some(i) = f.current {
                             f.resume_after = None;
-                            let h = f.hits[i];
-                            let shape = self.svc.as_ref().map(|s| s.model().shape());
-                            self.grid.go_to(h.row, h.col, shape.unwrap_or_default());
+                            self.show_hit(i, ctx);
                         }
                     }
                 }
@@ -749,6 +830,10 @@ impl VastgridApp {
                 HostEvent::Saved(p) => {
                     self.toast(format!("Saved {}", p.display()), false);
                 }
+                HostEvent::Warnings {
+                    dropped,
+                    not_recalculated,
+                } => self.info_bar = open_warning(&dropped, &not_recalculated),
                 HostEvent::Dropped(features) => {
                     self.toast(
                         format!(
@@ -860,6 +945,19 @@ impl VastgridApp {
                 // a pending Ctrl+Arrow jump. The selection stays.
                 self.cut = None;
                 self.cancel_jump();
+            }
+            Command::PasteSpecial => {
+                if self
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| h.supports(EditOp::PasteSpecial))
+                {
+                    let shape = self.shape();
+                    self.grid.commit_edit(0, 0, shape, &mut self.actions);
+                    self.paste_special = Some(PasteSpecialDialog::default());
+                } else {
+                    self.toast(unsupported(EditOp::PasteSpecial), true);
+                }
             }
             Command::Undo => self.undo(),
             Command::Redo => self.redo(),
@@ -1141,6 +1239,20 @@ impl VastgridApp {
     fn save_dialog(&mut self, kind: SaveKind, ctx: &Context) {
         // Save what the user sees, including text still in the cell editor.
         self.commit_open_editor(ctx);
+        let Some(host) = &self.host else {
+            return;
+        };
+        // Known once the file has loaded; never waits for it (an XLSX save that starts earlier
+        // reports what it dropped afterwards).
+        match save_action(host.dropped_before_save(kind).as_deref()) {
+            SaveAction::Proceed => self.pick_and_save(kind, false),
+            action => self.save_prompt = Some(SavePrompt { kind, action }),
+        }
+    }
+
+    /// Asks for the file name and saves. `allow_row_loss`: the user accepted that rows the
+    /// file has but that were not loaded are missing from the new file (never the open file).
+    fn pick_and_save(&mut self, kind: SaveKind, allow_row_loss: bool) {
         let Some(host) = &mut self.host else {
             return;
         };
@@ -1152,14 +1264,28 @@ impl VastgridApp {
             .path()
             .and_then(|p| p.file_stem())
             .map_or_else(|| "vastgrid".to_string(), |s| s.to_string_lossy().into());
+        let suggested = if allow_row_loss {
+            format!("{stem} (partial).{ext}")
+        } else {
+            format!("{stem}.{ext}")
+        };
         if let Some(p) = rfd::FileDialog::new()
             .add_filter(name, &[ext])
-            .set_file_name(format!("{stem}.{ext}"))
+            .set_file_name(suggested)
             .save_file()
         {
-            // The list of features an XLSX save drops arrives with the finished save
-            // (`HostEvent::Dropped`): asking for it here would wait for every sheet to load.
-            host.save(&p, kind);
+            if allow_row_loss {
+                if host.path() == Some(p.as_path()) {
+                    self.toast(
+                        "The open file keeps all its rows: choose another file name.",
+                        true,
+                    );
+                    return;
+                }
+                host.save_allowing_row_loss(&p, kind);
+            } else {
+                host.save(&p, kind);
+            }
         }
     }
 
@@ -1226,6 +1352,7 @@ impl VastgridApp {
             egui::menu::bar(ui, |ui| {
                 let has_doc = self.host.is_some();
                 let supports = |op| self.host.as_ref().is_some_and(|h| h.supports(op));
+                let can_paste_special = supports(EditOp::PasteSpecial);
                 let (can_replace, can_fill_down, can_fill_right, can_insdel) = (
                     supports(EditOp::Replace),
                     supports(EditOp::FillDown),
@@ -1329,6 +1456,14 @@ impl VastgridApp {
                         ui.close_menu();
                         ctx.memory_mut(|m| m.request_focus(GridView::id()));
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    }
+                    if item(
+                        ui,
+                        can_paste_special,
+                        "Paste Special…",
+                        label(Command::PasteSpecial),
+                    ) {
+                        run = Some(Command::PasteSpecial);
                     }
                     if item(ui, has_doc, "Clear Contents", label(Command::ClearContents)) {
                         ui.close_menu();
@@ -1611,12 +1746,21 @@ impl VastgridApp {
             .host
             .as_ref()
             .is_some_and(|h| h.supports(EditOp::Replace));
+        let options = self.find.panel.options;
+        if let Some(h) = &mut self.host {
+            self.find.panel.options_available = h.supports_find_options();
+            // Before the outcome below starts a search or a replacement with them.
+            h.set_find_options(options);
+        }
         let mut outcome = FindOutcome::None;
         egui::TopBottomPanel::top("find").show(ctx, |ui| {
             ui.add_space(2.0);
             outcome = self.find.panel.ui(ui);
             ui.add_space(2.0);
         });
+        if let Some(h) = &mut self.host {
+            h.set_find_options(self.find.panel.options);
+        }
         match outcome {
             FindOutcome::None => {}
             FindOutcome::Cleared => {
@@ -1632,7 +1776,7 @@ impl VastgridApp {
                 match self.find.panel.query() {
                     // The data changed since the last search: search again first.
                     Some(q) if self.find.query.as_ref() != Some(&q) => self.start_search(q),
-                    _ => self.step_hit(back),
+                    _ => self.step_hit(back, ctx),
                 }
             }
             FindOutcome::ReplaceOne { query, with } => self.replace_one(query, &with),
@@ -1663,7 +1807,7 @@ impl VastgridApp {
     }
 
     /// Next (`back` = previous) search hit, wrapping around.
-    fn step_hit(&mut self, back: bool) {
+    fn step_hit(&mut self, back: bool, ctx: &Context) {
         let n = self.find.hits.len();
         if n == 0 {
             return;
@@ -1675,9 +1819,241 @@ impl VastgridApp {
             Some(c) => (c + 1) % n,
         };
         self.find.current = Some(i);
-        let h = self.find.hits[i];
+        self.show_hit(i, ctx);
+    }
+
+    /// Moves the grid to hit `i`, first switching to its sheet (Workbook-scope searches).
+    fn show_hit(&mut self, i: usize, ctx: &Context) {
+        let Some(&h) = self.find.hits.get(i) else {
+            return;
+        };
+        if let Some(&sheet) = self.find.hit_sheets.get(i) {
+            self.switch_sheet(sheet, ctx);
+        }
         let shape = self.shape();
         self.grid.go_to(h.row, h.col, shape);
+    }
+
+    /// Makes `id` the sheet the grid shows (a tab click, or Find stepping to a hit on another
+    /// sheet). Per-sheet view state (selection, scroll, column widths, statistics) starts
+    /// afresh; Find's hits stay for a Workbook-scope search.
+    fn switch_sheet(&mut self, id: u32, ctx: &Context) {
+        if self.host.as_ref().is_none_or(|h| h.active_sheet() == id) {
+            return;
+        }
+        self.commit_open_editor(ctx);
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        if !host.set_active_sheet(id) {
+            return;
+        }
+        let notify: Arc<dyn Notifier> = self.notifier(ctx);
+        let Some(host) = &self.host else {
+            return;
+        };
+        self.svc = None;
+        self.seeker = None;
+        self.svc = Some(ViewportService::new(host.grid(), notify.clone()));
+        self.seeker = Some(EdgeSeeker::new(host.grid(), host.edge_fn(), notify));
+        self.jump_since = None;
+        self.grid.reset();
+        if self.find.panel.options.within == crate::host::FindWithin::Sheet {
+            self.find.reset_hits();
+        }
+        self.stats = None;
+        self.summary = None;
+        self.summary_for = None;
+        self.formula = None;
+        self.formula_req = None;
+        self.cut = None;
+        self.name_box_for = None;
+        ctx.request_repaint();
+    }
+
+    /// The sheet tab strip above the status bar (documents with more than one sheet).
+    fn sheet_tabs(&mut self, ctx: &Context) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        let tabs = host.sheets();
+        if tabs.len() < 2 {
+            return;
+        }
+        let active = host.active_sheet();
+        let mut chosen = None;
+        egui::TopBottomPanel::bottom("sheet-tabs").show(ctx, |ui| {
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for t in &tabs {
+                        if ui.selectable_label(t.id == active, &t.name).clicked() {
+                            chosen = Some(t.id);
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(id) = chosen {
+            self.switch_sheet(id, ctx);
+        }
+    }
+
+    /// The yellow info bar about what the opened file cannot keep or recalculate.
+    fn info_bar(&mut self, ctx: &Context) {
+        let Some(lines) = &self.info_bar else {
+            return;
+        };
+        let dark = ctx.style().visuals.dark_mode;
+        let (fill, text) = if dark {
+            (
+                Color32::from_rgb(84, 72, 16),
+                Color32::from_rgb(255, 240, 180),
+            )
+        } else {
+            (
+                Color32::from_rgb(255, 244, 191),
+                Color32::from_rgb(70, 56, 0),
+            )
+        };
+        let mut dismiss = false;
+        egui::TopBottomPanel::top("info-bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.colored_label(text, "ⓘ");
+                    ui.vertical(|ui| {
+                        for l in lines {
+                            ui.colored_label(text, l);
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if dismiss {
+            self.info_bar = None;
+        }
+    }
+
+    /// Tooltip next to the pointer while the fill handle is dragged: the last value the fill
+    /// would write.
+    fn fill_tooltip(&mut self, ctx: &Context) {
+        let Some(f) = self.grid.fill_drag().filter(|f| f.target != f.source) else {
+            self.fill_tip = None;
+            return;
+        };
+        let key = (f.source, f.target, f.copy);
+        if self.fill_tip.as_ref().is_none_or(|(k, _)| *k != key) {
+            let text = self
+                .host
+                .as_ref()
+                .and_then(|h| h.fill_preview(f.source, f.target, f.copy));
+            self.fill_tip = Some((key, text));
+        }
+        let (Some((_, Some(text))), Some(p)) = (&self.fill_tip, ctx.pointer_latest_pos()) else {
+            return;
+        };
+        egui::Area::new(egui::Id::new("fill-tip"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(p + vec2(14.0, 16.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text));
+            });
+    }
+
+    fn paste_special_dialog(&mut self, ctx: &Context) {
+        let Some(d) = &mut self.paste_special else {
+            return;
+        };
+        let mut out = PasteSpecialOutcome::None;
+        egui::Modal::new(egui::Id::new("paste-special")).show(ctx, |ui| {
+            ui.set_width(240.0);
+            ui.heading("Paste Special");
+            ui.add_space(4.0);
+            out = d.ui(ui);
+        });
+        match out {
+            PasteSpecialOutcome::None => {}
+            PasteSpecialOutcome::Cancel => {
+                self.paste_special = None;
+                self.refocus_grid = true;
+            }
+            PasteSpecialOutcome::Paste(kind) => {
+                self.paste_special = None;
+                // The clipboard text arrives as a paste event a frame or two after the modal
+                // is gone (see `paste_request`).
+                self.paste_kind = Some((kind, Instant::now()));
+                self.paste_request = true;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// "Save anyway" / "Save As… (rows will be lost)" before a save that drops something.
+    fn save_prompt_dialog(&mut self, ctx: &Context) {
+        let Some(p) = &self.save_prompt else {
+            return;
+        };
+        let (kind, row_loss, issues) = match &p.action {
+            SaveAction::RowLoss(i) => (p.kind, true, i.clone()),
+            SaveAction::Confirm(i) => (p.kind, false, i.clone()),
+            SaveAction::Proceed => {
+                self.save_prompt = None;
+                return;
+            }
+        };
+        let mut go = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+        egui::Modal::new(egui::Id::new("save-prompt")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            if row_loss {
+                ui.heading("Not every row can be saved");
+                ui.label(
+                    "Only part of this file was loaded, so saving it would lose rows. \
+                     The open file is never overwritten; you can save the loaded part to \
+                     another file.",
+                );
+            } else {
+                ui.heading("Some content will not be saved");
+                ui.label("Saving will not keep:");
+            }
+            ui.add_space(4.0);
+            for line in issues.iter().take(LIST_LINES) {
+                ui.label(format!("• {line}"));
+            }
+            if issues.len() > LIST_LINES {
+                ui.weak(format!("… and {} more", issues.len() - LIST_LINES));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = if row_loss {
+                    "Save As… (rows will be lost)"
+                } else {
+                    "Save anyway"
+                };
+                if ui.button(label).clicked() {
+                    go = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if go {
+            self.save_prompt = None;
+            self.pick_and_save(kind, row_loss);
+        } else if cancel {
+            self.save_prompt = None;
+            self.refocus_grid = true;
+        }
     }
 
     /// Replace: replaces the matches in the current hit's cell, then searches again and moves to
@@ -1688,6 +2064,7 @@ impl VastgridApp {
             .current
             .filter(|_| self.find.query.as_ref() == Some(&query))
             .and_then(|i| self.find.hits.get(i).copied());
+        // A hit on another sheet is replaced there (stepping to it switched the sheet).
         let Some(h) = hit else {
             self.start_search(query);
             return;
@@ -1704,6 +2081,7 @@ impl VastgridApp {
                 }
                 self.start_search(query);
                 self.find.resume_after = Some(h);
+                self.find.resume_sheet = self.host.as_ref().map_or(0, |host| host.active_sheet());
             }
             Err(e) => self.toast(e, true),
         }
@@ -2100,7 +2478,10 @@ impl VastgridApp {
         if actions.iter().any(|a| {
             matches!(
                 a,
-                GridAction::SetCell { .. } | GridAction::Clear(_) | GridAction::Paste { .. }
+                GridAction::SetCell { .. }
+                    | GridAction::Clear(_)
+                    | GridAction::Paste { .. }
+                    | GridAction::FillSeries { .. }
             )
         }) {
             // The formula bar must not offer the pre-edit text as the cell's content, a
@@ -2115,6 +2496,15 @@ impl VastgridApp {
         let mut jumped = false;
         for a in actions {
             let mut paste_html: Option<String> = None;
+            // What this paste pastes: All unless Paste Special asked for the clipboard just now.
+            let paste_kind = match (&a, self.paste_kind.take()) {
+                (GridAction::Paste { .. }, Some((k, t))) if t.elapsed() < PASTE_KIND_TTL => k,
+                (_, Some(keep)) if !matches!(a, GridAction::Paste { .. }) => {
+                    self.paste_kind = Some(keep);
+                    PasteKind::All
+                }
+                _ => PasteKind::All,
+            };
             let a = match a {
                 GridAction::Jump { key, extend } => {
                     self.push_jump(key, extend);
@@ -2176,6 +2566,18 @@ impl VastgridApp {
                     host.set_html_clipboard(self.clipboard.supports_html());
                     host.copy(&self.grid.sel);
                     Ok(())
+                }
+                GridAction::Paste { row, col, text } if paste_kind != PasteKind::All => {
+                    // A pending cut stays pending: only a plain paste moves the cells.
+                    host.paste_with((row, col), &text, paste_html.as_deref(), paste_kind)
+                }
+                GridAction::FillSeries {
+                    source,
+                    target,
+                    copy,
+                } => {
+                    self.cut = None;
+                    host.fill_series(source, target, copy)
                 }
                 GridAction::Paste { row, col, text } => match self.cut.take() {
                     // Pasting the text of a pending cut moves the cells: clear the source

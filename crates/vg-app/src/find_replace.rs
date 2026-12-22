@@ -1,5 +1,6 @@
 //! Find & Replace panel (Ctrl+F / Ctrl+H): query fields, options and buttons. Pure UI state:
 //! [`FindReplace::ui`] returns what the user asked for and the app performs it.
+use crate::host::{FindLookIn, FindOptions, FindWithin};
 use egui::{Button, Id, Key, Response, TextEdit};
 use vg_core::SearchQuery;
 
@@ -35,6 +36,10 @@ pub struct FindReplace {
     pub replace: String,
     pub match_case: bool,
     pub whole_cell: bool,
+    /// "Within" and "Look in" (shown when `options_available`).
+    pub options: FindOptions,
+    /// The document honours `options`: the panel shows the option row.
+    pub options_available: bool,
     /// Focus the find field on the next frame.
     pub focus: bool,
     /// Status text the app sets ("3 of 1,204", "No matches", "Replaced 12 cells").
@@ -163,6 +168,29 @@ impl FindReplace {
                 lost_focus |= c.lost_focus();
                 find_resp = Some(r);
             });
+            if self.options_available {
+                ui.horizontal(|ui| {
+                    ui.label("Within:");
+                    for (v, text) in [
+                        (FindWithin::Sheet, "Sheet"),
+                        (FindWithin::Workbook, "Workbook"),
+                    ] {
+                        let r = ui.radio_value(&mut self.options.within, v, text);
+                        edited |= r.changed();
+                        lost_focus |= r.lost_focus();
+                    }
+                    ui.add_space(12.0);
+                    ui.label("Look in:");
+                    for (v, text) in [
+                        (FindLookIn::Formulas, "Formulas"),
+                        (FindLookIn::Values, "Values"),
+                    ] {
+                        let r = ui.radio_value(&mut self.options.look_in, v, text);
+                        edited |= r.changed();
+                        lost_focus |= r.lost_focus();
+                    }
+                });
+            }
             if self.replace_mode {
                 ui.horizontal(|ui| {
                     let label = ui.label("Replace with");
@@ -258,6 +286,14 @@ mod tests {
         f.whole_cell = true;
         let q = f.query().expect("non-empty");
         assert!(!q.case_sensitive && q.whole_cell);
+    }
+
+    #[test]
+    fn options_default_to_sheet_and_formulas() {
+        let f = FindReplace::default();
+        assert_eq!(f.options.within, FindWithin::Sheet);
+        assert_eq!(f.options.look_in, FindLookIn::Formulas);
+        assert!(!f.options_available);
     }
 
     #[test]
