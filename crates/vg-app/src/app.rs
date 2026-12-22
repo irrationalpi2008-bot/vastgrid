@@ -9,6 +9,7 @@ use crate::fmt::{group_digits, short_number};
 use crate::grid_view::{selected_ranges, GridAction, GridView, Palette, MAC};
 use crate::host::{
     same_clipboard, unsupported, DemoHost, DocumentHost, EditOp, HostEvent, SaveKind,
+    HTML_CLIPBOARD_LIMIT,
 };
 use crate::insert_delete::{
     direct_op, InsDelDialog, InsDelKind, InsDelOp, InsDelOutcome, CONFIRM_LIMIT,
@@ -31,9 +32,6 @@ use vg_grid::{Cursor, EdgeSeeker, NavKey, ViewportService};
 const TOAST_TIME: Duration = Duration::from_secs(5);
 /// A Ctrl+Arrow jump running longer than this shows "Searching for data edge…".
 const JUMP_STATUS_AFTER: Duration = Duration::from_millis(150);
-/// Copies larger than this (in bytes of TSV) go to the clipboard as plain text only: the HTML
-/// flavour would be several times larger and is built on the UI thread.
-const HTML_CLIPBOARD_LIMIT: usize = 4 << 20;
 /// Demo sizes offered in the UI.
 pub const DEMO_BIG: (u64, Col) = (100_000_000, 30);
 pub const DEMO_SMALL: (u64, Col) = (1_000_000, 26);
@@ -728,12 +726,18 @@ impl VastgridApp {
                         };
                     self.clipboard.put(ctx, &text, &html);
                 }
-                HostEvent::Replaced(n) => {
-                    let msg = format!(
+                HostEvent::Replaced { cells: n, skipped } => {
+                    let mut msg = format!(
                         "Replaced {} cell{}",
                         group_digits(n),
                         if n == 1 { "" } else { "s" }
                     );
+                    if skipped > 0 {
+                        msg = format!(
+                            "{msg} ({} skipped: formula-column or invalid results)",
+                            group_digits(skipped)
+                        );
+                    }
                     self.find.reset_hits();
                     self.find.note = Some(msg.clone());
                     self.formula = None;
@@ -744,6 +748,15 @@ impl VastgridApp {
                 }
                 HostEvent::Saved(p) => {
                     self.toast(format!("Saved {}", p.display()), false);
+                }
+                HostEvent::Dropped(features) => {
+                    self.toast(
+                        format!(
+                            "Saved. These features were not saved: {}",
+                            features.join(", ")
+                        ),
+                        false,
+                    );
                 }
                 HostEvent::IndexProgress(f) => {
                     self.index_progress = (f < 1.0).then_some(f);
@@ -1144,19 +1157,9 @@ impl VastgridApp {
             .set_file_name(format!("{stem}.{ext}"))
             .save_file()
         {
+            // The list of features an XLSX save drops arrives with the finished save
+            // (`HostEvent::Dropped`): asking for it here would wait for every sheet to load.
             host.save(&p, kind);
-            // Only now: the list may wait for the whole workbook to finish loading.
-            let dropped = if kind == SaveKind::Xlsx {
-                host.dropped_on_save()
-            } else {
-                Vec::new()
-            };
-            if !dropped.is_empty() {
-                self.toast(
-                    format!("Saved without unsupported features: {}", dropped.join(", ")),
-                    true,
-                );
-            }
         }
     }
 
@@ -1693,8 +1696,12 @@ impl VastgridApp {
             return;
         };
         match host.replace_in_cell(h.row, h.col, &query, with) {
-            Ok(_) => {
-                self.data_changed();
+            Ok(changed) => {
+                if changed {
+                    self.data_changed();
+                } else {
+                    self.toast("The current match no longer matches", false);
+                }
                 self.start_search(query);
                 self.find.resume_after = Some(h);
             }
@@ -2153,17 +2160,20 @@ impl VastgridApp {
                 }
                 GridAction::Copy => {
                     self.cut = None;
+                    host.set_html_clipboard(self.clipboard.supports_html());
                     host.copy(&self.grid.sel);
                     Ok(())
                 }
                 GridAction::Cut if host.native_cut() => {
                     // The host moves the cells on paste: no app-side cut state.
                     self.cut = None;
+                    host.set_html_clipboard(self.clipboard.supports_html());
                     host.cut(&self.grid.sel);
                     Ok(())
                 }
                 GridAction::Cut => {
                     self.cut = Some(Cut::Copying(self.grid.sel.range()));
+                    host.set_html_clipboard(self.clipboard.supports_html());
                     host.copy(&self.grid.sel);
                     Ok(())
                 }

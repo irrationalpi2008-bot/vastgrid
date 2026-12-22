@@ -29,9 +29,15 @@
 //!   undo step there (vg-doc moves the cells), but only on the sheet and without a sort/filter
 //!   view, and a cut is cancelled by any later edit; the `--demo` table still cuts as two
 //!   undo steps (clear source, paste).
-//! - Copy and cut through vg-doc snapshot the range on the UI thread and are limited to
-//!   `vg_doc::MAX_CELL_OP` (4 million) cells; the demo table copies up to
-//!   [`host::COPY_LIMIT`] cells.
+//! - Copy and cut through vg-doc snapshot the range on the UI thread only up to
+//!   [`host::SNAPSHOT_LIMIT`] (100,000) cells; larger copies (up to [`host::COPY_LIMIT`], 10
+//!   million) build plain TSV on a worker, keep no formulas or formats for an internal paste,
+//!   and cannot be cut. The demo table copies up to [`host::COPY_LIMIT`] cells.
+//! - Whether a paste is "ours" compares the clipboard text with our own last copy (there is no
+//!   cross-platform clipboard ownership API), so identical text copied elsewhere pastes our
+//!   snapshot. A cut cancelled by a later edit pastes its text as plain values. After a cut was
+//!   pasted once, Excel empties the clipboard whereas we paste the values again on a second
+//!   paste (`unverified`).
 //! - Find uses Excel wildcards (`*`, `?`, `~`) for documents opened through vg-doc, and
 //!   inserting or deleting rows/columns is refused (with vg-doc's message) while the sheet is
 //!   sorted or filtered, a job is running, or the file is still loading.

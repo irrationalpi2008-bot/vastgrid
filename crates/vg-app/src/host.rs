@@ -46,9 +46,17 @@ pub enum HostEvent {
         html: Option<Arc<str>>,
         cut: bool,
     },
-    /// A replace-all finished: cells changed.
-    Replaced(u64),
+    /// A replace-all finished: `cells` changed; `skipped` matching cells could not be changed
+    /// (formula-column cells, invalid results).
+    Replaced {
+        cells: u64,
+        skipped: u64,
+    },
     Saved(PathBuf),
+    /// Sent right after `Saved` of an XLSX save when the file lost features (charts, pivot
+    /// tables, ...). Computed only once the save finished (it has loaded every sheet by then),
+    /// never on the UI thread before or while saving.
+    Dropped(Vec<String>),
     /// Background indexing progress (0..=1) of a file still being opened.
     IndexProgress(f32),
     Error(String),
@@ -121,8 +129,13 @@ pub trait DocumentHost {
     /// Count/sum/min/max over all `ranges` (answered by `Summary`); replaces a pending one.
     fn selection_summary(&mut self, ranges: &[CellRange]);
     /// Builds clipboard TSV for the selection's primary range in the background (answered by
-    /// `Copied`, or `Error` above [`COPY_LIMIT`] cells).
+    /// `Copied`, or `Error` above [`COPY_LIMIT`] cells). An empty range answers nothing (the
+    /// system clipboard stays as it is).
     fn copy(&mut self, sel: &Selection);
+    /// Tells the host whether the system clipboard takes an HTML flavour
+    /// (`SystemClipboard::supports_html`); the app calls it before every copy and cut. A host
+    /// that builds its own HTML table skips that work when `false`.
+    fn set_html_clipboard(&mut self, _on: bool) {}
     /// Whether [`DocumentHost::cut`] moves the cells itself on the next paste. When true the app
     /// keeps no cut bookkeeping (no clear-source-then-paste) for this host.
     fn native_cut(&self) -> bool {
@@ -141,17 +154,17 @@ pub trait DocumentHost {
     /// Pastes the clipboard with its top-left at `at`: `text` is the plain-text flavour and
     /// `html` the raw HTML flavour when the platform has one that belongs to it. The default
     /// ignores the HTML and pastes the text. One undo step.
+    ///
+    /// Hosts with a richer internal clipboard (the `vg-doc` host) decide between "our own last
+    /// copy" and "foreign data" by comparing `text` with the text of their last copy: the
+    /// platform offers no clipboard ownership API across systems, so foreign text identical to
+    /// our last copy pastes our snapshot (formulas included).
     fn paste(&mut self, at: (u64, Col), text: &str, _html: Option<&str>) -> Result<(), String> {
         self.paste_tsv(at, text)
     }
     /// A formula recalculation is running in the background (status bar "Calculating…").
     fn calculating(&self) -> bool {
         false
-    }
-    /// Features of the document that saving as XLSX would drop; call it when the user saves,
-    /// not earlier (it may wait for loading to finish).
-    fn dropped_on_save(&self) -> Vec<String> {
-        Vec::new()
     }
     fn save(&mut self, path: &Path, kind: SaveKind);
     /// A fast model-specific Ctrl+Arrow search for `vg_grid::EdgeSeeker` (run on its thread);
@@ -295,6 +308,12 @@ const UNDO_LIMIT: usize = 1000;
 const UNDO_CELL_LIMIT: usize = 20_000_000;
 /// Largest copy, in cells (the clipboard text of more would not fit in memory comfortably).
 pub const COPY_LIMIT: u64 = 10_000_000;
+/// Most cells the `vg-doc` host snapshots (`Document::copy`/`cut`, which evaluates formulas)
+/// on the UI thread. Larger copies build plain TSV on a worker, keep no snapshot (no formulas
+/// or formats on paste) and cannot be cut.
+pub const SNAPSHOT_LIMIT: u64 = 100_000;
+/// Largest clipboard text (bytes) that also gets an HTML table flavour.
+pub const HTML_CLIPBOARD_LIMIT: usize = 4 << 20;
 /// Largest paste (also fill and clear) the demo accepts, in cells.
 const PASTE_LIMIT: usize = 1_000_000;
 /// Most cells one demo replace-all changes; with more matches it fails without changing anything
@@ -907,7 +926,10 @@ impl DocumentHost for DemoHost {
                                 .collect();
                             let n = changes.len() as u64;
                             self.apply(changes);
-                            events.push(HostEvent::Replaced(n));
+                            events.push(HostEvent::Replaced {
+                                cells: n,
+                                skipped: 0,
+                            });
                         }
                         Ok(JobOut::Hits(hits)) => {
                             events.push(HostEvent::SearchHits { hits, done: true })
@@ -1017,16 +1039,35 @@ pub fn merge_summary(a: RangeSummary, b: RangeSummary) -> RangeSummary {
 #[cfg(feature = "doc")]
 pub mod doc {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use vg_core::SheetId;
     use vg_doc::{
-        Clipboard, DocEvent, Document, FindQuery, FindScope, JobId, JobResult, PasteMode,
+        Clipboard, DocEvent, Document, FindQuery, FindScope, JobId, JobResult, LookIn, PasteMode,
         SaveFormat, SaveScope,
     };
 
-    /// A finished copy/cut: the snapshot, its text and HTML flavours, cell count and whether it
-    /// was a cut.
-    type CopyOut = (Clipboard, Arc<str>, Arc<str>, u64, bool);
+    /// Part of vg-doc's refusal to paste a cut that a later edit cancelled.
+    const STALE_CUT: &str = "cancelled by a later edit";
+
+    /// Refused while a CSV is still being indexed: a column restriction would fix the last row
+    /// at the current row count and miss the rows that follow.
+    const STILL_LOADING: &str = "Still loading the file: try again when indexing finishes";
+
+    /// A finished copy/cut.
+    struct CopyOut {
+        /// The snapshot; only for copies of at most [`SNAPSHOT_LIMIT`] cells.
+        clip: Option<Clipboard>,
+        text: Arc<str>,
+        /// The HTML table flavour, when the clipboard wants one and the text is small enough.
+        html: Option<Arc<str>>,
+        cells: u64,
+        cut: bool,
+    }
+
+    /// Whether a find/replace restricted to a column must wait for the row count to be exact.
+    fn needs_exact_rows(q: &SearchQuery, rows_exact: bool) -> bool {
+        q.col.is_some() && !rows_exact
+    }
 
     /// Wraps a `vg_doc::Document` (first sheet only in v1).
     pub struct DocHost {
@@ -1036,12 +1077,18 @@ pub mod doc {
         view_active: bool,
         indexing: Option<f32>,
         notify: Arc<dyn Notifier>,
-        /// Builds the text/HTML flavours of a snapshot off the UI thread. (The snapshot itself,
-        /// `Document::copy`, runs on the caller's thread and is bounded by `vg_doc::MAX_CELL_OP`
-        /// cells, below [`COPY_LIMIT`].)
+        /// Builds the text/HTML flavours of a copy off the UI thread. Up to
+        /// [`SNAPSHOT_LIMIT`] cells it works from a `Document::copy`/`cut` snapshot (taken on
+        /// the caller's thread, hence the limit); above it, from the grid model alone.
         copy_job: Option<JobHandle<CopyOut>>,
-        /// The last internal copy/cut and its `to_tsv()` text: a paste of exactly that text
-        /// pastes the snapshot (keeps formulas, does a real cut-move).
+        /// Whether the system clipboard takes HTML ([`DocumentHost::set_html_clipboard`]).
+        html_clipboard: bool,
+        /// XLSX saves in flight: their finished save reports the features it dropped.
+        xlsx_saves: HashSet<JobId>,
+        /// The last internal copy/cut (at most [`SNAPSHOT_LIMIT`] cells) and its `to_tsv()` text:
+        /// a paste of exactly that text pastes the snapshot (keeps formulas, does a real
+        /// cut-move). Identical text from another program also matches (no clipboard ownership
+        /// API exists across platforms).
         last_clip: Option<(Clipboard, Arc<str>)>,
         /// Events produced outside jobs, delivered by the next `poll`.
         pending: Vec<HostEvent>,
@@ -1064,6 +1111,8 @@ pub mod doc {
                 indexing: None,
                 notify,
                 copy_job: None,
+                html_clipboard: true,
+                xlsx_saves: HashSet::new(),
                 last_clip: None,
                 pending: Vec::new(),
                 search_hits: 0,
@@ -1077,6 +1126,9 @@ pub mod doc {
             let mut fq = FindQuery::new(q.needle.clone(), FindScope::Sheet(self.sheet));
             fq.match_case = q.case_sensitive;
             fq.entire_cell = q.whole_cell;
+            // Replace always looks in formulas (Excel's default for Find too), so Find must,
+            // or a found cell could fail to match when replaced.
+            fq.look_in = LookIn::Formulas;
             fq.within = q.col.map(|c| CellRange {
                 r0: 0,
                 c0: c,
@@ -1091,28 +1143,47 @@ pub mod doc {
             self.notify.wake();
         }
 
-        /// Snapshots the selection's primary range with `Document::copy`/`cut`; the flavours are
-        /// built on a worker and reported as `Copied`.
+        /// Copies the selection's primary range; the flavours are built on a worker and reported
+        /// as `Copied`. Up to [`SNAPSHOT_LIMIT`] cells the range is snapshotted with
+        /// `Document::copy`/`cut` (formulas and formats survive an internal paste); above it only
+        /// plain TSV is built from the grid model, and a cut is refused.
         fn start_copy(&mut self, sel: &Selection, cut: bool) {
+            let grid = self.grid();
+            let cells = copy_cells(&*grid, sel);
+            if cells == 0 {
+                // Nothing to copy: leave the system clipboard and our last copy alone.
+                return;
+            }
             if let Some(j) = self.copy_job.take() {
                 j.cancel();
             }
-            let cells = copy_cells(&*self.grid(), sel);
+            if cut && cells > SNAPSHOT_LIMIT {
+                return self.fail(format!(
+                    "Cut is limited to {} cells; use Copy",
+                    crate::fmt::group_digits(SNAPSHOT_LIMIT)
+                ));
+            }
             if let Err(e) = check_copy_size(cells) {
                 return self.fail(format!("Copy failed: {e}"));
             }
-            let shape = self.grid().shape();
-            let (a, b) = sel.bounds();
-            if cells == 0 {
-                self.pending.push(HostEvent::Copied {
-                    text: "".into(),
-                    cells: 0,
-                    html: None,
-                    cut: false,
-                });
-                self.notify.wake();
+            let want_html = self.html_clipboard;
+            if cells > SNAPSHOT_LIMIT {
+                let sel = sel.clone();
+                self.copy_job = Some(JobHandle::spawn("copy", self.notify.clone(), move |ctl| {
+                    let text: Arc<str> = selection_to_tsv(&*grid, &sel).into();
+                    ctl.check()?;
+                    Ok(CopyOut {
+                        clip: None,
+                        text,
+                        html: None, // the app builds one when it wants it and the text is small
+                        cells,
+                        cut: false,
+                    })
+                }));
                 return;
             }
+            let shape = grid.shape();
+            let (a, b) = sel.bounds();
             let range = CellRange {
                 r0: a.row,
                 c0: a.col,
@@ -1128,11 +1199,18 @@ pub mod doc {
                 Ok(clip) => {
                     self.copy_job =
                         Some(JobHandle::spawn("copy", self.notify.clone(), move |ctl| {
-                            let tsv: Arc<str> = clip.to_tsv().into();
+                            let text: Arc<str> = clip.to_tsv().into();
                             ctl.check()?;
-                            let html: Arc<str> = clip.to_html().into();
+                            let html = (want_html && text.len() <= HTML_CLIPBOARD_LIMIT)
+                                .then(|| Arc::<str>::from(clip.to_html()));
                             ctl.check()?;
-                            Ok((clip, tsv, html, cells, cut))
+                            Ok(CopyOut {
+                                clip: Some(clip),
+                                text,
+                                html,
+                                cells,
+                                cut,
+                            })
                         }));
                 }
                 Err(e) => self.fail(format!("{} failed: {e}", if cut { "Cut" } else { "Copy" })),
@@ -1228,6 +1306,14 @@ pub mod doc {
             // A new search replaces the running one (its late hits are ignored in `poll`).
             self.cancel_kind(JobKind::Search);
             self.search_hits = 0;
+            if needs_exact_rows(&q, self.grid().shape().rows_exact) {
+                self.fail(STILL_LOADING.into());
+                self.pending.push(HostEvent::SearchHits {
+                    hits: Vec::new(),
+                    done: true,
+                });
+                return;
+            }
             let id = self.doc.find_all(self.find_query(&q));
             self.track(id, JobKind::Search);
         }
@@ -1256,6 +1342,9 @@ pub mod doc {
         fn cut(&mut self, sel: &Selection) {
             self.start_copy(sel, true);
         }
+        fn set_html_clipboard(&mut self, on: bool) {
+            self.html_clipboard = on;
+        }
         fn wants_html_paste(&self) -> bool {
             true
         }
@@ -1267,25 +1356,28 @@ pub mod doc {
                 c1: at.1,
             };
             // The text of our own last copy/cut: paste the snapshot (formulas, real cut-move).
-            // A cut that was already pasted can only be pasted as plain text.
+            // Excel empties the clipboard once a cut was pasted; we paste the values again on
+            // a second paste (unverified difference), as plain text.
             let internal = self
                 .last_clip
                 .as_ref()
                 .filter(|(clip, ours)| !clip.cut_consumed() && same_clipboard(ours, text));
-            let r = match internal {
-                Some((clip, _)) => self.doc.paste(self.sheet, target, clip, PasteMode::All),
-                None => {
-                    self.doc
-                        .paste_external(self.sheet, target, Some(text), html, PasteMode::All)
+            if let Some((clip, _)) = internal {
+                match self.doc.paste(self.sheet, target, clip, PasteMode::All) {
+                    Err(e) if e.to_string().contains(STALE_CUT) => {
+                        // A later edit cancelled the cut: what is left is its text.
+                        self.last_clip = None;
+                    }
+                    r => return r.map(|_| ()).map_err(|e| e.to_string()),
                 }
-            };
-            r.map(|_| ()).map_err(|e| e.to_string())
+            }
+            self.doc
+                .paste_external(self.sheet, target, Some(text), html, PasteMode::All)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         }
         fn calculating(&self) -> bool {
             self.doc.is_recalculating()
-        }
-        fn dropped_on_save(&self) -> Vec<String> {
-            self.doc.dropped_on_save()
         }
         fn save(&mut self, path: &Path, kind: SaveKind) {
             let format = match kind {
@@ -1296,6 +1388,9 @@ pub mod doc {
                 SaveKind::Xlsx => SaveFormat::Xlsx,
             };
             let id = self.doc.save(path, format, SaveScope::WholeSheet);
+            if kind == SaveKind::Xlsx {
+                self.xlsx_saves.insert(id);
+            }
             self.track(id, JobKind::Save);
         }
         // `edge_fn` stays `None`: the generic `vg_grid::scan_edge` over the grid model is used.
@@ -1326,6 +1421,9 @@ pub mod doc {
         }
         fn replace_all(&mut self, q: SearchQuery, with: String) -> Result<(), String> {
             self.cancel_kind(JobKind::Replace);
+            if needs_exact_rows(&q, self.grid().shape().rows_exact) {
+                return Err(STILL_LOADING.into());
+            }
             let id = self.doc.replace_all(self.find_query(&q), &with);
             self.track(id, JobKind::Replace);
             Ok(())
@@ -1351,6 +1449,12 @@ pub mod doc {
                 .map_err(|e| e.to_string())
         }
         fn job_status(&self) -> Option<JobStatus> {
+            if self.copy_job.is_some() {
+                return Some(JobStatus {
+                    label: JobKind::Copy.label(),
+                    fraction: None,
+                });
+            }
             if let Some(f) = self.indexing {
                 return Some(JobStatus {
                     label: "Indexing",
@@ -1366,6 +1470,10 @@ pub mod doc {
                 })
         }
         fn cancel_jobs(&mut self) {
+            // A cancelled copy or cut reports nothing (the app drops its pending-cut state).
+            if let Some(j) = self.copy_job.take() {
+                j.cancel();
+            }
             for id in self.jobs.keys() {
                 self.doc.cancel(*id);
             }
@@ -1375,12 +1483,20 @@ pub mod doc {
             if let Some(r) = self.copy_job.as_ref().and_then(|j| j.try_take()) {
                 self.copy_job = None;
                 match r {
-                    Ok((clip, text, html, cells, cut)) => {
-                        self.last_clip = Some((clip, text.clone()));
+                    Ok(CopyOut {
+                        clip,
+                        text,
+                        html,
+                        cells,
+                        cut,
+                    }) => {
+                        // A snapshot only exists for small copies; a large copy replaces the
+                        // clipboard, so the older snapshot is stale (and not kept alive).
+                        self.last_clip = clip.map(|c| (c, text.clone()));
                         out.push(HostEvent::Copied {
                             text,
                             cells,
-                            html: Some(html),
+                            html,
                             cut,
                         });
                     }
@@ -1416,6 +1532,7 @@ pub mod doc {
                     }
                     DocEvent::JobDone { id, result } => {
                         let kind = self.jobs.remove(&id).map(|j| j.0);
+                        let xlsx_save = self.xlsx_saves.remove(&id);
                         match result {
                             // vg-doc also ends a search with `ViewChanged`; only sort/filter jobs
                             // move rows.
@@ -1424,8 +1541,11 @@ pub mod doc {
                                 out.push(HostEvent::ViewChanged);
                             }
                             JobResult::ViewChanged if kind == Some(JobKind::Replace) => {
-                                let n = self.doc.find_status(id).map_or(0, |s| s.replaced);
-                                out.push(HostEvent::Replaced(n));
+                                let (cells, skipped) = self
+                                    .doc
+                                    .find_status(id)
+                                    .map_or((0, 0), |s| (s.replaced, s.skipped));
+                                out.push(HostEvent::Replaced { cells, skipped });
                             }
                             JobResult::ViewChanged => {}
                             JobResult::Stats(stats) => {
@@ -1447,7 +1567,16 @@ pub mod doc {
                                 }
                             }
                             JobResult::Summary(_) => {}
-                            JobResult::Saved(p) => out.push(HostEvent::Saved(p)),
+                            JobResult::Saved(p) => {
+                                out.push(HostEvent::Saved(p));
+                                if xlsx_save {
+                                    // The save loaded every sheet, so this does not block.
+                                    let dropped = self.doc.dropped_on_save();
+                                    if !dropped.is_empty() {
+                                        out.push(HostEvent::Dropped(dropped));
+                                    }
+                                }
+                            }
                             JobResult::Failed(msg) => {
                                 self.summary_part_lost(kind);
                                 out.push(HostEvent::Error(msg));
@@ -1632,7 +1761,13 @@ pub mod doc {
             h.replace_all(query("foo"), "Q".into()).unwrap();
             let ev = wait(&mut h);
             // Three cells hold "foo": A2, B2 and B3.
-            assert!(ev.contains(&HostEvent::Replaced(3)), "{ev:?}");
+            assert!(
+                ev.contains(&HostEvent::Replaced {
+                    cells: 3,
+                    skipped: 0
+                }),
+                "{ev:?}"
+            );
             let g = h.grid();
             assert_eq!(g.edit_text(r, 0), "Q");
             let r2 = find_row(&h, 0, "bar").unwrap();
@@ -1646,11 +1781,17 @@ pub mod doc {
             let mut q = query("FOO");
             q.case_sensitive = true;
             h.replace_all(q, "n".into()).unwrap();
-            assert!(wait(&mut h).contains(&HostEvent::Replaced(0)));
+            assert!(wait(&mut h).contains(&HostEvent::Replaced {
+                cells: 0,
+                skipped: 0
+            }));
             let mut q = query("foo");
             q.whole_cell = true;
             h.replace_all(q, "n".into()).unwrap();
-            assert!(wait(&mut h).contains(&HostEvent::Replaced(1)));
+            assert!(wait(&mut h).contains(&HostEvent::Replaced {
+                cells: 1,
+                skipped: 0
+            }));
         }
 
         #[test]
@@ -1679,7 +1820,16 @@ pub mod doc {
             h.search(query("x"));
             h.cancel_search();
             assert!(h.jobs.is_empty());
-            wait(&mut h);
+            // Nothing is reported after the cancel, however long we wait.
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                let ev = h.poll();
+                assert!(
+                    !ev.iter().any(|e| matches!(e, HostEvent::SearchHits { .. })),
+                    "{ev:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         #[test]
@@ -1750,7 +1900,7 @@ pub mod doc {
         }
 
         #[test]
-        fn cut_paste_moves_once() {
+        fn cut_paste_moves_once_then_pastes_values() {
             let (_dir, mut h) = open_csv("m.csv", "a,b\n1,x\n2,y\n,\n");
             assert!(h.native_cut());
             let top = find_row(&h, 0, "1").unwrap();
@@ -1774,7 +1924,8 @@ pub mod doc {
             assert_eq!(h.grid().edit_text(top, 0), "1");
             assert_eq!(h.grid().edit_text(top + 2, 1), "");
             assert!(h.redo());
-            // A second paste of the (consumed) cut is a plain-text paste: the source stays empty.
+            // Known difference (unverified): Excel empties the clipboard once a cut was pasted;
+            // we paste the values again, as plain text, and the source stays empty.
             h.paste((top + 2, 0), &text, None).unwrap();
             assert_eq!(h.grid().edit_text(top, 0), "");
             assert_eq!(h.grid().edit_text(top + 2, 0), "1");
@@ -1796,10 +1947,144 @@ pub mod doc {
         }
 
         #[test]
-        fn dropped_on_save_and_calculating_are_wired() {
-            let (_dir, h) = open_csv("d.csv", "a\n1\n");
-            assert!(h.dropped_on_save().is_empty());
-            assert!(!h.calculating());
+        fn xlsx_save_reports_dropped_features_after_saving() {
+            let src =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/dropped.xlsx");
+            let dir = tempfile::tempdir().unwrap();
+            let mut h = DocHost::open(&src, Arc::new(NoopNotifier)).unwrap();
+            wait(&mut h);
+            let out = dir.path().join("out.xlsx");
+            h.save(&out, SaveKind::Xlsx);
+            let ev = wait(&mut h);
+            let saved = ev.iter().position(|e| *e == HostEvent::Saved(out.clone()));
+            let dropped = ev.iter().position(|e| matches!(e, HostEvent::Dropped(_)));
+            assert!(saved.is_some() && dropped > saved, "{ev:?}");
+            let Some(HostEvent::Dropped(d)) = ev.get(dropped.unwrap()) else {
+                unreachable!()
+            };
+            assert!(d.iter().any(|f| f == "1 chart"), "{d:?}");
+            // A CSV save never reports dropped features.
+            let csv = dir.path().join("o.csv");
+            h.save(&csv, SaveKind::Csv);
+            let ev = wait(&mut h);
+            assert!(
+                !ev.iter().any(|e| matches!(e, HostEvent::Dropped(_))),
+                "{ev:?}"
+            );
+        }
+
+        #[test]
+        fn find_looks_in_formulas_like_replace() {
+            let (_dir, mut h) = open_csv("f.csv", "a,b\n1,\n2,\n");
+            let top = find_row(&h, 0, "1").unwrap();
+            h.set_cell(top, 1, &format!("=A{}*2", top + 1)).unwrap();
+            let mut q = query("A");
+            q.whole_cell = false;
+            q.col = Some(1);
+            h.search(q.clone());
+            let ev = wait(&mut h);
+            let n: usize = ev
+                .iter()
+                .map(|e| match e {
+                    HostEvent::SearchHits { hits, .. } => hits.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(n, 1, "{ev:?}");
+            assert!(h.replace_in_cell(top, 1, &q, "B").unwrap());
+            assert_eq!(h.grid().edit_text(top, 1), format!("=B{}*2", top + 1));
+        }
+
+        #[test]
+        fn column_restriction_is_refused_while_rows_are_inexact() {
+            let mut q = query("x");
+            assert!(!needs_exact_rows(&q, false));
+            q.col = Some(0);
+            assert!(needs_exact_rows(&q, false));
+            assert!(!needs_exact_rows(&q, true));
+        }
+
+        #[test]
+        fn empty_copy_leaves_the_clipboard_alone() {
+            let (_dir, mut h) = open_csv("z.csv", "a\n1\n");
+            h.copy(&sel(0, 0, 0, 0));
+            let ev = wait(&mut h);
+            let _ = copied(&mut h, ev);
+            assert!(h.last_clip.is_some());
+            h.copy(&sel(500, 5, 500, 5));
+            let ev = wait(&mut h);
+            assert!(ev.is_empty(), "{ev:?}");
+            assert!(h.last_clip.is_some());
+        }
+
+        #[test]
+        fn stale_cut_pastes_the_text_instead_of_failing() {
+            let (_dir, mut h) = open_csv("s.csv", "a,b\n1,x\n,\n");
+            let top = find_row(&h, 0, "1").unwrap();
+            h.set_cell(top, 0, "1").unwrap();
+            h.cut(&sel(top, 0, top, 0));
+            let ev = wait(&mut h);
+            let (text, _, _) = copied(&mut h, ev);
+            h.set_cell(top + 1, 1, "edit").unwrap(); // cancels the cut
+            h.paste((top + 1, 0), &text, None).unwrap();
+            assert_eq!(h.grid().edit_text(top + 1, 0), "1");
+            assert_eq!(h.grid().edit_text(top, 0), "1", "source is not cleared");
+            assert!(h.last_clip.is_none());
+        }
+
+        #[test]
+        fn large_copy_is_plain_tsv_and_cut_is_refused() {
+            let mut body = String::from("a\n");
+            for i in 0..=SNAPSHOT_LIMIT {
+                body.push_str(&format!("{i}\n"));
+            }
+            let (_dir, mut h) = open_csv("big.csv", &body);
+            let big = sel(0, 0, SNAPSHOT_LIMIT, 0);
+            h.cut(&big);
+            let ev = wait(&mut h);
+            assert!(
+                ev.iter()
+                    .any(|e| matches!(e, HostEvent::Error(m) if m.contains("Cut is limited"))),
+                "{ev:?}"
+            );
+            h.copy(&sel(0, 0, 0, 0));
+            wait(&mut h);
+            assert!(h.last_clip.is_some());
+            h.copy(&big);
+            assert_eq!(
+                h.job_status().map(|j| j.label),
+                Some("Copying"),
+                "the copy runs on a worker"
+            );
+            let ev = wait(&mut h);
+            match ev.as_slice() {
+                [HostEvent::Copied {
+                    cells, html, cut, ..
+                }] => {
+                    assert_eq!(*cells, SNAPSHOT_LIMIT + 1);
+                    assert!(html.is_none() && !cut);
+                }
+                e => panic!("{e:?}"),
+            }
+            assert!(
+                h.last_clip.is_none(),
+                "no snapshot is kept for a large copy"
+            );
+            // Cancelling a running copy reports nothing.
+            h.copy(&big);
+            h.cancel_jobs();
+            assert!(h.copy_job.is_none());
+            assert!(wait(&mut h).is_empty());
+        }
+
+        #[test]
+        fn small_copy_skips_html_when_the_clipboard_has_none() {
+            let (_dir, mut h) = open_csv("h.csv", "a\n1\n");
+            h.set_html_clipboard(false);
+            h.copy(&sel(0, 0, 0, 0));
+            let ev = wait(&mut h);
+            let (_, html, _) = copied(&mut h, ev);
+            assert!(html.is_none());
         }
 
         #[test]
@@ -2131,7 +2416,13 @@ mod tests {
             .unwrap();
         let ev = wait(&mut h);
         // "row 1 col 3", "row 10..19 col 3" (minus the blank row 19: (19+3)%11 == 0).
-        assert!(ev.contains(&HostEvent::Replaced(10)), "{ev:?}");
+        assert!(
+            ev.contains(&HostEvent::Replaced {
+                cells: 10,
+                skipped: 0
+            }),
+            "{ev:?}"
+        );
         assert_eq!(text(&h, 1, 3), "R1 col 3");
         assert_eq!(text(&h, 12, 3), "R12 col 3");
         assert_eq!(text(&h, 0, 0), "Row zero");
@@ -2142,11 +2433,17 @@ mod tests {
         // Whole-cell, case-insensitive.
         h.replace_all(q("ROW ZERO", false, true), "0".into())
             .unwrap();
-        assert!(wait(&mut h).contains(&HostEvent::Replaced(1)));
+        assert!(wait(&mut h).contains(&HostEvent::Replaced {
+            cells: 1,
+            skipped: 0
+        }));
         assert_eq!(text(&h, 0, 0), "0");
         // Case-sensitive miss.
         h.replace_all(q("ROW", true, false), "x".into()).unwrap();
-        assert!(wait(&mut h).contains(&HostEvent::Replaced(0)));
+        assert!(wait(&mut h).contains(&HostEvent::Replaced {
+            cells: 0,
+            skipped: 0
+        }));
         assert!(h.replace_all(q("", false, false), "x".into()).is_err());
     }
 
