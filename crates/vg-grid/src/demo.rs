@@ -5,7 +5,16 @@
 //! costs no memory. Edits live in a sparse overlay keyed by source row; sort and filter install a
 //! row permutation (capped at [`DEMO_QUERY_MAX_ROWS`] rows, since a demo should not allocate
 //! gigabytes). The query helpers here are deliberately simple stand-ins for vg-query.
-use parking_lot::RwLock;
+//!
+//! Inserted and deleted rows/columns live in a layout layer between positions and stable
+//! *source ids*: a sorted list of runs of consecutive ids (O(structural edits) memory, O(log runs)
+//! lookup). Source ids below the original row/column count show the synthetic values; inserted
+//! rows/columns get fresh ids above it (so they start blank) and ids are never reused, so edits,
+//! which are keyed by `(source row id, source column id)`, follow their cells through inserts and
+//! deletes, and a deleted row's edits come back when the layout is restored (undo). Rows cannot
+//! be inserted or deleted while a sort/filter view is active (the view is a list of source row
+//! ids computed from the layout); columns can.
+use parking_lot::{RwLock, RwLockReadGuard};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -13,7 +22,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use vg_core::{
-    CellFlags, CellRange, CellRef, CellWindow, CmpOp, Col, ColType, ColumnStats, CoreError,
+    Cancel, CellFlags, CellRange, CellRef, CellWindow, CmpOp, Col, ColType, ColumnStats, CoreError,
     ErrorKind, GridModel, HistBin, JobCtl, Pred, RangeSummary, SearchQuery, Shape, SortKey,
     SortKind, Value,
 };
@@ -28,6 +37,194 @@ const DEMO_STATS_SAMPLE: u64 = 2_000_000;
 const DEMO_SUMMARY_MAX_CELLS: u64 = 4_000_000;
 /// Cells a Ctrl+Arrow edge scan visits before giving up and jumping to the table end.
 const EDGE_SCAN_LIMIT: u64 = 1_000_000;
+/// Cells the cancellable (background) edge scan visits before jumping to the table end.
+const EDGE_SCAN_LIMIT_BG: u64 = 100_000_000;
+/// Cells an edge scan visits between cancellation checks (and lock releases).
+const EDGE_CHUNK: u64 = 65_536;
+/// Most rows the demo grows to through row inserts.
+const DEMO_MAX_ROWS: u64 = 1 << 50;
+/// Most columns the demo grows to through column inserts (Excel's limit).
+const DEMO_MAX_COLS: u64 = 16_384;
+/// Source row id of a position outside the table (always blank).
+const NO_ROW: u64 = u64::MAX;
+/// Source column id of a position outside the table (always blank).
+const NO_COL: Col = Col::MAX;
+
+/// A run of `len` consecutive source ids starting at `id`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Seg {
+    id: u64,
+    len: u64,
+}
+
+/// Positions -> stable source ids, as runs of consecutive ids in position order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Layout {
+    segs: Vec<Seg>,
+    /// `starts[i]` is the position of `segs[i]`'s first id.
+    starts: Vec<u64>,
+    len: u64,
+}
+
+impl Layout {
+    fn identity(n: u64) -> Self {
+        Self::from_runs(&[(0, n)])
+    }
+
+    fn from_runs(runs: &[(u64, u64)]) -> Self {
+        let mut l = Layout {
+            segs: runs.iter().map(|&(id, len)| Seg { id, len }).collect(),
+            starts: Vec::new(),
+            len: 0,
+        };
+        l.reindex();
+        l
+    }
+
+    fn runs(&self) -> Vec<(u64, u64)> {
+        self.segs.iter().map(|s| (s.id, s.len)).collect()
+    }
+
+    /// Drops empty runs, merges contiguous neighbours and recomputes `starts`/`len`.
+    fn reindex(&mut self) {
+        let mut merged: Vec<Seg> = Vec::with_capacity(self.segs.len());
+        for s in self.segs.drain(..).filter(|s| s.len > 0) {
+            match merged.last_mut() {
+                Some(last) if last.id.checked_add(last.len) == Some(s.id) => last.len += s.len,
+                _ => merged.push(s),
+            }
+        }
+        self.segs = merged;
+        self.starts.clear();
+        let mut pos = 0u64;
+        for s in &self.segs {
+            self.starts.push(pos);
+            pos += s.len;
+        }
+        self.len = pos;
+    }
+
+    fn get(&self, pos: u64) -> Option<u64> {
+        if pos >= self.len {
+            return None;
+        }
+        let i = self.starts.partition_point(|&s| s <= pos) - 1;
+        Some(self.segs[i].id + (pos - self.starts[i]))
+    }
+
+    /// Ids from position `pos` on, in order (no allocation).
+    fn iter_from(&self, pos: u64) -> LayoutIter<'_> {
+        if pos >= self.len {
+            return LayoutIter {
+                segs: &self.segs,
+                i: self.segs.len(),
+                off: 0,
+            };
+        }
+        let i = self.starts.partition_point(|&s| s <= pos) - 1;
+        LayoutIter {
+            segs: &self.segs,
+            i,
+            off: pos - self.starts[i],
+        }
+    }
+
+    /// Splits the run containing `pos` so that a run starts exactly at `pos`; returns its index
+    /// (`segs.len()` when `pos == len`). Leaves `starts` stale: call `reindex` afterwards.
+    fn split(&mut self, pos: u64) -> usize {
+        let mut start = 0u64;
+        for i in 0..self.segs.len() {
+            let s = self.segs[i];
+            if pos == start {
+                return i;
+            }
+            if pos < start + s.len {
+                let head = pos - start;
+                self.segs[i].len = head;
+                self.segs.insert(
+                    i + 1,
+                    Seg {
+                        id: s.id + head,
+                        len: s.len - head,
+                    },
+                );
+                return i + 1;
+            }
+            start += s.len;
+        }
+        self.segs.len()
+    }
+
+    fn insert(&mut self, pos: u64, id: u64, count: u64) {
+        let i = self.split(pos);
+        self.segs.insert(i, Seg { id, len: count });
+        self.reindex();
+    }
+
+    fn delete(&mut self, pos: u64, count: u64) {
+        // Splitting at the later position only inserts after `start`, so `start` stays valid.
+        let start = self.split(pos);
+        let end = self.split(pos + count);
+        self.segs.drain(start..end);
+        self.reindex();
+    }
+}
+
+struct LayoutIter<'a> {
+    segs: &'a [Seg],
+    i: usize,
+    off: u64,
+}
+
+impl Iterator for LayoutIter<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        loop {
+            let s = self.segs.get(self.i)?;
+            if self.off < s.len {
+                let id = s.id + self.off;
+                self.off += 1;
+                return Some(id);
+            }
+            self.i += 1;
+            self.off = 0;
+        }
+    }
+}
+
+/// A consistent snapshot of the view and layouts (cheap `Arc` clones; no lock held).
+struct Snap {
+    view: Option<Arc<Vec<u64>>>,
+    rows: Arc<Layout>,
+    cols: Arc<Layout>,
+}
+
+impl Snap {
+    fn rows_len(&self) -> u64 {
+        match &self.view {
+            Some(v) => v.len() as u64,
+            None => self.rows.len,
+        }
+    }
+
+    fn row(&self, view_row: u64) -> u64 {
+        match &self.view {
+            Some(v) => v.get(view_row as usize).copied().unwrap_or(NO_ROW),
+            None => self.rows.get(view_row).unwrap_or(NO_ROW),
+        }
+    }
+
+    fn col(&self, col: Col) -> Col {
+        self.cols
+            .get(col as u64)
+            .map_or(NO_COL, |id| Col::try_from(id).unwrap_or(NO_COL))
+    }
+
+    fn cols_len(&self) -> Col {
+        Col::try_from(self.cols.len).unwrap_or(NO_COL)
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Edit {
@@ -40,8 +237,15 @@ struct Edit {
 pub struct DemoModel {
     rows: u64,
     cols: Col,
+    /// Keyed by (source row id, source column id).
     edits: RwLock<HashMap<(u64, Col), Edit>>,
+    /// Lock order: `view`, `row_layout`, `col_layout`, `edits`.
     view: RwLock<Option<Arc<Vec<u64>>>>,
+    row_layout: RwLock<Arc<Layout>>,
+    col_layout: RwLock<Arc<Layout>>,
+    /// Next fresh source row / column id for inserts (never reused).
+    next_row_id: AtomicU64,
+    next_col_id: AtomicU64,
     epoch: AtomicU64,
 }
 
@@ -331,23 +535,46 @@ impl DemoModel {
             cols,
             edits: RwLock::new(HashMap::new()),
             view: RwLock::new(None),
+            row_layout: RwLock::new(Arc::new(Layout::identity(rows))),
+            col_layout: RwLock::new(Arc::new(Layout::identity(cols as u64))),
+            next_row_id: AtomicU64::new(rows),
+            next_col_id: AtomicU64::new(cols as u64),
             epoch: AtomicU64::new(0),
         }
+    }
+
+    fn snap(&self) -> Snap {
+        let view = self.view.read().clone();
+        let rows = self.row_layout.read().clone();
+        let cols = self.col_layout.read().clone();
+        Snap { view, rows, cols }
     }
 
     fn bump(&self) {
         self.epoch.fetch_add(1, AtomicOrdering::Release);
     }
 
-    /// Source row shown at view row `view_row` (identity unless sorted or filtered).
+    /// Stable source row id shown at view row `view_row` (identity unless sorted, filtered or
+    /// rows were inserted/deleted; `u64::MAX`, an always-blank id, outside the table).
     pub fn source_row(&self, view_row: u64) -> u64 {
-        match &*self.view.read() {
-            Some(v) => v.get(view_row as usize).copied().unwrap_or(view_row),
-            None => view_row,
+        if let Some(v) = &*self.view.read() {
+            return v.get(view_row as usize).copied().unwrap_or(NO_ROW);
         }
+        self.row_layout.read().get(view_row).unwrap_or(NO_ROW)
     }
 
-    /// Unedited synthetic value, identical to `MemTable::synthetic(rows, cols)`.
+    /// Stable source column id shown at column `col` (identity unless columns were inserted or
+    /// deleted; `Col::MAX`, an always-blank id, outside the table). Edits and
+    /// [`DemoModel::edit_at_source`] / [`DemoModel::restore_at_source`] use these ids.
+    pub fn source_col(&self, col: Col) -> Col {
+        self.col_layout
+            .read()
+            .get(col as u64)
+            .map_or(NO_COL, |id| Col::try_from(id).unwrap_or(NO_COL))
+    }
+
+    /// Unedited synthetic value at a source row/column id, identical to
+    /// `MemTable::synthetic(rows, cols)` for the original cells (inserted ones are blank).
     pub fn synthetic_value(&self, src_row: u64, col: Col) -> Value {
         if src_row >= self.rows || col >= self.cols {
             return Value::Empty;
@@ -363,7 +590,7 @@ impl DemoModel {
         src_row >= self.rows || col >= self.cols || (src_row + col as u64) % 11 == 0
     }
 
-    /// Current value at a SOURCE row (edits applied).
+    /// Current value at a SOURCE row and SOURCE column id (edits applied).
     pub fn value_at_source(&self, src_row: u64, col: Col) -> Value {
         if let Some(e) = self.edits.read().get(&(src_row, col)) {
             return e.value.clone();
@@ -371,16 +598,32 @@ impl DemoModel {
         self.synthetic_value(src_row, col)
     }
 
-    /// Current value at a VIEW row.
+    /// Current value at a VIEW row and column position.
     pub fn value(&self, view_row: u64, col: Col) -> Value {
-        self.value_at_source(self.source_row(view_row), col)
+        let s = self.snap();
+        self.value_at_source(s.row(view_row), s.col(col))
+    }
+
+    /// Edit text (what the in-cell editor starts with) at a SOURCE row and SOURCE column id.
+    pub fn edit_text_at_source(&self, src_row: u64, col: Col) -> String {
+        let mut s = String::new();
+        self.edit_text_into(src_row, col, &mut s);
+        s
+    }
+
+    fn edit_text_into(&self, src_row: u64, col: Col, out: &mut String) {
+        if let Some(e) = self.edits.read().get(&(src_row, col)) {
+            out.push_str(&e.text);
+            return;
+        }
+        edit_display(&self.synthetic_value(src_row, col), out);
     }
 
     /// Writes typed text at a VIEW row (empty text makes the cell blank) and bumps the epoch.
     /// Returns the previously displayed edit text.
     pub fn set(&self, view_row: u64, col: Col, text: &str) -> String {
-        let src = self.source_row(view_row);
         let old = self.edit_text(view_row, col);
+        let (src, col) = (self.source_row(view_row), self.source_col(col));
         self.edits.write().insert(
             (src, col),
             Edit {
@@ -392,7 +635,7 @@ impl DemoModel {
         old
     }
 
-    /// The overlay entry at a SOURCE row: `Some(text)` if the cell was edited, `None` if it
+    /// The overlay entry at a SOURCE row and SOURCE column id: `Some(text)` if the cell was edited, `None` if it
     /// still shows the synthetic value. Pair with [`DemoModel::restore_at_source`] for undo.
     pub fn edit_at_source(&self, src_row: u64, col: Col) -> Option<String> {
         self.edits
@@ -401,8 +644,8 @@ impl DemoModel {
             .map(|e| e.text.clone())
     }
 
-    /// Sets (`Some(text)`) or removes (`None`) the overlay entry at a SOURCE row and bumps the
-    /// epoch.
+    /// Sets (`Some(text)`) or removes (`None`) the overlay entry at a SOURCE row and SOURCE
+    /// column id and bumps the epoch.
     pub fn restore_at_source(&self, src_row: u64, col: Col, edit: Option<&str>) {
         {
             let mut edits = self.edits.write();
@@ -472,7 +715,7 @@ impl DemoModel {
         Ok(())
     }
 
-    /// Number of edited cells.
+    /// Number of edited cells (including edits in deleted rows/columns, kept for undo).
     pub fn edit_count(&self) -> usize {
         self.edits.read().len()
     }
@@ -484,10 +727,252 @@ impl DemoModel {
 
     /// Number of rows in the current view (after filter).
     fn view_rows(&self) -> u64 {
-        match &*self.view.read() {
-            Some(v) => v.len() as u64,
-            None => self.rows,
+        if let Some(v) = &*self.view.read() {
+            return v.len() as u64;
         }
+        self.row_layout.read().len
+    }
+
+    /// Inserts `count` blank rows before position `at` (`at` may equal the row count to
+    /// append). Refused while a sort/filter view is active. Bumps the epoch.
+    pub fn insert_rows(&self, at: u64, count: u64) -> vg_core::Result<()> {
+        let view = self.view.read();
+        if view.is_some() {
+            return Err(view_active_error());
+        }
+        let mut lay = self.row_layout.write();
+        if at > lay.len {
+            return Err(CoreError::Unsupported(format!(
+                "row {} is outside the table",
+                at.saturating_add(1)
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        if lay.len.checked_add(count).is_none_or(|n| n > DEMO_MAX_ROWS) {
+            return Err(CoreError::Unsupported(format!(
+                "the demo holds at most {DEMO_MAX_ROWS} rows"
+            )));
+        }
+        let id = self.next_row_id.load(AtomicOrdering::Acquire);
+        let Some(next) = id.checked_add(count).filter(|&n| n < NO_ROW) else {
+            return Err(CoreError::Unsupported("too many rows inserted".into()));
+        };
+        self.next_row_id.store(next, AtomicOrdering::Release);
+        let mut l = (**lay).clone();
+        l.insert(at, id, count);
+        *lay = Arc::new(l);
+        drop(lay);
+        drop(view);
+        self.bump();
+        Ok(())
+    }
+
+    /// Deletes `count` rows from position `at` (clamped to the rows that exist). Edits in the
+    /// deleted rows stay in the overlay so restoring the layout brings them back. Refused while
+    /// a sort/filter view is active. Bumps the epoch.
+    pub fn delete_rows(&self, at: u64, count: u64) -> vg_core::Result<()> {
+        let view = self.view.read();
+        if view.is_some() {
+            return Err(view_active_error());
+        }
+        let mut lay = self.row_layout.write();
+        if count == 0 {
+            return Ok(());
+        }
+        if at >= lay.len {
+            return Err(CoreError::Unsupported(format!(
+                "row {} is outside the table",
+                at.saturating_add(1)
+            )));
+        }
+        let count = count.min(lay.len - at);
+        let mut l = (**lay).clone();
+        l.delete(at, count);
+        *lay = Arc::new(l);
+        drop(lay);
+        drop(view);
+        self.bump();
+        Ok(())
+    }
+
+    /// Inserts `count` blank columns before position `at` (`at` may equal the column count).
+    /// Allowed while a sort/filter view is active (views only reorder rows). Bumps the epoch.
+    pub fn insert_cols(&self, at: Col, count: Col) -> vg_core::Result<()> {
+        let mut lay = self.col_layout.write();
+        if at as u64 > lay.len {
+            return Err(CoreError::Unsupported(format!(
+                "column {} is outside the table",
+                at as u64 + 1
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        if lay.len + count as u64 > DEMO_MAX_COLS.max(self.cols as u64) {
+            return Err(CoreError::Unsupported(format!(
+                "the demo holds at most {DEMO_MAX_COLS} columns"
+            )));
+        }
+        let id = self.next_col_id.load(AtomicOrdering::Acquire);
+        let next = id + count as u64;
+        if next >= NO_COL as u64 {
+            return Err(CoreError::Unsupported("too many columns inserted".into()));
+        }
+        self.next_col_id.store(next, AtomicOrdering::Release);
+        let mut l = (**lay).clone();
+        l.insert(at as u64, id, count as u64);
+        *lay = Arc::new(l);
+        drop(lay);
+        self.bump();
+        Ok(())
+    }
+
+    /// Deletes `count` columns from position `at` (clamped to the columns that exist). Edits in
+    /// deleted columns stay in the overlay for undo. Bumps the epoch.
+    pub fn delete_cols(&self, at: Col, count: Col) -> vg_core::Result<()> {
+        let mut lay = self.col_layout.write();
+        if count == 0 {
+            return Ok(());
+        }
+        if at as u64 >= lay.len {
+            return Err(CoreError::Unsupported(format!(
+                "column {} is outside the table",
+                at as u64 + 1
+            )));
+        }
+        let count = (count as u64).min(lay.len - at as u64);
+        let mut l = (**lay).clone();
+        l.delete(at as u64, count);
+        *lay = Arc::new(l);
+        drop(lay);
+        self.bump();
+        Ok(())
+    }
+
+    /// The row layout as `(first source row id, count)` runs in position order (before
+    /// sort/filter). With [`DemoModel::col_runs`] and [`DemoModel::set_runs`] this snapshots
+    /// and restores inserts/deletes for undo; its size is O(structural edits).
+    pub fn row_runs(&self) -> Vec<(u64, u64)> {
+        self.row_layout.read().runs()
+    }
+
+    /// The column layout as `(first source column id, count)` runs in position order.
+    pub fn col_runs(&self) -> Vec<(u64, u64)> {
+        self.col_layout.read().runs()
+    }
+
+    /// Restores layouts taken with [`DemoModel::row_runs`] / [`DemoModel::col_runs`] and bumps
+    /// the epoch. When the row layout changes, an active sort/filter view is removed (it was
+    /// computed over the old rows). Returns whether the row layout changed.
+    pub fn set_runs(&self, rows: &[(u64, u64)], cols: &[(u64, u64)]) -> bool {
+        let rows = Layout::from_runs(rows);
+        let cols = Layout::from_runs(cols);
+        let mut view = self.view.write();
+        let mut rl = self.row_layout.write();
+        let rows_changed = **rl != rows;
+        if rows_changed {
+            *view = None;
+            *rl = Arc::new(rows);
+        }
+        let mut cl = self.col_layout.write();
+        if **cl != cols {
+            *cl = Arc::new(cols);
+        }
+        drop((cl, rl, view));
+        self.bump();
+        rows_changed
+    }
+
+    /// Replaces `q`'s matches in `text` with `with` (Excel Replace on a cell's edit text):
+    /// `whole_cell` replaces the whole text when it equals the needle; otherwise every
+    /// non-overlapping occurrence, matched case-insensitively (Unicode lowercase) unless
+    /// `case_sensitive`. `None` when nothing matches or the needle is empty.
+    pub fn replace_text(text: &str, q: &SearchQuery, with: &str) -> Option<String> {
+        if q.needle.is_empty() {
+            return None;
+        }
+        if q.whole_cell {
+            let eq = if q.case_sensitive {
+                text == q.needle
+            } else {
+                text.chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(q.needle.chars().flat_map(char::to_lowercase))
+            };
+            return eq.then(|| with.to_string());
+        }
+        if q.case_sensitive {
+            return text
+                .contains(q.needle.as_str())
+                .then(|| text.replace(q.needle.as_str(), with));
+        }
+        let needle: Vec<char> = q.needle.chars().flat_map(char::to_lowercase).collect();
+        let mut out = String::new();
+        let (mut i, mut last, mut found) = (0usize, 0usize, false);
+        while i < text.len() {
+            if let Some(len) = ci_prefix_len(&text[i..], &needle) {
+                out.push_str(&text[last..i]);
+                out.push_str(with);
+                i += len;
+                last = i;
+                found = true;
+            } else {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        found.then(|| {
+            out.push_str(&text[last..]);
+            out
+        })
+    }
+
+    /// Computes a replace-all over the current view (edit text, see
+    /// [`DemoModel::replace_text`]; `q.col` limits it to one column position) without changing
+    /// anything: `(source row id, source column id, edit text before, text after)` per matching
+    /// cell, in view order. Fails when more than `limit` cells match. Checks `ctl`.
+    pub fn replace_scan(
+        &self,
+        q: &SearchQuery,
+        with: &str,
+        limit: usize,
+        ctl: &JobCtl,
+    ) -> vg_core::Result<Vec<(u64, Col, String, String)>> {
+        let s = self.snap();
+        let n = s.rows_len();
+        ctl.set_total(n);
+        let cols: Vec<Col> = match q.col {
+            Some(c) if c < s.cols_len() => vec![s.col(c)],
+            Some(_) => Vec::new(),
+            None => (0..s.cols_len()).map(|c| s.col(c)).collect(),
+        };
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        if q.needle.is_empty() {
+            return Ok(out);
+        }
+        for v in 0..n {
+            if v % 16_384 == 0 {
+                ctl.check()?;
+                ctl.add(16_384.min(n - v));
+            }
+            let src = s.row(v);
+            for &c in &cols {
+                buf.clear();
+                self.edit_text_into(src, c, &mut buf);
+                if let Some(after) = Self::replace_text(&buf, q, with) {
+                    if out.len() >= limit {
+                        return Err(CoreError::Unsupported(format!(
+                            "more than {limit} cells match; the demo replaces at most {limit} \
+                             cells at once"
+                        )));
+                    }
+                    out.push((src, c, buf.clone(), after));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Removes sort and filter.
@@ -502,6 +987,8 @@ impl DemoModel {
     }
 
     fn check_query_size(&self) -> vg_core::Result<u64> {
+        // Sorting/filtering reads the row layout; inserts/deletes are refused while a view is
+        // active, so the view's source ids always belong to the current layout.
         let n = self.view_rows();
         if n > DEMO_QUERY_MAX_ROWS {
             return Err(CoreError::Unsupported(format!(
@@ -516,16 +1003,19 @@ impl DemoModel {
     pub fn sort(&self, keys: &[SortKey], ctl: &JobCtl) -> vg_core::Result<()> {
         let n = self.check_query_size()?;
         ctl.set_total(n);
+        let s = self.snap();
+        let key_cols: Vec<Col> = keys.iter().map(|k| s.col(k.col)).collect();
         let mut rows: Vec<(u64, Vec<Value>)> = Vec::with_capacity(n as usize);
         for v in 0..n {
             if v % 65_536 == 0 {
                 ctl.check()?;
                 ctl.add(65_536.min(n - v));
             }
-            let src = self.source_row(v);
+            let src = s.row(v);
             let vals = keys
                 .iter()
-                .map(|k| sort_value(self.value_at_source(src, k.col), k.kind))
+                .zip(&key_cols)
+                .map(|(k, &c)| sort_value(self.value_at_source(src, c), k.kind))
                 .collect();
             rows.push((src, vals));
         }
@@ -613,32 +1103,32 @@ impl DemoModel {
         })
     }
 
-    fn eval(&self, p: &Prepared, src: u64, buf: &mut String) -> bool {
+    fn eval(&self, s: &Snap, p: &Prepared, src: u64, buf: &mut String) -> bool {
         match p {
-            Prepared::And(v) => v.iter().all(|p| self.eval(p, src, buf)),
-            Prepared::Or(v) => v.iter().any(|p| self.eval(p, src, buf)),
-            Prepared::Not(p) => !self.eval(p, src, buf),
+            Prepared::And(v) => v.iter().all(|p| self.eval(s, p, src, buf)),
+            Prepared::Or(v) => v.iter().any(|p| self.eval(s, p, src, buf)),
+            Prepared::Not(p) => !self.eval(s, p, src, buf),
             Prepared::TopN {
                 col,
                 threshold,
                 largest,
-            } => match self.value_at_source(src, *col) {
+            } => match self.value_at_source(src, s.col(*col)) {
                 Value::Number(x) if *largest => x >= *threshold,
                 Value::Number(x) => x <= *threshold,
                 _ => false,
             },
-            Prepared::Leaf(pred) => self.eval_leaf(pred, src, buf),
+            Prepared::Leaf(pred) => self.eval_leaf(s, pred, src, buf),
         }
     }
 
-    fn eval_leaf(&self, p: &Pred, src: u64, buf: &mut String) -> bool {
+    fn eval_leaf(&self, s: &Snap, p: &Pred, src: u64, buf: &mut String) -> bool {
         let text_of = |col: Col, buf: &mut String| {
             buf.clear();
-            display(&self.value_at_source(src, col), buf);
+            display(&self.value_at_source(src, s.col(col)), buf);
         };
         match p {
             Pred::Cmp(col, op, rhs) => {
-                let lhs = self.value_at_source(src, *col);
+                let lhs = self.value_at_source(src, s.col(*col));
                 let same_type = type_rank(&lhs) == type_rank(rhs);
                 let o = cmp_values(&lhs, rhs);
                 match op {
@@ -671,7 +1161,7 @@ impl DemoModel {
                 wildcard_match(pat, buf)
             }
             Pred::Blank(col, blank) => {
-                matches!(self.value_at_source(src, *col), Value::Empty) == *blank
+                matches!(self.value_at_source(src, s.col(*col)), Value::Empty) == *blank
             }
             Pred::InList(col, list) => {
                 text_of(*col, buf);
@@ -686,6 +1176,7 @@ impl DemoModel {
         let n = self.check_query_size()?;
         ctl.set_total(n);
         let prepared = self.prepare(pred, n, ctl)?;
+        let s = self.snap();
         let mut keep = Vec::new();
         let mut buf = String::new();
         for v in 0..n {
@@ -693,8 +1184,8 @@ impl DemoModel {
                 ctl.check()?;
                 ctl.add(65_536.min(n - v));
             }
-            let src = self.source_row(v);
-            if self.eval(&prepared, src, &mut buf) {
+            let src = s.row(v);
+            if self.eval(&s, &prepared, src, &mut buf) {
                 keep.push(src);
             }
         }
@@ -710,7 +1201,8 @@ impl DemoModel {
         limit: usize,
         ctl: &JobCtl,
     ) -> vg_core::Result<Vec<CellRef>> {
-        let n = self.view_rows();
+        let s = self.snap();
+        let n = s.rows_len();
         ctl.set_total(n);
         let needle = if q.case_sensitive {
             q.needle.clone()
@@ -718,8 +1210,8 @@ impl DemoModel {
             q.needle.to_lowercase()
         };
         let cols = match q.col {
-            Some(c) => c..(c + 1).min(self.cols),
-            None => 0..self.cols,
+            Some(c) => c..(c + 1).min(s.cols_len()),
+            None => 0..s.cols_len(),
         };
         let mut hits = Vec::new();
         let mut buf = String::new();
@@ -731,10 +1223,10 @@ impl DemoModel {
                 ctl.check()?;
                 ctl.add(16_384.min(n - v));
             }
-            let src = self.source_row(v);
+            let src = s.row(v);
             for c in cols.clone() {
                 buf.clear();
-                display(&self.value_at_source(src, c), &mut buf);
+                display(&self.value_at_source(src, s.col(c)), &mut buf);
                 if !q.case_sensitive {
                     buf.make_ascii_lowercase();
                     if !buf.is_ascii() {
@@ -916,16 +1408,45 @@ impl DemoModel {
     /// filled cell of the run; otherwise go to the next filled cell; if none, the table edge.
     /// Scans at most 1M cells, then jumps to the edge.
     pub fn data_edge(&self, from: Cursor, key: NavKey) -> Cursor {
-        let shape = self.shape();
+        self.edge_scan(from, key, None, EDGE_SCAN_LIMIT)
+            .unwrap_or(from)
+    }
+
+    /// [`DemoModel::data_edge`] for a background thread (`vg_grid::EdgeFn`): checks `cancel`
+    /// every 64K cells (returning `None` once it fired), releases the edit lock between those
+    /// chunks so edits never wait on a long scan, and scans up to 100M cells before jumping to
+    /// the edge. Equal to `data_edge` whenever that one finds its target within its 1M cells.
+    pub fn data_edge_cancellable(
+        &self,
+        from: Cursor,
+        key: NavKey,
+        cancel: &Cancel,
+    ) -> Option<Cursor> {
+        self.edge_scan(from, key, Some(cancel), EDGE_SCAN_LIMIT_BG)
+    }
+
+    fn edge_scan(
+        &self,
+        from: Cursor,
+        key: NavKey,
+        cancel: Option<&Cancel>,
+        limit: u64,
+    ) -> Option<Cursor> {
+        let s = self.snap();
+        let shape = Shape {
+            rows: s.rows_len(),
+            cols: s.cols_len(),
+            rows_exact: true,
+        };
         if shape.rows == 0 || shape.cols == 0 {
-            return from;
+            return Some(from);
         }
         let (dr, dc): (i64, i64) = match key {
             NavKey::CtrlUp => (-1, 0),
             NavKey::CtrlDown => (1, 0),
             NavKey::CtrlLeft => (0, -1),
             NavKey::CtrlRight => (0, 1),
-            _ => return from,
+            _ => return Some(from),
         };
         let step = |c: Cursor| -> Option<Cursor> {
             let r = c.row as i64 + dr;
@@ -946,49 +1467,92 @@ impl DemoModel {
             },
         );
         let Some(next) = step(from) else {
-            return from;
+            return Some(from);
         };
-        // One lock acquisition for the whole scan and no value clones: a 1M-cell scan stays
-        // within a few milliseconds.
-        let view = self.view.read();
-        let edits = self.edits.read();
-        let filled = |c: Cursor| {
-            let src = match &*view {
-                Some(v) => v.get(c.row as usize).copied().unwrap_or(c.row),
-                None => c.row,
-            };
-            match edits.get(&(src, c.col)) {
+        // One lock acquisition per chunk and no value clones: a 1M-cell scan stays within a few
+        // milliseconds.
+        let mut edits = self.edits.read();
+        let filled = |edits: &HashMap<(u64, Col), Edit>, c: Cursor| {
+            let (src, col) = (s.row(c.row), s.col(c.col));
+            match edits.get(&(src, col)) {
                 Some(e) => !matches!(e.value, Value::Empty),
-                None => !self.synthetic_blank(src, c.col),
+                None => !self.synthetic_blank(src, col),
             }
         };
         let mut cur = next;
         let mut scanned = 0u64;
-        if filled(from) && filled(next) {
-            while let Some(n) = step(cur) {
-                scanned += 1;
-                if !filled(n) {
-                    return cur;
+        let run = filled(&edits, from) && filled(&edits, next);
+        loop {
+            if scanned > 0 && scanned % EDGE_CHUNK == 0 {
+                RwLockReadGuard::unlocked(&mut edits, || ());
+                if cancel.is_some_and(Cancel::is_cancelled) {
+                    return None;
                 }
-                if scanned > EDGE_SCAN_LIMIT {
-                    return edge;
+            }
+            if run {
+                let Some(n) = step(cur) else {
+                    return Some(cur);
+                };
+                scanned += 1;
+                if !filled(&edits, n) {
+                    return Some(cur);
+                }
+                if scanned > limit {
+                    return Some(edge);
                 }
                 cur = n;
-            }
-            cur
-        } else {
-            loop {
-                if filled(cur) {
-                    return cur;
+            } else {
+                if filled(&edits, cur) {
+                    return Some(cur);
                 }
                 scanned += 1;
                 match step(cur) {
-                    Some(n) if scanned <= EDGE_SCAN_LIMIT => cur = n,
-                    _ => return edge,
+                    Some(n) if scanned <= limit => cur = n,
+                    _ => return Some(edge),
                 }
             }
         }
     }
+
+    /// Display text and flags of an unedited cell, written into `out` without allocating.
+    fn synthetic_display(&self, src_row: u64, col: Col, out: &mut String) -> CellFlags {
+        if self.synthetic_blank(src_row, col) {
+            return CellFlags::default();
+        }
+        if col % 4 == 3 {
+            let _ = write!(out, "row {src_row} col {col}");
+            CellFlags::default()
+        } else {
+            format_number((src_row * self.cols as u64 + col as u64) as f64 / 4.0, out);
+            CellFlags::NUMBER
+        }
+    }
+}
+
+/// Byte length of the prefix of `hay` that equals `needle` (already lowercased) under Unicode
+/// lowercasing, if any (the match must end on a character boundary of `hay`).
+fn ci_prefix_len(hay: &str, needle: &[char]) -> Option<usize> {
+    let mut k = 0;
+    for (off, ch) in hay.char_indices() {
+        for lc in ch.to_lowercase() {
+            if needle.get(k) != Some(&lc) {
+                return None;
+            }
+            k += 1;
+        }
+        if k == needle.len() {
+            return Some(off + ch.len_utf8());
+        }
+    }
+    None
+}
+
+fn view_active_error() -> CoreError {
+    CoreError::Unsupported(
+        "rows cannot be inserted or deleted while the table is sorted or filtered; clear the \
+         sort/filter first"
+            .into(),
+    )
 }
 
 fn sort_value(v: Value, kind: SortKind) -> Value {
@@ -1010,13 +1574,20 @@ impl GridModel for DemoModel {
     fn shape(&self) -> Shape {
         Shape {
             rows: self.view_rows(),
-            cols: self.cols,
+            cols: Col::try_from(self.col_layout.read().len).unwrap_or(NO_COL),
             rows_exact: true,
         }
     }
 
+    /// `ColN` for original columns (N = original position + 1, so headers move with their
+    /// columns); inserted columns have an empty header.
     fn col_header(&self, col: Col) -> String {
-        format!("Col{}", col as u64 + 1)
+        let id = self.source_col(col);
+        if id < self.cols {
+            format!("Col{}", id as u64 + 1)
+        } else {
+            String::new()
+        }
     }
 
     fn epoch(&self) -> u64 {
@@ -1024,24 +1595,32 @@ impl GridModel for DemoModel {
     }
 
     fn fetch(&self, rows: Range<u64>, cols: Range<Col>, out: &mut CellWindow) {
-        let shape = self.shape();
-        let rows = rows.start.min(shape.rows)..rows.end.min(shape.rows);
+        let s = self.snap();
+        let n = s.rows_len();
+        let rows = rows.start.min(n)..rows.end.min(n);
         out.rows = rows.clone();
         out.cols = cols.clone();
         out.clear();
-        let view = self.view.read().clone();
         let edits = self.edits.read();
         let mut buf = String::new();
+        let mut row_ids = s.rows.iter_from(rows.start);
+        let ncols = cols.end.saturating_sub(cols.start) as usize;
         for r in rows {
-            let src = match &view {
-                Some(v) => v.get(r as usize).copied().unwrap_or(r),
-                None => r,
+            let src = match &s.view {
+                Some(v) => v.get(r as usize).copied().unwrap_or(NO_ROW),
+                None => row_ids.next().unwrap_or(NO_ROW),
             };
-            for c in cols.clone() {
+            let col_ids = s
+                .cols
+                .iter_from(cols.start as u64)
+                .map(|id| Col::try_from(id).unwrap_or(NO_COL))
+                .chain(std::iter::repeat(NO_COL))
+                .take(ncols);
+            for c in col_ids {
                 buf.clear();
                 let (flags, edited) = match edits.get(&(src, c)) {
                     Some(e) => (display(&e.value, &mut buf), true),
-                    None => (display(&self.synthetic_value(src, c), &mut buf), false),
+                    None => (self.synthetic_display(src, c, &mut buf), false),
                 };
                 let mut flags = flags;
                 if edited {
@@ -1058,17 +1637,13 @@ impl GridModel for DemoModel {
     }
 
     fn edit_text(&self, row: u64, col: Col) -> String {
-        let src = self.source_row(row);
-        if let Some(e) = self.edits.read().get(&(src, col)) {
-            return e.text.clone();
-        }
-        let mut s = String::new();
-        edit_display(&self.synthetic_value(src, col), &mut s);
-        s
+        let s = self.snap();
+        self.edit_text_at_source(s.row(row), s.col(col))
     }
 
     fn col_width_chars(&self, col: Col) -> f32 {
-        if col % 4 == 3 {
+        let id = self.source_col(col);
+        if id < self.cols && id % 4 == 3 {
             18.0
         } else {
             12.0
@@ -1374,6 +1949,258 @@ mod tests {
         assert_eq!(
             m.data_edge(Cursor::new(1, 3), NavKey::Home),
             Cursor::new(1, 3)
+        );
+    }
+
+    fn texts(m: &DemoModel, rows: Range<u64>, cols: Range<Col>) -> Vec<String> {
+        let mut w = CellWindow::default();
+        m.fetch(rows, cols, &mut w);
+        w.cells
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let ncols = (w.cols.end - w.cols.start) as u64;
+                let (r, c) = (
+                    w.rows.start + i as u64 / ncols,
+                    w.cols.start + (i as u64 % ncols) as Col,
+                );
+                w.get(r, c).map(|(t, _)| t.to_string()).unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn layout_runs() {
+        let mut l = Layout::identity(10);
+        l.insert(3, 100, 2);
+        assert_eq!(l.runs(), vec![(0, 3), (100, 2), (3, 7)]);
+        assert_eq!(l.len, 12);
+        assert_eq!(l.get(4), Some(101));
+        assert_eq!(l.get(5), Some(3));
+        assert_eq!(l.get(12), None);
+        assert_eq!(
+            l.iter_from(2).take(4).collect::<Vec<_>>(),
+            vec![2, 100, 101, 3]
+        );
+        l.delete(2, 4);
+        assert_eq!(l.runs(), vec![(0, 2), (4, 6)]);
+        l.delete(0, 8);
+        assert_eq!(l.len, 0);
+        assert!(l.iter_from(0).next().is_none());
+        // Deleting and re-inserting the same ids merges back into one run.
+        let mut l = Layout::identity(10);
+        l.delete(4, 2);
+        l.insert(4, 4, 2);
+        assert_eq!(l, Layout::identity(10));
+    }
+
+    #[test]
+    fn insert_delete_rows() {
+        let m = DemoModel::new(20, 4);
+        m.set(5, 1, "five");
+        let e0 = m.epoch();
+        let before = (m.row_runs(), m.col_runs());
+        // Insert at 0: everything moves down by two; the edit follows its row.
+        m.insert_rows(0, 2).unwrap();
+        assert!(m.epoch() > e0);
+        assert_eq!(m.shape().rows, 22);
+        assert_eq!(m.value(0, 1), Value::Empty);
+        assert_eq!(m.value(1, 3), Value::Empty);
+        assert_eq!(m.value(3, 1), Value::Number(1.25));
+        assert_eq!(m.edit_text(7, 1), "five");
+        // Fetch across the inserted blanks and the original rows.
+        assert_eq!(
+            texts(&m, 1..4, 2..4),
+            vec!["", "", "0.5", "row 0 col 3", "1.5", "row 1 col 3"]
+        );
+        // Inserted rows are editable and keep their edits.
+        m.set(1, 0, "new");
+        assert_eq!(m.value(1, 0), Value::Text("new".into()));
+        // Append at the end.
+        m.insert_rows(22, 3).unwrap();
+        assert_eq!(m.shape().rows, 25);
+        assert_eq!(m.value(24, 0), Value::Empty);
+        assert!(m.insert_rows(26, 1).is_err());
+        // Delete more rows than remain: clamped.
+        m.delete_rows(20, 100).unwrap();
+        assert_eq!(m.shape().rows, 20);
+        assert_eq!(m.value(19, 1), Value::Number(17.0 * 4.0 / 4.0 + 0.25));
+        assert!(m.delete_rows(20, 1).is_err());
+        // Delete the edited row, then restore the layout: the edit comes back.
+        m.delete_rows(7, 1).unwrap();
+        assert_eq!(m.edit_text(7, 1), "6.25");
+        assert!(m.set_runs(&before.0, &before.1));
+        assert_eq!(m.shape().rows, 20);
+        assert_eq!(m.edit_text(5, 1), "five");
+        // Delete everything.
+        m.delete_rows(0, 20).unwrap();
+        assert_eq!(m.shape().rows, 0);
+        assert_eq!(texts(&m, 0..5, 0..2), Vec::<String>::new());
+        m.insert_rows(0, 1).unwrap();
+        assert_eq!(m.shape().rows, 1);
+        assert_eq!(m.value(0, 0), Value::Empty);
+    }
+
+    #[test]
+    fn insert_delete_cols() {
+        let m = DemoModel::new(10, 4);
+        m.set(1, 2, "x");
+        m.insert_cols(0, 1).unwrap();
+        assert_eq!(m.shape().cols, 5);
+        assert_eq!(m.col_header(0), "");
+        assert_eq!(m.col_header(1), "Col1");
+        assert_eq!(m.col_header(4), "Col4");
+        assert_eq!(m.col_width_chars(4), 18.0);
+        assert_eq!(m.value(1, 0), Value::Empty);
+        assert_eq!(m.value(1, 1), Value::Number(1.0));
+        assert_eq!(m.edit_text(1, 3), "x");
+        assert_eq!(
+            texts(&m, 1..2, 0..6),
+            vec!["", "1", "1.25", "x", "row 1 col 3", ""]
+        );
+        m.insert_cols(5, 2).unwrap();
+        assert_eq!(m.shape().cols, 7);
+        assert!(m.insert_cols(8, 1).is_err());
+        m.delete_cols(1, 2).unwrap();
+        assert_eq!(m.col_header(1), "Col3");
+        assert_eq!(m.edit_text(1, 1), "x");
+        m.delete_cols(3, 50).unwrap();
+        assert_eq!(m.shape().cols, 3);
+        assert!(m.delete_cols(3, 1).is_err());
+        // Columns may change under an active view; rows may not.
+        m.filter(&Pred::Blank(1, false), &ctl()).unwrap();
+        m.insert_cols(0, 1).unwrap();
+        assert!(m.has_view());
+        assert!(m.insert_rows(0, 1).is_err());
+        assert!(m.delete_rows(0, 1).is_err());
+        // Restoring a different row layout drops the view.
+        let cols = m.col_runs();
+        assert!(!m.set_runs(&m.row_runs(), &cols));
+        assert!(m.has_view());
+        assert!(m.set_runs(&[(0, 5)], &cols));
+        assert!(!m.has_view());
+        assert_eq!(m.shape().rows, 5);
+    }
+
+    #[test]
+    fn sort_and_search_after_structural_edits() {
+        let m = DemoModel::new(12, 4);
+        m.insert_rows(0, 1).unwrap();
+        m.insert_cols(0, 1).unwrap();
+        m.set(0, 1, "1000");
+        let key = SortKey {
+            col: 1,
+            descending: true,
+            kind: SortKind::Auto,
+        };
+        m.sort(&[key], &ctl()).unwrap();
+        assert_eq!(m.value(0, 1), Value::Number(1000.0));
+        m.clear_view();
+        let q = SearchQuery {
+            needle: "row 2 col 3".into(),
+            case_sensitive: false,
+            whole_cell: true,
+            col: None,
+        };
+        assert_eq!(
+            m.search(&q, 10, &ctl()).unwrap(),
+            vec![CellRef { row: 3, col: 4 }]
+        );
+    }
+
+    #[test]
+    fn replace_text_rules() {
+        let q = |needle: &str, case_sensitive: bool, whole_cell: bool| SearchQuery {
+            needle: needle.into(),
+            case_sensitive,
+            whole_cell,
+            col: None,
+        };
+        let r = DemoModel::replace_text;
+        assert_eq!(
+            r("Abc abc", &q("ABC", false, false), "x").as_deref(),
+            Some("x x")
+        );
+        assert_eq!(
+            r("Abc abc", &q("abc", true, false), "x").as_deref(),
+            Some("Abc x")
+        );
+        assert_eq!(r("Abc", &q("ABC", true, false), "x"), None);
+        assert_eq!(r("abc", &q("ab", false, true), "x"), None);
+        assert_eq!(r("ABC", &q("abc", false, true), "x").as_deref(), Some("x"));
+        assert_eq!(r("abc", &q("", false, false), "x"), None);
+        assert_eq!(r("aaa", &q("aa", false, false), "b").as_deref(), Some("ba"));
+        assert_eq!(
+            r("ÄÖ-äö", &q("äö", false, false), "x").as_deref(),
+            Some("x-x")
+        );
+        // A match may not end inside a character's lowercase expansion.
+        assert_eq!(r("\u{130}x", &q("i", false, false), "y"), None);
+    }
+
+    #[test]
+    fn replace_scan_limits_and_columns() {
+        let m = DemoModel::new(30, 4);
+        let q = SearchQuery {
+            needle: "COL 3".into(),
+            case_sensitive: false,
+            whole_cell: false,
+            col: Some(3),
+        };
+        let found = m.replace_scan(&q, "c3", 100, &ctl()).unwrap();
+        assert_eq!(found.len(), 30 - 2);
+        assert_eq!(found[0], (0, 3, "row 0 col 3".into(), "row 0 c3".into()));
+        assert!(m.replace_scan(&q, "c3", 5, &ctl()).is_err());
+        let none = SearchQuery {
+            col: Some(0),
+            ..q.clone()
+        };
+        assert!(m.replace_scan(&none, "c3", 100, &ctl()).unwrap().is_empty());
+        let cancelled = JobCtl::new(0);
+        cancelled.cancel();
+        assert!(m.replace_scan(&q, "x", 100, &cancelled).is_err());
+    }
+
+    #[test]
+    fn cancellable_edge_matches_data_edge() {
+        let m = DemoModel::new(200, 5);
+        m.insert_rows(40, 30).unwrap();
+        m.insert_cols(2, 2).unwrap();
+        let c = Cancel::new();
+        for row in [0, 1, 10, 39, 40, 55, 70, 150, 229] {
+            for col in 0..7 {
+                for key in [
+                    NavKey::CtrlUp,
+                    NavKey::CtrlDown,
+                    NavKey::CtrlLeft,
+                    NavKey::CtrlRight,
+                    NavKey::Home,
+                ] {
+                    let from = Cursor::new(row, col);
+                    assert_eq!(
+                        m.data_edge_cancellable(from, key, &c),
+                        Some(m.data_edge(from, key)),
+                        "{row},{col},{key:?}"
+                    );
+                }
+            }
+        }
+        // Inserted blank rows are skipped like blank cells.
+        assert_eq!(
+            m.data_edge(Cursor::new(39, 0), NavKey::CtrlDown),
+            Cursor::new(70, 0)
+        );
+        // A long scan stops once cancelled.
+        let big = DemoModel::new(10, 1);
+        big.insert_rows(5, 1_000_000).unwrap();
+        c.cancel();
+        assert_eq!(
+            big.data_edge_cancellable(Cursor::new(5, 0), NavKey::CtrlDown, &c),
+            None
+        );
+        assert_eq!(
+            big.data_edge(Cursor::new(5, 0), NavKey::CtrlDown),
+            Cursor::new(1_000_005, 0)
         );
     }
 }
