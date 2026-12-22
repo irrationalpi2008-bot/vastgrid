@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
   vg-bench suite --dir DIR [--sizes 100M,1G,5G] [--formats csv,xlsx]
                  [--scenarios first-rows,load,sort,filter,stats,save,recalc,recalc-chain]
                  [--out results.json] [--md results.md] [--seed 1] [--timeout SECS]
-                 [--recalc-cells N] [--mem-budget-mb MB] [--clean] [--cold]
+                 [--recalc-cells N] [--mem-budget-mb MB] [--clean] [--cold] [--plan-only]
   vg-bench report results.json [--base before.json]
   vg-bench scenario --name NAME [--file FILE] --scratch DIR --timeout SECS --out R.json
                     (internal: one scenario in this process; used by `suite`)";
@@ -118,6 +118,25 @@ fn suite(args: &[String]) -> Result<(), String> {
         cold: args.iter().any(|a| a == "--cold"),
         exe,
     };
+    if args.iter().any(|a| a == "--plan-only") {
+        for size in &opts.sizes {
+            for &f in &opts.formats {
+                match vg_bench::plan::plan_file(f, size, opts.seed, opts.mem_budget_mb) {
+                    Ok(p) => println!(
+                        "{} {}: {} rows x {} cols, ~{:.1} MB as CSV -> {}",
+                        f.name(),
+                        size.label,
+                        p.rows,
+                        p.cols,
+                        p.csv_equiv_bytes as f64 / 1e6,
+                        opts.dir.join(&p.file_name).display()
+                    ),
+                    Err(reason) => println!("{} {}: skipped: {reason}", f.name(), size.label),
+                }
+            }
+        }
+        return Ok(());
+    }
     let res = run_suite(&opts, &mut |l| eprintln!("{l}"))?;
     let out = flag(args, "--out")
         .map(PathBuf::from)

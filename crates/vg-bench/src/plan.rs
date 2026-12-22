@@ -6,7 +6,7 @@
 //! XLSX files hold the same kind of data, but a sheet stops at 1,048,576 rows, so above that the
 //! table gets wider instead of longer (1,048,575 data rows x more columns). The XLSX package on
 //! disk is much smaller than N (deflate), and its sheet XML much larger; both are reported.
-use crate::{csv_row_bytes, xlsxgen::MAX_DATA_ROWS, Profile};
+use crate::{xlsxgen::MAX_DATA_ROWS, Profile, RowGen};
 
 /// Profile used by every suite file.
 pub const SUITE_PROFILE: Profile = Profile::Numeric;
@@ -120,42 +120,43 @@ pub fn plan_file(
     seed: u64,
     mem_budget_mb: Option<f64>,
 ) -> Result<FilePlan, String> {
-    let header = |cols: u32| crate::header_names(cols).join(",").len() as u64 + 1;
-    let row12 = csv_row_bytes(SUITE_PROFILE, SUITE_COLS, seed, 4096);
-    let body = size.bytes.saturating_sub(header(SUITE_COLS)) as f64;
-    let csv_rows = ((body / row12).round() as u64).max(1);
-    let (rows, cols, row_bytes) = match format {
-        Format::Csv => (csv_rows, SUITE_COLS, row12),
-        Format::Xlsx if csv_rows <= MAX_DATA_ROWS => (csv_rows, SUITE_COLS, row12),
+    let csv = SizeModel::new(SUITE_COLS, seed, 4096);
+    let csv_rows = csv.rows_for(size.bytes);
+    let (rows, model) = match format {
+        Format::Csv => (csv_rows, csv),
+        Format::Xlsx if csv_rows <= MAX_DATA_ROWS => (csv_rows, csv),
         Format::Xlsx => {
             // Too many rows for one sheet: keep the row count at the limit and widen.
             let rows = MAX_DATA_ROWS;
-            let per_cell = row12 / SUITE_COLS as f64;
-            let mut cols = (size.bytes as f64 / rows as f64 / per_cell).ceil() as u64;
-            if cols > vg_core::MAX_COLS_XLSX as u64 {
+            let max = vg_core::MAX_COLS_XLSX;
+            if SizeModel::new(max, seed, 16).bytes(rows) < size.bytes as f64 {
                 return Err(format!(
-                    "{} as XLSX would need {cols} columns x {rows} rows; a sheet holds at most \
-                     {} columns and 1,048,576 rows",
+                    "{} as XLSX would need more than {max} columns x {rows} rows; a sheet \
+                     holds at most {max} columns and 1,048,576 rows",
                     size.label,
-                    vg_core::MAX_COLS_XLSX
                 ));
             }
-            // Refine with the real per-row size at that width (column types cycle).
-            let rb = csv_row_bytes(SUITE_PROFILE, cols as u32, seed, 64);
-            let per_cell = rb / cols as f64;
-            cols = ((size.bytes as f64 / rows as f64 / per_cell).round() as u64)
-                .clamp(1, vg_core::MAX_COLS_XLSX as u64);
-            let rb = csv_row_bytes(SUITE_PROFILE, cols as u32, seed, 64);
-            (rows, cols as u32, rb)
+            // Smallest width whose table reaches the target.
+            let (mut lo, mut hi) = (SUITE_COLS, max);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if SizeModel::new(mid, seed, 64).bytes(rows) < size.bytes as f64 {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            (rows, SizeModel::new(lo, seed, 256))
         }
     };
+    let cols = model.cols;
     let plan = FilePlan {
         format,
         size: size.clone(),
         rows,
         cols,
         seed,
-        csv_equiv_bytes: header(cols) + (rows as f64 * row_bytes) as u64,
+        csv_equiv_bytes: model.bytes(rows).round() as u64,
         file_name: format!(
             "vgb-{}-{rows}x{cols}-s{seed}.{}",
             SUITE_PROFILE.name(),
@@ -182,6 +183,82 @@ pub fn plan_file(
         }
     }
     Ok(plan)
+}
+
+/// Decimal digits of `n`.
+fn digits(n: u64) -> u64 {
+    let mut d = 1;
+    let mut x = n;
+    while x >= 10 {
+        x /= 10;
+        d += 1;
+    }
+    d
+}
+
+/// Sum of the decimal digit counts of `0..n`.
+fn digits_total(n: u64) -> u64 {
+    let (mut total, mut lo, mut hi, mut d) = (0u64, 0u64, 10u64, 1u64);
+    while lo < n {
+        total += (hi.min(n) - lo) * d;
+        lo = hi;
+        hi = hi.saturating_mul(10);
+        d += 1;
+    }
+    total
+}
+
+/// CSV size model of a suite table of `cols` columns: everything but the row-id columns is
+/// sampled (it does not depend on the row number); the row ids (every 6th column holds the row
+/// number) are counted exactly, so large row counts are sized accurately.
+#[derive(Clone, Debug)]
+struct SizeModel {
+    cols: u32,
+    header: f64,
+    /// Bytes per row without the id columns' digits (separators and newline included).
+    rest: f64,
+    /// Number of id columns.
+    ids: u64,
+}
+
+impl SizeModel {
+    fn new(cols: u32, seed: u64, sample: u64) -> SizeModel {
+        let ids = (cols as u64).div_ceil(6);
+        let mut g = RowGen::new(SUITE_PROFILE, cols, seed);
+        let sample = sample.max(1);
+        let mut total = 0u64;
+        for r in 0..sample {
+            total += g.next_row().0.len() as u64 + 1 - ids * digits(r);
+        }
+        SizeModel {
+            cols,
+            header: crate::header_names(cols).join(",").len() as f64 + 1.0,
+            rest: total as f64 / sample as f64,
+            ids,
+        }
+    }
+    /// Estimated CSV bytes of `rows` data rows plus the header.
+    fn bytes(&self, rows: u64) -> f64 {
+        self.header + rows as f64 * self.rest + (self.ids * digits_total(rows)) as f64
+    }
+    /// Row count whose CSV size is closest to `target` (at least 1).
+    fn rows_for(&self, target: u64) -> u64 {
+        let t = target as f64;
+        let (mut lo, mut hi) = (1u64, (t / self.rest).ceil() as u64 + 1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.bytes(mid) < t {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 1 && (self.bytes(lo) - t).abs() > (t - self.bytes(lo - 1)).abs() {
+            lo - 1
+        } else {
+            lo
+        }
+    }
 }
 
 /// Default memory budget: [`MEM_BUDGET_FRACTION`] of currently available RAM (None if unknown).
@@ -211,6 +288,33 @@ mod tests {
     }
 
     #[test]
+    fn digit_counts() {
+        assert_eq!(digits(0), 1);
+        assert_eq!(digits(9), 1);
+        assert_eq!(digits(10), 2);
+        assert_eq!(digits(u64::MAX), 20);
+        for n in [0u64, 1, 9, 10, 11, 99, 100, 1234] {
+            let naive: u64 = (0..n).map(digits).sum();
+            assert_eq!(digits_total(n), naive, "{n}");
+        }
+    }
+
+    #[test]
+    fn size_model_matches_generated_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (rows, cols) in [(5_000u64, 6u32), (25_000, 12), (3000, 20)] {
+            let f = dir.path().join("m.csv");
+            crate::generate(SUITE_PROFILE, rows, cols, 1, &f).unwrap();
+            let len = std::fs::metadata(&f).unwrap().len() as f64;
+            let est = SizeModel::new(cols, 1, 4096).bytes(rows);
+            assert!(
+                (est / len - 1.0).abs() < 0.01,
+                "{rows}x{cols}: {est} vs {len}"
+            );
+        }
+    }
+
+    #[test]
     fn formats() {
         for f in [Format::Csv, Format::Xlsx] {
             assert_eq!(Format::parse(f.name()), Some(f));
@@ -227,8 +331,8 @@ mod tests {
         let f = dir.path().join(&p.file_name);
         crate::generate(SUITE_PROFILE, p.rows, p.cols, 1, &f).unwrap();
         let len = std::fs::metadata(&f).unwrap().len() as f64;
-        assert!((len / 2e6 - 1.0).abs() < 0.02, "{len}");
-        assert!((p.csv_equiv_bytes as f64 / len - 1.0).abs() < 0.02);
+        assert!((len / 2e6 - 1.0).abs() < 0.005, "{len}");
+        assert!((p.csv_equiv_bytes as f64 / len - 1.0).abs() < 0.005);
         assert!(p.file_name.ends_with(".csv"));
     }
 
