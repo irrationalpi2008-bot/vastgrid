@@ -15,6 +15,7 @@
 //!
 //! Environment: `VG_BUDGET_MB` (CSV size, default 1024), `VG_BUDGET_FRAMES` (frames per
 //! scroll workload, default 300).
+#![cfg(feature = "doc")]
 #[path = "budgets/csvgen.rs"]
 mod csvgen;
 
