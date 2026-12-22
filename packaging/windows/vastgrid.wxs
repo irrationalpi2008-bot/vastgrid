@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  vastgrid MSI (WiX Toolset v5: dotnet tool install -g wix -version 5.0.2).
+  Built by packaging/windows/package.ps1 with -d Version=X.Y.Z -d BinDir=... -d RootDir=...
+  UpgradeCode must never change: it lets a newer MSI replace an older install.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="vastgrid"
+           Manufacturer="vastgrid contributors"
+           Version="$(Version)"
+           UpgradeCode="7DDD501E-FC81-4526-9732-2B3515DD7D77"
+           Scope="perMachine"
+           Compressed="yes">
+    <SummaryInformation Description="vastgrid - fast spreadsheet for multi-GB CSV, TSV and XLSX files" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of vastgrid is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="vastgrid.ico" SourceFile="$(RootDir)\packaging\icons\vastgrid.ico" />
+    <Property Id="ARPPRODUCTICON" Value="vastgrid.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/irrationalpi2008-bot/vastgrid" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="vastgrid">
+        <Component Id="MainExecutable" Bitness="always64">
+          <File Id="vastgrid.exe" Source="$(BinDir)\vastgrid.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="vastgrid"
+                      Description="Fast spreadsheet for huge CSV, TSV and XLSX files"
+                      WorkingDirectory="INSTALLFOLDER" Icon="vastgrid.ico" Advertise="yes" />
+          </File>
+          <!-- Adds the install folder to the system PATH so "vastgrid FILE" works from a shell. -->
+          <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no"
+                       Part="last" Action="set" System="yes" />
+        </Component>
+        <Component Id="Docs" Bitness="always64">
+          <File Id="README.md" Source="$(RootDir)\README.md" KeyPath="yes" />
+          <File Id="CHANGELOG.md" Source="$(RootDir)\CHANGELOG.md" />
+          <File Id="LICENSE_MIT" Name="LICENSE-MIT.txt" Source="$(RootDir)\LICENSE-MIT" />
+          <File Id="LICENSE_APACHE" Name="LICENSE-APACHE.txt" Source="$(RootDir)\LICENSE-APACHE" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="vastgrid" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="Docs" />
+    </Feature>
+  </Package>
+</Wix>
