@@ -1,6 +1,8 @@
 //! Structural edits over the mock backend (MemTable / mock XLSX sources).
 use super::*;
-use crate::testkit::{mock_from_table, mock_open, FormulaTable, MockFormulas};
+use crate::testkit::{
+    mock_from_formula_free, mock_from_table, mock_open, FormulaTable, MockFormulas,
+};
 use crate::{grid::plain_text, DocEvent, JobId, JobResult, SaveFormat, SaveScope};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -507,6 +509,258 @@ fn mock_xlsx_cross_sheet_formulas_survive_save() {
     assert_eq!(doc.grid(s1).edit_text(0, 1), "=SUM(Data!B1:B4)");
     doc.insert_cols(S0, 0, 1).unwrap();
     assert_eq!(doc.grid(s1).edit_text(0, 1), "=SUM(Data!C1:C4)");
+}
+
+/// A source that, like a CSV, discovers more columns as it is read (`widen`).
+struct Widening {
+    table: MemTable,
+    cols: std::sync::atomic::AtomicU32,
+}
+
+impl TableSource for Widening {
+    fn info(&self) -> vg_core::TableInfo {
+        let mut i = self.table.info();
+        i.cols = self.cols.load(std::sync::atomic::Ordering::Relaxed);
+        i
+    }
+    fn header(&self, col: Col) -> std::borrow::Cow<'_, str> {
+        self.table.header(col)
+    }
+    fn read(
+        &self,
+        rows: std::ops::Range<u64>,
+        cols: std::ops::Range<Col>,
+        f: &mut dyn FnMut(u64, &[vg_core::Raw<'_>]),
+    ) -> vg_core::Result<()> {
+        self.table.read(rows, cols, f)
+    }
+    fn scan_col(
+        &self,
+        col: Col,
+        rows: std::ops::Range<u64>,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(u64, &vg_core::Raw<'_>),
+    ) -> vg_core::Result<()> {
+        self.table.scan_col(col, rows, cancel, f)
+    }
+}
+
+#[test]
+fn columns_a_source_reveals_after_a_column_edit_stay_visible_and_saved() {
+    let src = Arc::new(Widening {
+        table: MemTable::from_rows(
+            Some(vec!["a".into(), "b".into(), "c".into(), "d".into()]),
+            vec![
+                vec![Value::Number(1.0), Value::Number(2.0)],
+                vec![
+                    Value::Number(3.0),
+                    Value::Number(4.0),
+                    Value::Number(5.0),
+                    Value::Number(6.0),
+                ],
+            ],
+        ),
+        cols: std::sync::atomic::AtomicU32::new(2),
+    });
+    let mut doc = mock_from_formula_free(src.clone(), noop());
+    doc.insert_cols(S0, 1, 1).unwrap();
+    assert_eq!(doc.grid(S0).shape().cols, 3);
+    // The source widens later (a longer record was read).
+    src.cols.store(4, std::sync::atomic::Ordering::Relaxed);
+    let g = doc.grid(S0);
+    assert_eq!(g.shape().cols, 5);
+    assert_eq!(g.col_header(3), "c");
+    assert_eq!(shown(&doc, S0, 1, 3), "5");
+    assert_eq!(shown(&doc, S0, 1, 4), "6");
+    doc.delete_cols(S0, 3, 1).unwrap(); // c
+    assert_eq!(shown(&doc, S0, 1, 3), "6");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("wide.csv");
+    let id = doc.save(
+        &out,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "a,B,b,d\n1,,2,\n3,,4,6\n"
+    );
+}
+
+#[test]
+fn open_axis_maps_extend_into_the_tail() {
+    let mut m = AxisMap::open_identity();
+    m.insert(5, 2);
+    assert_eq!(m.get(4), Some(4));
+    assert_eq!(m.get(5), None);
+    assert_eq!(m.get(7), Some(5));
+    assert_eq!(m.get(1000), Some(998));
+    m.delete(3, 3); // 3, 4 and one inserted
+    assert_eq!(m.get(3), None);
+    assert_eq!(m.get(4), Some(5));
+    assert_eq!(m.inverse().get(998), Some(997));
+    assert_eq!(m.inverse().get(4), None);
+    assert_eq!(m.backed(10), 9);
+    let mut m = AxisMap::open_identity();
+    m.insert(2, 1);
+    m.delete(2, 1);
+    assert!(m.is_identity(0));
+}
+
+#[test]
+fn unreadable_affected_formulas_refuse_the_edit() {
+    let mut doc = doc_over(&[]);
+    // The mock engine accepts this; vg_formula (the reference rewriter) does not.
+    doc.set_cell(S0, 0, 3, "=A1**2").unwrap();
+    let err = doc.insert_rows(S0, 0, 1).unwrap_err();
+    assert!(
+        matches!(&err, DocError::Unsupported(m) if m.contains("Sheet1!D1") && m.contains("cannot be read")),
+        "{err}"
+    );
+    assert_eq!(edit(&doc, 0, 3), "=A1**2");
+    assert!(!doc.redo());
+    doc.set_cell(S0, 0, 3, "").unwrap();
+    doc.insert_rows(S0, 0, 1).unwrap();
+}
+
+fn two_sheet_book(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("book.xlsx");
+    std::fs::write(
+        &path,
+        "VGMOCKXLSX\n#sheet Data\nn:1\tn:10\nn:2\tn:20\nn:3\tn:30\n\
+         #sheet Calc\nf:A1**2|n:0\tf:SUM(Data!B1:B3)|n:60\nn:5\tn:7\nn:9\tn:8\n",
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn only_formulas_that_can_be_affected_are_parsed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = mock_open(&two_sheet_book(dir.path()), noop()).unwrap();
+    // Calc!A1 cannot be parsed but does not mention Data: an edit on Data goes ahead.
+    doc.insert_rows(S0, 0, 1).unwrap();
+    assert_eq!(doc.grid(SheetId(1)).edit_text(0, 1), "=SUM(Data!B2:B4)");
+    // An edit on Calc itself must refuse.
+    assert!(doc.insert_rows(SheetId(1), 0, 1).is_err());
+}
+
+#[test]
+fn undo_clears_the_edited_sheets_view_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = mock_open(&two_sheet_book(dir.path()), noop()).unwrap();
+    let calc = SheetId(1);
+    doc.insert_cols(S0, 0, 1).unwrap(); // rewrites Calc!B1 too
+    let id = doc.filter(S0, Pred::Cmp(1, CmpOp::Gt, Value::Number(1.0)));
+    wait_job(&mut doc, id);
+    let id = doc.filter(calc, Pred::Cmp(0, CmpOp::Gt, Value::Number(6.0)));
+    wait_job(&mut doc, id);
+    assert_eq!(doc.grid(S0).shape().rows, 2);
+    assert_eq!(doc.grid(calc).shape().rows, 1);
+    doc.undo();
+    for _ in 0..3 {
+        doc.poll();
+    }
+    // Data: its column indices changed, so its filter is gone.
+    assert_eq!(doc.grid(S0).shape().rows, 3);
+    assert!(doc.views[0].is_empty());
+    // Calc: only formulas were rewritten; its filter stays.
+    assert!(!doc.views[1].is_empty());
+    assert_eq!(doc.grid(calc).shape().rows, 1);
+}
+
+#[test]
+fn finished_but_undelivered_coordinate_jobs_are_cancelled() {
+    let mut doc = doc_over(&[]);
+    let id = doc.column_stats(S0, 0);
+    std::thread::sleep(Duration::from_millis(50)); // finished, not yet polled
+    doc.insert_rows(S0, 0, 1).unwrap();
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Cancelled));
+}
+
+#[test]
+fn column_formats_pushed_off_the_sheet_are_dropped_and_restored() {
+    let mut doc = doc_over(&[]);
+    let whole = |c| CellRange {
+        r0: 0,
+        c0: c,
+        r1: 5,
+        c1: c,
+    };
+    doc.set_numfmt(S0, whole(16_383), "0.00").unwrap();
+    doc.set_numfmt(S0, whole(1), "0%").unwrap();
+    let col_fmt = |doc: &Document| {
+        let sh = doc.shared.sheet(S0).unwrap();
+        let mut v: Vec<Col> = sh.data().overlay.col_fmt.keys().copied().collect();
+        v.sort_unstable();
+        v
+    };
+    doc.insert_cols(S0, 0, 2).unwrap();
+    assert_eq!(col_fmt(&doc), [3]);
+    doc.undo();
+    assert_eq!(col_fmt(&doc), [1, 16_383]);
+}
+
+#[test]
+fn undo_records_deltas_not_overlay_copies() {
+    let mut doc = doc_over(&[]);
+    for r in 0..200u64 {
+        doc.set_cell(S0, r, 5, &r.to_string()).unwrap();
+    }
+    doc.set_cell(S0, 0, 6, "=F150*2").unwrap();
+    doc.insert_rows(S0, 100, 3).unwrap();
+    doc.delete_rows(S0, 10, 2).unwrap();
+    let deltas: Vec<_> = doc
+        .undo
+        .iter()
+        .filter_map(|c| match c {
+            Command::Structure(ch) => Some(ch.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas.len(), 2);
+    let ins = &deltas[0].sheets[0];
+    assert!(ins.removed_cells.is_empty());
+    assert_eq!(ins.cells.len(), 1, "only the rewritten formula");
+    let del = &deltas[1].sheets[0];
+    assert_eq!(del.removed_cells.len(), 2);
+    assert_eq!(del.cells.len(), 1);
+    assert_eq!(edit(&doc, 0, 6), "=F151*2");
+    doc.undo();
+    doc.undo();
+    assert_eq!(edit(&doc, 0, 6), "=F150*2");
+    assert_eq!(edit(&doc, 120, 5), "120");
+}
+
+#[test]
+fn source_formula_scan_runs_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = mock_open(&two_sheet_book(dir.path()), noop()).unwrap();
+    doc.poll();
+    let start = Instant::now();
+    loop {
+        let done = doc.shared.sheet_list().iter().all(|s| {
+            matches!(
+                s.src_formulas.lock().unwrap().as_ref(),
+                Some(FormulaScan::Done { .. })
+            )
+        });
+        if done {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let sh = doc.shared.sheet(SheetId(1)).unwrap();
+    let state = sh.src_formulas.lock().unwrap();
+    match state.as_ref() {
+        Some(FormulaScan::Done { cells, .. }) => assert_eq!(**cells, [(0, 0), (0, 1)]),
+        _ => unreachable!(),
+    }
 }
 
 // ------------------------------------------------------------------ model-based proptest

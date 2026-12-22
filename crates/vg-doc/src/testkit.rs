@@ -52,6 +52,21 @@ pub fn mock_open_with(
 
 /// Document over an arbitrary source (e.g. `MemTable::synthetic`) with the mock backend.
 pub fn mock_from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>) -> Document {
+    from_table(src, notify, SourceKind::New)
+}
+
+/// Like [`mock_from_table`], but the source is treated as a CSV: it stores no formulas, so
+/// structural edits need no formula scan however large it is (benches).
+pub fn mock_from_formula_free(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>) -> Document {
+    let kind = SourceKind::Csv {
+        delimiter: b',',
+        bom: false,
+        eol: Eol::Lf,
+    };
+    from_table(src, notify, kind)
+}
+
+fn from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>, kind: SourceKind) -> Document {
     let name = src.info().name;
     let opened = Opened {
         sheets: vec![(
@@ -65,7 +80,7 @@ pub fn mock_from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>) -> 
         props: WorkbookProps::default(),
         names: Vec::new(),
         dropped: Vec::new(),
-        kind: SourceKind::New,
+        kind,
         keep: None,
     };
     Document::build(Arc::new(MockBackend::default()), notify, opened, (0, 0))
