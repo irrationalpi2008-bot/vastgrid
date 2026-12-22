@@ -67,7 +67,8 @@ impl Ui {
                 .state()
                 .service()
                 .is_none_or(|s| s.generation() >= self.h.state().grid.last_gen);
-            if (!busy && fetched) || Instant::now() > deadline {
+            let jumping = self.h.state().jump_pending();
+            if (!busy && fetched && !jumping) || Instant::now() > deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -121,6 +122,19 @@ impl Ui {
     fn key_mod(&mut self, m: Modifiers, key: Key) {
         self.h.press_key_modifiers(m, key);
         self.h.run_steps(4);
+        self.wait_jumps();
+    }
+
+    /// Ctrl+Arrow jumps land on a later frame (the UI never waits for the seeker): step until
+    /// none is pending.
+    fn wait_jumps(&mut self) {
+        let deadline = Instant::now() + T;
+        while self.h.state().jump_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            self.h.run_steps(1);
+        }
+        assert!(!self.h.state().jump_pending(), "Ctrl+Arrow jump timed out");
+        self.h.run_steps(1);
     }
 
     fn type_text(&mut self, text: &str) {
