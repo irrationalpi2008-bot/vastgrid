@@ -241,18 +241,11 @@ fn whole_day(serial: f64, sys: DateSystem) -> Option<i64> {
     Some(s.trunc() as i64)
 }
 
-/// Excel date of a whole day for calendar arithmetic: day 0 (1900-01-00) is treated as
-/// 1899-12-31 so month arithmetic is well defined.
+/// Excel date of a whole day for calendar arithmetic. Day 0 is Excel's "January 0, 1900"
+/// (YEAR/MONTH/DAY report 1900/1/0), so month arithmetic treats it as day 0 of a month:
+/// EDATE(0,1) is day 0 of February, i.e. January 31.
 fn arith_civil(day: i64) -> Option<Civil> {
-    if day == 0 {
-        Some(Civil {
-            y: 1899,
-            m: 12,
-            d: 31,
-        })
-    } else {
-        day_to_civil(day)
-    }
+    day_to_civil(day)
 }
 
 /// EDATE semantics: day is clamped to the target month length.
@@ -271,7 +264,14 @@ pub fn add_months(serial: f64, n: i32, sys: DateSystem) -> Option<f64> {
     }
     let y = y as i32;
     let d = c.d.min(days_in_month(y, m));
-    let out = from_1900(civil_to_day(Civil { y, m, d }) as f64, sys);
+    // Day 0 (only from serial 0) is the day before the 1st, which in March 1900 is Excel's
+    // fictitious February 29.
+    let day = if d == 0 {
+        civil_to_day(Civil { y, m, d: 1 }) - 1
+    } else {
+        civil_to_day(Civil { y, m, d })
+    };
+    let out = from_1900(day as f64, sys);
     (out >= 0.0).then_some(out)
 }
 
