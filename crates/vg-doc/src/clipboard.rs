@@ -131,10 +131,19 @@ impl ClipCell {
     }
 }
 
-/// True for digit strings written with a leading zero (`007`, `-01.5`): kept as text.
-fn leading_zero(t: &str) -> bool {
+/// True for CSV text that vg-csv keeps as text even though it parses as a number: digit strings
+/// with a leading zero (`007`, `-01.5`, identifiers such as ZIP codes) and numbers with more than
+/// 15 significant digits (account numbers, which a double would silently round).
+fn keep_as_text(t: &str) -> bool {
     let d = t.trim().trim_start_matches(['+', '-']).as_bytes();
-    d.len() > 1 && d[0] == b'0' && d[1].is_ascii_digit()
+    if d.len() > 1 && d[0] == b'0' && d[1].is_ascii_digit() {
+        return true;
+    }
+    let mantissa = d
+        .iter()
+        .take_while(|b| !matches!(b, b'e' | b'E'))
+        .filter(|b| b.is_ascii_digit());
+    mantissa.skip_while(|b| **b == b'0').count() > 15
 }
 
 /// Edit text of a constant value (numbers in their shortest round-trip form; text that Excel's
@@ -589,8 +598,8 @@ impl Document {
                     {
                         if let Value::Text(t) = &value {
                             match backend.parse_entry(t, sys) {
-                                // Leading zeros (`001`) are identifiers the CSV meant as text.
-                                vg_numfmt::Entry::Number(n, auto) if !leading_zero(t) => {
+                                // Leading zeros (`001`) and >15-digit ids stay text, as vg-csv types them.
+                                vg_numfmt::Entry::Number(n, auto) if !keep_as_text(t) => {
                                     value = Value::Number(n);
                                     coerced_fmt = auto.map(Arc::from);
                                 }
@@ -609,7 +618,8 @@ impl Document {
                         (Some(f), _) => format!("={f}").into(),
                         (None, Some(e)) => e.input.clone(),
                         (None, None) => match &value {
-                            Value::Number(_) => backend.format(&value, "General", sys).text.into(),
+                            // Full precision: "General" caps at 11 characters and would drop digits.
+                            Value::Number(n) => html::num_text(*n).into(),
                             Value::Text(t) => self.entry_text(t).into(),
                             v => plain_text(v).into(),
                         },

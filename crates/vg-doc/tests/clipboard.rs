@@ -324,3 +324,33 @@ fn untyped_csv_leading_zero_text_stays_text_on_cut_and_copy() {
     assert_eq!(g.edit_text(4, 0), "'007");
     assert_eq!(g.edit_text(4, 1), "5");
 }
+
+#[test]
+fn untyped_csv_long_digit_ids_stay_text_on_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    // 19 significant digits: vg-csv keeps it as text; a double would round it.
+    let path = csv(dir.path(), "1234567890123456789,123456789012345\n");
+    let mut doc = Document::open(&path, noop()).unwrap();
+    let g = doc.grid(S0);
+    wait_indexed(&g);
+    let clip = doc.copy(S0, rng(0, 0, 0, 1)).unwrap();
+    doc.paste(S0, rng(2, 0, 2, 0), &clip, PasteMode::All)
+        .unwrap();
+    assert_eq!(g.edit_text(2, 0), "'1234567890123456789");
+    // 15 significant digits still fit a double exactly: a number.
+    assert_eq!(g.edit_text(2, 1), "123456789012345");
+}
+
+#[test]
+fn copied_numbers_keep_full_precision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = csv(dir.path(), "x\n");
+    let mut doc = Document::open(&path, noop()).unwrap();
+    let g = doc.grid(S0);
+    wait_indexed(&g);
+    doc.set_cell(S0, 0, 3, "3.14159265358979").unwrap();
+    let clip = doc.copy(S0, rng(0, 3, 0, 3)).unwrap();
+    doc.paste(S0, rng(1, 3, 1, 3), &clip, PasteMode::All)
+        .unwrap();
+    assert_eq!(g.edit_text(1, 3), "3.14159265358979");
+}
