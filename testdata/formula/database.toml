@@ -1,0 +1,433 @@
+# Database functions (DSUM, DAVERAGE, DCOUNT, ...). Most cases use Microsoft's orchard example:
+# criteria labels in A1:F1 (=Apple / >10 / <16 in row 2, =Pear in row 3), database in A5:E11.
+
+[[case]]
+formula = "DCOUNT(A5:E11,\"Age\",A1:F2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 1
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DCOUNTA(A5:E11,\"Profit\",A1:F2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 1
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DMAX(A5:E11,\"Profit\",A1:F3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 96
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DMIN(A5:E11,\"Profit\",A1:B2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 75
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DSUM(A5:E11,\"Profit\",A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 225
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DSUM(A5:E11,\"Profit\",A1:F2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 75
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DPRODUCT(A5:E11,\"Yield\",A1:F3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 800
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DAVERAGE(A5:E11,\"Yield\",A1:B2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 12
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DAVERAGE(A5:E11,3,A5:E11)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 13
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DSTDEV(A5:E11,\"Yield\",A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 2.96647939483827
+tol = 1e-12
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DSTDEVP(A5:E11,\"Yield\",A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 2.65329983228432
+tol = 1e-12
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DVAR(A5:E11,\"Yield\",A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 8.8
+tol = 1e-12
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DVARP(A5:E11,\"Yield\",A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 7.04
+tol = 1e-12
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DGET(A5:E11,\"Yield\",A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = "#NUM!"
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11): more than one record matches"
+
+[[case]]
+formula = "DSUM(A5:E11,\"profit\",A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 397.8
+status = "verified"
+note = "field label is case-insensitive"
+
+[[case]]
+formula = "DSUM(A5:E11,5,A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 225
+status = "verified"
+note = "field as a column number"
+
+[[case]]
+formula = "DSUM(A5:E11,E5,A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 225
+status = "verified"
+note = "field as a reference to the label cell"
+
+[[case]]
+formula = "DSUM(A5:E11,\"Weight\",A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = "#VALUE!"
+status = "verified"
+note = "unknown field label"
+
+[[case]]
+formula = "DSUM(A5:E11,0,A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = "#VALUE!"
+status = "verified"
+note = "field number out of range"
+
+[[case]]
+formula = "DSUM(A5:E11,6,A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = "#VALUE!"
+status = "verified"
+note = "field number out of range"
+
+[[case]]
+formula = "DSUM(A5:E11,,A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = "#VALUE!"
+status = "unverified"
+note = "field omitted"
+
+[[case]]
+formula = "DSUM(A5:E11,#N/A,A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = "#N/A"
+status = "verified"
+note = "error field propagates"
+
+[[case]]
+formula = "DSUM(A5:E11,\"Profit\",A1:A1)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 502.8
+status = "unverified"
+note = "criteria range with only the label row matches every record"
+
+[[case]]
+formula = "DSUM(A5:E11,\"Profit\",C1:C2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 502.8
+status = "verified"
+note = "blank criteria cell matches everything"
+
+[[case]]
+formula = "DAVERAGE(A5:E11,\"Profit\",A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 75
+status = "verified"
+note = "Apple profits 105, 75, 45"
+
+[[case]]
+formula = "DCOUNT(A5:E11,\"Tree\",A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 0
+status = "verified"
+note = "DCOUNT counts numbers only"
+
+[[case]]
+formula = "DCOUNTA(A5:E11,\"Tree\",A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 5
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DCOUNT(A5:E11,,A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 3
+status = "verified"
+note = "field omitted: count matching records"
+
+[[case]]
+formula = "DCOUNTA(A5:E11,,A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 5
+status = "verified"
+note = "field omitted: count matching records"
+
+[[case]]
+formula = "DCOUNT(A5:E11,\"Age\",A1:B2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 2
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DMAX(A5:E11,\"Height\",A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 18
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DMIN(A5:E11,\"Height\",A1:A3)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 8
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DMIN(A5:E11,\"Height\",A1:F2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 14
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DPRODUCT(A5:E11,\"Age\",A1:A2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 2700
+status = "verified"
+note = "20*15*9"
+
+[[case]]
+formula = "DGET(A5:E11,\"Profit\",A1:F2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 75
+status = "verified"
+note = "exactly one record"
+
+[[case]]
+formula = "DGET(A5:E11,\"Tree\",B1:B2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = "#NUM!"
+status = "verified"
+note = "Height>10 matches four records"
+
+[[case]]
+formula = "DVAR(A5:E11,\"Yield\",A1:F2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = "#DIV/0!"
+status = "verified"
+note = "a single value has no sample variance"
+
+[[case]]
+formula = "DSTDEV(A5:E11,\"Yield\",A1:F2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = "#DIV/0!"
+status = "verified"
+note = "a single value has no sample deviation"
+
+[[case]]
+formula = "DVARP(A5:E11,\"Yield\",A1:F2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 0
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DSTDEVP(A5:E11,\"Yield\",A1:F2)"
+inputs = { A1 = "Tree", B1 = "Height", C1 = "Age", D1 = "Yield", E1 = "Profit", F1 = "Height", A2 = "=Apple", B2 = ">10", F2 = "<16", A3 = "=Pear", A5 = "Tree", B5 = "Height", C5 = "Age", D5 = "Yield", E5 = "Profit", A6 = "Apple", B6 = 18, C6 = 20, D6 = 14, E6 = 105, A7 = "Pear", B7 = 12, C7 = 12, D7 = 10, E7 = 96, A8 = "Cherry", B8 = 13, C8 = 14, D8 = 9, E8 = 105, A9 = "Apple", B9 = 14, C9 = 15, D9 = 10, E9 = 75, A10 = "Pear", B10 = 9, C10 = 8, D10 = 8, E10 = 76.8, A11 = "Apple", B11 = 8, C11 = 9, D11 = 6, E11 = 45 }
+expected = 0
+status = "verified"
+note = "Microsoft database-function example (criteria A1:F3, database A5:E11)"
+
+[[case]]
+formula = "DSUM(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Name", L2 = "Ap" }
+expected = 14
+status = "verified"
+note = "plain text criterion matches values that begin with it"
+
+[[case]]
+formula = "DSUM(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Name", L2 = "=Apple" }
+expected = 10
+status = "verified"
+note = "=text matches exactly"
+
+[[case]]
+formula = "DSUM(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Name", L2 = "*a*a*" }
+expected = 7
+status = "verified"
+note = "wildcards: only banana has two a's"
+
+[[case]]
+formula = "DSUM(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = ">5" }
+expected = 17
+status = "verified"
+note = "numeric comparison; text cell ignored"
+
+[[case]]
+formula = "DSUM(H1:J5,\"Qty\",L1:L3)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Name", L2 = "Apple", L3 = "Ap" }
+expected = 14
+status = "verified"
+note = "rows are OR'ed: a record counts once"
+
+[[case]]
+formula = "DSUM(H1:J5,\"Qty\",L1:M2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Name", L2 = "a", M1 = "Code", M2 = "x*" }
+expected = 10
+status = "verified"
+note = "columns are AND'ed"
+
+[[case]]
+formula = "DSUM(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Name", L2 = "<>Cherry" }
+expected = 21
+status = "verified"
+note = "<> criterion"
+
+[[case]]
+formula = "DSUM(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "NAME", L2 = "apr" }
+expected = 4
+status = "verified"
+note = "criteria labels and text match case-insensitively"
+
+[[case]]
+formula = "DCOUNTA(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = "n/a" }
+expected = 1
+status = "verified"
+note = "text criterion on a mixed column"
+
+[[case]]
+formula = "DGET(H1:J5,\"Code\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = 4 }
+expected = "y2"
+status = "verified"
+note = "numeric criterion cell"
+
+[[case]]
+formula = "DGET(H1:J5,\"Code\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = 99 }
+expected = "#VALUE!"
+status = "verified"
+note = "no record matches"
+
+[[case]]
+formula = "DAVERAGE(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = 99 }
+expected = "#DIV/0!"
+status = "verified"
+note = "no record matches"
+
+[[case]]
+formula = "DMAX(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = 99 }
+expected = 0
+status = "verified"
+note = "no record matches"
+
+[[case]]
+formula = "DMIN(H1:J5,\"Name\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = ">0" }
+expected = 0
+status = "verified"
+note = "no numbers in the field"
+
+[[case]]
+formula = "DPRODUCT(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = 99 }
+expected = 0
+status = "unverified"
+note = "no record matches"
+
+[[case]]
+formula = "DCOUNT(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Other", L2 = true }
+expected = 3
+status = "unverified"
+note = "computed criterion (label not in the database): only its constant TRUE value is seen"
+
+[[case]]
+formula = "DCOUNT(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Other", L2 = false }
+expected = 0
+status = "unverified"
+note = "computed criterion with constant FALSE"
+
+[[case]]
+formula = "DSUM(H:J,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Name", L2 = "Ap" }
+expected = 14
+status = "verified"
+note = "whole-column database"
+
+[[case]]
+formula = "DSUM(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = "#DIV/0!", J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = "" }
+expected = "#DIV/0!"
+status = "unverified"
+note = "errors in the field propagate"
+
+[[case]]
+formula = "DCOUNT(H1:J5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = "#DIV/0!", J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty", L2 = "" }
+expected = 2
+status = "unverified"
+note = "DCOUNT ignores errors"
+
+[[case]]
+formula = "DSUM(5,\"Qty\",L1:L2)"
+inputs = { H1 = "Name", I1 = "Qty", J1 = "Code", H2 = "Apple", I2 = 10, J2 = "x1", H3 = "Apricot", I3 = 4, J3 = "y2", H4 = "banana", I4 = 7, J4 = "x3", H5 = "Cherry", I5 = "n/a", J5 = "z4", L1 = "Qty" }
+expected = "#VALUE!"
+status = "unverified"
+note = "database must be a range"

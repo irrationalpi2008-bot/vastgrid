@@ -29,6 +29,9 @@ pub struct Case {
     pub note: String,
     pub tol: Option<f64>,
     pub cell: Option<String>,
+    /// Dynamic-array case: the formula is evaluated with spill semantics and the whole result is
+    /// compared with this Excel array constant (`"{1,2;3,4}"`; a scalar literal for 1x1).
+    pub array: Option<String>,
 }
 
 struct Cur<'a> {
@@ -178,9 +181,12 @@ pub fn parse_cases(file: &str, text: &str) -> Result<Vec<Case>, String> {
                 _ => None,
             };
             let formula = s(&mut m, "formula").ok_or(format!("{file}:{line}: no formula"))?;
-            let expected = m
-                .remove("expected")
-                .ok_or(format!("{file}:{line}: no expected"))?;
+            let array = s(&mut m, "array");
+            let expected = match (m.remove("expected"), &array) {
+                (Some(e), _) => e,
+                (None, Some(a)) => TVal::Str(a.clone()),
+                (None, None) => return Err(format!("{file}:{line}: no expected")),
+            };
             let inputs = match m.remove("inputs") {
                 Some(TVal::Table(t)) => t,
                 None => Vec::new(),
@@ -200,6 +206,7 @@ pub fn parse_cases(file: &str, text: &str) -> Result<Vec<Case>, String> {
                 note: s(&mut m, "note").unwrap_or_default(),
                 tol,
                 cell: s(&mut m, "cell"),
+                array,
             });
         }
         Ok(())
@@ -409,5 +416,25 @@ pub fn matches(got: &Value, want: &TVal, tol: Option<f64>) -> bool {
         },
         (Value::Text(a), Value::Text(b)) => **a == *b,
         (a, b) => *a == b,
+    }
+}
+
+/// Does `got` match `want` (both evaluated values; arrays compared elementwise)?
+pub fn values_match(got: &Value, want: &Value, tol: Option<f64>) -> bool {
+    match (got, want) {
+        (Value::Array(a), Value::Array(b)) => {
+            a.rows == b.rows
+                && a.cols == b.cols
+                && a.data.len() == b.data.len()
+                && a.data
+                    .iter()
+                    .zip(&b.data)
+                    .all(|(x, y)| values_match(x, y, tol))
+        }
+        (Value::Number(a), Value::Number(b)) => match tol {
+            Some(t) => (a - b).abs() <= t,
+            None => a == b || (a - b).abs() <= 1e-12 * b.abs().max(a.abs()).max(1e-300),
+        },
+        (a, b) => a == b,
     }
 }

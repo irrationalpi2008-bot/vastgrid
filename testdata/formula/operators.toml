@@ -1532,8 +1532,8 @@ note = "intersection of disjoint cells"
 # --- _xlfn. prefixes ---
 
 [[case]]
-formula = "_xlfn._xlws.FILTER(A1:A3,B1:B3)"
-inputs = { A1 = 1 }
+formula = "_xlfn.IMAGE(A1)"
+inputs = { A1 = "x" }
 expected = "#NAME?"
 status = "unverified"
 note = "unimplemented future function keeps its prefix and evaluates to #NAME?"
