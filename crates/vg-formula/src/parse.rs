@@ -274,6 +274,12 @@ impl P<'_> {
                     None => perr("expected a reference after sheet name", self.pos()),
                 }
             }
+            Tok::Word(w) if w.starts_with('[') => {
+                // Optional LAMBDA parameter; never a call or a reference.
+                let w = w.clone();
+                self.bump();
+                Ok(Expr::Name(w))
+            }
             Tok::Word(w) => {
                 let w = w.clone();
                 if self.call_at(0) {

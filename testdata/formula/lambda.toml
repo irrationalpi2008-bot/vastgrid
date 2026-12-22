@@ -259,25 +259,67 @@ note = "a lambda returning an array spills"
 # ---------------------------------------------------------------- ISOMITTED
 
 [[case]]
-formula = "LAMBDA(a, b, IF(ISOMITTED(b), a, a+b))(1,)"
+formula = "LAMBDA(a, [b], IF(ISOMITTED(b), a, a+b))(1)"
 expected = 1
 status = "verified"
-note = "omitted argument (Microsoft ISOMITTED documentation pattern)"
+note = "optional parameter left out (Microsoft LAMBDA/ISOMITTED documentation pattern)"
 
 [[case]]
-formula = "LAMBDA(a, b, IF(ISOMITTED(b), a, a+b))(1, 2)"
+formula = "LAMBDA(a, [b], IF(ISOMITTED(b), a, a+b))(1,)"
+expected = 1
+status = "verified"
+note = "optional parameter passed as an empty argument"
+
+[[case]]
+formula = "LAMBDA(a, b, IF(ISOMITTED(b), a, a+b))(1,)"
+expected = 1
+status = "unverified"
+note = "an empty argument for a required (unbracketed) parameter is treated as omitted"
+
+[[case]]
+formula = "LAMBDA(a, [b], [c], IF(ISOMITTED(c), a+b, a+b+c))(1, 2)"
+expected = 3
+status = "verified"
+note = "trailing optional parameters left out"
+
+[[case]]
+formula = "_xlfn.LAMBDA(_xlpm.a, [_xlpm.b], IF(_xlfn.ISOMITTED(_xlpm.b), _xlpm.a, _xlpm.b))(1)"
+expected = 1
+status = "unverified"
+note = "assumed file syntax of an optional parameter: the _xlpm. prefix inside the brackets"
+
+[[case]]
+formula = "LAMBDA(a, [b], a)()"
+expected = "#VALUE!"
+status = "verified"
+note = "fewer arguments than required parameters"
+
+[[case]]
+formula = "LAMBDA(a, [b], a)(1, 2, 3)"
+expected = "#VALUE!"
+status = "verified"
+note = "more arguments than parameters"
+
+[[case]]
+formula = "LAMBDA([a], b, b)(1, 2)"
+expected = "#VALUE!"
+status = "unverified"
+note = "a required parameter after an optional one; Excel refuses to enter the formula"
+
+[[case]]
+formula = "LAMBDA(a, [b], IF(ISOMITTED(b), a, a+b))(1, 2)"
 expected = 3
 status = "verified"
 note = "argument present"
 
 [[case]]
-formula = "LAMBDA(x, y, IF(ISOMITTED(y), \"y is missing\", \"y is present\"))(1,)"
+formula = "LAMBDA(x, [y], IF(ISOMITTED(y), \"y is missing\", \"y is present\"))(1)"
 expected = "y is missing"
 status = "verified"
 note = "Microsoft ISOMITTED documentation style example"
 
 [[case]]
-formula = "LAMBDA(a, b, a+b)(1,)"
+formula = "LAMBDA(a, [b], a+b)(1)"
 expected = 1
 status = "unverified"
 note = "an omitted argument reads as empty (0 in arithmetic)"
@@ -347,6 +389,24 @@ status = "unverified"
 note = "eta-reduced function name used as the lambda (newer Excel 365 builds)"
 
 # ---------------------------------------------------------------- REDUCE
+
+[[case]]
+formula = "REDUCE(, {2,3}, LAMBDA(a, b, a*b))"
+expected = 0
+status = "unverified"
+note = "omitted initial value: assumed to start as an empty (omitted) accumulator, 0*2*3 = 0, not the first element (which would give 6)"
+
+[[case]]
+formula = "REDUCE(, {2,3}, LAMBDA(a, b, IF(ISOMITTED(a), b, a*b)))"
+expected = 6
+status = "unverified"
+note = "omitted initial value: assumed to be an omitted argument on the first call"
+
+[[case]]
+formula = "SCAN(, {2,3}, LAMBDA(a, b, a*b))"
+array = "{0,0}"
+status = "unverified"
+note = "omitted initial value of SCAN, as for REDUCE"
 
 [[case]]
 formula = "REDUCE(, A1:C2, LAMBDA(a, b, a+b^2))"
@@ -534,3 +594,60 @@ formula = "MAKEARRAY(100000, 100000, LAMBDA(r, c, 1))"
 expected = "#NUM!"
 status = "unverified"
 note = "result larger than vastgrid's 10M-cell limit for lambda helpers"
+
+# ---------------------------------------------------------------- lambdas through conditionals
+
+[[case]]
+formula = "LET(f, IF(TRUE, LAMBDA(x, x), LAMBDA(x, x+1)), f(1))"
+expected = 1
+status = "verified"
+note = "IF returns the selected lambda"
+
+[[case]]
+formula = "LET(f, IF(A1>5, LAMBDA(x, x*2), LAMBDA(x, x+1)), f(10))"
+inputs = { A1 = 3 }
+expected = 11
+status = "verified"
+note = "IF selects the else lambda"
+
+[[case]]
+formula = "IF(FALSE, LAMBDA(x, x), LAMBDA(x, -x))(4)"
+expected = -4
+status = "verified"
+note = "the selected lambda invoked directly"
+
+[[case]]
+formula = "LET(f, IFS(FALSE, LAMBDA(x, 1), TRUE, LAMBDA(x, 2)), f(0))"
+expected = 2
+status = "verified"
+note = "IFS returns the selected lambda"
+
+[[case]]
+formula = "LET(f, CHOOSE(2, LAMBDA(x, x+1), LAMBDA(x, x+2), LAMBDA(x, x+3)), f(10))"
+expected = 12
+status = "verified"
+note = "CHOOSE returns the selected lambda"
+
+[[case]]
+formula = "LET(op, \"mul\", f, SWITCH(op, \"add\", LAMBDA(a, b, a+b), \"mul\", LAMBDA(a, b, a*b)), f(3, 4))"
+expected = 12
+status = "verified"
+note = "SWITCH returns the selected lambda"
+
+[[case]]
+formula = "MAP({1,2}, IF(TRUE, LAMBDA(x, x*10), 0))"
+array = "{10,20}"
+status = "verified"
+note = "a conditional lambda passed to a helper"
+
+[[case]]
+formula = "LET(f, IF(1/0, LAMBDA(x, x), LAMBDA(x, x)), f(1))"
+expected = "#DIV/0!"
+status = "verified"
+note = "an error condition propagates"
+
+[[case]]
+formula = "IF(TRUE, LAMBDA(x, x))"
+expected = "#CALC!"
+status = "verified"
+note = "a lambda selected by IF as the cell result is #CALC!"

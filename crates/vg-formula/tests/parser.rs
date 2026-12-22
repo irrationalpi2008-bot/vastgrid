@@ -382,3 +382,34 @@ fn spill_range_operator() {
     }
     assert!(matches!(p("#N/A"), Expr::Err(_)));
 }
+
+#[test]
+fn optional_lambda_parameters() {
+    assert_eq!(
+        p("LAMBDA(x,[y],x)"),
+        Expr::Call {
+            name: "LAMBDA".into(),
+            args: vec![
+                Expr::Name("x".into()),
+                Expr::Name("[y]".into()),
+                Expr::Name("x".into())
+            ],
+        }
+    );
+    for s in [
+        "LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))",
+        "LAMBDA([_xlpm.y],1)",
+        "LAMBDA(x,[y],[z],x)(1)",
+    ] {
+        assert_eq!(rt(s), s);
+    }
+    assert_eq!(rt("LAMBDA(x, [y] , x)"), "LAMBDA(x,[y],x)");
+    for bad in ["[", "[]", "[y", "[a b]", "[$A]", "[y](1)", "LAMBDA([y)"] {
+        assert!(parse(bad, &ctx()).is_err(), "{bad}");
+    }
+    // Shifting leaves bracketed names alone.
+    assert_eq!(
+        shift_formula("LAMBDA([A1],A1)", 1, 1).unwrap(),
+        "LAMBDA([A1],B2)"
+    );
+}
