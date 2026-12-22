@@ -336,7 +336,8 @@ fn open_mock_xlsx(text: &str) -> std::result::Result<Opened, DocError> {
     if lines.next() != Some("VGMOCKXLSX") {
         return Err(DocError::Parse("not a mock xlsx file".into()));
     }
-    let mut sheets: Vec<(String, Vec<Vec<Value>>, FxHashMap<(u64, u32), String>)> = Vec::new();
+    type MockSheet = (String, Vec<Vec<Value>>, FxHashMap<(u64, u32), String>);
+    let mut sheets: Vec<MockSheet> = Vec::new();
     for l in lines {
         if let Some(name) = l.strip_prefix("#sheet ") {
             sheets.push((name.to_string(), Vec::new(), FxHashMap::default()));

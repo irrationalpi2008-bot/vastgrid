@@ -709,7 +709,7 @@ impl Model {
                 _cancel: &Cancel,
                 f: &mut dyn FnMut(CellRef, &Value) -> bool,
             ) -> vg_core::Result<()> {
-                for (k, _) in self.0.cells.iter() {
+                for k in self.0.cells.keys() {
                     let at = CellRef { row: k.0, col: k.1 };
                     let v = self.value(s, at);
                     if range.contains(at) && v != Value::Empty && !f(at, &v) {
@@ -812,8 +812,7 @@ proptest! {
         let mut model = Model::new();
         let (r0, c0) = model.extent();
         let original = observed(&doc, r0 + 2, c0 + 2);
-        let mut applied = 0;
-        for op in &ops {
+        for (applied, op) in ops.iter().enumerate() {
             let res = match op {
                 Op::Set(r, c, s) => doc.set_cell(S0, *r, *c, s),
                 Op::Clear(r, c) => doc.set_cell(S0, *r, *c, ""),
@@ -824,10 +823,9 @@ proptest! {
             };
             prop_assert!(res.is_ok(), "{op:?}: {res:?}");
             model.apply(op);
-            applied += 1;
             let (r, c) = model.extent();
             if let Err(e) = check(&doc, &model, r + 2, c + 2) {
-                prop_assert!(false, "after {:?}: {}", &ops[..applied], e);
+                prop_assert!(false, "after {:?}: {}", &ops[..=applied], e);
             }
         }
         let (r, c) = model.extent();
