@@ -1094,3 +1094,110 @@ proptest! {
         }
     }
 }
+
+/// A formula-storing source that counts `formula()` probes and, when `enumerate` is set,
+/// lists its formulas through `for_each_formula` (else returns None: "probe instead").
+struct Counting {
+    inner: FormulaTable,
+    enumerate: bool,
+    probes: std::sync::atomic::AtomicUsize,
+    enumerations: std::sync::atomic::AtomicUsize,
+}
+
+impl Counting {
+    fn new(formulas: &[((u64, u32), &str)], enumerate: bool) -> Arc<Counting> {
+        let header = Some((0..4).map(|c| format!("H{c}")).collect());
+        Arc::new(Counting {
+            inner: FormulaTable {
+                table: MemTable::from_rows(header, grid_rows()),
+                formulas: formulas.iter().map(|(k, f)| (*k, f.to_string())).collect(),
+            },
+            enumerate,
+            probes: 0.into(),
+            enumerations: 0.into(),
+        })
+    }
+}
+
+impl TableSource for Counting {
+    fn info(&self) -> vg_core::TableInfo {
+        self.inner.info()
+    }
+    fn header(&self, col: Col) -> std::borrow::Cow<'_, str> {
+        self.inner.header(col)
+    }
+    fn read(
+        &self,
+        rows: std::ops::Range<u64>,
+        cols: std::ops::Range<Col>,
+        f: &mut dyn FnMut(u64, &[vg_core::Raw<'_>]),
+    ) -> vg_core::Result<()> {
+        self.inner.read(rows, cols, f)
+    }
+    fn scan_col(
+        &self,
+        col: Col,
+        rows: std::ops::Range<u64>,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(u64, &vg_core::Raw<'_>),
+    ) -> vg_core::Result<()> {
+        self.inner.scan_col(col, rows, cancel, f)
+    }
+    fn formula(&self, row: u64, col: Col) -> Option<std::borrow::Cow<'_, str>> {
+        self.probes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.formula(row, col)
+    }
+    fn for_each_formula(
+        &self,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(u64, Col, &str),
+    ) -> Option<vg_core::Result<()>> {
+        if !self.enumerate {
+            return None;
+        }
+        self.enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut all: Vec<_> = self.inner.formulas.iter().collect();
+        all.sort();
+        for (&(r, c), text) in all {
+            if cancel.is_cancelled() {
+                return Some(Err(vg_core::CoreError::Cancelled));
+            }
+            f(r, c, text);
+        }
+        Some(Ok(()))
+    }
+}
+
+fn rewrite_with(enumerate: bool) -> (usize, usize) {
+    let src = Counting::new(&[((0, 3), "A5*2"), ((1, 3), "SUM(A1:A2)")], enumerate);
+    let mut doc = mock_from_table(src.clone(), noop());
+    doc.insert_rows(S0, 2, 1).unwrap();
+    assert_eq!(edit(&doc, 0, 3), "=A6*2");
+    assert_eq!(shown(&doc, S0, 0, 3), "80");
+    assert_eq!(edit(&doc, 1, 3), "=SUM(A1:A2)");
+    assert_eq!(shown(&doc, S0, 1, 3), "13");
+    // Columns as well.
+    doc.insert_cols(S0, 0, 1).unwrap();
+    assert_eq!(edit(&doc, 0, 4), "=B6*2");
+    (
+        src.probes.load(std::sync::atomic::Ordering::SeqCst),
+        src.enumerations.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+#[test]
+fn structural_edit_enumerates_formulas_without_probing() {
+    let (probes, enumerations) = rewrite_with(true);
+    assert!(enumerations >= 1);
+    // The 6 x 4 cells are not probed one by one (only edited formulas are read).
+    assert!(probes < 24, "{probes} formula() calls");
+}
+
+#[test]
+fn structural_edit_probes_when_the_source_cannot_enumerate() {
+    let (probes, enumerations) = rewrite_with(false);
+    assert_eq!(enumerations, 0);
+    assert!(probes >= 24, "{probes} formula() calls");
+}

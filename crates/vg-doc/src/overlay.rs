@@ -284,6 +284,9 @@ pub struct Overlay {
 #[derive(Default, Debug)]
 pub struct SpillCells {
     pub map: FxHashMap<Key, Value>,
+    /// Anchor of every spilling formula -> the last cell of its spill (inclusive), in
+    /// logical coordinates. The anchor itself is not in `map`.
+    pub anchors: FxHashMap<Key, Key>,
     /// One past the last row any spill cell occupies (0 = none).
     pub end: Row,
     /// Highest column any spill cell occupies.
@@ -296,7 +299,7 @@ pub struct SpillCells {
 
 impl PartialEq for SpillCells {
     fn eq(&self, other: &Self) -> bool {
-        self.map == other.map
+        self.map == other.map && self.anchors == other.anchors
     }
 }
 
@@ -306,9 +309,16 @@ impl SpillCells {
             end: map.keys().map(|k| k.0 + 1).max().unwrap_or(0),
             max_col: map.keys().map(|k| k.1).max(),
             map,
+            anchors: FxHashMap::default(),
             stale: false,
             index: OnceLock::new(),
         }
+    }
+
+    /// Records the spill extent of each anchor (see [`SpillCells::anchors`]).
+    pub fn with_anchors(mut self, anchors: FxHashMap<Key, Key>) -> SpillCells {
+        self.anchors = anchors;
+        self
     }
 
     /// An empty set that asks the next write-back for a rebuild.
@@ -333,8 +343,17 @@ impl Overlay {
             && !self.is_mapped()
     }
     /// Replaces the spill values (`values`: computed spill cells with non-empty values).
+    #[cfg(test)]
     pub fn set_spill(&mut self, values: FxHashMap<Key, Value>) {
         self.spill = Arc::new(SpillCells::new(values));
+    }
+    /// Like [`Overlay::set_spill`], also recording each spilling anchor's extent.
+    pub fn set_spill_anchored(
+        &mut self,
+        values: FxHashMap<Key, Value>,
+        anchors: FxHashMap<Key, Key>,
+    ) {
+        self.spill = Arc::new(SpillCells::new(values).with_anchors(anchors));
     }
     /// True when rows or columns were inserted/deleted (logical != source coordinates).
     pub fn is_mapped(&self) -> bool {

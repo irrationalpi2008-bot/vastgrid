@@ -737,7 +737,7 @@ impl Scanner {
         if plan.view.is_some() {
             return Ok(());
         }
-        while !plan.sheet.data().src.info().rows_exact {
+        while !plan.sheet.data().src.info().done {
             self.check()?;
             std::thread::sleep(GROW_POLL);
         }
@@ -1010,7 +1010,7 @@ impl Scanner {
             self.check()?;
             let data = plan.sheet.data();
             // Read before the row count: once exact, the count read after it is final.
-            let exact = data.src.info().rows_exact;
+            let exact = data.src.info().done;
             let n = Self::view_len(plan, &data);
             if n > known {
                 self.st.rows_total.fetch_add(n - known, Ordering::Relaxed);

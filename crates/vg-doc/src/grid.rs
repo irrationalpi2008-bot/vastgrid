@@ -164,7 +164,7 @@ impl GridModel for Sheet {
             // While a CSV is indexing the row count grows without explicit bumps.
             Ok(st) if st.view.is_none() => {
                 let info = st.data.src.info();
-                if info.rows_exact {
+                if info.done {
                     base
                 } else {
                     base + info.rows
@@ -388,7 +388,7 @@ impl GridModel for Sheet {
         let rows = st.view_len();
         let frac = frac.clamp(0.0, 1.0);
         let info = st.data.src.info();
-        if st.view.is_none() && !info.rows_exact && info.progress.total > 0 {
+        if st.view.is_none() && !info.done && info.progress.total > 0 {
             let byte = (frac * info.progress.total as f64) as u64;
             return st
                 .data

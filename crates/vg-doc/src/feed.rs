@@ -7,8 +7,8 @@ use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use vg_core::{
-    Cancel, CellRef, CellXf, Col, CoreError, OutCell, Raw, Result, Row, RowMap, SheetFeed, SheetId,
-    StyleId, StyleSheet, Value,
+    ArrayFormula, Cancel, CellRef, CellXf, Col, CoreError, OutCell, Raw, Result, Row, RowMap,
+    SheetFeed, SheetId, StyleId, StyleSheet, Value,
 };
 
 /// Output order of a feed.
@@ -104,6 +104,23 @@ impl SaveFeed<'_> {
         }
     }
 
+    /// Array range of a dynamic-array (spilling) anchor at logical (r, c). Only in source
+    /// order, where output rows are logical rows: a view reorders rows, so a spill's extent
+    /// no longer is a range of the output. The other spill cells keep their cached values.
+    fn spill_array(&self, r: Row, c: Col) -> Option<ArrayFormula> {
+        if !matches!(self.order, Order::All) {
+            return None;
+        }
+        let &(last_row, last_col) = self.data.overlay.spill.anchors.get(&(r, c))?;
+        Some(ArrayFormula {
+            first_row: r,
+            first_col: c,
+            last_row,
+            last_col,
+            dynamic: true,
+        })
+    }
+
     fn block_value(&self, at: CellRef) -> Value {
         match (self.calc, &self.provider) {
             (Some(calc), Some(p)) => calc
@@ -154,11 +171,17 @@ impl SaveFeed<'_> {
                 });
                 continue;
             }
+            let formula = self.data.formula_in(src_rows, r, c);
+            let array = if formula.is_some() {
+                self.spill_array(r, c)
+            } else {
+                None
+            };
             row.push(OutCell {
                 value: raw.clone(),
-                formula: self.data.formula_in(src_rows, r, c),
+                formula,
                 style,
-                array: None,
+                array,
             });
         }
         for (k, v, text) in &owned {
