@@ -424,8 +424,16 @@ fn mso_format(raw: &str) -> Option<String> {
     }
 }
 
-/// Class name -> mso-number-format (resolved) from a style sheet. `Some(None)` = General.
-fn parse_css(css: &str, classes: &mut Vec<(String, Option<String>)>) {
+/// Class name -> (rule order, resolved mso-number-format; None = General). Later rules
+/// overwrite earlier ones for the same class.
+#[derive(Default)]
+struct Classes {
+    map: rustc_hash::FxHashMap<String, (usize, Option<String>)>,
+    rules: usize,
+}
+
+/// Collects the `mso-number-format` of class rules from a style sheet.
+fn parse_css(css: &str, classes: &mut Classes) {
     // Drop comments and the HTML comment wrappers Excel puts around its rules.
     let mut clean = String::with_capacity(css.len());
     let mut rest = css;
@@ -455,7 +463,9 @@ fn parse_css(css: &str, classes: &mut Vec<(String, Option<String>)>) {
             if let Some(p) = s.rfind('.') {
                 let class = s[p + 1..].trim();
                 if !class.is_empty() {
-                    classes.push((class.to_string(), fmt.clone()));
+                    classes.rules += 1;
+                    let order = classes.rules;
+                    classes.map.insert(class.to_string(), (order, fmt.clone()));
                 }
             }
         }
@@ -756,23 +766,14 @@ fn style_format(attrs: &[(String, String)]) -> Option<Option<String>> {
         .map(|(_, v)| mso_format(&v))
 }
 
-fn class_format(
-    attrs: &[(String, String)],
-    classes: &[(String, Option<String>)],
-) -> Option<Option<String>> {
+fn class_format(attrs: &[(String, String)], classes: &Classes) -> Option<Option<String>> {
     let class = attr(attrs, "class")?;
-    let mut found = None;
-    for name in class.split_ascii_whitespace() {
-        // Later rules win, as in CSS.
-        if let Some((_, f)) = classes
-            .iter()
-            .rev()
-            .find(|(c, _)| c.eq_ignore_ascii_case(name))
-        {
-            found = Some(f.clone());
-        }
-    }
-    found
+    // Class names are case-sensitive; among several classes the rule written last wins.
+    class
+        .split_ascii_whitespace()
+        .filter_map(|name| classes.map.get(name))
+        .max_by_key(|(order, _)| *order)
+        .map(|(_, f)| f.clone())
 }
 
 fn typed_value(attrs: &[(String, String)], text: &str) -> Option<Value> {
@@ -830,11 +831,7 @@ fn typed_value(attrs: &[(String, String)], text: &str) -> Option<Value> {
     None
 }
 
-fn finish_cell(
-    cell: OpenCell,
-    row_fmt: &Option<Option<String>>,
-    classes: &[(String, Option<String>)],
-) -> HtmlCell {
+fn finish_cell(cell: OpenCell, row_fmt: &Option<Option<String>>, classes: &Classes) -> HtmlCell {
     let a = &cell.attrs;
     let text = cell.text.clone();
     let fmt: Option<String> = style_format(a)
@@ -891,6 +888,8 @@ struct Builder {
     rows: Vec<Vec<Option<HtmlCell>>>,
     /// Per column: rows still covered by a rowspan from above (including the current row).
     carry: Vec<usize>,
+    /// Columns whose `carry` is non-zero (so a new row only touches those).
+    active: Vec<usize>,
     cursor: usize,
     cells: usize,
     full: bool,
@@ -898,9 +897,18 @@ struct Builder {
 
 impl Builder {
     fn new_row(&mut self) {
-        for c in &mut self.carry {
-            *c = c.saturating_sub(1);
+        if self.full {
+            return;
         }
+        if self.rows.len() >= MAX_HTML_CELLS {
+            self.full = true;
+            return;
+        }
+        let carry = &mut self.carry;
+        self.active.retain(|&c| {
+            carry[c] = carry[c].saturating_sub(1);
+            carry[c] > 0
+        });
         self.rows.push(Vec::new());
         self.cursor = 0;
     }
@@ -929,8 +937,11 @@ impl Builder {
         if self.carry.len() < col + colspan {
             self.carry.resize(col + colspan, 0);
         }
-        for c in &mut self.carry[col..col + colspan] {
-            *c = rowspan;
+        for c in col..col + colspan {
+            if self.carry[c] == 0 {
+                self.active.push(c);
+            }
+            self.carry[c] = rowspan;
         }
         self.cursor = col + colspan;
         self.cells += colspan * rowspan;
@@ -943,12 +954,13 @@ impl Builder {
 /// Extracts the first table. None when there is no table or it has no cells.
 pub fn parse_table(html: &str) -> Option<HtmlTable> {
     let toks = tokenize(html);
-    let mut classes: Vec<(String, Option<String>)> = Vec::new();
+    let mut classes = Classes::default();
     let mut depth = 0usize;
     let mut done = false;
     let mut b = Builder {
         rows: Vec::new(),
         carry: Vec::new(),
+        active: Vec::new(),
         cursor: 0,
         cells: 0,
         full: false,
@@ -1320,6 +1332,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t[0][0].text, "a b\nc  d   e");
+    }
+
+    #[test]
+    fn class_names_are_case_sensitive_and_later_rules_win() {
+        let t = parse_table(
+            "<style>.XL65{mso-number-format:\"0\\.0\"} .b{mso-number-format:\"0\\.00\"} \
+             .a{mso-number-format:\"0\\.000\"} .b{mso-number-format:Percent}</style>\
+             <table><tr><td class=xl65>1</td><td class=XL65>1</td><td class=\"b a\">1</td>\
+             <td class=\"a b\">1</td></tr></table>",
+        )
+        .unwrap();
+        let f: Vec<Option<&str>> = t[0].iter().map(|c| c.fmt.as_deref()).collect();
+        assert_eq!(f, vec![None, Some("0.0"), Some("0.00%"), Some("0.00%")]);
+    }
+
+    #[test]
+    fn many_rows_after_wide_spans_stay_linear() {
+        let mut html = String::from("<table><tr>");
+        for _ in 0..17 {
+            html.push_str("<td colspan=1000>x</td>");
+        }
+        html.push_str(&"<tr>".repeat(300_000));
+        html.push_str("<tr><td rowspan=3>y</td></table>");
+        let start = std::time::Instant::now();
+        let t = parse_table(&html);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        // Rows past the cell budget are dropped, never allocated as a padded grid.
+        if let Some(t) = t {
+            assert!(t.len() * t[0].len() <= MAX_HTML_CELLS);
+        }
     }
 
     #[test]

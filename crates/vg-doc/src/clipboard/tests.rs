@@ -127,7 +127,8 @@ fn constants_keep_type_and_precision() {
         .unwrap();
     assert_eq!(value(&doc, 3, 1), t("001"));
     assert_eq!(value(&doc, 3, 2), t("=A1"));
-    assert_eq!(edit(&doc, 3, 2), "=A1");
+    assert_eq!(edit(&doc, 3, 2), "'=A1");
+    assert_eq!(edit(&doc, 3, 1), "'001");
     assert!(
         !doc.shared
             .sheet(S0)
@@ -542,6 +543,82 @@ fn plain_table_with_spans_fixture() {
     let mut doc = mock_document(noop());
     doc.paste(S0, rng(0, 0, 0, 0), &c, PasteMode::All).unwrap();
     assert_eq!(value(&doc, 1, 0), Value::Number(1.0));
+}
+
+#[test]
+fn oversized_tsv_is_bounded() {
+    let mut text = "\t".repeat(20_000);
+    text.push_str(&"\n".repeat(200_000));
+    let start = Instant::now();
+    let err = Clipboard::try_from_tsv(&text).unwrap_err();
+    assert!(err.to_string().contains("columns"), "{err}");
+    let c = Clipboard::from_tsv(&text);
+    assert_eq!(c.cols() as u64, LAST_COL + 1);
+    assert!(c.rows() * c.cols() as u64 <= MAX_CELL_OP);
+    let tall = "x\n".repeat(4_000_001);
+    assert!(Clipboard::try_from_tsv(&tall).is_err());
+    assert_eq!(Clipboard::from_tsv(&tall).rows(), MAX_CELL_OP);
+    let mut doc = mock_document(noop());
+    assert!(doc
+        .paste_external(S0, rng(0, 0, 0, 0), Some(&text), None, PasteMode::All)
+        .is_err());
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+/// Text that entry rules would turn into a number/formula/bool keeps a `'` prefix, so the
+/// formula bar round trip and fill keep it text.
+#[test]
+fn pasted_text_stays_text_through_edit_and_fill() {
+    let mut doc = numbers_doc(); // B = "001", C = "=A1" (source text)
+    let html = "<style>.t{mso-number-format:\"\\@\"}</style><table><tr>\
+                <td data-sheets-value='{\"1\":2,\"2\":\"007\"}'>007</td>\
+                <td x:str>=B1</td><td class=t>TRUE</td><td x:str=\"'x\">'x</td></tr></table>";
+    let ext = Clipboard::from_html(html).unwrap();
+    assert_eq!(ext.cell(0, 0).unwrap().input(), "'007");
+    let copied = doc.copy(S0, rng(0, 1, 0, 2)).unwrap();
+    assert_eq!(copied.cell(0, 0).unwrap().input(), "'001");
+    for mode in [PasteMode::All, PasteMode::Values, PasteMode::Formulas] {
+        doc.paste(S0, rng(0, 4, 0, 4), &ext, mode).unwrap();
+        doc.paste(S0, rng(0, 8, 0, 8), &copied, mode).unwrap();
+        let want = [
+            t("007"),
+            t("=B1"),
+            t("TRUE"),
+            t("'x"),
+            Value::Empty,
+            Value::Empty,
+        ];
+        for (k, w) in want.iter().take(4).enumerate() {
+            assert_eq!(&value(&doc, 0, 4 + k as Col), w, "{mode:?} col {k}");
+        }
+        assert_eq!(value(&doc, 0, 8), t("001"));
+        assert_eq!(value(&doc, 0, 9), t("=A1"));
+        // Formula bar round trip (F2 + Enter).
+        for c in [4, 5, 6, 7, 8, 9] {
+            let text = edit(&doc, 0, c);
+            let before = value(&doc, 0, c);
+            doc.set_cell(S0, 0, c, &text).unwrap();
+            assert_eq!(value(&doc, 0, c), before, "{mode:?} re-entry of {text}");
+        }
+        // Ctrl+D.
+        doc.fill_down(S0, rng(0, 4, 2, 9)).unwrap();
+        for c in [4, 5, 6, 7, 8, 9] {
+            assert_eq!(
+                value(&doc, 2, c),
+                value(&doc, 0, c),
+                "{mode:?} fill col {c}"
+            );
+            assert!(
+                !doc.shared
+                    .sheet(S0)
+                    .unwrap()
+                    .data()
+                    .edit(2, c)
+                    .unwrap()
+                    .formula
+            );
+        }
+    }
 }
 
 proptest! {

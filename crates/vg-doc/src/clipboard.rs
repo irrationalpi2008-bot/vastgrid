@@ -116,11 +116,27 @@ impl ClipCell {
     }
 }
 
-/// Edit text of a constant value (numbers in their shortest round-trip form).
+/// Edit text of a constant value (numbers in their shortest round-trip form; text that Excel's
+/// entry rules would not read back as the same text gets a `'` prefix).
 fn value_input(v: &Value) -> String {
     match v {
         Value::Number(n) => crate::clipboard::html::num_text(*n),
+        Value::Text(t) => text_input(t, |s| {
+            vg_numfmt::parse_entry(s, vg_core::Locale::en_us(), vg_core::DateSystem::default())
+                == vg_numfmt::Entry::Text(s.to_string())
+        }),
         other => plain_text(other),
+    }
+}
+
+/// Entry text for a text constant: `t` itself when `reads_as_text(t)` (entry rules give back
+/// the same text), else `'` + `t`, so that F2+Enter, fill and re-entry keep it text (numbers,
+/// dates, booleans, errors, `=` formulas and a leading `'` all need the prefix).
+fn text_input(t: &str, reads_as_text: impl Fn(&str) -> bool) -> String {
+    if !t.starts_with('\'') && reads_as_text(t) {
+        t.to_string()
+    } else {
+        format!("'{t}")
     }
 }
 
@@ -230,11 +246,59 @@ impl Clipboard {
     /// Clipboard from plain text (TSV as Excel writes it). Every field is untyped: it is
     /// interpreted with Excel's entry rules when pasted (`=` starts a formula, `50%` is a
     /// number). Ragged rows are padded with blanks; empty text gives an empty clipboard.
+    ///
+    /// Infallible: text wider than the last column (XFD) or with more than
+    /// [`MAX_CELL_OP`] padded cells is truncated (extra columns, then extra rows dropped). Use
+    /// [`Clipboard::try_from_tsv`] to get an error instead.
     pub fn from_tsv(text: &str) -> Clipboard {
         let grid = tsv::parse(text);
+        let cols = grid
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .min(LAST_COL as usize + 1);
+        let rows = (MAX_CELL_OP as usize)
+            .checked_div(cols)
+            .map_or(0, |max| grid.len().min(max));
+        Self::tsv_cells(&grid[..rows], cols)
+    }
+
+    /// Like [`Clipboard::from_tsv`] but fails (instead of truncating) when the text is wider
+    /// than the last column or holds more than [`MAX_CELL_OP`] cells once padded to a
+    /// rectangle. Used by [`Document::paste_external`].
+    pub fn try_from_tsv(text: &str) -> Result<Clipboard, DocError> {
+        let grid = tsv::parse(text);
         let cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+        if cols as u64 > LAST_COL + 1 {
+            return Err(DocError::Unsupported(format!(
+                "pasted text has {cols} columns (limit {})",
+                LAST_COL + 1
+            )));
+        }
+        let n = (grid.len() as u64).saturating_mul(cols as u64);
+        if n > MAX_CELL_OP {
+            return Err(DocError::Unsupported(format!(
+                "pasting {n} cells (limit {MAX_CELL_OP})"
+            )));
+        }
+        Ok(Self::tsv_cells(&grid, cols))
+    }
+
+    /// Untyped cells of a parsed TSV grid padded/truncated to `cols` (caller bounds the size).
+    fn tsv_cells(grid: &[Vec<String>], cols: usize) -> Clipboard {
+        if cols == 0 {
+            return Clipboard {
+                rows: 0,
+                cols: 0,
+                cells: Vec::new(),
+                origin: None,
+                src_range: None,
+                cut: None,
+            };
+        }
         let mut cells = Vec::with_capacity(grid.len() * cols);
-        for row in &grid {
+        for row in grid {
             for j in 0..cols {
                 let f = row.get(j).map_or("", String::as_str);
                 cells.push(ClipCell {
@@ -254,9 +318,9 @@ impl Clipboard {
             }
         }
         Clipboard {
-            rows: if cols == 0 { 0 } else { grid.len() as u64 },
+            rows: grid.len() as u64,
             cols: cols as Col,
-            cells: if cols == 0 { Vec::new() } else { cells },
+            cells,
             origin: None,
             src_range: None,
             cut: None,
@@ -353,6 +417,7 @@ fn content(doc: &Document, cell: &ClipCell, dest: CellRef, mode: PasteMode) -> C
                 Value::Error(vg_core::ErrorKind::Value),
                 "#VALUE!".to_string(),
             ),
+            Value::Text(t) => Content::Value(cell.value.clone(), doc.entry_text(t)),
             v => Content::Value(v.clone(), cell.const_input()),
         };
     }
@@ -381,6 +446,14 @@ fn general_over(doc: &Document, data: &LogicalTable, r: Row, c: Col) -> Option<A
 }
 
 impl Document {
+    /// Entry text for a text constant under this document's entry rules (see `text_input`).
+    fn entry_text(&self, t: &str) -> String {
+        let sys = self.shared.date_system();
+        text_input(t, |s| {
+            self.shared.backend.parse_entry(s, sys) == vg_numfmt::Entry::Text(s.to_string())
+        })
+    }
+
     /// Copies the view range `range` of `sheet` (only the rows the view shows).
     pub fn copy(&mut self, sheet: SheetId, range: CellRange) -> Result<Clipboard, DocError> {
         self.snapshot(sheet, range, false)
@@ -472,6 +545,7 @@ impl Document {
                         (None, Some(e)) => e.input.clone(),
                         (None, None) => match &value {
                             Value::Number(_) => backend.format(&value, "General", sys).text.into(),
+                            Value::Text(t) => self.entry_text(t).into(),
                             v => plain_text(v).into(),
                         },
                     };
@@ -518,10 +592,15 @@ impl Document {
         html: Option<&str>,
         mode: PasteMode,
     ) -> Result<CellRange, DocError> {
-        let clip = html
-            .and_then(Clipboard::from_html)
-            .or_else(|| tsv.map(Clipboard::from_tsv))
-            .ok_or_else(|| DocError::Unsupported("the clipboard holds no cell data".into()))?;
+        let clip = match (html.and_then(Clipboard::from_html), tsv) {
+            (Some(c), _) => c,
+            (None, Some(t)) => Clipboard::try_from_tsv(t)?,
+            (None, None) => {
+                return Err(DocError::Unsupported(
+                    "the clipboard holds no cell data".into(),
+                ))
+            }
+        };
         self.paste(sheet, target, &clip, mode)
     }
 
@@ -770,7 +849,10 @@ impl Document {
                     src_nonempty(r, c).then(CellEdit::cleared)
                 } else {
                     Some(CellEdit {
-                        input: cell.input.clone(),
+                        input: match &cell.value {
+                            Value::Text(t) => self.entry_text(t).into(),
+                            _ => cell.input.clone(),
+                        },
                         value: cell.value.clone(),
                         formula: false,
                     })
