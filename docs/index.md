@@ -1,0 +1,86 @@
+---
+layout: default
+title: vastgrid
+---
+
+# vastgrid
+
+**A fast desktop spreadsheet for huge files.** Open multi-gigabyte CSV and TSV files
+near-instantly, scroll through 100 million rows smoothly, read and write XLSX, and use
+Excel-compatible formulas, in one small native app for Windows, macOS and Linux.
+
+[Download the latest release](https://github.com/irrationalpi2008-bot/vastgrid/releases/latest) ·
+[Source on GitHub](https://github.com/irrationalpi2008-bot/vastgrid) ·
+[Report a bug](https://github.com/irrationalpi2008-bot/vastgrid/issues/new/choose)
+
+## How it works
+
+Spreadsheet programs import a CSV: every byte is parsed into in-memory cells before you see the
+first row. vastgrid memory-maps the file and reads only the rows on screen. The header and the
+first megabyte are parsed immediately; the rest is indexed in parallel in the background while
+you scroll, keeping only one byte offset per 128 rows. Sort, filter, search and column statistics
+run as cancellable background jobs with bounded memory, and the window never waits on the disk.
+
+Read more in the [architecture notes](https://github.com/irrationalpi2008-bot/vastgrid/blob/main/ARCHITECTURE.md).
+
+## Install
+
+| Platform | Download |
+|---|---|
+| Windows 10/11 (x64) | `.msi` installer or portable `.zip` |
+| macOS 11+ (Apple silicon and Intel) | `.dmg` or `.zip` with `vastgrid.app` |
+| Linux x86_64 (glibc 2.35+) | `.AppImage`, `.deb` or `.tar.gz` |
+
+All files are on the [releases page](https://github.com/irrationalpi2008-bot/vastgrid/releases)
+together with `SHA256SUMS.txt`. The builds are not code-signed yet; the
+[README](https://github.com/irrationalpi2008-bot/vastgrid#install) explains the one-time
+Windows SmartScreen and macOS Gatekeeper prompts, and how to build from source.
+
+## Using vastgrid
+
+- **Open** a file with `Ctrl+O` (`Cmd+O` on macOS), drag it onto the window, or run
+  `vastgrid FILE`. CSV, TSV and XLSX are supported; CSV delimiter and encoding are detected.
+- **Navigate** with the arrow keys, `Page Up`/`Page Down`, `Ctrl+Arrow` to jump to the data edge,
+  `Ctrl+G` to go to a cell, or by dragging the scrollbar (a row label follows the thumb).
+- **Sort, filter, statistics:** open a column header's menu. Filters take one or two conditions
+  (comparisons, contains, begins with, wildcards, blanks, top/bottom N).
+- **Find** with `Ctrl+F`; `Enter` jumps to the next hit.
+- **Edit** by typing into a cell or the formula bar; start with `=` for a formula. Edits stay in
+  memory until you save, and `Ctrl+Z` undoes them.
+- **Save** as CSV (`Ctrl+S`) or as an Excel workbook from the File menu.
+
+The full shortcut table is in the
+[README](https://github.com/irrationalpi2008-bot/vastgrid#keyboard-shortcuts).
+
+## Excel compatibility
+
+Excel's behaviour is the specification: operator precedence and coercion, error propagation,
+15-significant-digit comparison and display, the 1900 date system with its leap-year quirk,
+ECMA-376 number formats, and about 160 functions. Cases that have not yet been confirmed against a
+real Excel are marked `unverified` in the test corpus. Not supported yet: dynamic-array spill,
+`LET`/`LAMBDA`, structured table references, external links and 3D references (they return
+`#NAME?` and keep the formula text).
+
+## Roadmap
+
+- Find and replace, fill, insert/delete rows and columns with reference updates.
+- Dynamic arrays (`FILTER`, `SORT`, `UNIQUE`, spill) and `LET`/`LAMBDA`.
+- Warning before an XLSX save drops unsupported content, and splitting saves above 1,048,576 rows.
+- Fallback fonts for CJK and emoji; native macOS menu bar; better screen-reader support.
+- Pivot tables and charts.
+- Code-signed and notarized builds.
+
+## Benchmarks
+
+Benchmarks are produced by [`vg-bench`](https://github.com/irrationalpi2008-bot/vastgrid/tree/main/crates/vg-bench);
+published results will appear in the README's
+[Benchmarks section](https://github.com/irrationalpi2008-bot/vastgrid#benchmarks) once measured.
+
+## For contributors and maintainers
+
+- [Contributing guide](https://github.com/irrationalpi2008-bot/vastgrid/blob/main/CONTRIBUTING.md)
+- [Releasing and code signing](releasing.md)
+- [Changelog](https://github.com/irrationalpi2008-bot/vastgrid/blob/main/CHANGELOG.md)
+
+vastgrid is licensed under MIT OR Apache-2.0. It is not affiliated with Microsoft; "Excel" is used
+only to describe compatibility.
