@@ -438,6 +438,9 @@ fn serialise(
         Eol::Lf => b"\n",
         Eol::CrLf => b"\r\n",
     };
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
     let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_AT + (64 << 10));
     if opts.bom {
         buf.extend_from_slice(BOM);
@@ -481,10 +484,16 @@ fn serialise(
         }
         at_start = false;
         buf.extend_from_slice(eol);
-        if buf.len() >= FLUSH_AT && !sink.flush(&mut buf) {
-            io_failed = true;
-            inner_cancel.cancel();
-            return;
+        if buf.len() >= FLUSH_AT {
+            if !sink.flush(&mut buf) {
+                io_failed = true;
+                inner_cancel.cancel();
+                return;
+            }
+            // Wide rows reach a flush long before CHECK_EVERY rows: poll cancel here too.
+            if cancel.is_cancelled() {
+                inner_cancel.cancel();
+            }
         }
         n += 1;
         if n % CHECK_EVERY == 0 {
@@ -640,6 +649,85 @@ mod tests {
             eol: Eol::Lf,
             as_displayed: false,
         }
+    }
+
+    /// 1,000 rows of `cols` text cells; cancels `trip` (the caller's token) after row 20.
+    struct Wide {
+        cols: u32,
+        trip: Cancel,
+        emitted: std::sync::atomic::AtomicU64,
+    }
+
+    impl SheetFeed for Wide {
+        fn name(&self) -> &str {
+            "wide"
+        }
+        fn cols(&self) -> vg_core::Col {
+            self.cols
+        }
+        fn rows(&self) -> u64 {
+            1_000
+        }
+        fn for_each_row(
+            &self,
+            cancel: &Cancel,
+            f: &mut dyn FnMut(vg_core::Row, &[OutCell<'_>]),
+        ) -> Result<()> {
+            let cells: Vec<OutCell<'_>> = (0..self.cols)
+                .map(|_| OutCell {
+                    value: Raw::Text("some cell text".into()),
+                    formula: None,
+                    style: 0,
+                })
+                .collect();
+            for r in 0..self.rows() {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                if r == 20 {
+                    self.trip.cancel();
+                }
+                self.emitted
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                f(r, &cells);
+            }
+            Ok(())
+        }
+    }
+
+    /// Cancel is seen at the next flush even when far fewer than `CHECK_EVERY` rows were written
+    /// (wide sheets), and a pre-cancelled token writes nothing. The target is left untouched.
+    #[test]
+    fn cancel_is_seen_per_flush_and_before_the_first_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("w.csv");
+        std::fs::write(&p, b"keep").unwrap();
+
+        let pre = Cancel::new();
+        pre.cancel();
+        let feed = Wide {
+            cols: 4,
+            trip: Cancel::new(),
+            emitted: Default::default(),
+        };
+        let r = write_csv(&feed, &p, &opts(), &pre, &|_| {});
+        assert!(matches!(r, Err(CoreError::Cancelled)), "{r:?}");
+        assert_eq!(feed.emitted.into_inner(), 0);
+
+        // 10,000 columns x 15 bytes = ~150 KB per row: flushes start after ~7 rows, long before
+        // CHECK_EVERY rows, and the feed cancels after row 20.
+        let cancel = Cancel::new();
+        let feed = Wide {
+            cols: 10_000,
+            trip: cancel.clone(),
+            emitted: Default::default(),
+        };
+        let r = write_csv(&feed, &p, &opts(), &cancel, &|_| {});
+        assert!(matches!(r, Err(CoreError::Cancelled)), "{r:?}");
+        let emitted = feed.emitted.into_inner();
+        assert!(emitted < 40, "cancel seen only after {emitted} rows");
+        assert_eq!(std::fs::read(&p).unwrap(), b"keep");
+        assert!(!tmp_path(&p).exists());
     }
 
     /// Several flushes through the IO thread produce exactly the serialised rows, in order.
