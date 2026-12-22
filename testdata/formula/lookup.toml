@@ -1886,3 +1886,193 @@ inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana
 expected = 5
 status = "unverified"
 note = "whole column, last-to-first"
+
+# --- dynamic-array behaviour of XLOOKUP / XMATCH (appended by the dynarray work package) ---
+
+[[case]]
+formula = "XLOOKUP(\"cherry\",A1:A5,B1:C5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{30,3}'
+status = "verified"
+note = "2-D return_array spills the whole matching row (dynamic array)"
+
+[[case]]
+formula = "XLOOKUP(20,B1:B5,A1:C5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{"banana",20,2}'
+status = "verified"
+note = "return_array wider than one column returns the row"
+
+[[case]]
+formula = "XLOOKUP(\"y\",{\"x\",\"y\",\"z\"},{1,2,3;4,5,6})"
+array = '{2;5}'
+status = "verified"
+note = "horizontal lookup returns the whole matching column"
+
+[[case]]
+formula = "XLOOKUP({\"cherry\";\"banana\"},A1:A5,B1:B5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{30;20}'
+status = "verified"
+note = "array lookup_value: one result per element"
+
+[[case]]
+formula = "XLOOKUP({\"cherry\",\"fig\"},A1:A5,B1:B5,\"none\")"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{30,"none"}'
+status = "verified"
+note = "array lookup_value with if_not_found per element"
+
+[[case]]
+formula = "XLOOKUP({1;99},{1;2},{\"a\";\"b\"})"
+array = '{"a";#N/A}'
+status = "verified"
+note = "array lookup_value, missing element is #N/A"
+
+[[case]]
+formula = "XLOOKUP(\"fig\",A1:A5,B1:C5,{\"-\",\"-\"})"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{"-","-"}'
+status = "verified"
+note = "if_not_found may be an array"
+
+[[case]]
+formula = "XLOOKUP(\"fig\",A1:A5,B1:B5,C1:C2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{1;2}'
+status = "unverified"
+note = "if_not_found range returned whole"
+
+[[case]]
+formula = "XLOOKUP({\"cherry\";\"date\"},A1:A5,B1:C5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{30;40}'
+status = "unverified"
+note = "array lookup_value with a 2-D return_array keeps the first column of each row result (nested arrays)"
+
+[[case]]
+formula = "XLOOKUP(25,E1:E5,B1:C5,,1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{30,3}'
+status = "verified"
+note = "next larger with a 2-D return"
+
+[[case]]
+formula = "XLOOKUP(25,E1:E5,B1:C5,,-1,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{20,2}'
+status = "verified"
+note = "binary search, next smaller, 2-D return"
+
+[[case]]
+formula = "XLOOKUP(25,{50;40;30;20;10},{\"a\";\"b\";\"c\";\"d\";\"e\"},,1,-2)"
+array = '"c"'
+status = "verified"
+note = "descending binary search, next larger"
+
+[[case]]
+formula = "XLOOKUP(25,{50;40;30;20;10},{\"a\";\"b\";\"c\";\"d\";\"e\"},,-1,-2)"
+array = '"d"'
+status = "verified"
+note = "descending binary search, next smaller"
+
+[[case]]
+formula = "XLOOKUP(60,{10;20;30},{\"a\";\"b\";\"c\"},\"none\",1)"
+array = '"none"'
+status = "verified"
+note = "no larger value: if_not_found"
+
+[[case]]
+formula = "XLOOKUP(\"b*\",A1:A5,B1:B5,,2,1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '20'
+status = "verified"
+note = "wildcard first-to-last"
+
+[[case]]
+formula = "XLOOKUP(D1:D2,A1:A5,B1:B5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50, D1 = "cherry", D2 = "banana" }
+array = '{30;20}'
+status = "unverified"
+note = "range lookup_value lifts in a spilling formula; depends on vg-formula passing multi-cell lookup-value references as arrays in dynamic context (the function cannot tell legacy implicit intersection from spilling)"
+
+[[case]]
+formula = "XLOOKUP(D1:D5,A1:A5,B1:B5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50, D3 = "cherry" }
+cell = "F3"
+expected = 30
+status = "verified"
+note = "legacy evaluation intersects a range lookup_value with the formula row"
+
+[[case]]
+formula = "XMATCH({\"cherry\",\"date\"},A1:A5)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{3,4}'
+status = "verified"
+note = "array lookup_value"
+
+[[case]]
+formula = "XMATCH({25,35},E1:E5,1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{3,4}'
+status = "verified"
+note = "array lookup_value, next larger"
+
+[[case]]
+formula = "XMATCH({25,35},E1:E5,-1,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{2,3}'
+status = "verified"
+note = "array lookup_value, binary next smaller"
+
+[[case]]
+formula = "XMATCH({\"banana\";\"fig\"},A1:A5,0,-1)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+array = '{5;#N/A}'
+status = "verified"
+note = "last-to-first, missing is #N/A"
+
+[[case]]
+formula = "XMATCH(3,{1,2;3,4})"
+expected = "#VALUE!"
+status = "unverified"
+note = "2-D lookup_array"
+
+[[case]]
+formula = "XMATCH(\"b*\",A1:A5,2,2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#VALUE!"
+status = "unverified"
+note = "wildcards cannot be combined with binary search"
+
+[[case]]
+formula = "XMATCH(25,{50,40,30,20,10},1,-2)"
+expected = 3
+status = "verified"
+note = "descending binary search, next larger"
+
+[[case]]
+formula = "XMATCH(25,{50,40,30,20,10},-1)"
+expected = 4
+status = "verified"
+note = "linear next smaller on unsorted-by-direction data"
+
+[[case]]
+formula = "XMATCH(20,{10,20,20,30},0,2)"
+expected = 2
+status = "unverified"
+note = "binary exact match with duplicates returns the first"
+
+[[case]]
+formula = "XLOOKUP(1,E1:E5,C1:C5,,0,3)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#VALUE!"
+status = "verified"
+note = "invalid search_mode"
+
+[[case]]
+formula = "XLOOKUP(1,E1:E5,C1:C5,,-2)"
+inputs = { A1 = "apple", A2 = "banana", A3 = "cherry", A4 = "date", A5 = "banana", B1 = 10, B2 = 20, B3 = 30, B4 = 40, B5 = 50, C1 = 1, C2 = 2, C3 = 3, C4 = 4, C5 = 5, E1 = 10, E2 = 20, E3 = 30, E4 = 40, E5 = 50 }
+expected = "#VALUE!"
+status = "verified"
+note = "invalid match_mode"
