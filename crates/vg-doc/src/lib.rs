@@ -1,13 +1,20 @@
 //! Integration layer (owned by WP5): the only crate vg-app talks to.
-//! Owns the source, the sparse edit overlay (edits survive sort/filter because they are keyed by
-//! SOURCE row), the view stack (RowMap), the formula Engine + CellProvider adapter, undo/redo as a
+//! Owns the source, the sparse edit overlay (keyed by LOGICAL row/column, so edits survive
+//! sort/filter; row/column axis maps translate logical to source positions after structural
+//! edits), the view stack (RowMap), the formula Engine + CellProvider adapter, undo/redo as a
 //! command log, background jobs, open dispatch and the save pipeline (SheetFeed over
 //! source+overlay+view, temp file + atomic rename; on Windows drop the mmap before replacing).
 //!
-//! v1 limitations (documented): no row/column insert/delete in the middle; edits to a sort-key
-//! column do not re-sort; sort/filter see typed edits and computed values of formula cells but
-//! not the virtual cells of a filled formula column; formulas stored in an XLSX source display
-//! their cached values and are not re-registered with the engine.
+//! Editing features: cell entry, clear, number formats, fill (copy and Excel fill-handle series,
+//! `fill.rs`), clipboard copy/cut/paste with TSV/HTML interchange (`clipboard.rs`), find and
+//! replace (`find.rs`), insert/delete of rows and columns with Excel reference updates
+//! (`structure.rs`, `refs.rs`). Every edit is one undo step.
+//!
+//! Limitations (documented): structural edits are refused while a sheet is sorted/filtered or
+//! still loading; edits to a sort-key column do not re-sort; sort/filter see typed edits and
+//! computed values of formula cells but not the virtual cells of a filled formula column;
+//! formulas stored in an XLSX source display their cached values and are only re-registered
+//! with the engine when a structural edit rewrites them.
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,11 +48,9 @@ use overlay::{CellEdit, Key};
 use shared::{Block, DocShared, Sheet};
 use undo::{Change, Command};
 
-// Temporary until the wave-2 feature modules land (they are placeholders for now).
 pub use clipboard::*;
 pub use fill::*;
 pub use find::*;
-#[allow(unused_imports)]
 pub use structure::*;
 
 /// Largest number of cells one paste/clear/fill/format operation may touch cell by cell.
