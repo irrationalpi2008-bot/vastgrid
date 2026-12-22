@@ -865,7 +865,7 @@ mod tests {
     fn mixed_and_copies() {
         let seeds = [
             FillSeed::new(Value::Bool(true), NumKind::Plain),
-            FillSeed::new(Value::Error(ErrorKind::Na), NumKind::Plain),
+            FillSeed::new(Value::Error(ErrorKind::NA), NumKind::Plain),
             t("x"),
             FillSeed::new(Value::Empty, NumKind::Plain),
         ];

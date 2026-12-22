@@ -12,6 +12,7 @@ use crate::undo::{Change, Command};
 use crate::{poisoned, DocError, Document, BLOCK_MIN_ROWS, MAX_CELL_OP};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
+use vg_core::TableSource as _;
 use vg_core::{CellRange, CellRef, Col, DateSystem, Row, SheetId, StyleSheet, Value};
 use vg_numfmt::Entry;
 

@@ -4,7 +4,7 @@ use crate::testkit::{mock_document, mock_from_table, shift};
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
 use vg_core::{
-    CellWindow, CmpOp, GridModel, MemTable, NoopNotifier, Notifier, Pred, TableSource,
+    CellWindow, CmpOp, MemTable, NoopNotifier, Notifier, Pred, TableSource,
 };
 
 const S0: SheetId = SheetId(0);
