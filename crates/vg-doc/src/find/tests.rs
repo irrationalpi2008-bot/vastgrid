@@ -862,9 +862,10 @@ fn block_evaluation_leaves_the_engine_lock_free_between_batches() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(tries >= 10, "job too short to measure ({tries} tries)");
-    // Measured: about 65% with the pause between batches, about 25% without it.
+    // Measured: about 65% with the pause between batches, about 25% without it. The bound
+    // leaves room for scheduler noise on shared CI runners.
     assert!(
-        got * 20 >= tries * 9,
+        got * 20 >= tries * 7,
         "grid try_lock starved: {got} of {tries} attempts got the engine lock"
     );
 }

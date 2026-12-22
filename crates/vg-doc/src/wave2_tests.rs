@@ -51,16 +51,14 @@ impl Backend for Tracking {
         path: &Path,
         notify: Arc<dyn Notifier>,
     ) -> std::result::Result<Opened, crate::DocError> {
-        {
-            let mut seen = self.opened.lock().unwrap();
-            if !seen.is_empty() {
-                let alive = seen.iter().any(|w| w.strong_count() > 0);
-                self.alive_at_open.lock().unwrap().push(alive);
-            }
-            let o = self.inner.open(path, notify.clone())?;
-            seen.extend(o.sheets.iter().map(|(_, s)| Arc::downgrade(s)));
-            return Ok(o);
+        let mut seen = self.opened.lock().unwrap();
+        if !seen.is_empty() {
+            let alive = seen.iter().any(|w| w.strong_count() > 0);
+            self.alive_at_open.lock().unwrap().push(alive);
         }
+        let o = self.inner.open(path, notify)?;
+        seen.extend(o.sheets.iter().map(|(_, s)| Arc::downgrade(s)));
+        Ok(o)
     }
     fn write_csv(
         &self,
