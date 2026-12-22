@@ -45,7 +45,6 @@ use undo::{Change, Command};
 // Temporary until the wave-2 feature modules land (they are placeholders for now).
 #[allow(unused_imports)]
 pub use clipboard::*;
-#[allow(unused_imports)]
 pub use fill::*;
 #[allow(unused_imports)]
 pub use find::*;
