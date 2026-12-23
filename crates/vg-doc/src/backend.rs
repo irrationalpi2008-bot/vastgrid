@@ -196,6 +196,7 @@ pub trait Backend: Send + Sync {
         path: &Path,
         notify: Arc<dyn Notifier>,
         _memory_budget: usize,
+        _cancel: &Cancel,
     ) -> std::result::Result<Opened, DocError> {
         self.open(path, notify)
     }
@@ -240,6 +241,7 @@ impl RealBackend {
         path: &Path,
         notify: Arc<dyn Notifier>,
         memory_budget: Option<usize>,
+        cancel: &Cancel,
     ) -> std::result::Result<Opened, DocError> {
         let ext = ext_of(path);
         if !path.exists() {
@@ -261,7 +263,7 @@ impl RealBackend {
                     memory_budget: memory_budget.or(vg_xlsx::ReadOptions::default().memory_budget),
                     ..vg_xlsx::ReadOptions::default()
                 },
-                &Cancel::new(),
+                cancel,
                 notify,
             )?;
             let xlsx = Arc::new(book);
@@ -409,15 +411,16 @@ impl Backend for RealBackend {
         path: &Path,
         notify: Arc<dyn Notifier>,
     ) -> std::result::Result<Opened, DocError> {
-        self.open_impl(path, notify, None)
+        self.open_impl(path, notify, None, &Cancel::new())
     }
     fn open_limited(
         &self,
         path: &Path,
         notify: Arc<dyn Notifier>,
         memory_budget: usize,
+        cancel: &Cancel,
     ) -> std::result::Result<Opened, DocError> {
-        self.open_impl(path, notify, Some(memory_budget))
+        self.open_impl(path, notify, Some(memory_budget), cancel)
     }
     fn write_csv(
         &self,

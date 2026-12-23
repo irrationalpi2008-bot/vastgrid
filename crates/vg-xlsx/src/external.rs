@@ -439,7 +439,7 @@ mod tests {
             cells.contains(&(1, 1, Value::Text("<&>\"".into()))),
             "{cells:?}"
         );
-        let text = format!("a\u{1}b\u{1F}c_x0041_d");
+        let text = "a\u{1}b\u{1F}c_x0041_d".to_string();
         let first = ExternalBook {
             sheets: vec![ExternalSheet {
                 name: "S".into(),

@@ -944,6 +944,11 @@ impl VastgridApp {
                         false,
                     );
                 }
+                HostEvent::LinkCounts(c) => {
+                    if let Some(d) = &mut self.links {
+                        d.set_counts(&c);
+                    }
+                }
                 HostEvent::Notice(text) => {
                     self.toast(text, false);
                     // An update that ended: the cells and the dialog show the new state.
@@ -2097,6 +2102,10 @@ impl VastgridApp {
             return;
         }
         self.links = Some(LinksDialog::new(rows));
+        // How many formulas read each link is counted in the background.
+        if let Some(h) = self.host.as_mut() {
+            h.request_link_counts();
+        }
     }
 
     fn refresh_links_dialog(&mut self) {
@@ -2120,8 +2129,13 @@ impl VastgridApp {
                 self.links = None;
                 self.refocus_grid = true;
             }
-            LinksOutcome::Update(i) => {
-                let r = self.host.as_mut().map(|h| h.update_link(i));
+            LinksOutcome::CancelUpdate => {
+                if let Some(h) = self.host.as_mut() {
+                    h.cancel_link_update();
+                }
+            }
+            LinksOutcome::Update(i, allow_network) => {
+                let r = self.host.as_mut().map(|h| h.update_link(i, allow_network));
                 match r {
                     Some(Ok(())) => {
                         if let Some(d) = &mut self.links {

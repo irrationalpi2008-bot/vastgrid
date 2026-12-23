@@ -5,13 +5,16 @@
 //! linked file ([`Document::plan_link_update`] -> [`LinkUpdatePlan::run`] ->
 //! [`Document::apply_link_update`]), re-point a link ([`Document::change_link_source`]) and
 //! turn the formulas that read a link into their current values
-//! ([`Document::break_link`], one undo step).
+//! ([`Document::break_link`], one undo step; updating and re-pointing are not undoable).
 //!
 //! Nothing here runs by itself: opening a workbook never reads a linked file (the app at most
 //! tells the user the workbook has links, [`Document::links_notice`]). A linked file is only
-//! ever read, never written: through the ordinary loaders, with a memory cap
-//! ([`LINK_MEMORY_BUDGET`]), a time limit and a cap on the cells kept ([`MAX_LINK_CELLS`]).
-//! Relative targets are resolved against the workbook's own directory.
+//! ever read, never written: through the ordinary loaders, only if it is a regular file, with
+//! a memory cap ([`LINK_MEMORY_BUDGET`]), a time limit, a cap on the cells visited and kept
+//! ([`MAX_LINK_CELLS`]) and a [`Cancel`]. Relative targets are resolved against the workbook's
+//! own directory. A network target (`\\host\share`, `file://host/...`) is never touched
+//! until the user confirms ([`Document::plan_link_update_confirmed`]): looking at it could
+//! send credentials to that host.
 //!
 //! A link that was updated or re-pointed is written again on save; the others are written
 //! back byte for byte.
@@ -25,16 +28,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{
-    Cancel, CellRef, ExternalBook, ExternalName, ExternalSheet, NoopNotifier, SheetId, TableSource,
-    Value,
+    Cancel, CellRange, CellRef, ExternalBook, ExternalName, ExternalSheet, NoopNotifier, SheetId,
+    TableSource, Value,
 };
-use vg_formula::{ExtBook, ExtRef, ExtTarget, RefKind};
+use vg_formula::{ArrayMode, ExtBook, ExtRef, ExtTarget, RefKind};
 
 /// Memory a linked XLSX may hold while it is read.
 pub const LINK_MEMORY_BUDGET: usize = 256 << 20;
 /// Cells kept in the cache of one link after an update.
 pub const MAX_LINK_CELLS: usize = 4_000_000;
-/// Longest wait for a linked file to load.
+/// Cells of the linked file looked at (kept or not) by one update.
+const MAX_VISITED: u64 = 64_000_000;
+/// Longest an update takes before it stops with what it has.
 const LINK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Whether the file a link points at can be read.
@@ -42,8 +47,11 @@ const LINK_TIMEOUT: Duration = Duration::from_secs(120);
 pub enum LinkStatus {
     /// The target resolves to a file that exists.
     Found,
-    /// The target resolves to a path that does not exist (or is not a file).
+    /// The target resolves to a path that does not exist (or is not a regular file).
     NotFound,
+    /// A network location (`\\host\share`, `file://host/...`): not looked at, since that
+    /// alone contacts the host. Updating needs the user's confirmation.
+    Network,
     /// The target is not a local file (a URL, an unusable path): it is never opened.
     Unsupported,
 }
@@ -57,10 +65,11 @@ pub struct LinkInfo {
     pub target: String,
     /// The linked file's name for display.
     pub file: String,
-    /// The local path the target resolves to.
+    /// The local path the target resolves to (what an update would read).
     pub path: Option<PathBuf>,
     pub status: LinkStatus,
-    /// Formulas that read the link (None until the workbook's formulas have been read).
+    /// Always None here: counting the formulas that read a link parses them all, so it is
+    /// a separate, background step ([`Document::link_formula_counter`]).
     pub formulas: Option<usize>,
     /// Updated or re-pointed since the file was read (it is written again on save).
     pub changed: bool,
@@ -76,7 +85,8 @@ pub struct LinkUpdateReport {
     /// Defined names the formulas use that the linked file does not have (dropped from the
     /// cache: they read `#REF!`, as in Excel).
     pub missing_names: Vec<String>,
-    /// The cache was cut at [`MAX_LINK_CELLS`] or the linked file stopped loading early.
+    /// The cache was cut short: a cap or the time limit was hit, or the linked file stopped
+    /// loading early.
     pub truncated: bool,
 }
 
@@ -86,7 +96,9 @@ pub struct LinkUpdatePlan {
     index: usize,
     path: PathBuf,
     base: ExternalBook,
-    wants: Vec<Want>,
+    shared: Arc<DocShared>,
+    /// The workbook's formulas had been read when the plan was made.
+    ready: bool,
     backend: Arc<dyn Backend>,
 }
 
@@ -110,32 +122,30 @@ impl LinkRefresh {
     }
 }
 
-/// Resolves a link target to a local path: `file:///` URIs are decoded, a relative target is
-/// joined to `base` (the workbook's directory). None for URLs and for text with control
-/// characters.
-pub fn resolve_link_path(target: &str, base: Option<&Path>) -> Option<PathBuf> {
-    if target.is_empty() || has_spoofing_chars(target) {
-        return None;
-    }
-    let mut t = target.to_string();
-    if let Some(r) = t.strip_prefix("file://") {
-        // `file:///C:\x` (Windows: no leading '/') or `file:///home/x` (the path).
-        let r = match r.strip_prefix('/') {
-            Some(d) if looks_like_windows_path(d) => d,
-            _ => r,
-        };
-        t = percent_decode(r);
-    } else if t.contains("://") {
-        return None;
-    }
-    if cfg!(not(windows)) && !looks_like_windows_path(&t) {
-        t = t.replace('\\', "/");
-    }
-    let p = PathBuf::from(&t);
-    if p.is_absolute() {
-        Some(p)
-    } else {
-        Some(base?.join(p))
+/// Counts, per link, the formulas that read it; runs off the UI thread.
+pub struct LinkCounter {
+    shared: Arc<DocShared>,
+    links: usize,
+}
+
+impl LinkCounter {
+    /// How many formulas read each link (index = link number - 1).
+    pub fn run(&self) -> Vec<usize> {
+        let mut counts = vec![0usize; self.links];
+        for f in collect_external_formulas(&self.shared) {
+            let mut seen: FxHashSet<u32> = FxHashSet::default();
+            for r in &f.refs {
+                if let ExtBook::Index(n) = r.book {
+                    if seen.insert(n) {
+                        if let Some(c) = (n as usize).checked_sub(1).and_then(|i| counts.get_mut(i))
+                        {
+                            *c += 1;
+                        }
+                    }
+                }
+            }
+        }
+        counts
     }
 }
 
@@ -152,6 +162,21 @@ fn has_spoofing_chars(s: &str) -> bool {
 fn looks_like_windows_path(t: &str) -> bool {
     let b = t.as_bytes();
     (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || t.starts_with("\\\\")
+}
+
+/// Whether the target names a network location: `\\host\share`, `//host/share` or
+/// `file://host/...` (anything but `localhost`).
+pub fn is_network_target(target: &str) -> bool {
+    if target.starts_with("\\\\") || target.starts_with("//") {
+        return true;
+    }
+    match target.strip_prefix("file://") {
+        Some(r) if !r.starts_with('/') => {
+            let host = r.split('/').next().unwrap_or("");
+            !host.is_empty() && !host.eq_ignore_ascii_case("localhost")
+        }
+        _ => false,
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -177,7 +202,58 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn status_of(path: &Option<PathBuf>) -> LinkStatus {
+/// Resolves a link target to a local path: `file:///` URIs are decoded, a relative target is
+/// joined to `base` (the workbook's directory). None for URLs and for text with control or
+/// direction-changing characters (also those that percent-decoding produces).
+pub fn resolve_link_path(target: &str, base: Option<&Path>) -> Option<PathBuf> {
+    if target.is_empty() || has_spoofing_chars(target) {
+        return None;
+    }
+    let mut t = target.to_string();
+    if let Some(r) = t.strip_prefix("file://") {
+        // `file:///C:\x` (Windows: no leading '/'), `file:///home/x` (the path) or
+        // `file://host/share/x` (a network location).
+        let (host, rest) = if r.starts_with('/') {
+            ("", r)
+        } else {
+            match r.find('/') {
+                Some(i) => (&r[..i], &r[i..]),
+                None => (r, ""),
+            }
+        };
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            let rest = percent_decode(rest);
+            if has_spoofing_chars(host) || has_spoofing_chars(&rest) {
+                return None;
+            }
+            return Some(PathBuf::from(format!("//{host}{rest}")));
+        }
+        let r = match rest.strip_prefix('/') {
+            Some(d) if looks_like_windows_path(d) => d,
+            _ => rest,
+        };
+        t = percent_decode(r);
+    } else if t.contains("://") {
+        return None;
+    }
+    if has_spoofing_chars(&t) {
+        return None;
+    }
+    if cfg!(not(windows)) && !looks_like_windows_path(&t) {
+        t = t.replace('\\', "/");
+    }
+    let p = PathBuf::from(&t);
+    if p.is_absolute() || is_network_target(&t) {
+        Some(p)
+    } else {
+        Some(base?.join(p))
+    }
+}
+
+fn status_of(target: &str, path: &Option<PathBuf>) -> LinkStatus {
+    if is_network_target(target) {
+        return LinkStatus::Network;
+    }
     match path {
         None => LinkStatus::Unsupported,
         Some(p) if std::fs::metadata(p).is_ok_and(|m| m.is_file()) => LinkStatus::Found,
@@ -185,7 +261,7 @@ fn status_of(path: &Option<PathBuf>) -> LinkStatus {
     }
 }
 
-/// The text a typed or re-pointed link stores as its target (`file:///` + the path).
+/// The text a re-pointed link stores as its target.
 fn target_of(path: &Path) -> String {
     let p = path.display().to_string();
     if p.starts_with('/') {
@@ -193,6 +269,86 @@ fn target_of(path: &Path) -> String {
     } else {
         format!("file:///{p}")
     }
+}
+
+/// Opens `path` without blocking (a FIFO or a device would otherwise hang the open) and says
+/// whether it is a regular file.
+fn is_regular_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x4;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+            .and_then(|f| f.metadata())
+            .is_ok_and(|m| m.is_file())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file())
+    }
+}
+
+/// A formula that reads a link.
+struct ExtFormula {
+    sheet: SheetId,
+    at: CellRef,
+    refs: Vec<ExtRef>,
+    /// The range an array or spill formula fills (more than one cell).
+    extent: Option<CellRange>,
+}
+
+/// Every formula of the workbook with an external reference. Takes the engine lock only to
+/// copy the formula texts out; the parsing happens after.
+fn collect_external_formulas(shared: &DocShared) -> Vec<ExtFormula> {
+    let names = shared.names.read().map(|n| n.clone()).unwrap_or_default();
+    let mut texts = Vec::new();
+    if let Ok(calc) = shared.calc.lock() {
+        for sh in shared.sheet_list() {
+            for at in calc.f.formulas_in(sh.id, WHOLE_SHEET) {
+                let Some(text) = calc.f.formula_text(sh.id, at) else {
+                    continue;
+                };
+                if !text.contains('[') {
+                    continue;
+                }
+                let extent = calc
+                    .f
+                    .spill_range(sh.id, at)
+                    .or_else(|| match calc.f.array_mode(sh.id, at) {
+                        Some(ArrayMode::Fixed(r)) => Some(r),
+                        _ => None,
+                    })
+                    .filter(|r| r.rows() * u64::from(r.cols()) > 1);
+                texts.push((sh.id, at, text, extent));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (sheet, at, text, extent) in texts {
+        let ctx = vg_formula::ParseCtx {
+            sheet,
+            sheet_names: names.clone(),
+        };
+        let Ok(e) = vg_formula::parse(&text, &ctx) else {
+            continue;
+        };
+        let refs: Vec<ExtRef> = vg_formula::external_refs(&e).into_iter().cloned().collect();
+        if !refs.is_empty() {
+            out.push(ExtFormula {
+                sheet,
+                at,
+                refs,
+                extent,
+            });
+        }
+    }
+    out
 }
 
 impl Document {
@@ -203,8 +359,8 @@ impl Document {
             .map(Path::to_path_buf)
     }
 
-    /// The workbook's links, for the Edit Links dialog. `formulas` is filled once the
-    /// workbook's formulas have been read.
+    /// The workbook's links, for the Edit Links dialog. Cheap: it neither reads the linked
+    /// files (a network target is not even looked at) nor parses formulas.
     pub fn external_links(&self) -> Vec<LinkInfo> {
         let books = self.shared.externals();
         let dirty = self
@@ -213,7 +369,6 @@ impl Document {
             .read()
             .map(|d| d.clone())
             .unwrap_or_default();
-        let counts = self.link_formula_counts(books.len());
         let base = self.link_base_dir();
         books
             .iter()
@@ -228,13 +383,23 @@ impl Document {
                     } else {
                         b.file_name().to_string()
                     },
-                    status: status_of(&path),
+                    status: status_of(&b.target, &path),
                     path,
-                    formulas: counts.as_ref().map(|c| c.get(i).copied().unwrap_or(0)),
+                    formulas: None,
                     changed: dirty.get(i).copied().unwrap_or(false),
                 }
             })
             .collect()
+    }
+
+    /// Counts the formulas reading each link, to be run on a worker thread. None without
+    /// links or before the workbook's formulas have been read.
+    pub fn link_formula_counter(&self) -> Option<LinkCounter> {
+        let links = self.shared.externals().len();
+        (links > 0 && self.source_formulas_ready()).then(|| LinkCounter {
+            shared: self.shared.clone(),
+            links,
+        })
     }
 
     /// A non-blocking notice for after opening a workbook that has links ("Excel would ask
@@ -251,69 +416,6 @@ impl Document {
         })
     }
 
-    /// Every formula with its sheet and cell and the external references in it, grouped
-    /// by nothing in particular. Needs the workbook's formulas to have been read.
-    fn external_formulas(&self) -> Result<Vec<(SheetId, CellRef, Vec<ExtRef>)>, DocError> {
-        if !self.source_formulas_ready() {
-            return Err(DocError::Unsupported(
-                "the workbook's formulas are still being read; try again in a moment".into(),
-            ));
-        }
-        let names = self
-            .shared
-            .names
-            .read()
-            .map(|n| n.clone())
-            .unwrap_or_default();
-        let calc = self.shared.calc.lock().map_err(|_| crate::poisoned())?;
-        let mut out = Vec::new();
-        for sh in self.shared.sheet_list() {
-            for at in calc.f.formulas_in(sh.id, WHOLE_SHEET) {
-                let Some(text) = calc.f.formula_text(sh.id, at) else {
-                    continue;
-                };
-                if !text.contains('[') && !text.contains('!') {
-                    continue;
-                }
-                let ctx = vg_formula::ParseCtx {
-                    sheet: sh.id,
-                    sheet_names: names.clone(),
-                };
-                let Ok(e) = vg_formula::parse(&text, &ctx) else {
-                    continue;
-                };
-                let refs: Vec<ExtRef> =
-                    vg_formula::external_refs(&e).into_iter().cloned().collect();
-                if !refs.is_empty() {
-                    out.push((sh.id, at, refs));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn link_formula_counts(&self, links: usize) -> Option<Vec<usize>> {
-        if links == 0 {
-            return Some(Vec::new());
-        }
-        let f = self.external_formulas().ok()?;
-        let mut counts = vec![0usize; links];
-        for (_, _, refs) in &f {
-            let mut seen: FxHashSet<u32> = FxHashSet::default();
-            for r in refs {
-                if let ExtBook::Index(n) = r.book {
-                    if seen.insert(n) {
-                        if let Some(c) = (n as usize).checked_sub(1).and_then(|i| counts.get_mut(i))
-                        {
-                            *c += 1;
-                        }
-                    }
-                }
-            }
-        }
-        Some(counts)
-    }
-
     fn link_book(&self, index: usize) -> Result<ExternalBook, DocError> {
         self.shared
             .externals()
@@ -322,64 +424,54 @@ impl Document {
             .ok_or_else(|| DocError::Unsupported(format!("this workbook has no link {index}")))
     }
 
-    /// Prepares reading the cells of link `index` from its file: collects what the formulas
-    /// read of it. Fails when the file is not a local, existing file.
+    /// Prepares reading the cells of link `index` from its file. Fails when the file is not a
+    /// local, existing, regular file, and for a network location (see
+    /// [`Document::plan_link_update_confirmed`]).
     pub fn plan_link_update(&self, index: usize) -> Result<LinkUpdatePlan, DocError> {
+        self.plan_link(index, false)
+    }
+
+    /// [`Document::plan_link_update`] for a network location the user agreed to contact.
+    pub fn plan_link_update_confirmed(&self, index: usize) -> Result<LinkUpdatePlan, DocError> {
+        self.plan_link(index, true)
+    }
+
+    fn plan_link(&self, index: usize, allow_network: bool) -> Result<LinkUpdatePlan, DocError> {
         let base = self.link_book(index)?;
+        let network = is_network_target(&base.target);
+        if network && !allow_network {
+            return Err(DocError::Unsupported(format!(
+                "'{}' is a network location; reading it needs your confirmation",
+                base.target
+            )));
+        }
         let path =
             resolve_link_path(&base.target, self.link_base_dir().as_deref()).ok_or_else(|| {
                 DocError::Unsupported(format!("'{}' is not a local file", base.target))
             })?;
-        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        if !network && !is_regular_file(&path) {
             return Err(DocError::Core(vg_core::CoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("{} not found", path.display()),
+                format!("{} is not a file that can be read", path.display()),
             ))));
         }
-        let mut seen: FxHashSet<(String, String)> = FxHashSet::default();
-        let mut wants = Vec::new();
-        for (_, _, refs) in self.external_formulas()? {
-            for r in refs {
-                if r.book != ExtBook::Index(index as u32) {
-                    continue;
-                }
-                match &r.target {
-                    ExtTarget::Ref(kind) => {
-                        if let Some(sheet) = &r.sheet {
-                            if seen.insert((sheet.to_lowercase(), format!("{kind:?}"))) {
-                                wants.push(Want::Cells {
-                                    sheet: sheet.clone(),
-                                    kind: kind.clone(),
-                                });
-                            }
-                        }
-                    }
-                    ExtTarget::Name(name) => {
-                        let key = (
-                            r.sheet.clone().unwrap_or_default().to_lowercase(),
-                            format!("name:{}", name.to_lowercase()),
-                        );
-                        if seen.insert(key) {
-                            wants.push(Want::Name {
-                                sheet: r.sheet.clone(),
-                                name: name.clone(),
-                            });
-                        }
-                    }
-                }
-            }
+        if !self.source_formulas_ready() {
+            return Err(DocError::Unsupported(
+                "the workbook's formulas are still being read; try again in a moment".into(),
+            ));
         }
         Ok(LinkUpdatePlan {
             index,
             path,
             base,
-            wants,
+            shared: self.shared.clone(),
+            ready: true,
             backend: self.shared.backend.clone(),
         })
     }
 
     /// Stores the refreshed cache: formulas reading the link recalculate. The link is written
-    /// again on save.
+    /// again on save. Not undoable.
     pub fn apply_link_update(
         &mut self,
         refresh: LinkRefresh,
@@ -408,7 +500,7 @@ impl Document {
     }
 
     /// Re-points link `index` at another file. The cached values stay until the link is
-    /// updated. Never touches either file.
+    /// updated. Never touches either file. Not undoable.
     pub fn change_link_source(&mut self, index: usize, path: &Path) -> Result<(), DocError> {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let target = target_of(path);
@@ -442,38 +534,69 @@ impl Document {
             *e = Arc::new(books);
         }
         self.recalc.kick();
-        self.shared
-            .push_event(Some(crate::DocEvent::Invalidated(SheetId(0))));
         for sh in self.shared.sheet_list() {
             self.shared.invalidate(sh.id);
         }
     }
 
     /// Replaces every formula that reads link `index` with its current value, as one undo
-    /// step. Returns how many formulas were replaced. The link itself stays in the file's
-    /// link list.
+    /// step: an array or spilling formula leaves all the values it had. Returns how many
+    /// formulas were replaced. The link itself stays in the file's link list.
     pub fn break_link(&mut self, index: usize) -> Result<usize, DocError> {
         self.link_book(index)?;
+        if !self.source_formulas_ready() {
+            return Err(DocError::Unsupported(
+                "the workbook's formulas are still being read; try again in a moment".into(),
+            ));
+        }
         let mut per_sheet: FxHashMap<SheetId, Vec<CellRef>> = FxHashMap::default();
-        let mut total = 0u64;
-        for (s, at, refs) in self.external_formulas()? {
-            if refs.iter().any(|r| r.book == ExtBook::Index(index as u32)) {
-                per_sheet.entry(s).or_default().push(at);
-                total += 1;
+        let (mut formulas, mut cells) = (0u64, 0u64);
+        for f in collect_external_formulas(&self.shared) {
+            if !f
+                .refs
+                .iter()
+                .any(|r| r.book == ExtBook::Index(index as u32))
+            {
+                continue;
+            }
+            formulas += 1;
+            let list = per_sheet.entry(f.sheet).or_default();
+            match f.extent {
+                Some(r) => {
+                    cells += r.rows() * u64::from(r.cols());
+                    if cells > MAX_CELL_OP {
+                        break;
+                    }
+                    for row in r.r0..=r.r1 {
+                        for col in r.c0..=r.c1 {
+                            list.push(CellRef { row, col });
+                        }
+                    }
+                }
+                None => {
+                    cells += 1;
+                    list.push(f.at);
+                }
             }
         }
-        if total > MAX_CELL_OP {
+        if cells > MAX_CELL_OP {
             return Err(DocError::Unsupported(format!(
-                "{total} formulas read this link (limit {MAX_CELL_OP})"
+                "this link's formulas fill more than {MAX_CELL_OP} cells"
             )));
         }
         let mut cmds = Vec::new();
         let mut sheets: Vec<_> = per_sheet.into_iter().collect();
         sheets.sort_by_key(|(s, _)| s.0);
-        for (sheet, mut cells) in sheets {
-            cells.sort_by_key(|c| (c.row, c.col));
+        for (sheet, mut list) in sheets {
+            list.sort_by_key(|c| (c.row, c.col));
+            list.dedup();
             let data = self.sheet(sheet)?.data();
-            let changes = cells
+            // A spill reaches rows that exist without being appended: writing there appends.
+            let mut appended = data.overlay.appended;
+            for c in &list {
+                appended = appended.max(self.appended_for(&data, c.row)?);
+            }
+            let changes = list
                 .iter()
                 .map(|c| {
                     let key = (c.row, c.col);
@@ -489,7 +612,7 @@ impl Document {
             cmds.push(Command::Cells {
                 sheet,
                 changes,
-                appended: (data.overlay.appended, data.overlay.appended),
+                appended: (data.overlay.appended, appended),
             });
         }
         if cmds.is_empty() {
@@ -502,19 +625,18 @@ impl Document {
         };
         self.apply(&cmd, true);
         self.record(cmd);
-        Ok(total as usize)
+        Ok(formulas as usize)
     }
 }
 
 /// The constant that stands for a computed value.
 fn edit_of(v: Value) -> CellEdit {
     let input: Arc<str> = match &v {
-        Value::Empty => "".into(),
+        Value::Empty | Value::Array(_) => "".into(),
         Value::Number(n) => format!("{n}").into(),
         Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
         Value::Text(t) => t.clone(),
         Value::Error(e) => e.as_str().into(),
-        Value::Array(_) => "".into(),
     };
     let v = if matches!(v, Value::Array(_)) {
         Value::Empty
@@ -528,7 +650,7 @@ fn edit_of(v: Value) -> CellEdit {
     }
 }
 
-/// What [`kept_with_links`] needs of the document.
+/// What a save needs of the links: the kept parts with the changed links re-serialised.
 pub(crate) fn kept_with_links(
     shared: &DocShared,
     kept: Option<vg_xlsx::KeptParts>,
@@ -562,18 +684,84 @@ pub(crate) fn kept_with_links(
     Some(k)
 }
 
+/// Limits of one update's reading.
+struct Limits<'a> {
+    cancel: &'a Cancel,
+    deadline: Instant,
+    visited: u64,
+}
+
+impl Limits<'_> {
+    /// Err when cancelled; Ok(false) when the time or work limit says stop.
+    fn go_on(&self) -> Result<bool, DocError> {
+        if self.cancel.is_cancelled() {
+            return Err(DocError::Core(vg_core::CoreError::Cancelled));
+        }
+        Ok(Instant::now() < self.deadline && self.visited < MAX_VISITED)
+    }
+}
+
 impl LinkUpdatePlan {
     /// The file that will be read.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Opens the linked file (read-only, memory-capped) and reads the cells the formulas use.
-    /// Cancellable; gives up after two minutes.
+    /// Opens the linked file (read-only, memory-capped, only if it is a regular file) and reads
+    /// the cells the formulas use. Cancellable; stops with what it has after two minutes.
     pub fn run(&self, cancel: &Cancel) -> Result<LinkRefresh, DocError> {
-        let opened =
-            self.backend
-                .open_limited(&self.path, Arc::new(NoopNotifier), LINK_MEMORY_BUDGET)?;
+        let cancelled = || DocError::Core(vg_core::CoreError::Cancelled);
+        let network = is_network_target(&self.base.target);
+        if !network && !is_regular_file(&self.path) {
+            return Err(DocError::Core(vg_core::CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} is not a file that can be read", self.path.display()),
+            ))));
+        }
+        let mut wants: Vec<Want> = Vec::new();
+        let mut seen: FxHashSet<(String, String)> = FxHashSet::default();
+        if self.ready {
+            for f in collect_external_formulas(&self.shared) {
+                for r in f.refs {
+                    if r.book != ExtBook::Index(self.index as u32) {
+                        continue;
+                    }
+                    match &r.target {
+                        ExtTarget::Ref(kind) => {
+                            if let Some(sheet) = &r.sheet {
+                                if seen.insert((sheet.to_lowercase(), format!("{kind:?}"))) {
+                                    wants.push(Want::Cells {
+                                        sheet: sheet.clone(),
+                                        kind: kind.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        ExtTarget::Name(name) => {
+                            let key = (
+                                r.sheet.clone().unwrap_or_default().to_lowercase(),
+                                format!("name:{}", name.to_lowercase()),
+                            );
+                            if seen.insert(key) {
+                                wants.push(Want::Name {
+                                    sheet: r.sheet.clone(),
+                                    name: name.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let opened = self.backend.open_limited(
+            &self.path,
+            Arc::new(NoopNotifier),
+            LINK_MEMORY_BUDGET,
+            cancel,
+        )?;
         let single = opened.keep.is_none() && opened.sheets.len() == 1;
         let find = |name: &str| -> Option<usize> {
             let l = name.to_lowercase();
@@ -602,18 +790,22 @@ impl LinkUpdatePlan {
                 }
             }
         };
-        let deadline = Instant::now() + LINK_TIMEOUT;
+        let mut lim = Limits {
+            cancel,
+            deadline: Instant::now() + LINK_TIMEOUT,
+            visited: 0,
+        };
         let mut total = 0usize;
-        let mut wants: Vec<(String, RefKind)> = Vec::new();
+        let mut cell_wants: Vec<(String, RefKind)> = Vec::new();
         // Names first: they may point at more cells.
         let linked_names = opened
             .keep
             .as_ref()
             .map(|k| k.defined_names())
             .unwrap_or_default();
-        for w in &self.wants {
+        for w in &wants {
             match w {
-                Want::Cells { sheet, kind } => wants.push((sheet.clone(), kind.clone())),
+                Want::Cells { sheet, kind } => cell_wants.push((sheet.clone(), kind.clone())),
                 Want::Name { sheet, name } => {
                     let scope = sheet.as_deref().and_then(find);
                     let l = name.to_lowercase();
@@ -662,15 +854,16 @@ impl LinkUpdatePlan {
                     };
                     if let Ok(vg_formula::Expr::Ref(r)) = vg_formula::parse(&refers, &ctx) {
                         if let Some(s) = r.sheet {
-                            wants.push((s, r.kind));
+                            cell_wants.push((s, r.kind));
                         }
                     }
                 }
             }
         }
-        for (sheet, kind) in wants {
-            if cancel.is_cancelled() {
-                return Err(DocError::Core(vg_core::CoreError::Cancelled));
+        for (sheet, kind) in cell_wants {
+            if !lim.go_on()? {
+                report.truncated = true;
+                break;
             }
             let Some(si) = find(&sheet) else {
                 if !missing.iter().any(|m| m.eq_ignore_ascii_case(&sheet)) {
@@ -679,10 +872,10 @@ impl LinkUpdatePlan {
                 continue;
             };
             let src = &opened.sheets[si].1;
-            wait_loaded(&**src, deadline, cancel, &mut report)?;
+            wait_loaded(&**src, &lim, &mut report)?;
             let slot = sheet_slot(&mut book, &sheet);
             let cells = fresh.entry(slot).or_default();
-            read_kind(&**src, &kind, cells, &mut total, &mut report);
+            read_kind(&**src, &kind, cells, &mut total, &mut report, &mut lim)?;
         }
         for (slot, cells) in fresh {
             book.sheets[slot].cells = cells.into_iter().map(|((r, c), v)| (r, c, v)).collect();
@@ -705,13 +898,13 @@ impl LinkUpdatePlan {
 /// Waits until the sheet has finished loading (or the limits hit).
 fn wait_loaded(
     src: &dyn TableSource,
-    deadline: Instant,
-    cancel: &Cancel,
+    lim: &Limits<'_>,
     report: &mut LinkUpdateReport,
 ) -> Result<(), DocError> {
     loop {
-        if cancel.is_cancelled() {
-            return Err(DocError::Core(vg_core::CoreError::Cancelled));
+        if !lim.go_on()? {
+            report.truncated = true;
+            return Ok(());
         }
         let info = src.info();
         if info.done {
@@ -720,29 +913,27 @@ fn wait_loaded(
             }
             return Ok(());
         }
-        if Instant::now() > deadline {
-            report.truncated = true;
-            return Ok(());
-        }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
 /// Reads the cells `kind` covers (clipped to what the sheet holds) into `out`: sheet row 0
-/// is the header row when the source has one (CSV).
+/// is the header row when the source has one (CSV). Every row checks the cancel flag and the
+/// time and work limits, so a huge sparse used area costs bounded time.
 fn read_kind(
     src: &dyn TableSource,
     kind: &RefKind,
     out: &mut FxHashMap<(u64, u32), Value>,
     total: &mut usize,
     report: &mut LinkUpdateReport,
-) {
+    lim: &mut Limits<'_>,
+) -> Result<(), DocError> {
     let info = src.info();
     let head = u64::from(info.has_header);
     let rows = info.rows + head;
     let cols = info.cols;
     if rows == 0 || cols == 0 {
-        return;
+        return Ok(());
     }
     let (r0, c0, r1, c1) = match kind {
         RefKind::Cell { row, col } => (row.idx, col.idx, row.idx, col.idx),
@@ -762,15 +953,16 @@ fn read_kind(
     };
     let (r1, c1) = (r1.min(rows - 1), c1.min(u64::from(cols) - 1));
     if r0 > r1 || c0 > c1 {
-        return;
+        return Ok(());
     }
-    let c0 = c0 as u32;
-    let c1 = c1 as u32;
+    let (c0, c1) = (c0 as u32, c1 as u32);
+    let width = u64::from(c1 - c0) + 1;
     for r in r0..=r1 {
-        if *total >= MAX_LINK_CELLS {
+        if *total >= MAX_LINK_CELLS || !lim.go_on()? {
             report.truncated = true;
-            return;
+            return Ok(());
         }
+        lim.visited += width;
         if r < head {
             for c in c0..=c1 {
                 let h = src.header(c);
@@ -790,4 +982,5 @@ fn read_kind(
             }
         });
     }
+    Ok(())
 }

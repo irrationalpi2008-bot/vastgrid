@@ -32,8 +32,8 @@ mod backend;
 mod calc;
 mod links;
 pub use links::{
-    resolve_link_path, LinkInfo, LinkRefresh, LinkStatus, LinkUpdatePlan, LinkUpdateReport,
-    LINK_MEMORY_BUDGET, MAX_LINK_CELLS,
+    is_network_target, resolve_link_path, LinkCounter, LinkInfo, LinkRefresh, LinkStatus,
+    LinkUpdatePlan, LinkUpdateReport, LINK_MEMORY_BUDGET, MAX_LINK_CELLS,
 };
 mod clipboard;
 mod feed;

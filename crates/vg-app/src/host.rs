@@ -72,6 +72,9 @@ pub enum HostEvent {
     IndexProgress(f32),
     /// A short, non-blocking message (a toast): the workbook has links, a link was updated.
     Notice(String),
+    /// How many formulas read each link (index = link number - 1), counted in the background
+    /// after [`DocumentHost::request_link_counts`].
+    LinkCounts(Vec<usize>),
     Error(String),
 }
 
@@ -80,6 +83,9 @@ pub enum HostEvent {
 pub enum LinkState {
     Found,
     NotFound,
+    /// A network location: not looked at (that alone contacts the host) until the user
+    /// confirms an update.
+    Network,
     /// Not a local file (a URL, an unusable path): never opened.
     Unsupported,
 }
@@ -89,6 +95,7 @@ impl LinkState {
         match self {
             LinkState::Found => "Found",
             LinkState::NotFound => "Not found",
+            LinkState::Network => "Network path, not checked",
             LinkState::Unsupported => "Not a local file",
         }
     }
@@ -102,6 +109,8 @@ pub struct LinkRow {
     pub file: String,
     /// The target as stored (shown on hover).
     pub target: String,
+    /// The absolute path an update would read.
+    pub path: Option<String>,
     pub state: LinkState,
     /// Formulas reading the link, when known.
     pub formulas: Option<usize>,
@@ -412,9 +421,16 @@ pub trait DocumentHost {
     /// Starts refreshing the cached values of link `index` from its file in the background;
     /// the outcome arrives as a [`HostEvent::Notice`] or [`HostEvent::Error`]. Never
     /// automatic: only the user asks for it.
-    fn update_link(&mut self, _index: usize) -> Result<(), String> {
+    ///
+    /// `allow_network`: the user confirmed contacting a network location.
+    fn update_link(&mut self, _index: usize, _allow_network: bool) -> Result<(), String> {
         Err("this document has no links".into())
     }
+    /// Stops the update started by [`DocumentHost::update_link`], if any.
+    fn cancel_link_update(&mut self) {}
+    /// Starts counting, in the background, the formulas that read each link
+    /// ([`HostEvent::LinkCounts`]).
+    fn request_link_counts(&mut self) {}
     /// Re-points link `index` at `path` (the cached values stay until updated).
     fn change_link_source(&mut self, _index: usize, _path: &Path) -> Result<(), String> {
         Err("this document has no links".into())
@@ -1376,6 +1392,13 @@ pub mod doc {
         q.col.is_some() && !rows_exact
     }
 
+    /// A link update in the background: the link, its cancel flag and its result.
+    type LinkJob = (
+        usize,
+        vg_core::Cancel,
+        std::sync::mpsc::Receiver<Result<vg_doc::LinkRefresh, vg_doc::DocError>>,
+    );
+
     /// Wraps a `vg_doc::Document` (first sheet only in v1).
     pub struct DocHost {
         doc: Document,
@@ -1413,10 +1436,9 @@ pub mod doc {
         /// The open-time feature check has not run yet (it waits for every sheet to load).
         warn_pending: bool,
         /// A link update running in the background (link index, its result).
-        link_job: Option<(
-            usize,
-            std::sync::mpsc::Receiver<Result<vg_doc::LinkRefresh, vg_doc::DocError>>,
-        )>,
+        link_job: Option<LinkJob>,
+        /// A background count of the formulas reading each link.
+        link_counts: Option<std::sync::mpsc::Receiver<Vec<usize>>>,
         /// Tell the user once that the workbook has links (never updated automatically).
         links_notice_pending: bool,
         /// An XLSX save finished; its dropped-features list is computed once the reloaded file
@@ -1448,6 +1470,7 @@ pub mod doc {
                 other_views: HashMap::new(),
                 warn_pending: true,
                 link_job: None,
+                link_counts: None,
                 links_notice_pending: true,
                 save_warn_pending: false,
             })
@@ -1950,9 +1973,11 @@ pub mod doc {
                     index: l.index,
                     file: l.file,
                     target: l.target,
+                    path: l.path.map(|p| p.display().to_string()),
                     state: match l.status {
                         vg_doc::LinkStatus::Found => LinkState::Found,
                         vg_doc::LinkStatus::NotFound => LinkState::NotFound,
+                        vg_doc::LinkStatus::Network => LinkState::Network,
                         vg_doc::LinkStatus::Unsupported => LinkState::Unsupported,
                     },
                     formulas: l.formulas,
@@ -1960,25 +1985,50 @@ pub mod doc {
                 })
                 .collect()
         }
-        fn update_link(&mut self, index: usize) -> Result<(), String> {
+        fn update_link(&mut self, index: usize, allow_network: bool) -> Result<(), String> {
             if self.link_job.is_some() {
                 return Err("a link is already being updated".into());
             }
-            let plan = self
-                .doc
-                .plan_link_update(index)
-                .map_err(|e| e.to_string())?;
+            let plan = if allow_network {
+                self.doc.plan_link_update_confirmed(index)
+            } else {
+                self.doc.plan_link_update(index)
+            }
+            .map_err(|e| e.to_string())?;
             let (tx, rx) = std::sync::mpsc::channel();
             let notify = self.notify.clone();
+            let cancel = vg_core::Cancel::new();
+            let c = cancel.clone();
             std::thread::Builder::new()
                 .name("vg-link-update".into())
                 .spawn(move || {
-                    let _ = tx.send(plan.run(&vg_core::Cancel::new()));
+                    let _ = tx.send(plan.run(&c));
                     notify.wake();
                 })
                 .map_err(|e| e.to_string())?;
-            self.link_job = Some((index, rx));
+            self.link_job = Some((index, cancel, rx));
             Ok(())
+        }
+        fn cancel_link_update(&mut self) {
+            if let Some((_, c, _)) = &self.link_job {
+                c.cancel();
+            }
+        }
+        fn request_link_counts(&mut self) {
+            let Some(counter) = self.doc.link_formula_counter() else {
+                return;
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let notify = self.notify.clone();
+            let spawned = std::thread::Builder::new()
+                .name("vg-link-count".into())
+                .spawn(move || {
+                    let _ = tx.send(counter.run());
+                    notify.wake();
+                });
+            if spawned.is_ok() {
+                self.link_counts = Some(rx);
+            }
         }
         fn change_link_source(&mut self, index: usize, path: &Path) -> Result<(), String> {
             self.doc
@@ -1996,7 +2046,17 @@ pub mod doc {
                     out.push(HostEvent::Notice(n));
                 }
             }
-            if let Some((index, rx)) = &self.link_job {
+            if let Some(rx) = &self.link_counts {
+                match rx.try_recv() {
+                    Ok(c) => {
+                        self.link_counts = None;
+                        out.push(HostEvent::LinkCounts(c));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.link_counts = None,
+                }
+            }
+            if let Some((index, _, rx)) = &self.link_job {
                 let index = *index;
                 match rx.try_recv() {
                     Ok(Ok(refresh)) => {
@@ -2023,6 +2083,10 @@ pub mod doc {
                             }
                             Err(e) => out.push(HostEvent::Error(format!("Update failed: {e}"))),
                         }
+                    }
+                    Ok(Err(vg_doc::DocError::Core(CoreError::Cancelled))) => {
+                        self.link_job = None;
+                        out.push(HostEvent::Notice("Update cancelled".into()));
                     }
                     Ok(Err(e)) => {
                         self.link_job = None;
@@ -2238,8 +2302,21 @@ pub mod doc {
             assert_eq!((rows[0].index, rows[0].file.as_str()), (1, "Book2.xlsx"));
             // A Windows path from the fixture is not a file here.
             assert_eq!(rows[0].state, LinkState::NotFound);
-            assert!(h.update_link(1).is_err());
-            assert!(h.update_link(7).is_err());
+            assert!(h.update_link(1, false).is_err());
+            assert!(h.update_link(7, false).is_err());
+            // Counting is a background step.
+            h.request_link_counts();
+            let mut counts = None;
+            let end = Instant::now() + Duration::from_secs(20);
+            while counts.is_none() && Instant::now() < end {
+                for e in h.poll() {
+                    if let HostEvent::LinkCounts(c) = e {
+                        counts = Some(c);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(counts, Some(vec![5]));
             // Break Link works through the host, and undo takes it back.
             assert_eq!(h.break_link(1).unwrap(), 5);
             assert!(h.undo());

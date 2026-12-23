@@ -226,7 +226,11 @@ fn links_are_listed_with_status_and_never_updated_on_open() {
     assert_eq!((l[0].index, l[0].file.as_str()), (1, "Book2.xlsx"));
     assert_eq!(l[0].status, vg_doc::LinkStatus::NotFound);
     assert_eq!(l[0].path.as_deref(), Some(dir.join("Book2.xlsx").as_path()));
-    assert_eq!(l[0].formulas, Some(5));
+    assert_eq!(
+        l[0].formulas, None,
+        "counting formulas is a separate, background step"
+    );
+    assert_eq!(doc.link_formula_counter().unwrap().run(), [5]);
     assert!(!l[0].changed);
     assert!(doc.links_notice().unwrap().contains("Edit Links"));
     drop(doc);
@@ -451,7 +455,7 @@ fn break_link_replaces_formulas_with_values_in_one_undo_step() {
         "{}",
         edit_text(&doc, 0, 1)
     );
-    assert_eq!(edit_text(&doc, 0, 3), "='Book2.xlsx'!Rate*A1");
+    assert_eq!(edit_text(&doc, 0, 3), "=[Book2.xlsx]!Rate*A1");
     let mut doc = open_ready(&main);
     doc.break_link(1).unwrap();
     assert!(doc.undo());
@@ -547,5 +551,124 @@ fn a_name_the_linked_file_lacks_reads_ref_after_an_update() {
     let r = doc.update_link_values(1).unwrap();
     assert_eq!(r.missing_names, ["Rate"]);
     expect(&mut doc, S0, 0, 3, "#REF!");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn network_targets_are_not_looked_at_and_need_confirmation() {
+    for target in [
+        "\\\\fileserver\\share\\Book2.xlsx",
+        "file://fileserver/share/Book2.xlsx",
+    ] {
+        let dir = tmp("net");
+        let main = patched(
+            &dir,
+            "main.xlsx",
+            |n, v| {
+                if n.ends_with("externalLink1.xml.rels") {
+                    String::from_utf8(v)
+                        .unwrap()
+                        .replace("file:///C:\\data\\Book2.xlsx", target)
+                        .into_bytes()
+                } else {
+                    v
+                }
+            },
+            &[],
+        );
+        let mut doc = open_ready(&main);
+        let l = &doc.external_links()[0];
+        assert_eq!(l.status, vg_doc::LinkStatus::Network, "{target}");
+        assert!(
+            l.path.is_some(),
+            "the path is shown before anything is read"
+        );
+        assert!(vg_doc::is_network_target(target));
+        // Refused until the user confirms; confirmed, it is attempted (and fails here).
+        assert!(doc.plan_link_update(1).is_err());
+        assert!(doc.update_link_values(1).is_err());
+        let plan = doc.plan_link_update_confirmed(1).unwrap();
+        assert!(plan.run(&vg_core::Cancel::new()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    assert!(!vg_doc::is_network_target("file:///tmp/x.xlsx"));
+    assert!(!vg_doc::is_network_target("file://localhost/tmp/x.xlsx"));
+    assert!(!vg_doc::is_network_target("Book2.xlsx"));
+}
+
+#[test]
+fn spoofing_characters_are_refused_after_percent_decoding_too() {
+    use vg_doc::resolve_link_path as r;
+    let base = Path::new("/work");
+    for t in [
+        "file:///tmp/a%E2%80%AEb.xlsx",
+        "file:///tmp/a%00b.xlsx",
+        "file:///tmp/a%0Ab.xlsx",
+        "file://host/a%E2%80%AEb.xlsx",
+        "file:///tmp/a%C2%85b.xlsx",
+    ] {
+        assert!(r(t, Some(base)).is_none(), "{t}");
+    }
+    assert!(r("file:///tmp/a%20b.xlsx", Some(base)).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_never_opened() {
+    let dir = tmp("fifo");
+    let main = relative_fixture(&dir);
+    let ok = std::process::Command::new("mkfifo")
+        .arg(dir.join("Book2.xlsx"))
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return;
+    }
+    let mut doc = open_ready(&main);
+    assert_eq!(doc.external_links()[0].status, vg_doc::LinkStatus::NotFound);
+    // Would block for ever if the FIFO were opened.
+    assert!(doc.plan_link_update(1).is_err());
+    assert!(doc.update_link_values(1).is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_cancelled_update_stops() {
+    let dir = tmp("cancel");
+    let main = relative_fixture(&dir);
+    linked_book(&dir, "Book2.xlsx");
+    let doc = open_ready(&main);
+    let plan = doc.plan_link_update(1).unwrap();
+    let c = vg_core::Cancel::new();
+    c.cancel();
+    assert!(matches!(
+        plan.run(&c),
+        Err(vg_doc::DocError::Core(vg_core::CoreError::Cancelled))
+    ));
+    // The workbook is unchanged.
+    assert!(!doc.external_links()[0].changed);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn break_link_keeps_the_values_of_array_and_spill_results() {
+    let dir = tmp("breakarray");
+    let main = relative_fixture(&dir);
+    let mut doc = open_ready(&main);
+    // A 2x2 spill from the link's cache (10 1 / 20 4), doubled.
+    set(&mut doc, S0, 5, 0, "=[1]Sheet1!A1:B2*2");
+    expect(&mut doc, S0, 5, 0, "20");
+    expect(&mut doc, S0, 6, 1, "8");
+    assert_eq!(doc.break_link(1).unwrap(), 6);
+    for (r, c, want) in [(5, 0, "20"), (5, 1, "2"), (6, 0, "40"), (6, 1, "8")] {
+        assert_eq!(text(&doc, S0, r, c), want, "({r},{c})");
+        assert_eq!(edit_text(&doc, r, c), want, "({r},{c}) is a constant");
+    }
+    wait(&mut doc, "settled", |_| true);
+    assert_eq!(text(&doc, S0, 6, 1), "8", "still there after recalculation");
+    // One step brings the formula (and its spill) back.
+    assert!(doc.undo());
+    assert!(edit_text(&doc, 5, 0).starts_with("=[Book2.xlsx]"));
+    expect(&mut doc, S0, 6, 1, "8");
     std::fs::remove_dir_all(&dir).ok();
 }
