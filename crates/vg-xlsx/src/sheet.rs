@@ -1497,8 +1497,10 @@ impl<'a> Parser<'a> {
                 match hit {
                     Some(Lookup::Id(id)) => {
                         if self.book.sst.rich.any() {
-                            if let Some(rid) = idx.and_then(|i| self.book.sst.rich.for_sst(i)) {
-                                self.keep_rich(row, col, rid);
+                            match idx.and_then(|i| self.book.sst.rich.for_sst(i)) {
+                                Some(crate::rich::NOT_KEPT) => self.book.sst.rich.note_dropped(),
+                                Some(rid) => self.keep_rich(row, col, rid),
+                                None => {}
                             }
                         }
                         Cell::Text(id)

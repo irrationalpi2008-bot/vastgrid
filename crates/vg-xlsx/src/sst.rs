@@ -297,11 +297,7 @@ impl SstSink for BlockSink<'_> {
         let idx = self.table.len() + self.ends.len();
         match runs.and_then(|r| self.table.rich.add(r)) {
             Some(id) => self.table.rich.set_sst(idx as u32, id),
-            None => {
-                if runs.is_none() {
-                    self.table.rich.note_dropped();
-                }
-            }
+            None => self.table.rich.set_sst_not_kept(idx as u32),
         }
     }
 

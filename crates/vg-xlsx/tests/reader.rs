@@ -916,7 +916,7 @@ fn oversized_or_too_many_rich_strings_fall_back_to_plain_text_and_are_reported()
     assert!(
         b.dropped_on_save()
             .iter()
-            .any(|f| f.starts_with("rich text formatting in 1 string")),
+            .any(|f| f.starts_with("rich text formatting in 1 cell")),
         "{:?}",
         b.dropped_on_save()
     );

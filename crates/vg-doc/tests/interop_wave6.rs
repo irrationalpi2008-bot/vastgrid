@@ -516,7 +516,7 @@ fn rich_inline_strings_without_a_shared_strings_part_are_reported_when_over_a_ca
     let lost = doc.dropped_on_save();
     assert!(
         lost.iter()
-            .any(|d| d.starts_with("rich text formatting in 1 string")),
+            .any(|d| d.starts_with("rich text formatting in 1 cell")),
         "{lost:?}"
     );
 }

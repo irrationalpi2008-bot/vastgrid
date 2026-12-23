@@ -12,6 +12,9 @@ use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// Entry id of a shared string whose runs were not kept.
+pub(crate) const NOT_KEPT: u32 = u32::MAX;
+
 /// XML bytes of one captured run.
 pub(crate) const MAX_RUN_BYTES: usize = 8 << 10;
 /// XML bytes of the runs of one string.
@@ -59,7 +62,6 @@ impl RichTable {
             return Some(id);
         }
         if g.xml.len() >= MAX_ENTRIES || g.bytes + xml.len() > MAX_BYTES {
-            g.dropped += 1;
             return None;
         }
         let id = g.xml.len() as u32;
@@ -85,6 +87,13 @@ impl RichTable {
     /// Shared string `idx` is entry `id`.
     pub fn set_sst(&self, idx: u32, id: u32) {
         self.inner.lock().by_sst.insert(idx, id);
+        self.any.store(true, Ordering::Release);
+    }
+
+    /// Shared string `idx` is rich but its runs were not kept: each cell using it is counted
+    /// as dropped ([`NOT_KEPT`]).
+    pub fn set_sst_not_kept(&self, idx: u32) {
+        self.set_sst(idx, NOT_KEPT);
     }
 
     /// The entry of shared string `idx`, if it is rich.
@@ -212,7 +221,7 @@ mod tests {
         assert_eq!(t.get(a).as_deref(), Some("<r><t>a</t></r>"));
         let big = "x".repeat(MAX_BYTES);
         assert_eq!(t.add(&big), None);
-        assert_eq!(t.dropped(), 1);
+        assert_eq!(t.dropped(), 0, "callers count the cells");
         t.set_sst(7, a);
         assert_eq!(t.for_sst(7), Some(a));
         assert_eq!(t.for_sst(8), None);

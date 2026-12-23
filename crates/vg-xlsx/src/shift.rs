@@ -511,7 +511,7 @@ const XLFN: &[(&str, &str)] = &[
     ("Z.TEST", "_xlfn."),
 ];
 
-fn xlfn_prefix(name: &str) -> Option<&'static str> {
+pub(crate) fn xlfn_prefix(name: &str) -> Option<&'static str> {
     let up = name.to_ascii_uppercase();
     XLFN.binary_search_by(|(n, _)| (*n).cmp(up.as_str()))
         .ok()

@@ -736,7 +736,7 @@ impl WorkbookSource for XlsxBook {
         if lost > 0 {
             v.push(format!(
                 "rich text formatting in {} (too large or too many to keep; saved as plain text)",
-                plural(lost, "string", "strings")
+                plural(lost, "cell", "cells")
             ));
         }
         if self.shared.sst.summary().is_some() {

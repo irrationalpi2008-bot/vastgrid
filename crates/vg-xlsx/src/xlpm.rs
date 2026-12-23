@@ -27,10 +27,35 @@ struct Bound {
 
 /// Whether `upper` (upper case) is a built-in function.
 fn is_builtin(upper: &str) -> bool {
+    /// Forms the evaluator handles itself (they are not in the function registry).
+    const SPECIAL_FORMS: &[&str] = &[
+        "IF",
+        "IFS",
+        "IFERROR",
+        "IFNA",
+        "CHOOSE",
+        "SWITCH",
+        "SINGLE",
+        "OFFSET",
+        "INDIRECT",
+        "ANCHORARRAY",
+        "LET",
+        "LAMBDA",
+        "MAP",
+        "REDUCE",
+        "SCAN",
+        "BYROW",
+        "BYCOL",
+        "MAKEARRAY",
+        "ISOMITTED",
+    ];
     static REG: std::sync::OnceLock<vg_core::Registry> = std::sync::OnceLock::new();
-    REG.get_or_init(vg_fn::default_registry)
-        .get(upper)
-        .is_some()
+    SPECIAL_FORMS.contains(&upper)
+        || crate::shift::xlfn_prefix(upper).is_some()
+        || REG
+            .get_or_init(vg_fn::default_registry)
+            .get(upper)
+            .is_some()
 }
 
 fn is_ident_byte(c: u8) -> bool {
@@ -260,10 +285,19 @@ impl Ctx<'_> {
     }
 
     /// Whether the argument `lo..hi` is a `LAMBDA(…)` expression.
-    fn is_lambda_value(&self, lo: usize, hi: usize) -> bool {
+    fn is_lambda_value(&self, lo: usize, hi: usize, env: &[Bound]) -> bool {
         let Some(k) = self.next_sig(lo, hi) else {
             return false;
         };
+        // Another name bound to a LAMBDA: `LET(g,LAMBDA(x,x),h,g,h(1))`.
+        if self.toks[k].kind == Kind::Ident && self.next_sig(k + 1, hi).is_none() {
+            let b = bare(self.text(k));
+            return env
+                .iter()
+                .rev()
+                .find(|e| e.name.eq_ignore_ascii_case(b))
+                .is_some_and(|e| e.lambda);
+        }
         self.toks[k].kind == Kind::Ident
             && fn_name(self.text(k)) == "LAMBDA"
             && self.next_sig(k + 1, hi).map(|n| self.toks[n].kind) == Some(Kind::Open)
@@ -399,7 +433,7 @@ impl Ctx<'_> {
                 }
             } else {
                 if !lambda {
-                    lambda_value = self.is_lambda_value(lo, hi);
+                    lambda_value = self.is_lambda_value(lo, hi, env);
                 }
                 self.emit(lo, hi, env, depth + 1, false);
                 // A LET name is visible after its own value, not in it.
@@ -515,6 +549,44 @@ mod tests {
         assert_eq!(
             p("LET(a,1,LET(b,a,a+b))"),
             "LET(_xlpm.a,1,LET(_xlpm.b,_xlpm.a,_xlpm.a+_xlpm.b))"
+        );
+    }
+
+    #[test]
+    fn evaluator_forms_and_future_functions_are_builtins_too() {
+        assert_eq!(
+            p("LET(if,1,IF(A1,2,3)+if)"),
+            "LET(_xlpm.if,1,IF(A1,2,3)+_xlpm.if)"
+        );
+        for f in [
+            "CHOOSE",
+            "SWITCH",
+            "MAP",
+            "REDUCE",
+            "BYROW",
+            "ISOMITTED",
+            "XLOOKUP",
+            "SUM",
+        ] {
+            let src = format!("LET({f},1,{f}(A1)+{f})");
+            assert_eq!(
+                p(&src),
+                format!("LET(_xlpm.{f},1,{f}(A1)+_xlpm.{f})"),
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn lambda_bound_through_another_name_counts_as_a_lambda() {
+        assert_eq!(
+            p("LET(g,LAMBDA(x,x*2),sum,g,sum(3))"),
+            "LET(_xlpm.g,LAMBDA(_xlpm.x,_xlpm.x*2),_xlpm.sum,_xlpm.g,_xlpm.sum(3))"
+        );
+        // Not a lambda: stays the function.
+        assert_eq!(
+            p("LET(g,5,sum,g,sum(3))"),
+            "LET(_xlpm.g,5,_xlpm.sum,_xlpm.g,sum(3))"
         );
     }
 
