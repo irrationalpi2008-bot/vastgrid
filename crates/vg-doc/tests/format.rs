@@ -326,13 +326,14 @@ fn select_all_font_size_with_a_bold_header_row_saves_small_and_fast() {
 fn xlsx_save_reports_what_the_writer_changed() {
     let dir = tempfile::tempdir().unwrap();
     let mut doc = Document::new_empty(noop());
-    doc.set_cell(S0, 0, 0, &"x".repeat(40_000)).unwrap();
+    // Text over Excel's limit is refused when typed, so the writer never has to cut it.
+    assert!(doc.set_cell(S0, 0, 0, &"x".repeat(40_000)).is_err());
+    doc.set_cell(S0, 0, 0, &"x".repeat(32_767)).unwrap();
     let out = dir.path().join("long.xlsx");
     save(&mut doc, &out, SaveFormat::Xlsx);
-    let w = doc.take_save_warnings();
     assert!(
-        !w.is_empty(),
-        "the 40,000-character text is cut to Excel's limit"
+        doc.take_save_warnings().is_empty(),
+        "nothing was cut: text at the limit is written whole"
     );
     assert!(doc.take_save_warnings().is_empty(), "read once");
 }

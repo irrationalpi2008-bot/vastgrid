@@ -1182,6 +1182,16 @@ impl LogicalTable {
         }
     }
 
+    /// Rich-text runs of the source cell shown at logical (`r`, `c`), when the user has not
+    /// edited it (an edit is plain text).
+    pub fn src_rich(&self, r: Row, c: Col) -> Option<Arc<str>> {
+        if r >= self.src_rows() || self.edit(r, c).is_some() {
+            return None;
+        }
+        let (sr, sc) = self.src_cell(r, c)?;
+        self.src.rich_text(sr, sc)
+    }
+
     pub fn src_value(&self, r: Row, c: Col) -> Value {
         if r >= self.src_rows() {
             return Value::Empty;

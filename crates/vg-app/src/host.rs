@@ -1514,7 +1514,16 @@ pub mod doc {
         /// Opens `path` (CSV/TSV return immediately and keep indexing in the background).
         pub fn open(path: &Path, notify: Arc<dyn Notifier>) -> Result<Self, String> {
             let doc = Document::open(path, notify.clone()).map_err(|e| e.to_string())?;
-            let sheet = SheetId(0);
+            // Start on the first sheet that has a tab: hidden and very hidden sheets have
+            // none (and the app has no Unhide command), so they are never active.
+            let first_shown = doc
+                .sheets()
+                .iter()
+                .position(|m| !m.hidden)
+                .map_or(0, |i| i as u32);
+            let sheet = SheetId(first_shown);
+            let mut doc = doc;
+            doc.set_active_sheet(sheet);
             Ok(DocHost {
                 doc,
                 sheet,
@@ -2258,7 +2267,14 @@ pub mod doc {
             // waits for the file (both would otherwise block the UI thread).
             if self.save_warn_pending && self.all_loaded() && self.doc.dropped_on_save_ready() {
                 self.save_warn_pending = false;
-                let dropped = self.doc.dropped_on_save();
+                // What the save lost was known to the document it was saved from; the
+                // reopened file no longer has it.
+                let mut dropped = self.doc.dropped_by_last_save();
+                for d in self.doc.dropped_on_save() {
+                    if !dropped.contains(&d) {
+                        dropped.push(d);
+                    }
+                }
                 if !dropped.is_empty() {
                     out.push(HostEvent::Dropped(dropped));
                 }

@@ -288,6 +288,8 @@ pub(crate) fn strip_xlfn(formula: &str) -> String {
     if !formula.contains("_xl") && !formula.contains("_XL") {
         return formula.to_string();
     }
+    // LET/LAMBDA parameters are stored as the user types them (`x`, not `_xlpm.x`).
+    let formula = &*crate::xlpm::strip_params(formula);
     let b = formula.as_bytes();
     let mut out = String::with_capacity(formula.len());
     let mut i = 0;
@@ -328,9 +330,9 @@ pub(crate) fn strip_xlfn(formula: &str) -> String {
 /// `ANCHORARRAY` (spill reference `A1#`). `FILTER`, `SORT` and `PY` carry the double
 /// `_xlfn._xlws.` prefix. Sorted by byte order for `binary_search`; see the `xlfn_table_*` tests.
 ///
-/// LAMBDA/LET parameter names keep their `_xlpm.` prefix in the formula text: `strip_xlfn` does
-/// not remove it and `restore_xlfn` never adds it (a `_xlpm.` name is one identifier that is not
-/// in this table), so `_xlfn.LET(_xlpm.x,2,_xlpm.x*3)` round-trips byte for byte.
+/// LAMBDA/LET parameter names lose their `_xlpm.` prefix in `strip_xlfn` and get it back,
+/// scope by scope, in `restore_xlfn` (see `crate::xlpm`), so
+/// `_xlfn.LET(_xlpm.x,2,_xlpm.x*3)` round-trips byte for byte.
 ///
 /// Not verified against Excel: `PY` (assumed `_xlfn._xlws.`), `COPILOT`, `DETECTLANGUAGE`,
 /// `TRANSLATE`. `ISO.CEILING` is left out (also unverified; common writers do not prefix it).
@@ -509,7 +511,7 @@ const XLFN: &[(&str, &str)] = &[
     ("Z.TEST", "_xlfn."),
 ];
 
-fn xlfn_prefix(name: &str) -> Option<&'static str> {
+pub(crate) fn xlfn_prefix(name: &str) -> Option<&'static str> {
     let up = name.to_ascii_uppercase();
     XLFN.binary_search_by(|(n, _)| (*n).cmp(up.as_str()))
         .ok()
@@ -518,6 +520,8 @@ fn xlfn_prefix(name: &str) -> Option<&'static str> {
 
 /// Re-adds the `_xlfn.` (and `_xlws.`) prefixes Excel requires for functions newer than 2007.
 pub(crate) fn restore_xlfn(formula: &str) -> String {
+    // LET names and LAMBDA parameters (and their uses) get Excel's `_xlpm.` prefix first.
+    let formula = &*crate::xlpm::prefix_params(formula);
     let b = formula.as_bytes();
     let mut out = String::with_capacity(formula.len() + 8);
     let mut i = 0;
@@ -687,7 +691,7 @@ mod tests {
             "_xlfn.T.TEST(A1:A3,B1:B3,2,1)",
             "_xlfn.F.DIST.RT(1,2,3)",
             "_xlfn.CHISQ.INV.RT(0.5,2)",
-            "IF(_xlfn.ISOMITTED(_xlpm.x),0,1)",
+            "_xlfn.LAMBDA(_xlpm.x,IF(_xlfn.ISOMITTED(_xlpm.x),0,1))",
         ] {
             let bare = strip_xlfn(f);
             assert!(
@@ -696,11 +700,8 @@ mod tests {
             );
             assert_eq!(restore_xlfn(&bare), f);
         }
-        // `_xlpm.` stays in the canonical (stripped) text.
-        assert_eq!(
-            strip_xlfn("_xlfn.LET(_xlpm.x,2,_xlpm.x*3)"),
-            "LET(_xlpm.x,2,_xlpm.x*3)"
-        );
+        // The canonical (stripped) text carries the names as typed.
+        assert_eq!(strip_xlfn("_xlfn.LET(_xlpm.x,2,_xlpm.x*3)"), "LET(x,2,x*3)");
     }
 
     #[test]

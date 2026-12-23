@@ -223,7 +223,9 @@ impl RawCapture {
         self.out.extend_from_slice(e.local_name().as_ref());
         for a in e.attributes().with_checks(false).flatten() {
             let k = a.key.as_ref();
-            if k.contains(&b':') || k.starts_with(b"xmlns") {
+            // `xml:space` matters (it keeps leading and trailing blanks of `<t>`); every other
+            // prefixed attribute and namespace declaration is dropped with its prefix.
+            if (k.contains(&b':') && k != b"xml:space") || k.starts_with(b"xmlns") {
                 continue;
             }
             self.out.push(b' ');

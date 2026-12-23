@@ -13,6 +13,7 @@ workspace = true
 vg-core.workspace = true
 vg-numfmt.workspace = true
 vg-datetime.workspace = true
+vg-fn.workspace = true
 zip.workspace = true
 flate2.workspace = true
 crc32fast.workspace = true

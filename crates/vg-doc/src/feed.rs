@@ -124,6 +124,8 @@ impl OutStyles {
 
 pub struct SaveFeed<'a> {
     pub name: String,
+    /// The sheet's visibility, written back to XLSX as it was read.
+    pub state: vg_core::SheetState,
     pub sheet: SheetId,
     pub data: Arc<LogicalTable>,
     pub order: Order,
@@ -446,6 +448,18 @@ impl SaveFeed<'_> {
 impl SheetFeed for SaveFeed<'_> {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn state(&self) -> vg_core::SheetState {
+        self.state
+    }
+    fn has_rich_text(&self) -> bool {
+        self.data.src.has_rich_text()
+    }
+    fn rich_text(&self, row: Row, col: Col) -> Option<Arc<str>> {
+        if row >= self.rows() {
+            return None;
+        }
+        self.data.src_rich(self.logical(row), col)
     }
     fn cols(&self) -> Col {
         self.data.cols().max(self.styled_extent().1)
