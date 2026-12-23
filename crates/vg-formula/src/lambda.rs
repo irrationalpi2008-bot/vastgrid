@@ -100,12 +100,12 @@ thread_local! {
     static BASE: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Active lambda invocation; decrements the depth when dropped.
-struct DepthGuard;
+/// Active lambda invocation (or defined-name evaluation); decrements the depth when dropped.
+pub(crate) struct DepthGuard;
 
 impl DepthGuard {
     /// None when the recursion limit or the stack budget is exhausted.
-    fn enter() -> Option<DepthGuard> {
+    pub(crate) fn enter() -> Option<DepthGuard> {
         let marker = 0u8;
         let addr = std::hint::black_box(&marker) as *const u8 as usize;
         DEPTH.with(|d| {
@@ -135,6 +135,16 @@ fn err(k: ErrorKind) -> Value {
 
 fn verr(k: ErrorKind) -> Bound {
     Bound::Val(R::V(Value::Error(k)))
+}
+
+/// True for a worksheet function of `reg` or an evaluator special form.
+pub(crate) fn is_function_name(name: &str, reg: &vg_core::Registry) -> bool {
+    // Call names are upper-case already (the parser upper-cases them): no allocation then.
+    if reg.get(name).is_some() || SPECIAL_FORMS.contains(&name) {
+        return true;
+    }
+    let up = bare(name).to_ascii_uppercase();
+    reg.get(&up).is_some() || SPECIAL_FORMS.contains(&up.as_str())
 }
 
 /// Strips one ASCII-case-insensitive prefix.
@@ -242,12 +252,24 @@ impl Ev<'_> {
             .map(|b| b.val.clone())
     }
 
-    /// Value of a bare name: a LET/LAMBDA binding in scope, else #NAME? (defined names are not
-    /// supported). A name bound to a lambda is `#CALC!` when used as a value.
-    pub(crate) fn name_value(&self, name: &str, _sc: bool) -> R {
-        match self.lookup(name) {
+    /// Value of a bare name: a LET/LAMBDA binding in scope, else a workbook defined name,
+    /// else #NAME?. A name bound to a lambda is `#CALC!` when used as a value.
+    pub(crate) fn name_value(&self, name: &str, sc: bool) -> R {
+        match self.lookup(name).or_else(|| self.defined_name(name, sc)) {
             Some(b) => to_r(b),
             None => R::V(err(ErrorKind::Name)),
+        }
+    }
+
+    /// A call of a name that is neither bound nor a function: a defined name whose value is
+    /// a lambda (`Double(3)` with `Double` defined as `LAMBDA(x, x*2)`). Unknown names are
+    /// #NAME?; calling a name that is not a lambda is its error, else #VALUE!.
+    pub(crate) fn call_defined(&self, name: &str, args: &[Expr], sc: bool) -> R {
+        match self.defined_name(name, false) {
+            None => R::V(err(ErrorKind::Name)),
+            Some(Bound::Fn(c)) => to_r(self.apply_exprs(&c, args, sc)),
+            Some(Bound::Val(R::V(Value::Error(k)))) => R::V(err(k)),
+            Some(_) => R::V(err(ErrorKind::Value)),
         }
     }
 
@@ -265,8 +287,7 @@ impl Ev<'_> {
 
     /// True for a worksheet function or an evaluator special form.
     fn is_function(&self, name: &str) -> bool {
-        let up = bare(name).to_ascii_uppercase();
-        self.reg.get(&up).is_some() || SPECIAL_FORMS.contains(&up.as_str())
+        is_function_name(name, self.reg)
     }
 
     /// `callee(args)`: invocation of the lambda an expression evaluates to.
@@ -299,9 +320,9 @@ impl Ev<'_> {
     }
 
     /// Evaluates an expression that may produce a lambda (a binding position).
-    fn eval_any(&self, e: &Expr, sc: bool) -> Bound {
+    pub(crate) fn eval_any(&self, e: &Expr, sc: bool) -> Bound {
         match e {
-            Expr::Name(n) => match self.lookup(n) {
+            Expr::Name(n) => match self.lookup(n).or_else(|| self.defined_name(n, sc)) {
                 Some(b) => b,
                 None => {
                     // Eta-reduced worksheet function: `BYROW(A1:C3, SUM)`.
@@ -800,17 +821,54 @@ fn to_r(b: Bound) -> R {
     }
 }
 
+/// How a name no LET/LAMBDA binds fares as a workbook defined name: None when there is no
+/// such defined name, else whether the engine can calculate its definition.
+pub(crate) type DefinedCheck<'a> = &'a dyn Fn(&str) -> Option<Result<(), crate::Unsupported>>;
+
 /// The first construct of `e` the evaluator cannot calculate (see [`crate::Unsupported`]):
-/// a name that no LET/LAMBDA of the formula binds (a workbook defined name, or the first sheet
-/// of a 3D reference `Sheet1:Sheet3!A1`), a function that is neither registered nor a special
-/// form (add-in, cube, web and pivot functions), or a range between references on different
-/// sheets. Scoping is approximated: a name bound anywhere in the formula counts as bound.
-pub(crate) fn unsupported_in(e: &Expr, reg: &vg_core::Registry) -> Option<crate::Unsupported> {
+/// a name that no LET/LAMBDA of the formula binds and that is not a defined name `defined`
+/// accepts (an unknown name, or the first sheet of a 3D reference `Sheet1:Sheet3!A1`), a
+/// function that is neither registered, nor a special form, nor a defined name (add-in, cube,
+/// web and pivot functions), or a range between references on different sheets. Scoping is
+/// approximated: a name bound anywhere in the formula counts as bound.
+pub(crate) fn unsupported_in(
+    e: &Expr,
+    reg: &vg_core::Registry,
+    defined: DefinedCheck<'_>,
+) -> Option<crate::Unsupported> {
     let mut bound: Vec<String> = Vec::new();
     collect_bindings(e, &mut bound);
     let mut out = None;
-    check(e, reg, &bound, &mut out);
+    check(e, reg, &bound, defined, &mut out);
     out
+}
+
+/// Names of `e` that may be workbook defined names: bare names and calls of names that are
+/// neither functions nor special forms (LET/LAMBDA names included: a superset).
+pub(crate) fn names_in<'e>(e: &'e Expr, reg: &vg_core::Registry, out: &mut Vec<&'e str>) {
+    let mut st = vec![e];
+    while let Some(e) = st.pop() {
+        match e {
+            Expr::Name(n) => out.push(n),
+            Expr::Call { name, args } => {
+                if !is_function_name(name, reg) {
+                    out.push(name);
+                }
+                st.extend(args.iter());
+            }
+            Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
+            Expr::Binary(_, a, b) => {
+                st.push(a);
+                st.push(b);
+            }
+            Expr::Array(rows) => st.extend(rows.iter().flatten()),
+            Expr::Invoke(f, args) => {
+                st.push(f);
+                st.extend(args.iter());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Names the LETs and LAMBDAs of `e` bind.
@@ -854,6 +912,7 @@ fn check(
     e: &Expr,
     reg: &vg_core::Registry,
     bound: &[String],
+    defined: DefinedCheck<'_>,
     out: &mut Option<crate::Unsupported>,
 ) {
     if out.is_some() {
@@ -869,18 +928,30 @@ fn check(
     match e {
         Expr::Name(n) => {
             if !is_bound(n) {
-                *out = Some(crate::Unsupported::DefinedName);
+                match defined(n) {
+                    None => *out = Some(crate::Unsupported::DefinedName),
+                    Some(Err(u)) => *out = Some(u),
+                    Some(Ok(())) => {}
+                }
             }
         }
         Expr::Call { name, args } => {
-            let up = bare(name).to_ascii_uppercase();
-            if !(is_bound(name) || reg.get(&up).is_some() || SPECIAL_FORMS.contains(&up.as_str())) {
-                *out = Some(crate::Unsupported::Function);
-                return;
+            if !(is_bound(name) || is_function_name(name, reg)) {
+                match defined(name) {
+                    None => {
+                        *out = Some(crate::Unsupported::Function);
+                        return;
+                    }
+                    Some(Err(u)) => {
+                        *out = Some(u);
+                        return;
+                    }
+                    Some(Ok(())) => {}
+                }
             }
-            args.iter().for_each(|a| check(a, reg, bound, out));
+            args.iter().for_each(|a| check(a, reg, bound, defined, out));
         }
-        Expr::Unary(_, a) | Expr::Percent(a) => check(a, reg, bound, out),
+        Expr::Unary(_, a) | Expr::Percent(a) => check(a, reg, bound, defined, out),
         Expr::Binary(op, a, b) => {
             match (op, &**a, &**b) {
                 // `S1!A1:S2!B2`, and `S1:S2!A1` (parsed as the name S1, a range, S2!A1).
@@ -896,16 +967,16 @@ fn check(
                 }
                 _ => {}
             }
-            check(a, reg, bound, out);
-            check(b, reg, bound, out);
+            check(a, reg, bound, defined, out);
+            check(b, reg, bound, defined, out);
         }
         Expr::Array(rows) => rows
             .iter()
             .flatten()
-            .for_each(|a| check(a, reg, bound, out)),
+            .for_each(|a| check(a, reg, bound, defined, out)),
         Expr::Invoke(f, args) => {
-            check(f, reg, bound, out);
-            args.iter().for_each(|a| check(a, reg, bound, out));
+            check(f, reg, bound, defined, out);
+            args.iter().for_each(|a| check(a, reg, bound, defined, out));
         }
         _ => {}
     }

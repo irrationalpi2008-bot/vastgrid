@@ -431,6 +431,7 @@ fn defined_names_follow_and_undo() {
         name: "Data".into(),
         refers_to: "Sheet1!$A$2:$B$5".into(),
         scope: None,
+        hidden: false,
     }];
     doc.insert_rows(S0, 0, 1).unwrap();
     assert_eq!(doc.names[0].refers_to, "Sheet1!$A$3:$B$6");

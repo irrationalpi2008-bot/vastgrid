@@ -61,6 +61,23 @@ pub(crate) enum Rand {
     Xor(Cell<u64>),
 }
 
+impl Rand {
+    /// An independent source for a nested evaluation (a defined name); advances this one.
+    pub(crate) fn fork(&self) -> Rand {
+        match self {
+            Rand::Fixed(x) => Rand::Fixed(*x),
+            Rand::Xor(s) => {
+                let mut x = s.get();
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s.set(x);
+                Rand::Xor(Cell::new((x ^ 0xD1B5_4A32_D192_ED03) | 1))
+            }
+        }
+    }
+}
+
 /// One evaluation of one formula at one cell.
 pub(crate) struct Ev<'a> {
     pub p: &'a dyn CellProvider,
@@ -84,6 +101,13 @@ pub(crate) struct Ev<'a> {
     pub dynamic: bool,
     /// LET / LAMBDA parameter bindings in scope (innermost last); see `lambda.rs`.
     pub(crate) scope: RefCell<Vec<crate::lambda::Binding>>,
+    /// Workbook defined names visible to the formula (None: no names, `#NAME?`).
+    pub(crate) names: Option<&'a crate::names::NameTable>,
+    /// `shift` resolves the relative references of a defined name: offsets from A1 that wrap
+    /// around the grid (see `names.rs`) rather than a move that fails off the grid.
+    pub(crate) wrap: bool,
+    /// Defined names being evaluated (outermost first): a name met again is circular.
+    pub(crate) name_chain: smallvec::SmallVec<[u32; 4]>,
 }
 
 /// Internal evaluation result: a value or reference(s).
@@ -393,10 +417,13 @@ impl<'a> Ev<'a> {
             shift: (0, 0),
             dynamic: false,
             scope: RefCell::new(Vec::new()),
+            names: None,
+            wrap: false,
+            name_chain: smallvec::SmallVec::new(),
         }
     }
 
-    fn dep(&self, sr: SheetRange) {
+    pub(crate) fn dep(&self, sr: SheetRange) {
         let mut d = self.deps.borrow_mut();
         if d.len() < 4096 && !d.contains(&sr) {
             d.push(sr);
@@ -492,7 +519,19 @@ impl<'a> Ev<'a> {
 
     pub(crate) fn resolve(&self, r: &RefExpr) -> Result<SheetRange, ErrorKind> {
         let shifted;
-        let r = if self.shift != (0, 0) {
+        let r = if self.wrap {
+            shifted = RefExpr {
+                sheet: r.sheet.clone(),
+                kind: crate::names::wrap_kind(
+                    &r.kind,
+                    CellRef {
+                        row: self.shift.0 as u64,
+                        col: self.shift.1 as u32,
+                    },
+                ),
+            };
+            &shifted
+        } else if self.shift != (0, 0) {
             match crate::shift::shift_ref_kind(&r.kind, self.shift.0, self.shift.1) {
                 Some(kind) => {
                     shifted = RefExpr {
@@ -924,7 +963,7 @@ impl<'a> Ev<'a> {
             _ => {}
         }
         let Some(spec) = self.reg.get(name) else {
-            return R::V(verr(ErrorKind::Name));
+            return self.call_defined(name, args, sc);
         };
         if args.len() < spec.min_args as usize
             || (spec.max_args != 255 && args.len() > spec.max_args as usize)
@@ -1327,6 +1366,13 @@ impl<'a> Ev<'a> {
         } else {
             parse_r1c1(text.trim(), self.at)
         };
+        if let Some(Expr::Name(n)) = &parsed {
+            // A defined name that refers to a range.
+            return match self.defined_name(n, false) {
+                Some(crate::lambda::Bound::Val(R::Ref(sr))) => R::Ref(sr),
+                _ => R::V(verr(ErrorKind::Ref)),
+            };
+        }
         let ok = matches!(
             &parsed,
             Some(Expr::Ref(_)) | Some(Expr::Binary(BinOp::Range, _, _))

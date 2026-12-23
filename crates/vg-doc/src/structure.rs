@@ -222,6 +222,11 @@ impl Document {
             Command::Structure(ch) => {
                 if let Some((before, after)) = &ch.names {
                     self.names = if forward { after } else { before }.clone();
+                    // Formulas using names are recalculated against the moved definitions.
+                    if let Ok(mut calc) = self.shared.calc.lock() {
+                        calc.f.set_names(&self.names);
+                    }
+                    self.recalc.kick();
                 }
                 for k in COORD_JOBS {
                     self.supersede(k);
@@ -306,11 +311,12 @@ impl Document {
         })
     }
 
-    /// Formulas stored in the workbook that this version cannot calculate (workbook defined
-    /// names, functions it does not implement, 3D, structured or external references): they
-    /// keep showing the values saved in the file and are not recalculated when their inputs
-    /// change. One message per sheet and reason, e.g. "Sheet1: 3 formulas use defined names
-    /// ...". Known once [`Document::source_formulas_ready`] (empty before).
+    /// Formulas stored in the workbook that this version cannot calculate (undefined or
+    /// circular names, functions it does not implement, 3D, structured or external
+    /// references): they keep showing the values saved in the file and are not recalculated
+    /// when their inputs change. One message per sheet and reason, e.g. "Sheet1: 3 formulas
+    /// use unsupported functions ...". Known once [`Document::source_formulas_ready`] (empty
+    /// before).
     pub fn formulas_not_recalculated(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (i, sh) in self.shared.sheet_list().iter().enumerate() {
