@@ -2758,12 +2758,22 @@ mod tests {
     #[test]
     fn z_test() {
         let mut m = Mock::new();
-        m.col("A1", [3.0, 6.0, 7.0, 8.0, 6.0, 5.0, 4.0, 2.0, 1.0, 9.0].iter().map(|x| vn(*x)).collect());
+        m.col(
+            "A1",
+            [3.0, 6.0, 7.0, 8.0, 6.0, 5.0, 4.0, 2.0, 1.0, 9.0]
+                .iter()
+                .map(|x| vn(*x))
+                .collect(),
+        );
         // Excel docs, Z.TEST: Z.TEST(A2:A11,4) = 0.090574; Z.TEST(A2:A11,6) = 0.863043.
         close(m.call("Z.TEST", &[r("A1:A10"), n(4.0)]), 0.090574, 1e-5);
         close(m.call("ZTEST", &[r("A1:A10"), n(6.0)]), 0.863043, 1e-5);
         // Explicit sigma: mean 5.1, sigma 2 => z = (5.1-4)/(2/sqrt(10)).
-        close(m.call("Z.TEST", &[r("A1:A10"), n(4.0), n(2.0)]), 0.040995, 1e-4);
+        close(
+            m.call("Z.TEST", &[r("A1:A10"), n(4.0), n(2.0)]),
+            0.040995,
+            1e-4,
+        );
         assert_eq!(m.call("Z.TEST", &[r("Q1:Q3"), n(4.0)]), ve(NA));
         assert_eq!(m.call("Z.TEST", &[n(4.0), n(4.0)]), ve(Div0));
         assert_eq!(m.call("Z.TEST", &[r("A1:A10"), n(4.0), n(0.0)]), ve(Div0));

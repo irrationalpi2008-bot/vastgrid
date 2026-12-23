@@ -6,8 +6,8 @@ use vg_core::Registry;
 
 pub mod util;
 
-pub mod database;
 pub mod complex;
+pub mod database;
 pub mod datetime;
 pub mod dynarray;
 pub mod engineering;

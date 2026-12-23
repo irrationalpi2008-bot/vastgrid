@@ -25,27 +25,59 @@ pub fn register(r: &mut Registry) {
     r.register(spec("IMAGINARY", 1, 1, f_imaginary));
     r.register(spec("IMABS", 1, 1, f_imabs));
     r.register(spec("IMARGUMENT", 1, 1, f_imargument));
-    r.register(spec("IMCONJUGATE", 1, 1, |c, a| unary(c, a, |z| Ok(Cx { im: -z.im, ..z }))));
+    r.register(spec("IMCONJUGATE", 1, 1, |c, a| {
+        unary(c, a, |z| Ok(Cx { im: -z.im, ..z }))
+    }));
     r.register(spec("IMSUM", 1, 255, f_imsum));
     r.register(spec("IMPRODUCT", 1, 255, f_improduct));
-    r.register(spec("IMSUB", 2, 2, |c, a| binary(c, a, |p, q| Ok(Cx::new(p.re - q.re, p.im - q.im)))));
+    r.register(spec("IMSUB", 2, 2, |c, a| {
+        binary(c, a, |p, q| Ok(Cx::new(p.re - q.re, p.im - q.im)))
+    }));
     r.register(spec("IMDIV", 2, 2, |c, a| binary(c, a, div)));
     r.register(spec("IMPOWER", 2, 2, f_impower));
     r.register(spec("IMSQRT", 1, 1, |c, a| unary(c, a, |z| Ok(sqrt(z)))));
     r.register(spec("IMEXP", 1, 1, |c, a| unary(c, a, |z| Ok(exp(z)))));
     r.register(spec("IMLN", 1, 1, |c, a| unary(c, a, ln)));
-    r.register(spec("IMLOG10", 1, 1, |c, a| unary(c, a, |z| scale(ln(z)?, std::f64::consts::LN_10))));
-    r.register(spec("IMLOG2", 1, 1, |c, a| unary(c, a, |z| scale(ln(z)?, std::f64::consts::LN_2))));
+    r.register(spec("IMLOG10", 1, 1, |c, a| {
+        unary(c, a, |z| scale(ln(z)?, std::f64::consts::LN_10))
+    }));
+    r.register(spec("IMLOG2", 1, 1, |c, a| {
+        unary(c, a, |z| scale(ln(z)?, std::f64::consts::LN_2))
+    }));
     r.register(spec("IMSIN", 1, 1, |c, a| unary(c, a, |z| Ok(sin(z)))));
     r.register(spec("IMCOS", 1, 1, |c, a| unary(c, a, |z| Ok(cos(z)))));
-    r.register(x(spec("IMTAN", 1, 1, |c, a| unary(c, a, |z| div(sin(z), cos(z)))), "_xlfn.IMTAN"));
-    r.register(x(spec("IMSEC", 1, 1, |c, a| unary(c, a, |z| div(ONE, cos(z)))), "_xlfn.IMSEC"));
-    r.register(x(spec("IMCSC", 1, 1, |c, a| unary(c, a, |z| div(ONE, sin(z)))), "_xlfn.IMCSC"));
-    r.register(x(spec("IMCOT", 1, 1, |c, a| unary(c, a, |z| div(cos(z), sin(z)))), "_xlfn.IMCOT"));
-    r.register(x(spec("IMSINH", 1, 1, |c, a| unary(c, a, |z| Ok(sinh(z)))), "_xlfn.IMSINH"));
-    r.register(x(spec("IMCOSH", 1, 1, |c, a| unary(c, a, |z| Ok(cosh(z)))), "_xlfn.IMCOSH"));
-    r.register(x(spec("IMSECH", 1, 1, |c, a| unary(c, a, |z| div(ONE, cosh(z)))), "_xlfn.IMSECH"));
-    r.register(x(spec("IMCSCH", 1, 1, |c, a| unary(c, a, |z| div(ONE, sinh(z)))), "_xlfn.IMCSCH"));
+    r.register(x(
+        spec("IMTAN", 1, 1, |c, a| unary(c, a, |z| div(sin(z), cos(z)))),
+        "_xlfn.IMTAN",
+    ));
+    r.register(x(
+        spec("IMSEC", 1, 1, |c, a| unary(c, a, |z| div(ONE, cos(z)))),
+        "_xlfn.IMSEC",
+    ));
+    r.register(x(
+        spec("IMCSC", 1, 1, |c, a| unary(c, a, |z| div(ONE, sin(z)))),
+        "_xlfn.IMCSC",
+    ));
+    r.register(x(
+        spec("IMCOT", 1, 1, |c, a| unary(c, a, |z| div(cos(z), sin(z)))),
+        "_xlfn.IMCOT",
+    ));
+    r.register(x(
+        spec("IMSINH", 1, 1, |c, a| unary(c, a, |z| Ok(sinh(z)))),
+        "_xlfn.IMSINH",
+    ));
+    r.register(x(
+        spec("IMCOSH", 1, 1, |c, a| unary(c, a, |z| Ok(cosh(z)))),
+        "_xlfn.IMCOSH",
+    ));
+    r.register(x(
+        spec("IMSECH", 1, 1, |c, a| unary(c, a, |z| div(ONE, cosh(z)))),
+        "_xlfn.IMSECH",
+    ));
+    r.register(x(
+        spec("IMCSCH", 1, 1, |c, a| unary(c, a, |z| div(ONE, sinh(z)))),
+        "_xlfn.IMCSCH",
+    ));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -73,7 +105,11 @@ impl Cx {
 
 /// Parses a real number written with digits, `.`, `e`/`E` and signs only (no `inf`/`nan`).
 fn parse_real(s: &str) -> R<f64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b)) {
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+    {
         return Err(Num);
     }
     s.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or(Num)
@@ -151,10 +187,10 @@ fn format(re: f64, im: f64, suf: Option<char>) -> R<Value> {
         if sign && im > 0.0 {
             s.push('+');
         }
-        match im {
-            x if x == 1.0 => {}
-            x if x == -1.0 => s.push('-'),
-            x => s.push_str(&general_text(x)),
+        if im == -1.0 {
+            s.push('-');
+        } else if im != 1.0 {
+            s.push_str(&general_text(im));
         }
         s.push(suf);
         s
@@ -338,7 +374,9 @@ fn fold(c: &CallCtx<'_>, a: &[Arg], init: Cx, f: fn(Cx, Cx) -> Cx) -> Value {
 }
 
 fn f_imsum(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    fold(c, a, Cx::new(0.0, 0.0), |p, q| Cx::new(p.re + q.re, p.im + q.im))
+    fold(c, a, Cx::new(0.0, 0.0), |p, q| {
+        Cx::new(p.re + q.re, p.im + q.im)
+    })
 }
 
 fn f_improduct(c: &CallCtx<'_>, a: &[Arg]) -> Value {
@@ -457,7 +495,9 @@ mod tests {
         assert_num(m.call("IMAGINARY", &[t("1e-3-2e2j")]), -200.0);
         assert_num(m.call("IMAGINARY", &[t("-i")]), -1.0);
         assert_num(m.call("IMREAL", &[t("")]), 0.0);
-        for bad in ["abc", "3+4", "3+4I", "3 + 4i", "i3", "1+2k", "inf", "3++4i", "--i", "3+4ii"] {
+        for bad in [
+            "abc", "3+4", "3+4I", "3 + 4i", "i3", "1+2k", "inf", "3++4i", "--i", "3+4ii",
+        ] {
             assert_eq!(m.call("IMREAL", &[t(bad)]), ve(Num), "{bad}");
         }
         assert_eq!(m.call("IMREAL", &[b(true)]), ve(Value));
@@ -503,20 +543,62 @@ mod tests {
     fn transcendental_docs() {
         let m = Mock::new();
         // Values from the Excel documentation of each function.
-        close(&s(&m, "IMEXP", &[t("1+i")]), "1.46869393991589+2.28735528717884i");
-        close(&s(&m, "IMLN", &[t("3+4i")]), "1.6094379124341+0.927295218001612i");
-        close(&s(&m, "IMLOG10", &[t("3+4i")]), "0.698970004336019+0.402719196273373i");
-        close(&s(&m, "IMLOG2", &[t("3+4i")]), "2.32192809488736+1.33780421245098i");
-        close(&s(&m, "IMSQRT", &[t("1+i")]), "1.09868411346781+0.455089860562227i");
-        close(&s(&m, "IMSIN", &[t("3+4i")]), "3.85373803791938-27.0168132580039i");
-        close(&s(&m, "IMCOS", &[t("1+i")]), "0.833730025131149-0.988897705762865i");
-        close(&s(&m, "IMTAN", &[t("4+3i")]), "0.00490825806749606+1.00070953606723i");
-        close(&s(&m, "IMCOT", &[t("4+3i")]), "0.00490118239430447-0.999266927805902i");
-        close(&s(&m, "IMSEC", &[t("4+3i")]), "-0.0652940278579471-0.0752249603027732i");
-        close(&s(&m, "IMCSC", &[t("4+3i")]), "-0.0754898329158637+0.0648774713706355i");
-        close(&s(&m, "IMCOSH", &[t("4+3i")]), "-27.0349456030742+3.85115333481178i");
-        close(&s(&m, "IMSINH", &[t("3+4i")]), "-6.5481200409-7.6192317203i");
-        close(&s(&m, "IMCSCH", &[t("1+i")]), "0.303931001628426-0.621518017170428i");
+        close(
+            &s(&m, "IMEXP", &[t("1+i")]),
+            "1.46869393991589+2.28735528717884i",
+        );
+        close(
+            &s(&m, "IMLN", &[t("3+4i")]),
+            "1.6094379124341+0.927295218001612i",
+        );
+        close(
+            &s(&m, "IMLOG10", &[t("3+4i")]),
+            "0.698970004336019+0.402719196273373i",
+        );
+        close(
+            &s(&m, "IMLOG2", &[t("3+4i")]),
+            "2.32192809488736+1.33780421245098i",
+        );
+        close(
+            &s(&m, "IMSQRT", &[t("1+i")]),
+            "1.09868411346781+0.455089860562227i",
+        );
+        close(
+            &s(&m, "IMSIN", &[t("3+4i")]),
+            "3.85373803791938-27.0168132580039i",
+        );
+        close(
+            &s(&m, "IMCOS", &[t("1+i")]),
+            "0.833730025131149-0.988897705762865i",
+        );
+        close(
+            &s(&m, "IMTAN", &[t("4+3i")]),
+            "0.00490825806749606+1.00070953606723i",
+        );
+        close(
+            &s(&m, "IMCOT", &[t("4+3i")]),
+            "0.00490118239430447-0.999266927805902i",
+        );
+        close(
+            &s(&m, "IMSEC", &[t("4+3i")]),
+            "-0.0652940278579471-0.0752249603027732i",
+        );
+        close(
+            &s(&m, "IMCSC", &[t("4+3i")]),
+            "-0.0754898329158637+0.0648774713706355i",
+        );
+        close(
+            &s(&m, "IMCOSH", &[t("4+3i")]),
+            "-27.0349456030742+3.85115333481178i",
+        );
+        close(
+            &s(&m, "IMSINH", &[t("3+4i")]),
+            "-6.5481200409-7.6192317203i",
+        );
+        close(
+            &s(&m, "IMCSCH", &[t("1+i")]),
+            "0.303931001628426-0.621518017170428i",
+        );
         assert_eq!(m.call("IMLN", &[n(0.0)]), ve(Num));
         assert_eq!(m.call("IMLOG10", &[n(0.0)]), ve(Num));
         assert_eq!(m.call("IMCOT", &[n(0.0)]), ve(Num));

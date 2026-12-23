@@ -1178,7 +1178,7 @@ fn oddl_terms(c: &CallCtx<'_>, v: &[Value]) -> R<(f64, f64, f64, f64)> {
 /// ODDLPRICE(settlement, maturity, last_interest, rate, yld, redemption, frequency, [basis]).
 fn f_oddlprice(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     let has_basis = present(args, 7);
-    lift_all(c, &args[..], &|v| {
+    lift_all(c, args, &|v| {
         let (dc, dsc, a, f) = oddl_terms(c, &v[..if has_basis { 8 } else { 7 }])?;
         let (rate, yld, red) = (nv(v, 3)?, nv(v, 4)?, nv(v, 5)?);
         guard(rate >= 0.0 && yld >= 0.0 && red > 0.0, Num)?;
@@ -1190,7 +1190,7 @@ fn f_oddlprice(c: &CallCtx<'_>, args: &[Arg]) -> Value {
 /// ODDLYIELD(settlement, maturity, last_interest, rate, pr, redemption, frequency, [basis]).
 fn f_oddlyield(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     let has_basis = present(args, 7);
-    lift_all(c, &args[..], &|v| {
+    lift_all(c, args, &|v| {
         let (dc, dsc, a, f) = oddl_terms(c, &v[..if has_basis { 8 } else { 7 }])?;
         let (rate, pr, red) = (nv(v, 3)?, nv(v, 4)?, nv(v, 5)?);
         guard(rate >= 0.0 && pr > 0.0 && red > 0.0, Num)?;
@@ -1816,7 +1816,10 @@ mod tests {
         // Excel docs, ACCRINTM: issue 4/1/2008, settlement 6/15/2008, rate 10%, par 1000, basis 3
         // => 20.54794521.
         close(
-            m.call("ACCRINTM", &[d(2008, 4, 1), d(2008, 6, 15), n(0.1), n(1000.0), n(3.0)]),
+            m.call(
+                "ACCRINTM",
+                &[d(2008, 4, 1), d(2008, 6, 15), n(0.1), n(1000.0), n(3.0)],
+            ),
             20.54794521,
             1e-8,
         );
@@ -1837,7 +1840,15 @@ mod tests {
         let am = |per: f64| {
             m.call(
                 "AMORLINC",
-                &[n(2400.0), d(2008, 8, 19), d(2008, 12, 31), n(300.0), n(per), n(0.15), n(1.0)],
+                &[
+                    n(2400.0),
+                    d(2008, 8, 19),
+                    d(2008, 12, 31),
+                    n(300.0),
+                    n(per),
+                    n(0.15),
+                    n(1.0),
+                ],
             )
         };
         close(am(1.0), 360.0, 1e-9);
@@ -1857,7 +1868,16 @@ mod tests {
         let oddl = |f: &str, x: f64| {
             m.call(
                 f,
-                &[d(2008, 2, 7), d(2008, 6, 15), d(2007, 10, 15), n(0.0375), n(x), n(100.0), n(2.0), n(0.0)],
+                &[
+                    d(2008, 2, 7),
+                    d(2008, 6, 15),
+                    d(2007, 10, 15),
+                    n(0.0375),
+                    n(x),
+                    n(100.0),
+                    n(2.0),
+                    n(0.0),
+                ],
             )
         };
         close(oddl("ODDLPRICE", 0.0405), 99.87829, 1e-5);
@@ -1866,7 +1886,16 @@ mod tests {
         close(
             m.call(
                 "ODDLYIELD",
-                &[d(2008, 4, 20), d(2008, 6, 15), d(2007, 12, 24), n(0.0375), n(99.875), n(100.0), n(2.0), n(0.0)],
+                &[
+                    d(2008, 4, 20),
+                    d(2008, 6, 15),
+                    d(2007, 12, 24),
+                    n(0.0375),
+                    n(99.875),
+                    n(100.0),
+                    n(2.0),
+                    n(0.0),
+                ],
             ),
             0.045192,
             1e-6,
@@ -1876,7 +1905,15 @@ mod tests {
         assert_eq!(
             m.call(
                 "ODDLPRICE",
-                &[d(2008, 2, 7), d(2008, 6, 15), d(2008, 3, 1), n(0.0375), n(0.0405), n(100.0), n(2.0)]
+                &[
+                    d(2008, 2, 7),
+                    d(2008, 6, 15),
+                    d(2008, 3, 1),
+                    n(0.0375),
+                    n(0.0405),
+                    n(100.0),
+                    n(2.0)
+                ]
             ),
             ve(ErrorKind::Num)
         );

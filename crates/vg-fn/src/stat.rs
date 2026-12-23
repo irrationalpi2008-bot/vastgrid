@@ -1539,7 +1539,10 @@ mod tests {
         assert_num(m.call("VARPA", &[r("A1:A10")]), 678.84);
         // Text and FALSE in a range count as 0, TRUE as 1; STDEV ignores them.
         let mut m = Mock::new();
-        m.col("A1", vec![vn(2.0), vt("x"), vn(4.0), b_val(true), b_val(false)]);
+        m.col(
+            "A1",
+            vec![vn(2.0), vt("x"), vn(4.0), b_val(true), b_val(false)],
+        );
         // data 2,0,4,1,0: mean 1.4, devsq 9.2 + ... = 0.36+1.96+6.76+0.16+1.96 = 11.2
         assert_num(m.call("VARA", &[r("A1:A5")]), 2.8);
         assert_num(m.call("VARPA", &[r("A1:A5")]), 2.24);

@@ -1832,12 +1832,17 @@ mod tests {
         assert_eq!(
             s(m.call(
                 "ENCODEURL",
-                &[t("http://contoso.sharepoint.com/Finance/Profit and Loss Statement.xlsx")]
+                &[t(
+                    "http://contoso.sharepoint.com/Finance/Profit and Loss Statement.xlsx"
+                )]
             )),
             "http%3A%2F%2Fcontoso.sharepoint.com%2FFinance%2FProfit%20and%20Loss%20Statement.xlsx"
         );
         assert_eq!(s(m.call("ENCODEURL", &[t("a-b_c.d~e")])), "a-b_c.d~e");
-        assert_eq!(s(m.call("ENCODEURL", &[t("é€&=?")])), "%C3%A9%E2%82%AC%26%3D%3F");
+        assert_eq!(
+            s(m.call("ENCODEURL", &[t("é€&=?")])),
+            "%C3%A9%E2%82%AC%26%3D%3F"
+        );
         assert_eq!(s(m.call("ENCODEURL", &[n(1.5)])), "1.5");
         assert_eq!(s(m.call("ENCODEURL", &[t("")])), "");
         assert_eq!(
