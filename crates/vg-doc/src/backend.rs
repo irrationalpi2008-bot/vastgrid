@@ -218,6 +218,10 @@ pub trait Backend: Send + Sync {
         cancel: &Cancel,
         progress: &dyn Fn(f32),
     ) -> Result<()>;
+    /// What the last XLSX write changed or could not write (see `Document::take_save_warnings`).
+    fn take_write_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Moves a staged save over its destination.
     fn replace_file(&self, staged: &Path, target: &Path) -> std::io::Result<()> {
         std::fs::rename(staged, target)
@@ -233,6 +237,7 @@ pub trait Backend: Send + Sync {
 #[derive(Default)]
 pub struct RealBackend {
     formats: RwLock<FxHashMap<String, Option<Arc<Format>>>>,
+    write_warnings: std::sync::Mutex<Vec<String>>,
 }
 
 impl RealBackend {
@@ -311,6 +316,7 @@ impl RealBackend {
                 SheetMeta {
                     name,
                     hidden: false,
+                    very_hidden: false,
                 },
                 table as Arc<dyn TableSource>,
             )],
@@ -459,7 +465,17 @@ impl Backend for RealBackend {
             date_system: book.date_system,
             split_over_limit: book.split,
         };
-        vg_xlsx::write_workbook(out, &wb, &opts, cancel, progress)
+        let report = vg_xlsx::write_workbook_report(out, &wb, &opts, cancel, progress)?;
+        if let Ok(mut w) = self.write_warnings.lock() {
+            *w = report.warnings;
+        }
+        Ok(())
+    }
+    fn take_write_warnings(&self) -> Vec<String> {
+        self.write_warnings
+            .lock()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default()
     }
 }
 

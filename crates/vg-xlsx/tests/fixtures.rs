@@ -100,10 +100,12 @@ fn cell_types_fixture() {
     assert_eq!(names[0].refers_to, "'Types & Formulas'!$A$1:$H$6");
     assert_eq!(names[2].scope, Some(SheetId(1)));
     assert_eq!(cell(&*b.sheet(1), 0, 0), text("Ünïcödé 😀 & <xml>"));
-    assert!(b
+    // Its rich text is carried over (not listed as lost).
+    assert!(!b
         .dropped_on_save()
         .iter()
         .any(|d| d.starts_with("rich text")));
+    assert!(b.sheet(1).has_rich_text());
 }
 
 #[test]
@@ -134,7 +136,6 @@ fn dropped_fixture() {
         "1 chart",
         "1 pivot table",
         "comments on Report",
-        "merged cells on Report",
         "data validation on Report",
         "hyperlinks on Report",
         "autofilter on Report",
@@ -143,6 +144,8 @@ fn dropped_fixture() {
     ] {
         assert!(d.iter().any(|f| f == want), "missing {want:?} in {d:?}");
     }
+    // Merged cells and conditional formatting are carried over by the writer.
+    assert!(!d.iter().any(|f| f.starts_with("merged cells")), "{d:?}");
     // Conditional formatting is carried over by the writer, so it is not reported as lost.
     assert!(!d.iter().any(|f| f.starts_with("conditional formatting")));
     assert!(b.kept_parts().has_cond_formats(0));

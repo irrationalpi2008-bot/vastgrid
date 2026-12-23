@@ -329,6 +329,7 @@ fn worker(
         win.rows = fetch_rows.clone();
         win.cols = fetch_cols.clone();
         win.clear();
+        win.epoch = epoch;
         model.fetch(fetch_rows, fetch_cols, &mut win);
         let old = {
             let mut p = shared.published.write();

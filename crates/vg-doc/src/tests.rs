@@ -1207,6 +1207,7 @@ fn spill_over_a_loading_source_is_clipped_then_blocked_by_late_rows() {
             SheetMeta {
                 name: "s".into(),
                 hidden: false,
+                very_hidden: false,
             },
             src.clone() as Arc<dyn TableSource>,
         )],
@@ -1358,6 +1359,7 @@ fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
             SheetMeta {
                 name: "s".into(),
                 hidden: false,
+                very_hidden: false,
             },
             Arc::new(src) as Arc<dyn TableSource>,
         )],
@@ -1383,6 +1385,7 @@ fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
     let data = sh.data();
     let feed = crate::feed::SaveFeed {
         name: "s".into(),
+        state: Default::default(),
         sheet: S0,
         data,
         order: crate::feed::Order::All,

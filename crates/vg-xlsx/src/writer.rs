@@ -18,9 +18,9 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vg_core::{
-    Cancel, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign, ListObject, OutCell, Raw,
-    Result, SheetFeed, StyleId, StyleSheet, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX,
-    MAX_ROWS_XLSX,
+    BorderStyle, Borders, Cancel, CellRange, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign,
+    ListObject, OutCell, Raw, Result, Row, SheetFeed, SheetState, StyleId, StyleSheet, TableSource,
+    Underline, VAlign, DEFAULT_FONT_HALF_PTS, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
 };
 
 /// What a successful write produced.
@@ -153,6 +153,15 @@ impl SheetFeed for TableFeed<'_> {
                 .collect()
         })
     }
+    fn merges(&self) -> Vec<CellRange> {
+        self.table.merges()
+    }
+    fn col_styles(&self) -> Vec<(Col, Col, StyleId)> {
+        self.table.col_styles()
+    }
+    fn row_styles(&self) -> Vec<(Row, StyleId)> {
+        self.table.row_styles()
+    }
     fn for_each_row(
         &self,
         cancel: &Cancel,
@@ -200,19 +209,45 @@ impl SheetFeed for TableFeed<'_> {
 // Styles
 // ---------------------------------------------------------------------------------------------
 
-type FontKey = (bool, bool, Option<[u8; 3]>);
-type XfKey = (u32, u32, u32, u8, bool);
+/// Font identity: bold, italic, underline, strike, size (half-points), colour, name.
+type FontKey = (bool, bool, Underline, bool, u16, Option<[u8; 3]>, Arc<str>);
+/// Cell format identity: numFmt, font, fill, border, halign, valign, wrap, indent (indices into
+/// the output tables).
+type XfKey = (u32, u32, u32, u32, HAlign, VAlign, bool, u8);
+
+/// The font every workbook starts with (font 0): what `CellXf`'s default size and name mean.
+const DEFAULT_FONT_NAME: &str = "Calibri";
+
+/// Excel limits font names to 31 characters (longer ones make the file need repair).
+fn clamp_font_name(n: &str) -> Arc<str> {
+    Arc::from(n.chars().take(31).collect::<String>())
+}
 
 struct StyleOut {
     numfmts: Vec<(u32, String)>,
     fonts: Vec<FontKey>,
     fills: Vec<[u8; 3]>,
+    borders: Vec<Borders>,
     xfs: Vec<XfKey>,
-    map: Vec<u32>,
+    /// Output format of each style id, filled on first use: only the formats the sheets
+    /// refer to are written (a document may hold thousands it never shows).
+    map: Vec<Option<u32>>,
+    src: Vec<CellXf>,
+    live: Option<Arc<dyn vg_core::StyleLookup>>,
     header_xf: u32,
     /// Carried-over `<dxf>` elements (conditional formats refer to them by index).
     dxfs: Arc<Vec<Vec<u8>>>,
+    id_map: FxHashMap<u32, u32>,
+    default_name: Arc<str>,
+    default_half: u16,
+    xf_index: FxHashMap<XfKey, u32>,
+    font_index: FxHashMap<FontKey, u32>,
+    fill_index: FxHashMap<[u8; 3], u32>,
+    border_index: FxHashMap<Borders, u32>,
 }
+
+/// Most cell formats Excel opens without repairing the file.
+const MAX_XFS_XLSX: usize = 64_000;
 
 impl StyleOut {
     fn build(st: &StyleSheet) -> StyleOut {
@@ -227,60 +262,144 @@ impl StyleOut {
             });
             id_map.insert(*id, out);
         }
+        // The file's own default font (say Arial 10) stays font 0.
+        let (default_name, default_half): (Arc<str>, u16) = match &st.default_font {
+            Some((n, h)) => (clamp_font_name(n), *h),
+            None => (Arc::from(DEFAULT_FONT_NAME), DEFAULT_FONT_HALF_PTS),
+        };
+        let font0: FontKey = (
+            false,
+            false,
+            Underline::None,
+            false,
+            default_half,
+            None,
+            default_name.clone(),
+        );
+        let xf0: XfKey = (0, 0, 0, 0, HAlign::General, VAlign::Bottom, false, 0);
         let mut s = StyleOut {
             numfmts,
-            fonts: vec![(false, false, None)],
+            fonts: vec![font0.clone()],
             fills: Vec::new(),
-            xfs: vec![(0, 0, 0, 0, false)],
-            map: Vec::with_capacity(st.xfs.len()),
+            borders: vec![Borders::default()],
+            xfs: vec![xf0],
+            map: vec![None; st.xfs.len()],
+            src: st.xfs.clone(),
+            live: st.live.clone(),
             header_xf: 0,
             dxfs: Arc::default(),
+            id_map,
+            default_name,
+            default_half,
+            xf_index: FxHashMap::default(),
+            font_index: FxHashMap::default(),
+            fill_index: FxHashMap::default(),
+            border_index: FxHashMap::default(),
         };
-        let mut xf_index: FxHashMap<XfKey, u32> = FxHashMap::default();
-        xf_index.insert(s.xfs[0], 0);
-        let mut intern = |s: &mut StyleOut, xf: &CellXf| -> u32 {
-            let numfmt = match id_map.get(&xf.numfmt_id) {
-                Some(&o) => o,
-                None if xf.numfmt_id < 164 => xf.numfmt_id,
-                None => 0,
-            };
-            let fk = (xf.bold, xf.italic, xf.font_color);
-            let font = match s.fonts.iter().position(|f| *f == fk) {
-                Some(i) => i as u32,
-                None => {
-                    s.fonts.push(fk);
-                    (s.fonts.len() - 1) as u32
-                }
-            };
-            let fill = match xf.fill {
-                None => 0,
-                Some(c) => match s.fills.iter().position(|f| *f == c) {
-                    Some(i) => i as u32 + 2,
-                    None => {
-                        s.fills.push(c);
-                        (s.fills.len() + 1) as u32
-                    }
-                },
-            };
-            let key = (numfmt, font, fill, xf.halign as u8, xf.wrap);
-            *xf_index.entry(key).or_insert_with(|| {
-                s.xfs.push(key);
-                (s.xfs.len() - 1) as u32
-            })
-        };
-        for xf in &st.xfs {
-            let o = intern(&mut s, xf);
-            s.map.push(o);
-        }
+        s.xf_index.insert(xf0, 0);
+        s.font_index.insert(font0, 0);
+        s.border_index.insert(Borders::default(), 0);
         let mut header = st.xfs.first().cloned().unwrap_or_default();
         header.bold = true;
-        s.header_xf = intern(&mut s, &header);
+        s.header_xf = s.intern(&header);
         s
     }
 
-    #[inline]
-    fn get(&self, id: StyleId) -> u32 {
-        self.map.get(id as usize).copied().unwrap_or(0)
+    /// The output format for `xf`, added to the tables when new.
+    fn intern(&mut self, xf: &CellXf) -> u32 {
+        let numfmt = match self.id_map.get(&xf.numfmt_id) {
+            Some(&o) => o,
+            None if xf.numfmt_id < 164 => xf.numfmt_id,
+            None => 0,
+        };
+        let fk: FontKey = (
+            xf.bold,
+            xf.italic,
+            xf.underline,
+            xf.strike,
+            if xf.font_size == 0 {
+                self.default_half
+            } else {
+                xf.font_size
+            },
+            xf.font_color,
+            xf.font_name
+                .as_deref()
+                .map(clamp_font_name)
+                .unwrap_or_else(|| self.default_name.clone()),
+        );
+        let font = match self.font_index.get(&fk) {
+            Some(&i) => i,
+            None => {
+                self.fonts.push(fk.clone());
+                let i = (self.fonts.len() - 1) as u32;
+                self.font_index.insert(fk, i);
+                i
+            }
+        };
+        let fill = match xf.fill {
+            None => 0,
+            Some(c) => match self.fill_index.get(&c) {
+                Some(&i) => i,
+                None => {
+                    self.fills.push(c);
+                    let i = (self.fills.len() + 1) as u32;
+                    self.fill_index.insert(c, i);
+                    i
+                }
+            },
+        };
+        // Colours of absent edges carry no meaning: normalise so equal borders share an entry.
+        let mut bk = xf.borders;
+        for e in [&mut bk.left, &mut bk.right, &mut bk.top, &mut bk.bottom] {
+            if e.is_none() {
+                e.color = None;
+            }
+        }
+        let border = match self.border_index.get(&bk) {
+            Some(&i) => i,
+            None => {
+                self.borders.push(bk);
+                let i = (self.borders.len() - 1) as u32;
+                self.border_index.insert(bk, i);
+                i
+            }
+        };
+        let key = (
+            numfmt, font, fill, border, xf.halign, xf.valign, xf.wrap, xf.indent,
+        );
+        match self.xf_index.get(&key) {
+            Some(&i) => i,
+            None => {
+                self.xfs.push(key);
+                let i = (self.xfs.len() - 1) as u32;
+                self.xf_index.insert(key, i);
+                i
+            }
+        }
+    }
+
+    /// The output format of style `id` (added on first use).
+    fn get(&mut self, id: StyleId) -> u32 {
+        if id as usize >= self.map.len() {
+            // A format the document made after the sheet was copied.
+            let Some(xf) = self.live.as_ref().and_then(|l| l.xf(id)) else {
+                return 0;
+            };
+            self.map.resize(id as usize + 1, None);
+            self.src.resize(id as usize + 1, CellXf::default());
+            self.src[id as usize] = xf;
+        }
+        match self.map.get(id as usize).copied() {
+            Some(Some(o)) => o,
+            Some(None) => {
+                let xf = self.src[id as usize].clone();
+                let o = self.intern(&xf);
+                self.map[id as usize] = Some(o);
+                o
+            }
+            None => 0,
+        }
     }
 
     fn xml(&self) -> Vec<u8> {
@@ -297,7 +416,8 @@ impl StyleOut {
             o.extend_from_slice(b"</numFmts>");
         }
         o.extend_from_slice(format!("<fonts count=\"{}\">", self.fonts.len()).as_bytes());
-        for (b, i, color) in &self.fonts {
+        for (b, i, u, strike, half, color, name) in &self.fonts {
+            // CT_Font order: b, i, strike, u, sz, color, name, family.
             o.extend_from_slice(b"<font>");
             if *b {
                 o.extend_from_slice(b"<b/>");
@@ -305,13 +425,27 @@ impl StyleOut {
             if *i {
                 o.extend_from_slice(b"<i/>");
             }
-            o.extend_from_slice(b"<sz val=\"11\"/>");
+            if *strike {
+                o.extend_from_slice(b"<strike/>");
+            }
+            match u {
+                Underline::None => {}
+                Underline::Single => o.extend_from_slice(b"<u/>"),
+                Underline::Double => o.extend_from_slice(b"<u val=\"double\"/>"),
+            }
+            o.extend_from_slice(format!("<sz val=\"{}", half / 2).as_bytes());
+            if half % 2 == 1 {
+                o.extend_from_slice(b".5");
+            }
+            o.extend_from_slice(b"\"/>");
             if let Some([r, g, bl]) = color {
                 o.extend_from_slice(
                     format!("<color rgb=\"FF{r:02X}{g:02X}{bl:02X}\"/>").as_bytes(),
                 );
             }
-            o.extend_from_slice(b"<name val=\"Calibri\"/><family val=\"2\"/></font>");
+            o.extend_from_slice(b"<name val=\"");
+            push_xml_attr(&mut o, name);
+            o.extend_from_slice(b"\"/><family val=\"2\"/></font>");
         }
         o.extend_from_slice(b"</fonts>");
         o.extend_from_slice(format!("<fills count=\"{}\">", self.fills.len() + 2).as_bytes());
@@ -324,12 +458,45 @@ impl StyleOut {
             );
         }
         o.extend_from_slice(b"</fills>");
-        o.extend_from_slice(b"<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>");
+        o.extend_from_slice(format!("<borders count=\"{}\">", self.borders.len()).as_bytes());
+        for bd in &self.borders {
+            o.extend_from_slice(b"<border>");
+            for (tag, e) in [
+                ("left", &bd.left),
+                ("right", &bd.right),
+                ("top", &bd.top),
+                ("bottom", &bd.bottom),
+            ] {
+                let style = match e.style {
+                    BorderStyle::None => {
+                        o.extend_from_slice(format!("<{tag}/>").as_bytes());
+                        continue;
+                    }
+                    BorderStyle::Thin => "thin",
+                    BorderStyle::Medium => "medium",
+                    BorderStyle::Thick => "thick",
+                    BorderStyle::Dashed => "dashed",
+                    BorderStyle::Dotted => "dotted",
+                    BorderStyle::Double => "double",
+                    BorderStyle::Hair => "hair",
+                };
+                o.extend_from_slice(format!("<{tag} style=\"{style}\">").as_bytes());
+                match e.color {
+                    Some([r, g, b]) => o.extend_from_slice(
+                        format!("<color rgb=\"FF{r:02X}{g:02X}{b:02X}\"/>").as_bytes(),
+                    ),
+                    None => o.extend_from_slice(b"<color auto=\"1\"/>"),
+                }
+                o.extend_from_slice(format!("</{tag}>").as_bytes());
+            }
+            o.extend_from_slice(b"<diagonal/></border>");
+        }
+        o.extend_from_slice(b"</borders>");
         o.extend_from_slice(b"<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
         o.extend_from_slice(format!("<cellXfs count=\"{}\">", self.xfs.len()).as_bytes());
-        for &(numfmt, font, fill, halign, wrap) in &self.xfs {
+        for &(numfmt, font, fill, border, halign, valign, wrap, indent) in &self.xfs {
             o.extend_from_slice(
-                format!("<xf numFmtId=\"{numfmt}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"0\" xfId=\"0\"")
+                format!("<xf numFmtId=\"{numfmt}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\"")
                     .as_bytes(),
             );
             if numfmt != 0 {
@@ -341,19 +508,33 @@ impl StyleOut {
             if fill != 0 {
                 o.extend_from_slice(b" applyFill=\"1\"");
             }
+            if border != 0 {
+                o.extend_from_slice(b" applyBorder=\"1\"");
+            }
             let h = match halign {
-                x if x == HAlign::Left as u8 => Some("left"),
-                x if x == HAlign::Center as u8 => Some("center"),
-                x if x == HAlign::Right as u8 => Some("right"),
-                _ => None,
+                HAlign::General => None,
+                HAlign::Left => Some("left"),
+                HAlign::Center => Some("center"),
+                HAlign::Right => Some("right"),
             };
-            if h.is_some() || wrap {
+            let v = match valign {
+                VAlign::Bottom => None,
+                VAlign::Top => Some("top"),
+                VAlign::Center => Some("center"),
+            };
+            if h.is_some() || v.is_some() || wrap || indent != 0 {
                 o.extend_from_slice(b" applyAlignment=\"1\"><alignment");
                 if let Some(h) = h {
                     o.extend_from_slice(format!(" horizontal=\"{h}\"").as_bytes());
                 }
+                if let Some(v) = v {
+                    o.extend_from_slice(format!(" vertical=\"{v}\"").as_bytes());
+                }
                 if wrap {
                     o.extend_from_slice(b" wrapText=\"1\"");
+                }
+                if indent != 0 {
+                    o.extend_from_slice(format!(" indent=\"{indent}\"").as_bytes());
                 }
                 o.extend_from_slice(b"/></xf>");
             } else {
@@ -386,6 +567,9 @@ struct Sst {
     map: FxHashMap<Box<str>, u32>,
     /// Approximate heap bytes held by `map`; deduplication stops past [`SST_DEDUPE_BYTES`].
     map_bytes: usize,
+    /// Rich-text items (inner XML of the `<si>`) -> index, kept in full (the number of rich
+    /// items is bounded at read time, see `crate::rich`).
+    rich: FxHashMap<Box<str>, u32>,
     unique: u32,
     count: u64,
 }
@@ -400,9 +584,27 @@ impl Sst {
             file: BufWriter::with_capacity(1 << 16, f),
             map: FxHashMap::default(),
             map_bytes: 0,
+            rich: FxHashMap::default(),
             unique: 0,
             count: 0,
         })
+    }
+
+    /// Adds the shared-string item made of the formatted runs `runs` (inner XML of `<si>`).
+    fn add_rich(&mut self, runs: &str) -> io::Result<u32> {
+        self.count += 1;
+        if let Some(&i) = self.rich.get(runs) {
+            return Ok(i);
+        }
+        let id = self.unique;
+        self.unique += 1;
+        if self.rich.len() < crate::rich::MAX_ENTRIES {
+            self.rich.insert(runs.into(), id);
+        }
+        self.file.write_all(b"<si>")?;
+        self.file.write_all(runs.as_bytes())?;
+        self.file.write_all(b"</si>")?;
+        Ok(id)
     }
 
     fn add(&mut self, s: &str) -> io::Result<u32> {
@@ -468,6 +670,14 @@ struct Writer<'a> {
     feed_rows: u64,
     feed_cols: Col,
     widths: Vec<Option<f32>>,
+    /// Merged ranges of the current feed (valid, disjoint, sorted by first row/column).
+    merges: Vec<CellRange>,
+    /// Whole-column styles (output xf ids; sorted, disjoint) and whole-row styles (feed row,
+    /// output xf id; ascending) of the current feed.
+    col_styles: Vec<(Col, Col, u32)>,
+    row_styles: Vec<(Row, u32)>,
+    /// Next entry of `row_styles` not written yet.
+    rs_pos: usize,
     done_rows: u64,
     total_rows: u64,
     /// Some cell carries `cm="1"`: `xl/metadata.xml` must be written.
@@ -485,6 +695,10 @@ struct Writer<'a> {
     keep: Option<&'a KeptParts>,
     /// Output sheet numbers (1-based) written with legacy comments.
     commented: Vec<(usize, usize)>,
+    /// The feed being written when it may hold rich text, and the feed's number of the row
+    /// being written (None: write plain text, e.g. for a table header row).
+    rich_feed: Option<&'a dyn SheetFeed>,
+    rich_row: Option<u64>,
 }
 
 /// Entry options: `est_bytes` is the expected uncompressed size (ZIP64 fields and parallel
@@ -576,35 +790,170 @@ impl Writer<'_> {
             b.extend_from_slice(b"/>");
         }
         b.extend_from_slice(b"</sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
-        // cols
-        let widths: Vec<(usize, f32)> = self
+        // cols: per-column widths and whole-column styles. A width gets its own element (as
+        // before); columns with only a style are grouped into runs of equal style.
+        let widths: Vec<Option<f32>> = self
             .widths
             .iter()
-            .enumerate()
-            .filter_map(|(i, w)| {
+            .map(|w| {
                 w.filter(|w| w.is_finite() && *w > 0.0)
-                    .map(|w| (i, w.min(255.0)))
+                    .map(|w| w.min(255.0))
             })
             .collect();
-        if !widths.is_empty() {
-            b.extend_from_slice(b"<cols>");
-            for (i, w) in widths {
-                let mut wb = Vec::new();
-                push_number(&mut wb, w as f64);
-                b.extend_from_slice(
-                    format!("<col min=\"{0}\" max=\"{0}\" width=\"", i + 1).as_bytes(),
-                );
-                b.extend_from_slice(&wb);
-                b.extend_from_slice(b"\" customWidth=\"1\"/>");
+        let styled_end = self.col_styles.last().map_or(0, |r| r.1 as usize + 1);
+        let ncols = widths.len().max(styled_end).min(MAX_COLS_XLSX as usize);
+        let mut col_style = vec![0u32; ncols];
+        for &(a, z, st) in &self.col_styles {
+            for c in a..=z.min(MAX_COLS_XLSX - 1) {
+                col_style[c as usize] = st;
             }
+        }
+        let width_of = |c: usize| widths.get(c).copied().flatten();
+        let mut cols_xml = Vec::new();
+        let mut c = 0usize;
+        while c < ncols {
+            let (w, st) = (width_of(c), col_style[c]);
+            if w.is_none() && st == 0 {
+                c += 1;
+                continue;
+            }
+            let mut last = c;
+            if w.is_none() {
+                while last + 1 < ncols && width_of(last + 1).is_none() && col_style[last + 1] == st
+                {
+                    last += 1;
+                }
+            }
+            cols_xml.extend_from_slice(
+                format!("<col min=\"{}\" max=\"{}\" width=\"", c + 1, last + 1).as_bytes(),
+            );
+            match w {
+                Some(w) => {
+                    push_number(&mut cols_xml, w as f64);
+                }
+                None => cols_xml.extend_from_slice(b"9.140625"),
+            }
+            cols_xml.push(b'"');
+            if st != 0 {
+                cols_xml.extend_from_slice(format!(" style=\"{st}\"").as_bytes());
+            }
+            if w.is_some() {
+                cols_xml.extend_from_slice(b" customWidth=\"1\"");
+            }
+            cols_xml.extend_from_slice(b"/>");
+            c = last + 1;
+        }
+        if !cols_xml.is_empty() {
+            b.extend_from_slice(b"<cols>");
+            b.extend_from_slice(&cols_xml);
             b.extend_from_slice(b"</cols>");
         }
+        self.rs_pos = self
+            .row_styles
+            .partition_point(|r| r.0 < (self.part_no as u64 - 1) * self.cap());
         b.extend_from_slice(b"<sheetData>");
         self.buf = b;
         if let Some(h) = self.header.clone() {
             self.write_header(&h)?;
         }
         Ok(())
+    }
+
+    /// First feed row of the current part.
+    fn part_lo(&self) -> u64 {
+        (self.part_no as u64 - 1) * self.cap()
+    }
+
+    /// Writes empty `<row s= customFormat=1/>` elements for the styled rows of this part before
+    /// feed row `upto` that no cell row has covered.
+    fn emit_styled_rows(&mut self, upto: u64) {
+        let lo = self.part_lo();
+        while let Some(&(r, st)) = self.row_styles.get(self.rs_pos) {
+            if r >= upto {
+                break;
+            }
+            self.rs_pos += 1;
+            if r < lo || st == 0 {
+                continue;
+            }
+            let row1 = r - lo + 1 + self.header_rows();
+            self.buf.extend_from_slice(
+                format!("<row r=\"{row1}\" s=\"{st}\" customFormat=\"1\"/>").as_bytes(),
+            );
+        }
+    }
+
+    /// Reads the merged ranges and whole-column / whole-row styles of the feed.
+    fn load_layout(&mut self, feed: &dyn SheetFeed) {
+        let (merges, bad) = crate::sheet::clean_merges(feed.merges());
+        if bad > 0 {
+            let name = self.base_name.clone();
+            self.warn(format!(
+                "{name}: {bad} invalid or overlapping merged ranges were not written"
+            ));
+        }
+        self.merges = merges;
+        let runs: Vec<(Col, Col, StyleId)> = feed
+            .col_styles()
+            .into_iter()
+            .filter(|&(a, z, _)| a <= z && a < MAX_COLS_XLSX)
+            .map(|(a, z, st)| (a, z.min(MAX_COLS_XLSX - 1), self.styles.get(st)))
+            .filter(|r| r.2 != 0)
+            .collect();
+        self.col_styles = crate::sheet::clean_col_runs(runs);
+        let mut rows: Vec<(Row, u32)> = feed
+            .row_styles()
+            .into_iter()
+            .filter(|&(r, _)| r < MAX_ROWS_XLSX)
+            .map(|(r, st)| (r, self.styles.get(st)))
+            .filter(|r| r.1 != 0)
+            .collect();
+        rows.sort_by_key(|r| r.0);
+        rows.dedup_by_key(|r| r.0);
+        self.row_styles = rows;
+        self.rs_pos = 0;
+    }
+
+    /// Writes `<mergeCells>` for the merged ranges that lie inside the current part; ranges
+    /// that straddle a part boundary (or reach past column XFD) are dropped with a warning.
+    fn write_merges(&mut self) {
+        let (lo, hi) = (self.part_lo(), self.part_lo() + self.cap());
+        let start = self.merges.partition_point(|m| m.r0 < lo);
+        let end = self.merges.partition_point(|m| m.r0 < hi);
+        let mut xml = Vec::new();
+        let (mut n, mut dropped) = (0usize, 0usize);
+        let off = self.header_rows();
+        for m in &self.merges[start..end] {
+            if m.r1 >= hi || m.c1 >= MAX_COLS_XLSX {
+                dropped += 1;
+                continue;
+            }
+            n += 1;
+            xml.extend_from_slice(
+                format!(
+                    "<mergeCell ref=\"{}:{}\"/>",
+                    vg_core::a1(m.r0 - lo + off, m.c0),
+                    vg_core::a1(m.r1 - lo + off, m.c1)
+                )
+                .as_bytes(),
+            );
+        }
+        if n > 0 {
+            self.buf
+                .extend_from_slice(format!("<mergeCells count=\"{n}\">").as_bytes());
+            self.buf.extend_from_slice(&xml);
+            self.buf.extend_from_slice(b"</mergeCells>");
+        }
+        if dropped > 0 {
+            let name = self
+                .sheets
+                .last()
+                .map(|x| x.name.clone())
+                .unwrap_or_default();
+            self.warn(format!(
+                "{name}: {dropped} merged ranges crossing a sheet split or column XFD were not written"
+            ));
+        }
     }
 
     fn write_header(&mut self, h: &[String]) -> Result<()> {
@@ -638,7 +987,9 @@ impl Writer<'_> {
 
     fn end_part(&mut self) -> Result<()> {
         let kept = self.kept_for_part().cloned();
+        self.emit_styled_rows(self.part_lo() + self.cap());
         self.buf.extend_from_slice(b"</sheetData>");
+        self.write_merges();
         // CT_Worksheet order: sheetData, ..., mergeCells, phoneticPr, conditionalFormatting,
         // dataValidations, hyperlinks, printOptions, pageMargins, pageSetup, headerFooter, ...,
         // drawing, legacyDrawing, ..., tableParts, extLst.
@@ -832,6 +1183,15 @@ impl Writer<'_> {
         }
         self.part_rows += 1;
         let row1 = self.part_rows + self.header_rows();
+        let feed_row = self.part_lo() + self.part_rows - 1;
+        self.emit_styled_rows(feed_row);
+        let row_style = match self.row_styles.get(self.rs_pos) {
+            Some(&(r, st)) if r == feed_row => {
+                self.rs_pos += 1;
+                st
+            }
+            _ => 0,
+        };
         let fixed;
         let cells = if self.part_no == 1
             && self
@@ -840,6 +1200,8 @@ impl Writer<'_> {
                 .any(|t| t.header_rows > 0 && t.range.r0 == row1 - 1)
         {
             fixed = self.table_headers(row1 - 1, cells);
+            // A table header is written as its column name: no rich text there.
+            self.rich_row = None;
             &fixed[..]
         } else {
             cells
@@ -848,7 +1210,14 @@ impl Writer<'_> {
         self.buf.extend_from_slice(b"<row r=\"");
         self.buf
             .extend_from_slice(itoa::Buffer::new().format(row1).as_bytes());
-        self.buf.extend_from_slice(b"\">");
+        self.buf.push(b'"');
+        if row_style != 0 {
+            self.buf.extend_from_slice(b" s=\"");
+            self.buf
+                .extend_from_slice(itoa::Buffer::new().format(row_style).as_bytes());
+            self.buf.extend_from_slice(b"\" customFormat=\"1\"");
+        }
+        self.buf.push(b'>');
         let open_len = self.buf.len();
         if cells.len() > MAX_COLS_XLSX as usize {
             let name = self
@@ -865,7 +1234,13 @@ impl Writer<'_> {
             self.cell(row1, c as Col, cell)?;
         }
         if self.buf.len() == open_len {
-            self.buf.truncate(start);
+            if row_style != 0 {
+                // A styled row without cells: `<row .../>`.
+                self.buf.truncate(open_len - 1);
+                self.buf.extend_from_slice(b"/>");
+            } else {
+                self.buf.truncate(start);
+            }
         } else {
             self.buf.extend_from_slice(b"</row>");
         }
@@ -968,8 +1343,17 @@ impl Writer<'_> {
                 return Ok(());
             }
             Raw::Text(s) => {
-                let s = self.limit_text(s, row1 - 1, c);
-                let idx = self.sst.add(&s)?;
+                let rich = match (self.rich_feed, self.rich_row) {
+                    (Some(f), Some(r)) if s.len() <= MAX_CELL_CHARS => f.rich_text(r, c),
+                    _ => None,
+                };
+                let idx = match rich {
+                    Some(runs) => self.sst.add_rich(&runs)?,
+                    None => {
+                        let s = self.limit_text(s, row1 - 1, c);
+                        self.sst.add(&s)?
+                    }
+                };
                 self.cell_open(row1, c, style, Some("s"));
                 self.buf.extend_from_slice(b"<v>");
                 self.buf
@@ -1130,6 +1514,10 @@ fn write_inner(
         feed_rows: 0,
         feed_cols: 0,
         widths: Vec::new(),
+        merges: Vec::new(),
+        col_styles: Vec::new(),
+        row_styles: Vec::new(),
+        rs_pos: 0,
         done_rows: 0,
         total_rows,
         uses_dynamic: false,
@@ -1139,6 +1527,8 @@ fn write_inner(
         table_parts: Vec::new(),
         keep: book.keep,
         commented: Vec::new(),
+        rich_feed: None,
+        rich_row: None,
     };
     w.styles.dxfs = match book.keep {
         Some(k) if k.any_cond_formats() => k.dxfs.clone(),
@@ -1154,16 +1544,26 @@ fn write_inner(
         w.feed_cols = feed
             .cols()
             .max(w.header.as_ref().map_or(0, |h| h.len() as Col));
-        w.widths = (0..w.feed_cols.min(MAX_COLS_XLSX))
+        // Columns past the data can carry widths too.
+        let width_cols = feed
+            .col_widths()
+            .iter()
+            .map(|r| r.1.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        w.widths = (0..w.feed_cols.max(width_cols).min(MAX_COLS_XLSX))
             .map(|c| feed.col_width(c))
             .collect();
         w.take_tables(book.tables);
+        w.load_layout(*feed);
         w.begin_part()?;
         let mut err: Option<CoreError> = None;
-        let res = feed.for_each_row(cancel, &mut |_, cells| {
+        w.rich_feed = feed.has_rich_text().then_some(*feed);
+        let res = feed.for_each_row(cancel, &mut |feed_row, cells| {
             if err.is_some() {
                 return;
             }
+            w.rich_row = Some(feed_row);
             if w.done_rows % 4096 == 0 {
                 if cancel.is_cancelled() {
                     err = Some(CoreError::Cancelled);
@@ -1194,6 +1594,9 @@ fn write_inner(
         w.feed_rows = 0;
         w.feed_cols = 0;
         w.widths.clear();
+        w.merges.clear();
+        w.col_styles.clear();
+        w.row_styles.clear();
         w.feed_tables.clear();
         w.part_no = 1;
         w.begin_part()?;
@@ -1228,6 +1631,12 @@ fn write_inner(
     }
     w.zip.write_all(b"</sst>")?;
 
+    if w.styles.xfs.len() > MAX_XFS_XLSX {
+        let n = w.styles.xfs.len();
+        w.warn(format!(
+            "the workbook has {n} distinct cell formats; Excel opens at most {MAX_XFS_XLSX} without repairing the file"
+        ));
+    }
     let styles = w.styles.xml();
     w.small("xl/styles.xml", &styles)?;
 
@@ -1262,13 +1671,40 @@ fn write_inner(
     } else {
         wb.extend_from_slice(b"<workbookPr/>");
     }
-    wb.extend_from_slice(b"<bookViews><workbookView activeTab=\"0\"/></bookViews><sheets>");
+    // Split parts of one feed share its state. The active tab must be a visible sheet.
+    let state_of = |s: &SheetOut| {
+        book.sheets
+            .get(s.feed)
+            .map_or(SheetState::Visible, |f| f.state())
+    };
+    let first_visible = w
+        .sheets
+        .iter()
+        .position(|s| state_of(s) == SheetState::Visible);
+    // Excel needs one visible sheet (it repairs the file otherwise): when every sheet is
+    // hidden, the first is written visible.
+    let active = first_visible.unwrap_or(0);
+    let force_visible = first_visible.is_none() && !w.sheets.is_empty();
+    if force_visible {
+        let name = w.sheets[0].name.clone();
+        w.warn(format!(
+            "every sheet was hidden; '{name}' is saved visible (Excel needs one visible sheet)"
+        ));
+    }
+    wb.extend_from_slice(
+        format!("<bookViews><workbookView activeTab=\"{active}\"/></bookViews><sheets>").as_bytes(),
+    );
     for (i, s) in w.sheets.iter().enumerate() {
         wb.extend_from_slice(b"<sheet name=\"");
         push_xml_attr(&mut wb, &s.name);
-        wb.extend_from_slice(
-            format!("\" sheetId=\"{}\" r:id=\"rId{}\"/>", i + 1, i + 1).as_bytes(),
-        );
+        wb.extend_from_slice(format!("\" sheetId=\"{}\"", i + 1).as_bytes());
+        match state_of(s) {
+            _ if force_visible && i == 0 => {}
+            SheetState::Visible => {}
+            SheetState::Hidden => wb.extend_from_slice(b" state=\"hidden\""),
+            SheetState::VeryHidden => wb.extend_from_slice(b" state=\"veryHidden\""),
+        }
+        wb.extend_from_slice(format!(" r:id=\"rId{}\"/>", i + 1).as_bytes());
     }
     wb.extend_from_slice(b"</sheets>");
     // External links of the opened file, parts verbatim: formulas keep their `[n]`.
@@ -1559,14 +1995,21 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            default_font: None,
+            live: None,
         };
-        let s = StyleOut::build(&st);
+        let mut s = StyleOut::build(&st);
         assert_eq!(s.numfmts, vec![(164, "0.000".into()), (165, "yyyy".into())]);
-        assert_eq!(s.get(1), s.get(2));
+        let (g1, g2) = (s.get(1), s.get(2));
+        assert_eq!(g1, g2);
         assert_eq!(s.get(0), 0);
         assert_eq!(s.get(5), 0, "unknown custom id falls back to General");
-        assert_eq!(s.xfs[s.get(3) as usize], (14, 1, 0, 0, false));
-        assert_eq!(s.xfs[s.get(4) as usize].2, 2);
+        let (g3, g4) = (s.get(3), s.get(4));
+        assert_eq!(
+            s.xfs[g3 as usize],
+            (14, 1, 0, 0, HAlign::General, VAlign::Bottom, false, 0)
+        );
+        assert_eq!(s.xfs[g4 as usize].2, 2);
         let xml = String::from_utf8(s.xml()).unwrap();
         let order = [
             "<numFmts",

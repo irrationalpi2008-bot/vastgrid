@@ -6,6 +6,9 @@
 /// (see `Document::dropped_on_save`): saving would silently lose the missing rows.
 const ROW_LOSS_MARK: &str = "saving will lose rows";
 
+/// What a CSV save says about formatting: a CSV file holds values only.
+pub const CSV_FORMATTING_LOSS: &str = "formatting (fonts, colours, borders, alignment, number formats, merged cells): a CSV file holds values only";
+
 /// Whether a `dropped_on_save` entry says that rows would be lost.
 pub fn is_row_loss(entry: &str) -> bool {
     entry.contains(ROW_LOSS_MARK)

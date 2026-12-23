@@ -355,6 +355,27 @@ fn scalar_params_lift_references_in_spilling_formulas() {
     assert_eq!(e.value(S, at("F3")), Some(n(0.0)));
 }
 
+/// COUNTIFS criteria at argument 64 and later are lifted too (vg-fn's mask repeats its top two
+/// bits past 64 arguments).
+#[test]
+fn countifs_criteria_past_argument_64_lift() {
+    let f = format!("COUNTIFS({}A1:A3,D1:D3)", "A1:A3,\">0\",".repeat(32));
+    let p = lift_book();
+    let mut e = dyn_eng();
+    e.set_formula(S, at("F1"), &f).unwrap();
+    recalc(&mut e, &p);
+    assert_eq!(e.spill_range(S, at("F1")), Some(rng("F1", "F3")));
+    assert_eq!(e.value(S, at("F1")), Some(n(1.0)));
+    assert_eq!(e.value(S, at("F2")), Some(n(1.0)));
+    assert_eq!(e.value(S, at("F3")), Some(n(0.0)));
+    // An inline array there is lifted in a legacy formula too.
+    let f = format!(
+        "SUM(COUNTIFS({}A1:A3,{{1,2,9}}))",
+        "A1:A3,\">0\",".repeat(32)
+    );
+    assert_eq!(lift_eval(&f, false), n(2.0));
+}
+
 /// Inline arrays are lifted in those parameters in legacy formulas too.
 #[test]
 fn scalar_params_lift_inline_arrays() {

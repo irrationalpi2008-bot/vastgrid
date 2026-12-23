@@ -2158,6 +2158,23 @@ mod tests {
         );
     }
 
+    /// `array_param` must select the same arguments as the mask rule vg-fn's `lift_arrays`
+    /// uses, including past argument 64.
+    #[test]
+    fn array_param_matches_vg_fn_mask_bit() {
+        for s in vg_fn::default_registry().iter() {
+            let mask = crate::scalar_params::array_params(s.name);
+            for i in 0..255 {
+                assert_eq!(
+                    crate::scalar_params::array_param(s.name, i),
+                    vg_fn::util::mask_bit(mask, i),
+                    "{} arg {i}",
+                    s.name
+                );
+            }
+        }
+    }
+
     /// Every parameter listed by `array_params` must lift an inline array in vg-fn (the
     /// evaluator only converts references there to arrays; vg-fn does the lifting).
     #[test]
@@ -2169,28 +2186,45 @@ mod tests {
             data: vec![Value::Number(1.0), Value::Number(1.0)],
         })));
         let mut bad = Vec::new();
-        let mut seen = 0;
+        let (mut seen, mut past_64) = (0, 0);
         for s in reg.iter() {
             let mask = crate::scalar_params::array_params(s.name);
             if mask == 0 {
                 continue;
             }
             seen += 1;
-            let n = s.max_args.min(8).max(s.min_args) as usize;
-            for i in 0..n {
-                if mask & (1 << i) == 0 {
-                    continue;
-                }
-                let mut a = vec![Arg::Val(Value::Number(1.0)); n];
-                a[i] = arr.clone();
-                if !matches!((s.imp)(&CallCtx { ctx: &Ones }, &a), Value::Array(_)) {
-                    bad.push(format!("{} arg {i} of {n}", s.name));
+            let small = s.max_args.min(8).max(s.min_args) as usize;
+            // Variadic functions (the *IFS) also at argument 64 and later, with an even and an
+            // odd argument count.
+            let counts: &[usize] = if s.max_args == 255 {
+                &[small, 68, 69]
+            } else {
+                &[small]
+            };
+            for &n in counts {
+                let from = if n > 64 { 62 } else { 0 };
+                for i in from..n {
+                    if !crate::scalar_params::array_param(s.name, i) {
+                        continue;
+                    }
+                    if i >= 64 {
+                        past_64 += 1;
+                    }
+                    let mut a = vec![Arg::Val(Value::Number(1.0)); n];
+                    a[i] = arr.clone();
+                    if !matches!((s.imp)(&CallCtx { ctx: &Ones }, &a), Value::Array(_)) {
+                        bad.push(format!("{} arg {i} of {n}", s.name));
+                    }
                 }
             }
         }
         assert_eq!(
             seen, 25,
             "every array_params entry names a registered function"
+        );
+        assert!(
+            past_64 >= 10,
+            "the *IFS criteria past argument 64 are checked"
         );
         assert!(bad.is_empty(), "not lifted by vg-fn:\n{}", bad.join("\n"));
     }

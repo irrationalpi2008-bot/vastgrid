@@ -115,6 +115,25 @@ What works today on `main`:
   of it) grows it by a row (or column), as Excel's AutoCorrect does; a calculated column fills the
   new row. Filter and sort state of the table's AutoFilter is kept.
 - `HYPERLINK` shows its friendly name (or the link text); the cell is not clickable.
+- Cell formatting, end to end: bold, italic, underline (single/double), strikethrough, font name
+  and size, font and fill colour, borders (outline, all, inside, per side; thin to thick, dashed,
+  dotted, double, hair; any colour), horizontal and vertical alignment, indent, wrap text, merged
+  cells (merge, merge & centre, merge across, unmerge) and the number-format categories General,
+  Number, Currency, Accounting, Date, Time, Percentage, Fraction, Scientific, Text and Custom
+  (validated). Use the formatting toolbar, the **Format** menu, the Format Cells dialog (`Ctrl+1`)
+  or the shortcuts below; a format painter copies a cell's format onto the next selection. All of
+  it is undoable, read from and written to XLSX (fonts, fills, borders, alignment, `<mergeCells>`,
+  column and row styles) and drawn by the grid. Formatting whole columns or rows is one entry
+  however long the sheet is (a million-row column costs the same as a cell); a CSV keeps values
+  only, and saving a formatted sheet as CSV asks first and says formatting is lost. Copy, cut, paste (not Paste Special Values/Formulas), the fill handle and `Ctrl+D`/`Ctrl+R` carry
+  formats; Paste Special **Formats** pastes only them. Rows grow to fit wrapped text and larger
+  fonts in the cells shown. A formatted cell below or right of the data extends the sheet's used
+  range, as in Excel: it is saved (as an empty cell) and a CSV save writes the empty rows and columns
+  up to it. Merged cells
+  are not shown while a sort or filter is active. Limits: the bundled font has no bold face, so
+  bold is drawn by overstriking; font names other than monospace families draw in the app font;
+  row heights are not saved to files; merged cells are not copied by paste; theme and indexed
+  colours of files you open are not mapped and diagonal borders are dropped.
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 
@@ -130,7 +149,7 @@ hold form controls are not kept. A table keeps its name, range, columns, formula
 filter buttons, filter and sort state and style, but not its column formatting (filter settings
 of a deleted column are dropped, and the save warning says so). Pasting or filling next to a table
 does not extend it. Charts, drawings, images, pivot tables, macros, embedded
-objects, data validation, merged cells, hyperlinks, slicers and the like are dropped, and a
+objects, data validation, hyperlinks, slicers and the like are dropped, and a
 warning lists each of them (per sheet where it applies) in the save confirmation before the file
 is written. Files written by vastgrid have not yet been opened in a real Excel. Saving also fails
 above 1,048,576 rows (save as CSV instead); no native macOS menu bar, partial screen-reader
@@ -141,6 +160,20 @@ shaping of complex scripts).
 - The XLSX memory budget (`ReadOptions::memory_budget`) is on by default at 2 GiB for the whole
   workbook: a sheet that does not fit is truncated at a row boundary and a warning says so (the
   truncated rows are also listed as lost when saving). `ReadOptions` can raise it or turn it off.
+- A cell holds at most 32,767 characters, counted in UTF-16 units as Excel does. Typing, pasting
+  or replacing text beyond that is refused with an error and changes nothing. A CSV field that
+  long is cut to the limit on load, as Excel does on import, and the cut is listed in the
+  warnings. XLSX text is never cut silently on save.
+- Sheets hidden or "very hidden" in an opened XLSX keep that state on save. Neither has a tab and
+  there is no Unhide command yet, so a hidden sheet stays out of reach (but is saved); the app
+  opens on the first sheet that has a tab.
+- Rich text (bold, colour, font runs inside a cell) is kept for cells you do not edit, in
+  shared and inline strings; an edited cell becomes plain text. At most 50,000 distinct rich
+  strings (16 MiB of formatting, 500,000 cells) are kept per workbook, and runs over 8 KiB each
+  or 64 KiB per string are not; whatever does not fit is saved as plain text and the save warning
+  counts it. Phonetic (furigana) runs are not kept.
+- LET and LAMBDA parameter names are shown as typed and written with Excel's `_xlpm.` prefix on
+  save (including inside MAP, REDUCE, SCAN, BYROW, BYCOL and MAKEARRAY lambdas).
 - Copy and cut of up to 100,000 cells are built on the UI thread (so formulas and formats can be
   pasted back); larger copies are built on a worker as plain text.
 - The first rows of a big XLSX appear without waiting for all of its shared strings: a sheet waits
@@ -228,6 +261,9 @@ handy for trying the grid. Numbers accept `_`, `,` and `k`/`M` suffixes.
 | Cut / Copy / Paste | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
 | Paste Special | `Ctrl+Alt+V` (macOS: `Ctrl+Cmd+V`) |
 | Select all | `Ctrl+A` |
+| Bold / Italic / Underline / Strikethrough | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+5` |
+| Format Cells dialog | `Ctrl+1` |
+| Number formats | `Ctrl+Shift+~` General, `!` Number, `$` Currency, `%` Percentage, `^` Scientific, `#` Date, `@` Time |
 | Move | Arrow keys, `Page Up` / `Page Down`, `Home` / `End` |
 | Jump to the edge of the data | `Ctrl+Arrow`, `Ctrl+Home`, `Ctrl+End` |
 | Extend the selection | `Shift` + any move |

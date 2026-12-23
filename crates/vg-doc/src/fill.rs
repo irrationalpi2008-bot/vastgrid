@@ -54,6 +54,8 @@ struct SeedInfo {
     /// Number format for filled cells: the effective format of the seed (override, column
     /// or source style), else the auto format of a numeric source text.
     out_code: Option<Arc<str>>,
+    /// The seed's format (copied to the filled cells).
+    style: vg_core::StyleId,
 }
 
 /// The direction `target` extends `source` in, or None when they are equal.
@@ -244,6 +246,7 @@ impl Document {
             formula,
             edit: edit.filter(|e| !e.formula).cloned(),
             out_code,
+            style: data.style(r, c),
         })
     }
 
@@ -388,6 +391,7 @@ impl Document {
                 .any(|b| b.range.contains(CellRef { row: r, col: c }))
         };
         let mut changes = Vec::new();
+        let mut style_items: FxHashMap<(Row, Col), vg_core::StyleId> = FxHashMap::default();
         let mut appended = data.overlay.appended;
         for (li, (line, plan)) in seeds.iter().zip(&plans).enumerate() {
             for (ti, &(pos, axis)) in targets.iter().enumerate() {
@@ -400,6 +404,7 @@ impl Document {
                     (r, axis as Col, r, seed.c0 + o as Col)
                 };
                 let s = &line[o];
+                style_items.insert((r, c), s.style);
                 let (value_out, code) = match plan.at(pos) {
                     Gen::Copy(o) => {
                         let s = &line[o];
@@ -480,7 +485,7 @@ impl Document {
                     .col_fmt
                     .get(&c)
                     .cloned()
-                    .or_else(|| style_code(&styles, &*backend, data.style(r, c)));
+                    .or_else(|| style_code(&styles, &*backend, s.style));
                 let new_fmt = if code == base {
                     None
                 } else {
@@ -501,7 +506,9 @@ impl Document {
                 });
             }
         }
-        if changes.is_empty() && appended == data.overlay.appended {
+        let style_change = self.style_assign(&data, &style_items);
+        if changes.is_empty() && appended == data.overlay.appended && style_change.cells.is_empty()
+        {
             return Ok(());
         }
         {
@@ -520,11 +527,18 @@ impl Document {
                 }
             }
         }
-        let cmd = Command::Cells {
+        let mut cmds = vec![Command::Cells {
             sheet,
             changes,
             appended: (data.overlay.appended, appended),
-        };
+        }];
+        if !style_change.cells.is_empty() {
+            cmds.push(Command::Style {
+                sheet,
+                change: style_change,
+            });
+        }
+        let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
         self.record(cmd);
         Ok(())

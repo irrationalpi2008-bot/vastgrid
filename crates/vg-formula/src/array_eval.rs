@@ -382,15 +382,44 @@ fn wrap_single(e: &mut Expr) {
     *e = single(x);
 }
 
+/// Names in scope for [`intersect_in_place`]: LET-bound names (innermost last) and the
+/// caller's answer for the workbook's names.
+struct Scope<'a> {
+    range_name: &'a dyn Fn(&str) -> bool,
+    /// (name as written, stands for more than one cell).
+    scope: Vec<(String, bool)>,
+}
+
+impl Scope<'_> {
+    fn is_range(&self, n: &str) -> bool {
+        match self
+            .scope
+            .iter()
+            .rev()
+            .find(|(b, _)| b.eq_ignore_ascii_case(n))
+        {
+            Some(&(_, range)) => range,
+            None => (self.range_name)(n),
+        }
+    }
+}
+
+fn scope(range_name: &dyn Fn(&str) -> bool) -> Scope<'_> {
+    Scope {
+        range_name,
+        scope: Vec::new(),
+    }
+}
+
 /// Makes the implicit intersection legacy Excel applies explicit in `e`, in place:
 /// `SINGLE(x)` (shown as `@x`) wherever a multi-cell reference, a range name or a
 /// range-returning call reaches a place that takes one value (an operator operand, a scalar
 /// parameter, the formula's result). `want` is true in such a place. Returns whether
 /// anything changed. Nothing is copied: only the `SINGLE` nodes are allocated.
-fn intersect_in_place(e: &mut Expr, want: bool, range_name: &dyn Fn(&str) -> bool) -> bool {
+fn intersect_in_place(e: &mut Expr, want: bool, cx: &mut Scope<'_>) -> bool {
     match e {
         Expr::Name(n) => {
-            let wrap = want && range_name(n);
+            let wrap = want && cx.is_range(n);
             if wrap {
                 wrap_single(e);
             }
@@ -408,12 +437,39 @@ fn intersect_in_place(e: &mut Expr, want: bool, range_name: &dyn Fn(&str) -> boo
             wrap
         }
         Expr::Binary(_, a, b) => {
-            let x = intersect_in_place(a, true, range_name);
-            intersect_in_place(b, true, range_name) || x
+            let x = intersect_in_place(a, true, cx);
+            intersect_in_place(b, true, cx) || x
         }
-        Expr::Unary(_, x) | Expr::Percent(x) => intersect_in_place(x, true, range_name),
+        Expr::Unary(_, x) | Expr::Percent(x) => intersect_in_place(x, true, cx),
         // Already explicit.
         Expr::Call { name, .. } if name == "SINGLE" => false,
+        // LET: a bound name is a range when its value is; the result passes through.
+        Expr::Call { name, args } if name == "LET" => {
+            let mark = cx.scope.len();
+            let mut changed = false;
+            let last = args.len().saturating_sub(1);
+            let mut i = 0;
+            while i + 1 < last {
+                let (head, tail) = args.split_at_mut(i + 1);
+                let value = &mut tail[0];
+                changed |= intersect_in_place(value, false, cx);
+                let range = match &*value {
+                    Expr::Name(v) => cx.is_range(v),
+                    v => multi(v),
+                };
+                if let Expr::Name(n) = &head[i] {
+                    cx.scope.push((n.clone(), range));
+                }
+                i += 2;
+            }
+            if let Some(body) = args.last_mut() {
+                changed |= intersect_in_place(body, want, cx);
+            }
+            cx.scope.truncate(mark);
+            changed
+        }
+        // Lambdas do not occur in legacy formulas: left as written.
+        Expr::Call { name, .. } if name == "LAMBDA" => false,
         Expr::Call { name, args } => {
             let n = name.as_str();
             // Looked up once per call, and only when an argument's place matters.
@@ -450,7 +506,7 @@ fn intersect_in_place(e: &mut Expr, want: bool, range_name: &dyn Fn(&str) -> boo
                 } else {
                     lifted(n, i)
                 };
-                changed |= intersect_in_place(a, want_i, range_name);
+                changed |= intersect_in_place(a, want_i, cx);
             }
             let wrap = want && LEGACY_REF_FUNCS.contains(&n) && may_return_range(e);
             if wrap {
@@ -467,7 +523,7 @@ fn intersect_in_place(e: &mut Expr, want: bool, range_name: &dyn Fn(&str) -> boo
 /// [`implicit_intersection`] in place, for the engine (which owns the parsed formula):
 /// returns whether anything changed.
 pub(crate) fn implicit_intersection_mut(e: &mut Expr, range_name: &dyn Fn(&str) -> bool) -> bool {
-    intersect_in_place(e, true, range_name)
+    intersect_in_place(e, true, &mut scope(range_name))
 }
 
 /// Makes the implicit intersection of an ordinary (legacy, pre-dynamic-array) formula
@@ -490,7 +546,7 @@ pub(crate) fn implicit_intersection_mut(e: &mut Expr, range_name: &dyn Fn(&str) 
 /// `|_| true` is always safe for evaluation: `@` of a single value is that value.
 pub fn implicit_intersection(e: &Expr, range_name: &dyn Fn(&str) -> bool) -> Option<Expr> {
     let mut x = e.clone();
-    intersect_in_place(&mut x, true, range_name).then_some(x)
+    intersect_in_place(&mut x, true, &mut scope(range_name)).then_some(x)
 }
 
 /// `e` without any `SINGLE` (`@`) call.
@@ -773,6 +829,26 @@ mod tests {
             None,
             "an @ Excel would not show is kept"
         );
+    }
+
+    #[test]
+    fn let_names_follow_their_values() {
+        let ctx = ParseCtx {
+            sheet: SheetId(0),
+            sheet_names: vec![],
+        };
+        let at = |src: &str| {
+            let e = parse(src, &ctx).unwrap();
+            crate::print_with_at(&implicit_intersection(&e, &|_| true).unwrap_or(e))
+        };
+        assert_eq!(
+            at("_xlfn.LET(_xlpm.x,A1,_xlpm.x*10)"),
+            "LET(_xlpm.x,A1,_xlpm.x*10)"
+        );
+        assert_eq!(at("LET(x,A1:A3,x*10)"), "LET(x,A1:A3,@x*10)");
+        assert_eq!(at("LET(x,A1:A3,y,x,SUM(y))"), "LET(x,A1:A3,y,x,SUM(y))");
+        assert_eq!(at("LET(x,A1,y,x,y+Rng)"), "LET(x,A1,y,x,y+@Rng)");
+        assert_eq!(at("LAMBDA(v,v*2)(A1)"), "LAMBDA(v,v*2)(A1)");
     }
 
     #[test]

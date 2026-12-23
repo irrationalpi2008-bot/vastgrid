@@ -10,8 +10,9 @@ use rustc_hash::FxHashMap;
 use std::io::Read;
 use std::sync::Arc;
 use vg_core::{
-    CellXf, CoreError, DateSystem, DefinedName, HAlign, Result, SheetId, StyleId, StyleSheet,
-    WorkbookProps, MAX_CELL_CHARS,
+    Border, BorderStyle, Borders, CellXf, CoreError, DateSystem, DefinedName, HAlign, Result,
+    SheetId, StyleId, StyleSheet, Underline, VAlign, WorkbookProps, DEFAULT_FONT_HALF_PTS,
+    MAX_CELL_CHARS,
 };
 
 /// Text captured for one cell / shared string is capped (the rest is dropped with a warning).
@@ -29,6 +30,7 @@ pub(crate) enum SheetKind {
 pub(crate) struct SheetEntry {
     pub name: String,
     pub hidden: bool,
+    pub very_hidden: bool,
     pub part: Option<String>,
     pub kind: SheetKind,
 }
@@ -138,6 +140,7 @@ pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
                             name: attr(e, b"name")
                                 .unwrap_or_else(|| format!("Sheet{}", s.sheets.len() + 1)),
                             hidden: state == "hidden" || state == "veryHidden",
+                            very_hidden: state == "veryHidden",
                             part: rel.filter(|r| !r.external).map(|r| r.target.clone()),
                             kind,
                         });
@@ -200,6 +203,8 @@ impl Styles {
             sheet: Arc::new(StyleSheet {
                 custom_numfmts: Vec::new(),
                 xfs: vec![CellXf::default()],
+                default_font: None,
+                live: None,
             }),
             xf_map: vec![0],
             is_date: vec![false],
@@ -220,8 +225,44 @@ struct Font {
     bold: bool,
     italic: bool,
     color: Option<[u8; 3]>,
-    /// size, name, underline, strike: anything the writer cannot reproduce.
-    extra: String,
+    underline: Underline,
+    strike: bool,
+    /// Size in half-points (`None` = no `<sz>`).
+    size: Option<u16>,
+    name: Option<Arc<str>>,
+    /// Superscript/subscript, outline or shadow: not carried by `CellXf`.
+    effects: bool,
+}
+
+/// One `<border>`: the four edges plus whether a diagonal line is used.
+#[derive(Default, Clone, Copy)]
+struct RawBorder {
+    edges: Borders,
+    diagonal: bool,
+}
+
+fn border_style(s: &str) -> BorderStyle {
+    match s {
+        "none" => BorderStyle::None,
+        "thin" => BorderStyle::Thin,
+        "medium" => BorderStyle::Medium,
+        "thick" => BorderStyle::Thick,
+        "dotted" => BorderStyle::Dotted,
+        "double" => BorderStyle::Double,
+        "hair" => BorderStyle::Hair,
+        // dashed, mediumDashed, dashDot, dashDotDot, slantDashDot, mediumDashDot, ...
+        s if s.contains("ash") => BorderStyle::Dashed,
+        _ => BorderStyle::Thin,
+    }
+}
+
+fn edge_mut(b: &mut Borders, i: usize) -> &mut Border {
+    match i {
+        0 => &mut b.left,
+        1 => &mut b.right,
+        2 => &mut b.top,
+        _ => &mut b.bottom,
+    }
 }
 
 #[derive(Default, Clone)]
@@ -233,6 +274,8 @@ struct RawXf {
     xf_id: usize,
     apply_numfmt_off: bool,
     halign: HAlign,
+    valign: VAlign,
+    indent: u8,
     wrap: bool,
 }
 
@@ -277,7 +320,9 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
     let mut fonts: Vec<Font> = Vec::new();
     let mut fills: Vec<Option<[u8; 3]>> = Vec::new();
     let mut fill_solid = false;
-    let mut borders: Vec<bool> = Vec::new();
+    let mut borders: Vec<RawBorder> = Vec::new();
+    // Edge (0 left, 1 right, 2 top, 3 bottom, 4 diagonal) whose element is open.
+    let mut cur_edge: Option<usize> = None;
     let mut style_xfs: Vec<u32> = Vec::new();
     let mut xfs: Vec<RawXf> = Vec::new();
     let mut dxfs: Vec<Vec<u8>> = Vec::new();
@@ -369,14 +414,33 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
                                 b"b" => f.bold = on_flag(e),
                                 b"i" => f.italic = on_flag(e),
                                 b"color" => f.color = rgb(e),
-                                b"sz" | b"name" | b"u" | b"strike"
-                                    if n != b"strike" || on_flag(e) =>
-                                {
-                                    f.extra.push_str(&String::from_utf8_lossy(n));
-                                    f.extra.push('=');
-                                    f.extra.push_str(&attr(e, b"val").unwrap_or_default());
-                                    f.extra.push(';');
+                                b"u" => {
+                                    f.underline = match attr(e, b"val").as_deref() {
+                                        None | Some("single") | Some("singleAccounting") => {
+                                            Underline::Single
+                                        }
+                                        Some("double") | Some("doubleAccounting") => {
+                                            Underline::Double
+                                        }
+                                        _ => Underline::None,
+                                    }
                                 }
+                                b"strike" => f.strike = on_flag(e),
+                                b"sz" => {
+                                    f.size = attr(e, b"val")
+                                        .and_then(|v| v.trim().parse::<f64>().ok())
+                                        .filter(|v| v.is_finite() && *v > 0.0 && *v < 4096.0)
+                                        .map(|v| (v * 2.0).round() as u16)
+                                        .filter(|&h| h > 0);
+                                }
+                                b"name" => f.name = attr(e, b"val").map(|v| Arc::from(v.as_str())),
+                                b"vertAlign" => {
+                                    f.effects |= !matches!(
+                                        attr(e, b"val").as_deref(),
+                                        None | Some("baseline")
+                                    )
+                                }
+                                b"outline" | b"shadow" => f.effects |= on_flag(e),
                                 _ => {}
                             }
                         }
@@ -396,16 +460,45 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
                         }
                     }
                     (Sect::Borders, b"border") => {
-                        borders.push(false);
+                        borders.push(RawBorder::default());
+                        cur_edge = None;
                     }
                     (
                         Sect::Borders,
                         b"left" | b"right" | b"top" | b"bottom" | b"start" | b"end" | b"diagonal",
                     ) => {
-                        let styled = attr(e, b"style").is_some_and(|s| s != "none");
-                        if styled {
+                        let st = attr(e, b"style")
+                            .map(|s| border_style(&s))
+                            .unwrap_or(BorderStyle::None);
+                        let idx = match n {
+                            b"left" | b"start" => 0,
+                            b"right" | b"end" => 1,
+                            b"top" => 2,
+                            b"bottom" => 3,
+                            _ => 4,
+                        };
+                        cur_edge = start.then_some(idx);
+                        if st != BorderStyle::None {
                             if let Some(b) = borders.last_mut() {
-                                *b = true;
+                                if idx == 4 {
+                                    b.diagonal = true;
+                                } else {
+                                    let ed = edge_mut(&mut b.edges, idx);
+                                    // `start`/`end` never override an explicit left/right.
+                                    if ed.is_none() || matches!(n, b"left" | b"right") {
+                                        *ed = Border::new(st, None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (Sect::Borders, b"color") => {
+                        if let (Some(i), Some(b)) = (cur_edge, borders.last_mut()) {
+                            if i < 4 {
+                                let ed = edge_mut(&mut b.edges, i);
+                                if !ed.is_none() {
+                                    ed.color = rgb(e);
+                                }
                             }
                         }
                     }
@@ -440,6 +533,14 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
                                 _ => HAlign::General,
                             };
                             xf.wrap = truthy(attr(e, b"wrapText"));
+                            xf.valign = match attr(e, b"vertical").as_deref() {
+                                Some("top") | Some("justify") | Some("distributed") => VAlign::Top,
+                                Some("center") => VAlign::Center,
+                                _ => VAlign::Bottom,
+                            };
+                            xf.indent = attr(e, b"indent")
+                                .and_then(|v| v.trim().parse::<u32>().ok())
+                                .map_or(0, |v| v.min(255) as u8);
                         }
                     }
                     _ => {}
@@ -453,6 +554,11 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
                     | b"tableStyles" => {
                         in_dxfs = false;
                         sect = Sect::None
+                    }
+                    b"left" | b"right" | b"top" | b"bottom" | b"start" | b"end" | b"diagonal"
+                        if sect == Sect::Borders =>
+                    {
+                        cur_edge = None
                     }
                     _ => {}
                 }
@@ -468,13 +574,11 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
     Ok(st)
 }
 
-type XfKey = (u32, bool, bool, u8, bool, Option<[u8; 3]>, Option<[u8; 3]>);
-
 fn build_styles(
     numfmts: Vec<(u32, Arc<str>)>,
     fonts: Vec<Font>,
     fills: Vec<Option<[u8; 3]>>,
-    borders: Vec<bool>,
+    borders: Vec<RawBorder>,
     style_xfs: Vec<u32>,
     mut raw: Vec<RawXf>,
 ) -> Styles {
@@ -482,14 +586,17 @@ fn build_styles(
         raw.push(RawXf::default());
     }
     let default_font = fonts.first().cloned().unwrap_or_default();
+    // Sizes and names equal to the default font's are stored as "default" (0 / None).
+    let default_size = default_font.size.unwrap_or(DEFAULT_FONT_HALF_PTS);
     let mut xfs: Vec<CellXf> = Vec::new();
-    let mut dedupe: FxHashMap<XfKey, StyleId> = FxHashMap::default();
+    let mut dedupe: FxHashMap<CellXf, StyleId> = FxHashMap::default();
     let mut xf_map = Vec::with_capacity(raw.len());
-    let (mut uses_border, mut uses_font) = (false, false);
+    let (mut uses_diag, mut uses_effects) = (false, false);
     for r in &raw {
         let font = fonts.get(r.font).cloned().unwrap_or_default();
-        uses_border |= borders.get(r.border).copied().unwrap_or(false);
-        uses_font |= font.extra != default_font.extra;
+        let border = borders.get(r.border).copied().unwrap_or_default();
+        uses_diag |= border.diagonal;
+        uses_effects |= font.effects;
         let numfmt_id = if r.apply_numfmt_off {
             style_xfs.get(r.xf_id).copied().unwrap_or(0)
         } else {
@@ -503,25 +610,40 @@ fn build_styles(
             wrap: r.wrap,
             font_color: font.color,
             fill: fills.get(r.fill).copied().flatten(),
+            underline: font.underline,
+            strike: font.strike,
+            font_size: font.size.filter(|&h| h != default_size).unwrap_or(0),
+            font_name: font
+                .name
+                .filter(|n| default_font.name.as_deref() != Some(&**n)),
+            borders: border.edges,
+            valign: r.valign,
+            indent: r.indent,
         };
-        let key = (
-            xf.numfmt_id,
-            xf.bold,
-            xf.italic,
-            xf.halign as u8,
-            xf.wrap,
-            xf.font_color,
-            xf.fill,
-        );
-        let id = *dedupe.entry(key).or_insert_with(|| {
-            xfs.push(xf);
-            (xfs.len() - 1) as StyleId
-        });
+        let id = match dedupe.get(&xf) {
+            Some(&id) => id,
+            None => {
+                let id = xfs.len() as StyleId;
+                dedupe.insert(xf.clone(), id);
+                xfs.push(xf);
+                id
+            }
+        };
         xf_map.push(id);
     }
+    let default_font = default_font.name.as_deref().map(|n| {
+        (
+            Arc::<str>::from(n),
+            default_font.size.unwrap_or(DEFAULT_FONT_HALF_PTS),
+        )
+    });
+    let default_font =
+        default_font.filter(|(n, h)| &**n != "Calibri" || *h != DEFAULT_FONT_HALF_PTS);
     let sheet = StyleSheet {
         custom_numfmts: numfmts,
         xfs,
+        default_font,
+        live: None,
     };
     let is_date = sheet
         .xfs
@@ -529,11 +651,11 @@ fn build_styles(
         .map(|x| numfmt_is_date(x.numfmt_id, sheet.custom_code(x.numfmt_id)))
         .collect();
     let mut features = Vec::new();
-    if uses_border {
-        features.push("cell borders".to_string());
+    if uses_diag {
+        features.push("diagonal borders".to_string());
     }
-    if uses_font {
-        features.push("font sizes/names/underline".to_string());
+    if uses_effects {
+        features.push("font superscript/subscript/outline/shadow".to_string());
     }
     Styles {
         sheet: Arc::new(sheet),
@@ -557,6 +679,9 @@ pub(crate) struct SstCounters {
 pub(crate) trait SstSink {
     /// Takes the next string. `Ok(false)` stops the read (the memory budget refused it).
     fn push(&mut self, s: &str) -> Result<bool>;
+    /// Called just before [`SstSink::push`] for a string that has formatted runs: `runs` holds
+    /// them (inner XML of the item), or None when they were too large or malformed to keep.
+    fn rich(&mut self, _runs: Option<&str>) {}
 }
 
 /// Reads sharedStrings.xml and hands every string, in index order, to `sink` (rich-text runs
@@ -567,14 +692,19 @@ pub(crate) fn read_sst<R: Read>(r: R, sink: &mut impl SstSink) -> Result<SstCoun
     let mut info = SstCounters::default();
     let mut text: Vec<u8> = Vec::new();
     let (mut in_si, mut in_t, mut rph, mut rich) = (false, false, 0u32, false);
+    let mut runs = crate::rich::RunCollector::default();
     loop {
         let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+        if in_si && rph == 0 {
+            runs.feed(&ev);
+        }
         match ev {
             Event::Start(ref e) => match e.local_name().as_ref() {
                 b"si" => {
                     in_si = true;
                     rich = false;
                     text.clear();
+                    runs.reset();
                 }
                 b"rPh" => rph += 1,
                 b"t" if in_si && rph == 0 => in_t = true,
@@ -613,6 +743,9 @@ pub(crate) fn read_sst<R: Read>(r: R, sink: &mut impl SstSink) -> Result<SstCoun
                         info.too_long += 1;
                     }
                     info.rich += rich as usize;
+                    if rich {
+                        sink.rich(runs.runs());
+                    }
                     if !sink.push(&s)? {
                         break;
                     }
@@ -757,8 +890,7 @@ mod tests {
             st.sheet.custom_code(200).is_none(),
             "dxf numFmts are not cell formats"
         );
-        assert!(st.features.contains(&"cell borders".to_string()));
-        assert!(st.features.iter().any(|f| f.starts_with("font")));
+        assert!(st.features.is_empty(), "{:?}", st.features);
     }
 
     #[test]
