@@ -1,0 +1,1142 @@
+//! Interop corpus generator: writes a set of XLSX files through vastgrid's real save path
+//! (`Document::save`, or the streaming writer where a case is about the writer itself) plus a
+//! `manifest.json` describing what every file must contain. `scripts/interop/run.py` feeds the
+//! files to openpyxl and LibreOffice and checks them against the manifest.
+//!
+//! Usage: `cargo run -p vg-doc --example interop_corpus -- <out-dir> [--no-big]`
+//!
+//! Expected values are written by hand from Excel's semantics (not read back from vastgrid), so
+//! the manifest is an independent oracle for both vastgrid's calculation and its file output.
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use vg_core::{
+    Cancel, CellRange, Col, DateSystem, DefinedName, ErrorKind, ListColumn, ListObject, MemTable,
+    NoopNotifier, SheetFeed, SheetId, StyleSheet, Value,
+};
+use vg_doc::{DocEvent, Document, JobResult, SaveFormat, SaveScope};
+use vg_xlsx::{TableFeed, WriteBook, WriteOptions};
+
+const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+// ------------------------------------------------------------------ manifest model
+
+/// Expected value of a cell.
+#[derive(Clone, Debug)]
+enum V {
+    N(f64),
+    S(String),
+    B(bool),
+    E(&'static str),
+}
+
+/// One expected cell.
+#[derive(Clone, Debug)]
+struct Ex {
+    sheet: String,
+    addr: String,
+    v: V,
+    /// Expected formula (file dialect, no '='); None = not checked / not a formula.
+    f: Option<String>,
+    /// The cell must be a formula (even when `f` is None).
+    is_formula: bool,
+    /// Expected number format (openpyxl `number_format`).
+    fmt: Option<String>,
+    /// The cell must be recognised as a date by openpyxl.
+    date: bool,
+    /// Compare LibreOffice's recalculated value with `v` (false: LibreOffice lacks the function).
+    lo: bool,
+}
+
+impl Ex {
+    fn new(sheet: &str, addr: &str, v: V) -> Ex {
+        Ex {
+            sheet: sheet.into(),
+            addr: addr.into(),
+            v,
+            f: None,
+            is_formula: false,
+            fmt: None,
+            date: false,
+            lo: true,
+        }
+    }
+    fn formula(mut self, f: &str) -> Ex {
+        self.f = Some(f.into());
+        self.is_formula = true;
+        self
+    }
+    fn any_formula(mut self) -> Ex {
+        self.is_formula = true;
+        self
+    }
+    fn fmt(mut self, f: &str) -> Ex {
+        self.fmt = Some(f.into());
+        self
+    }
+    fn date(mut self) -> Ex {
+        self.date = true;
+        self
+    }
+    fn no_lo(mut self) -> Ex {
+        self.lo = false;
+        self
+    }
+}
+
+#[derive(Default)]
+struct Case {
+    file: String,
+    sheets: Vec<String>,
+    cells: Vec<Ex>,
+    tables: Vec<(String, String, String)>,
+    names: Vec<(String, Option<String>, String)>,
+    comments: Vec<(String, String, String)>,
+    cond_formats: Vec<(String, String)>,
+    /// Too big for openpyxl's normal mode and LibreOffice by default.
+    big: bool,
+    /// Cells whose value must be present but that LibreOffice must not be asked about
+    /// (kept for documentation in the manifest).
+    note: String,
+    /// Skip the LibreOffice recalculation comparison (the file is still converted).
+    lo_values: bool,
+}
+
+fn jstr(s: &str) -> String {
+    let mut o = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                o.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn jv(v: &V) -> String {
+    match v {
+        V::N(n) => format!("{{\"t\":\"n\",\"v\":{n:?}}}"),
+        V::S(s) => format!("{{\"t\":\"s\",\"v\":{}}}", jstr(s)),
+        V::B(b) => format!("{{\"t\":\"b\",\"v\":{b}}}"),
+        V::E(e) => format!("{{\"t\":\"e\",\"v\":{}}}", jstr(e)),
+    }
+}
+
+fn opt(s: &Option<String>) -> String {
+    s.as_deref().map_or("null".into(), jstr)
+}
+
+impl Case {
+    fn json(&self) -> String {
+        let cells: Vec<String> = self
+            .cells
+            .iter()
+            .map(|c| {
+                format!(
+                    "{{\"sheet\":{},\"ref\":{},\"exp\":{},\"formula\":{},\"is_formula\":{},\"fmt\":{},\"date\":{},\"lo\":{}}}",
+                    jstr(&c.sheet),
+                    jstr(&c.addr),
+                    jv(&c.v),
+                    opt(&c.f),
+                    c.is_formula,
+                    opt(&c.fmt),
+                    c.date,
+                    c.lo
+                )
+            })
+            .collect();
+        let sheets: Vec<String> = self.sheets.iter().map(|s| jstr(s)).collect();
+        let tables: Vec<String> = self
+            .tables
+            .iter()
+            .map(|(n, s, r)| {
+                format!(
+                    "{{\"name\":{},\"sheet\":{},\"ref\":{}}}",
+                    jstr(n),
+                    jstr(s),
+                    jstr(r)
+                )
+            })
+            .collect();
+        let names: Vec<String> = self
+            .names
+            .iter()
+            .map(|(n, s, r)| {
+                format!(
+                    "{{\"name\":{},\"sheet\":{},\"refers_to\":{}}}",
+                    jstr(n),
+                    opt(s),
+                    jstr(r)
+                )
+            })
+            .collect();
+        let comments: Vec<String> = self
+            .comments
+            .iter()
+            .map(|(s, a, t)| {
+                format!(
+                    "{{\"sheet\":{},\"ref\":{},\"text\":{}}}",
+                    jstr(s),
+                    jstr(a),
+                    jstr(t)
+                )
+            })
+            .collect();
+        let cfs: Vec<String> = self
+            .cond_formats
+            .iter()
+            .map(|(s, r)| format!("{{\"sheet\":{},\"sqref\":{}}}", jstr(s), jstr(r)))
+            .collect();
+        format!(
+            "{{\"file\":{},\"big\":{},\"lo_values\":{},\"note\":{},\"sheets\":[{}],\"cells\":[\n{}\n],\"tables\":[{}],\"names\":[{}],\"comments\":[{}],\"cond_formats\":[{}]}}",
+            jstr(&self.file),
+            self.big,
+            self.lo_values,
+            jstr(&self.note),
+            sheets.join(","),
+            cells.join(",\n"),
+            tables.join(","),
+            names.join(","),
+            comments.join(","),
+            cfs.join(",")
+        )
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn col_letters(mut c: u32) -> String {
+    let mut s = Vec::new();
+    loop {
+        s.push(b'A' + (c % 26) as u8);
+        if c < 26 {
+            break;
+        }
+        c = c / 26 - 1;
+    }
+    s.reverse();
+    String::from_utf8(s).unwrap_or_default()
+}
+
+fn addr_of(row: u64, col: Col) -> String {
+    format!("{}{}", col_letters(col), row + 1)
+}
+
+/// "B12" -> (11, 1).
+fn parse_addr(a: &str) -> (u64, Col) {
+    let letters: String = a.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let digits = &a[letters.len()..];
+    let col = letters.bytes().fold(0u32, |acc, b| {
+        acc * 26 + (b.to_ascii_uppercase() - b'A' + 1) as u32
+    }) - 1;
+    (digits.parse::<u64>().unwrap_or(1) - 1, col)
+}
+
+fn wait_for(doc: &mut Document, what: &str, mut cond: impl FnMut(&Document) -> bool) {
+    let start = Instant::now();
+    loop {
+        doc.poll();
+        if !doc.is_recalculating() && cond(doc) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "timed out: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn open_ready(path: &Path) -> Document {
+    let mut doc = Document::open(path, Arc::new(NoopNotifier)).expect("open source");
+    let n = doc.sheets().len() as u32;
+    for s in 0..n {
+        let g = doc.grid(SheetId(s));
+        let start = Instant::now();
+        while !g.shape().rows_exact {
+            assert!(start.elapsed() < Duration::from_secs(120), "load timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    wait_for(&mut doc, "formulas registered", |d| {
+        d.source_formulas_ready()
+    });
+    doc
+}
+
+fn save_doc(doc: &mut Document, out: &Path) {
+    wait_for(doc, "recalculated", |_| true);
+    let id = doc.save(out, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    let start = Instant::now();
+    loop {
+        for e in doc.poll() {
+            if let DocEvent::JobDone { id: i, result } = e {
+                if i == id {
+                    assert!(
+                        matches!(result, JobResult::Saved(_)),
+                        "save failed: {result:?}"
+                    );
+                    return;
+                }
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(300), "save timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn set(doc: &mut Document, sheet: u32, addr: &str, input: &str) {
+    let (r, c) = parse_addr(addr);
+    doc.set_cell(SheetId(sheet), r, c, input)
+        .unwrap_or_else(|e| panic!("set {addr} = {input:?}: {e:?}"));
+}
+
+fn numfmt(doc: &mut Document, sheet: u32, addr: &str, code: &str) {
+    let (r, c) = parse_addr(addr);
+    doc.set_numfmt(
+        SheetId(sheet),
+        CellRange {
+            r0: r,
+            c0: c,
+            r1: r,
+            c1: c,
+        },
+        code,
+    )
+    .unwrap_or_else(|e| panic!("numfmt {addr} {code:?}: {e:?}"));
+}
+
+/// Writes a source workbook with the streaming writer from in-memory sheets.
+fn write_source(
+    path: &Path,
+    sheets: Vec<(&str, Vec<Vec<Value>>)>,
+    names: &[DefinedName],
+    tables: &[ListObject],
+) {
+    let mems: Vec<(String, MemTable)> = sheets
+        .into_iter()
+        .map(|(n, rows)| (n.to_string(), MemTable::from_rows(None, rows)))
+        .collect();
+    let feeds: Vec<TableFeed<'_>> = mems
+        .iter()
+        .map(|(n, t)| TableFeed::new(t, n.clone()))
+        .collect();
+    let refs: Vec<&dyn SheetFeed> = feeds.iter().map(|f| f as &dyn SheetFeed).collect();
+    let styles = StyleSheet::default();
+    vg_xlsx::write_workbook(
+        path,
+        &WriteBook {
+            sheets: &refs,
+            styles: &styles,
+            names,
+            tables,
+            keep: None,
+        },
+        &WriteOptions {
+            full_calc_on_load: false,
+            date_system: DateSystem::Y1900,
+            split_over_limit: false,
+        },
+        &Cancel::new(),
+        &|_| {},
+    )
+    .expect("write source");
+}
+
+/// Hand-written package: (sheet name, sheet xml, optional extra rels xml) + extra parts +
+/// extra content types. Wrapped in the minimal workbook, styles and rels.
+fn raw_xlsx(
+    path: &Path,
+    sheets: &[(&str, String, Option<String>)],
+    parts: &[(&str, String)],
+    ct: &str,
+) {
+    let mut sheets_xml = String::new();
+    let mut wb_rels = String::new();
+    let mut overrides = String::new();
+    for (i, (name, _, _)) in sheets.iter().enumerate() {
+        let n = i + 1;
+        sheets_xml.push_str(&format!(
+            "<sheet name=\"{name}\" sheetId=\"{n}\" r:id=\"rId{n}\"/>"
+        ));
+        wb_rels.push_str(&format!("<Relationship Id=\"rId{n}\" Type=\"{NS_R}/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"));
+        overrides.push_str(&format!("<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"));
+    }
+    let sid = sheets.len() + 1;
+    wb_rels.push_str(&format!(
+        "<Relationship Id=\"rId{sid}\" Type=\"{NS_R}/styles\" Target=\"styles.xml\"/>"
+    ));
+    let wb = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"{NS}\" xmlns:r=\"{NS_R}\"><sheets>{sheets_xml}</sheets></workbook>"
+    );
+    let styles = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"{NS}\"><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs><dxfs count=\"1\"><dxf><font><b/></font></dxf></dxfs></styleSheet>"
+    );
+    let content_types = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"vml\" ContentType=\"application/vnd.openxmlformats-officedocument.vmlDrawing\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>{overrides}{ct}</Types>"
+    );
+    let root = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{NS_R}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    );
+    let wbr = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{wb_rels}</Relationships>"
+    );
+    let mut z = zip::ZipWriter::new(std::fs::File::create(path).expect("create raw xlsx"));
+    let mut put = |name: String, data: &str| {
+        z.start_file(name, zip::write::SimpleFileOptions::default())
+            .expect("zip entry");
+        z.write_all(data.as_bytes()).expect("zip write");
+    };
+    put("[Content_Types].xml".into(), &content_types);
+    put("_rels/.rels".into(), &root);
+    put("xl/workbook.xml".into(), &wb);
+    put("xl/_rels/workbook.xml.rels".into(), &wbr);
+    put("xl/styles.xml".into(), &styles);
+    for (i, (_, xml, rels)) in sheets.iter().enumerate() {
+        put(format!("xl/worksheets/sheet{}.xml", i + 1), xml);
+        if let Some(r) = rels {
+            put(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1), r);
+        }
+    }
+    for (n, d) in parts {
+        put((*n).to_string(), d);
+    }
+    z.finish().expect("zip finish");
+}
+
+fn nums(rows: &[&[f64]]) -> Vec<Vec<Value>> {
+    rows.iter()
+        .map(|r| r.iter().map(|&n| Value::Number(n)).collect())
+        .collect()
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(Arc::from(s))
+}
+
+fn n(sheet: &str, addr: &str, v: f64) -> Ex {
+    Ex::new(sheet, addr, V::N(v))
+}
+fn s(sheet: &str, addr: &str, v: &str) -> Ex {
+    Ex::new(sheet, addr, V::S(v.into()))
+}
+
+fn case(file: &str, sheets: &[&str]) -> Case {
+    Case {
+        file: file.into(),
+        sheets: sheets.iter().map(|s| s.to_string()).collect(),
+        lo_values: true,
+        ..Default::default()
+    }
+}
+
+// ------------------------------------------------------------------ cases
+
+/// Numbers, strings, booleans and errors, loaded from a streamed source and re-saved.
+fn scalars(dir: &Path) -> Case {
+    let src = dir.join("_src_scalars.xlsx");
+    let errs = [
+        ("#NULL!", ErrorKind::Null),
+        ("#DIV/0!", ErrorKind::Div0),
+        ("#VALUE!", ErrorKind::Value),
+        ("#REF!", ErrorKind::Ref),
+        ("#NAME?", ErrorKind::Name),
+        ("#NUM!", ErrorKind::Num),
+        ("#N/A", ErrorKind::NA),
+    ];
+    let numbers = [
+        0.0,
+        1.0,
+        -1.0,
+        0.5,
+        -1.5,
+        0.1 + 0.2,
+        1e300,
+        1e-300,
+        123456789012345.0,
+        1234567890123456789.0,
+        std::f64::consts::PI,
+        -0.0001234,
+        2147483648.0,
+        4294967296.0,
+    ];
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for x in numbers {
+        rows.push(vec![Value::Number(x)]);
+    }
+    rows.push(vec![Value::Bool(true)]);
+    rows.push(vec![Value::Bool(false)]);
+    for (_, e) in errs {
+        rows.push(vec![Value::Error(e)]);
+    }
+    rows.push(vec![text("plain")]);
+    rows.push(vec![Value::Empty, text("after blank")]);
+    write_source(&src, vec![("Scalars", rows)], &[], &[]);
+    let mut doc = open_ready(&src);
+    // One edit so the save is a real edit-and-save of the document.
+    set(&mut doc, 0, "C1", "7");
+    let mut c = case("scalars.xlsx", &["Scalars"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    let mut r = 0u64;
+    for x in numbers {
+        c.cells.push(n("Scalars", &addr_of(r, 0), x));
+        r += 1;
+    }
+    c.cells.push(Ex::new("Scalars", &addr_of(r, 0), V::B(true)));
+    r += 1;
+    c.cells
+        .push(Ex::new("Scalars", &addr_of(r, 0), V::B(false)));
+    r += 1;
+    for (e, _) in errs {
+        c.cells.push(Ex::new("Scalars", &addr_of(r, 0), V::E(e)));
+        r += 1;
+    }
+    c.cells.push(s("Scalars", &addr_of(r, 0), "plain"));
+    r += 1;
+    c.cells.push(s("Scalars", &addr_of(r, 1), "after blank"));
+    c.cells.push(n("Scalars", "C1", 7.0));
+    c
+}
+
+/// Strings that stress the shared string table and XML escaping.
+fn strings(dir: &Path) -> Case {
+    let src = dir.join("_src_strings.xlsx");
+    let long: String = "x".repeat(32767);
+    let samples: Vec<(&str, String)> = vec![
+        ("ascii", "hello".into()),
+        ("unicode", "héllo wörld — Ünïcödé".into()),
+        ("cjk", "日本語のテキスト 中文 한국어".into()),
+        ("emoji", "smile 😀 family 👨‍👩‍👧 flag 🇮🇳".into()),
+        ("rtl", "שלום עולם مرحبا".into()),
+        ("combining", "e\u{301} a\u{308}".into()),
+        ("lead_space", "  leading".into()),
+        ("trail_space", "trailing  ".into()),
+        ("inner_spaces", "a   b".into()),
+        ("only_spaces", "   ".into()),
+        ("newline", "line1\nline2".into()),
+        ("crlf", "a\r\nb".into()),
+        ("tab", "a\tb".into()),
+        ("xml_special", "<tag attr=\"v\"> & 'q' ]]> &amp;".into()),
+        ("ctrl_01", "a\u{1}b".into()),
+        ("ctrl_1f", "a\u{1f}b".into()),
+        ("vt_ff", "a\u{b}b\u{c}c".into()),
+        ("escape_lookalike", "_x0041_".into()),
+        ("escape_lookalike2", "_x005F_".into()),
+        ("nbsp", "a\u{a0}b".into()),
+        ("zwj_bom", "a\u{200d}b\u{feff}c".into()),
+        ("looks_numeric", "00123".into()),
+        ("looks_formula", "=1+1".into()),
+        ("looks_bool", "TRUE".into()),
+        ("long_32767", long),
+    ];
+    let mut rows: Vec<Vec<Value>> = samples.iter().map(|(_, t)| vec![text(t)]).collect();
+    // Duplicates exercise shared-string deduplication.
+    rows.push(vec![text("hello")]);
+    rows.push(vec![text("hello"), text("  leading")]);
+    write_source(&src, vec![("Strings", rows)], &[], &[]);
+    let mut doc = open_ready(&src);
+    // Typed entries: text with a leading apostrophe stays text; unicode via the entry path.
+    set(&mut doc, 0, "C1", "'00789");
+    set(&mut doc, 0, "C2", "naïve café ☕");
+    let mut c = case("strings.xlsx", &["Strings"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    for (i, (_, t)) in samples.iter().enumerate() {
+        c.cells.push(s("Strings", &addr_of(i as u64, 0), t));
+    }
+    let k = samples.len() as u64;
+    c.cells.push(s("Strings", &addr_of(k, 0), "hello"));
+    c.cells.push(s("Strings", &addr_of(k + 1, 0), "hello"));
+    c.cells.push(s("Strings", &addr_of(k + 1, 1), "  leading"));
+    c.cells.push(s("Strings", "C1", "00789"));
+    c.cells.push(s("Strings", "C2", "naïve café ☕"));
+    c
+}
+
+/// Typed entries: dates, times, percentages, currency, plus explicit number formats.
+fn dates_formats(dir: &Path) -> Case {
+    let mut doc = Document::new_empty(Arc::new(NoopNotifier));
+    let mut c = case("dates_formats.xlsx", &["Sheet1"]);
+    let sh = "Sheet1";
+    let entries: &[(&str, &str, f64, bool)] = &[
+        ("A1", "2024-01-15", 45306.0, true),
+        ("A2", "2024-02-29", 45351.0, true),
+        ("A3", "1900-03-01", 61.0, true),
+        ("A4", "12:30", 0.5208333333333334, true),
+        ("A5", "2024-01-15 18:00", 45306.75, true),
+        ("A6", "50%", 0.5, false),
+        ("A7", "1.5E3", 1500.0, false),
+        ("A8", "-0.25", -0.25, false),
+        ("A9", "1,234.5", 1234.5, false),
+    ];
+    for (a, input, v, date) in entries {
+        set(&mut doc, 0, a, input);
+        let mut e = n(sh, a, *v);
+        if *date {
+            e = e.date();
+        }
+        c.cells.push(e);
+    }
+    // Explicit number formats on numeric cells.
+    let fm: &[(&str, f64, &str)] = &[
+        ("C1", 1234.5678, "0.00"),
+        ("C2", 1234.5678, "#,##0"),
+        ("C3", 0.256, "0.0%"),
+        ("C4", 45306.0, "yyyy-mm-dd"),
+        ("C5", 45306.0, "dd/mm/yyyy"),
+        ("C6", 0.75, "h:mm:ss"),
+        ("C7", 45306.75, "yyyy-mm-dd hh:mm"),
+        ("C8", 1234.5, "\"$\"#,##0.00"),
+        ("C9", -5.0, "[Red]0.00;[Blue]-0.00"),
+        ("C10", 0.5, "# ?/?"),
+        ("C11", 12345.0, "0.00E+00"),
+        ("C12", 7.0, "000000"),
+    ];
+    for (a, v, code) in fm {
+        set(&mut doc, 0, a, &format!("{v}"));
+        numfmt(&mut doc, 0, a, code);
+        let mut e = n(sh, a, *v).fmt(code);
+        if code.contains('y') || code.contains('h') {
+            e = e.date();
+        }
+        c.cells.push(e);
+    }
+    set(&mut doc, 0, "C13", "hello");
+    numfmt(&mut doc, 0, "C13", "@");
+    c.cells.push(s(sh, "C13", "hello").fmt("@"));
+    // Formulas that return dates.
+    set(&mut doc, 0, "E1", "=DATE(2024,2,29)");
+    numfmt(&mut doc, 0, "E1", "yyyy-mm-dd");
+    c.cells.push(
+        n(sh, "E1", 45351.0)
+            .formula("DATE(2024,2,29)")
+            .fmt("yyyy-mm-dd")
+            .date(),
+    );
+    set(&mut doc, 0, "E2", "=E1+1");
+    c.cells.push(n(sh, "E2", 45352.0).formula("E1+1"));
+    set(&mut doc, 0, "E3", "=TEXT(E1,\"yyyy-mm-dd\")");
+    c.cells
+        .push(s(sh, "E3", "2024-02-29").formula("TEXT(E1,\"yyyy-mm-dd\")"));
+    save_doc(&mut doc, &dir.join(&c.file));
+    c
+}
+
+/// Formulas computed by vastgrid and written with cached values.
+fn formulas(dir: &Path) -> Case {
+    let src = dir.join("_src_formulas.xlsx");
+    write_source(
+        &src,
+        vec![("Data", nums(&[&[1.0], &[2.0], &[3.0], &[4.0], &[5.0]]))],
+        &[],
+        &[],
+    );
+    let mut doc = open_ready(&src);
+    let mut c = case("formulas.xlsx", &["Data"]);
+    let sh = "Data";
+    let list: Vec<(&str, &str, V)> = vec![
+        ("B1", "SUM(A1:A5)", V::N(15.0)),
+        ("B2", "AVERAGE(A1:A5)", V::N(3.0)),
+        ("B3", "IF(A1>0,\"pos\",\"neg\")", V::S("pos".into())),
+        ("B4", "VLOOKUP(3,A1:B5,1,FALSE)", V::N(3.0)),
+        ("B5", "CONCATENATE(\"a\",\"b\")", V::S("ab".into())),
+        ("B6", "UPPER(\"héllo\")", V::S("HÉLLO".into())),
+        ("B7", "LEN(\"日本語\")", V::N(3.0)),
+        ("B8", "ROUND(2.675,2)", V::N(2.68)),
+        ("B9", "1/0", V::E("#DIV/0!")),
+        ("B10", "NA()", V::E("#N/A")),
+        ("B11", "TRUE()", V::B(true)),
+        ("B12", "DATE(2024,2,29)", V::N(45351.0)),
+        ("B13", "EDATE(DATE(2024,1,31),1)", V::N(45351.0)),
+        ("B14", "TEXT(1234.5,\"#,##0.00\")", V::S("1,234.50".into())),
+        ("B15", "SUMPRODUCT(A1:A5,A1:A5)", V::N(55.0)),
+        ("B16", "COUNTIF(A1:A5,\">2\")", V::N(3.0)),
+        ("B17", "INDEX(A1:A5,MATCH(4,A1:A5,0))", V::N(4.0)),
+        ("B18", "SUMIF(A1:A5,\">=2\",A1:A5)", V::N(14.0)),
+        ("B19", "IFERROR(1/0,\"err\")", V::S("err".into())),
+        ("B20", "MOD(-7,3)", V::N(2.0)),
+        ("B21", "A1&\"-\"&A2", V::S("1-2".into())),
+        ("B22", "A1=1", V::B(true)),
+        ("B23", "\"a\"<\"B\"", V::B(true)),
+        ("B24", "2^10", V::N(1024.0)),
+        ("B25", "-2^2", V::N(4.0)),
+        ("B26", "10%", V::N(0.1)),
+        ("B27", "MAX(A1:A5)-MIN(A1:A5)", V::N(4.0)),
+        ("B28", "ISNUMBER(A1)", V::B(true)),
+        ("B29", "ROUND(-1.5,0)", V::N(-2.0)),
+        ("B30", "INT(-1.5)", V::N(-2.0)),
+        (
+            "B31",
+            "LEFT(\"abcdef\",3)&RIGHT(\"abcdef\",2)",
+            V::S("abcef".into()),
+        ),
+        (
+            "B32",
+            "SUBSTITUTE(\"a-b-c\",\"-\",\"+\")",
+            V::S("a+b+c".into()),
+        ),
+        ("B33", "SQRT(-1)", V::E("#NUM!")),
+        ("B34", "\"x\"+1", V::E("#VALUE!")),
+        ("B35", "XLOOKUP(3,A1:A5,A1:A5)", V::N(3.0)),
+        (
+            "B36",
+            "IFS(A1>5,\"big\",A1>0,\"small\")",
+            V::S("small".into()),
+        ),
+    ];
+    for (a, f, v) in &list {
+        set(&mut doc, 0, a, &format!("={f}"));
+        let mut e = Ex::new(sh, a, v.clone()).any_formula();
+        e.f = Some(
+            f.replace("XLOOKUP", "_xlfn.XLOOKUP")
+                .replace("IFS(", "_xlfn.IFS("),
+        );
+        // LibreOffice has no XLOOKUP/IFS before 24.8 / maps SQRT(-1) to #VALUE! (Err:502).
+        if f.starts_with("XLOOKUP") || f.starts_with("IFS") || f.starts_with("SQRT(-1") {
+            e = e.no_lo();
+        }
+        c.cells.push(e);
+    }
+    for r in 0..5 {
+        c.cells.push(n(sh, &addr_of(r, 0), (r + 1) as f64));
+    }
+    save_doc(&mut doc, &dir.join(&c.file));
+    c
+}
+
+/// Shared formulas, legacy array (CSE) formulas, written by hand and carried through the editor.
+fn shared_and_arrays(dir: &Path) -> Case {
+    let src = dir.join("_src_shared.xlsx");
+    let mut rows = String::new();
+    for r in 1..=6 {
+        rows.push_str(&format!("<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c>"));
+        if r == 1 {
+            rows.push_str(
+                "<c r=\"B1\"><f t=\"shared\" ref=\"B1:B6\" si=\"0\">A1*2+1</f><v>3</v></c>",
+            );
+        } else {
+            rows.push_str(&format!(
+                "<c r=\"B{r}\"><f t=\"shared\" si=\"0\"/><v>{}</v></c>",
+                r * 2 + 1
+            ));
+        }
+        // Column C: a second shared group with relative and absolute references.
+        if r == 1 {
+            rows.push_str(
+                "<c r=\"C1\"><f t=\"shared\" ref=\"C1:C6\" si=\"1\">$A$1+A1</f><v>2</v></c>",
+            );
+        } else {
+            rows.push_str(&format!(
+                "<c r=\"C{r}\"><f t=\"shared\" si=\"1\"/><v>{}</v></c>",
+                1 + r
+            ));
+        }
+        // Column E: a legacy single-cell array formula; E2:E4 a multi-cell array.
+        match r {
+            1 => {
+                rows.push_str("<c r=\"E1\"><f t=\"array\" ref=\"E1\">SUM(A1:A3*2)</f><v>12</v></c>")
+            }
+            2 => rows.push_str("<c r=\"E2\"><f t=\"array\" ref=\"E2:E4\">A1:A3*2</f><v>2</v></c>"),
+            3 => rows.push_str("<c r=\"E3\"><v>4</v></c>"),
+            4 => rows.push_str("<c r=\"E4\"><v>6</v></c>"),
+            _ => {}
+        }
+        rows.push_str("</row>");
+    }
+    let sheet = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"{NS}\"><sheetData>{rows}</sheetData></worksheet>"
+    );
+    raw_xlsx(&src, &[("Shared", sheet, None)], &[], "");
+    let mut doc = open_ready(&src);
+    // Edit the master's input so the whole shared group, and the arrays, recalculate.
+    set(&mut doc, 0, "A1", "10");
+    // A dynamic-array formula typed after loading.
+    set(&mut doc, 0, "G1", "=SEQUENCE(3,1)");
+    set(&mut doc, 0, "H1", "=SORT(A1:A3,,-1)");
+    let mut c = case("shared_arrays.xlsx", &["Shared"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    let sh = "Shared";
+    // A1 = 10: B = 2*A+1, C = $A$1 + A.
+    c.cells.push(n(sh, "A1", 10.0));
+    let a = [10.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    for (i, av) in a.iter().enumerate() {
+        let r = i + 1;
+        c.cells
+            .push(n(sh, &format!("B{r}"), av * 2.0 + 1.0).any_formula());
+        c.cells
+            .push(n(sh, &format!("C{r}"), 10.0 + av).any_formula());
+    }
+    c.cells
+        .push(n(sh, "E1", 2.0 * (10.0 + 2.0 + 3.0)).any_formula());
+    c.cells.push(n(sh, "E2", 20.0).any_formula());
+    c.cells.push(n(sh, "E3", 4.0));
+    c.cells.push(n(sh, "E4", 6.0));
+    for (i, v) in [1.0, 2.0, 3.0].iter().enumerate() {
+        let mut e = n(sh, &format!("G{}", i + 1), *v);
+        if i == 0 {
+            e = e.any_formula();
+        }
+        c.cells.push(e.no_lo());
+    }
+    for (i, v) in [10.0, 3.0, 2.0].iter().enumerate() {
+        let mut e = n(sh, &format!("H{}", i + 1), *v);
+        if i == 0 {
+            e = e.any_formula();
+        }
+        c.cells.push(e.no_lo());
+    }
+    c
+}
+
+/// Defined names (workbook and sheet scoped, constants, formulas) used by formulas.
+fn names(dir: &Path) -> Case {
+    let src = dir.join("_src_names.xlsx");
+    let dn = |name: &str, refers: &str, scope: Option<u32>| DefinedName {
+        name: name.into(),
+        refers_to: refers.into(),
+        scope: scope.map(SheetId),
+        hidden: false,
+    };
+    let names = vec![
+        dn("Total", "Data!$A$1:$A$3", None),
+        dn("Rate", "Data!$B$1", None),
+        dn("K", "42", None),
+        dn("Dbl", "Data!$A$1*2", None),
+        dn("Local", "'Other Sheet'!$A$1", Some(1)),
+        dn("Rate", "'Other Sheet'!$B$1", Some(1)),
+        dn("_hidden_ok", "Data!$A$2", None),
+    ];
+    write_source(
+        &src,
+        vec![
+            ("Data", nums(&[&[1.0, 0.5], &[2.0], &[3.0]])),
+            ("Other Sheet", nums(&[&[10.0, 0.25]])),
+        ],
+        &names,
+        &[],
+    );
+    let mut doc = open_ready(&src);
+    set(&mut doc, 0, "D1", "=SUM(Total)*Rate");
+    set(&mut doc, 0, "D2", "=Dbl");
+    set(&mut doc, 0, "D3", "=K+1");
+    set(&mut doc, 1, "D1", "=Local*2");
+    set(&mut doc, 1, "D2", "=Rate*4");
+    set(&mut doc, 1, "D3", "=Data!A3+K");
+    let mut c = case("names.xlsx", &["Data", "Other Sheet"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    c.cells
+        .push(n("Data", "D1", 3.0).formula("SUM(Total)*Rate"));
+    c.cells.push(n("Data", "D2", 2.0).formula("Dbl"));
+    c.cells.push(n("Data", "D3", 43.0).formula("K+1"));
+    c.cells
+        .push(n("Other Sheet", "D1", 20.0).formula("Local*2"));
+    c.cells.push(n("Other Sheet", "D2", 1.0).formula("Rate*4"));
+    c.cells
+        .push(n("Other Sheet", "D3", 45.0).formula("Data!A3+K"));
+    for (name, refers, scope) in [
+        ("Total", "Data!$A$1:$A$3", None),
+        ("Rate", "Data!$B$1", None),
+        ("K", "42", None),
+        ("Dbl", "Data!$A$1*2", None),
+        ("Local", "'Other Sheet'!$A$1", Some("Other Sheet")),
+        ("Rate", "'Other Sheet'!$B$1", Some("Other Sheet")),
+    ] {
+        c.names
+            .push((name.into(), scope.map(|s| s.to_string()), refers.into()));
+    }
+    c
+}
+
+/// Excel table with structured references.
+fn tables(dir: &Path) -> Case {
+    let src = dir.join("_src_tables.xlsx");
+    let col = |n: &str| ListColumn {
+        name: n.into(),
+        ..Default::default()
+    };
+    let sales = ListObject {
+        name: "Sales".into(),
+        sheet: SheetId(0),
+        range: CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 4,
+            c1: 2,
+        },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: vec![col("Item"), col("Qty"), col("Unit Price")],
+        auto_filter: true,
+        removed_columns: Vec::new(),
+        style: None,
+    };
+    let rows = vec![
+        vec![Value::Empty, Value::Empty, Value::Empty],
+        vec![text("Apple"), Value::Number(2.0), Value::Number(1.5)],
+        vec![text("Pear"), Value::Number(4.0), Value::Number(2.0)],
+        vec![text("Fig"), Value::Number(10.0), Value::Number(0.25)],
+        vec![text("Plum"), Value::Number(1.0), Value::Number(3.0)],
+    ];
+    write_source(
+        &src,
+        vec![("Orders", rows)],
+        &[],
+        std::slice::from_ref(&sales),
+    );
+    let mut doc = open_ready(&src);
+    set(&mut doc, 0, "E1", "=SUM(Sales[Qty])");
+    set(
+        &mut doc,
+        0,
+        "E2",
+        "=SUMPRODUCT(Sales[Qty],Sales[Unit Price])",
+    );
+    set(&mut doc, 0, "E3", "=ROWS(Sales)");
+    set(&mut doc, 0, "E4", "=COUNTA(Sales[#Headers])");
+    set(&mut doc, 0, "E5", "=INDEX(Sales[Item],2)");
+    set(
+        &mut doc,
+        0,
+        "D2",
+        "=Sales[[#This Row],[Qty]]*Sales[[#This Row],[Unit Price]]",
+    );
+    let mut c = case("tables.xlsx", &["Orders"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    let sh = "Orders";
+    for (a, v) in [("A1", "Item"), ("B1", "Qty"), ("C1", "Unit Price")] {
+        c.cells.push(s(sh, a, v));
+    }
+    c.cells.push(n(sh, "E1", 17.0).formula("SUM(Sales[Qty])"));
+    c.cells.push(
+        n(sh, "E2", 2.0 * 1.5 + 8.0 + 2.5 + 3.0)
+            .formula("SUMPRODUCT(Sales[Qty],Sales[Unit Price])"),
+    );
+    c.cells
+        .push(n(sh, "E3", 4.0).formula("ROWS(Sales)").no_lo());
+    c.cells
+        .push(n(sh, "E4", 3.0).formula("COUNTA(Sales[#Headers])"));
+    c.cells
+        .push(s(sh, "E5", "Pear").formula("INDEX(Sales[Item],2)"));
+    c.cells
+        .push(n(sh, "D2", 3.0).formula("Sales[[#This Row],[Qty]]*Sales[[#This Row],[Unit Price]]"));
+    c.tables.push(("Sales".into(), sh.into(), "A1:C5".into()));
+    c
+}
+
+/// Comments and conditional formatting carried over from a loaded file.
+fn comments_cf(dir: &Path) -> Case {
+    let src = dir.join("_src_comments_cf.xlsx");
+    let sheet = |extra: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"{NS}\" xmlns:r=\"{NS_R}\"><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c></row><row r=\"3\"><c r=\"A3\"><v>3</v></c></row></sheetData><conditionalFormatting sqref=\"A1:A3\"><cfRule type=\"cellIs\" dxfId=\"0\" priority=\"1\" operator=\"greaterThan\"><formula>1</formula></cfRule></conditionalFormatting><conditionalFormatting sqref=\"B1:B3\"><cfRule type=\"colorScale\" priority=\"2\"><colorScale><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"FFFF0000\"/><color rgb=\"FF00FF00\"/></colorScale></cfRule></conditionalFormatting>{extra}<legacyDrawing r:id=\"rId1\"/></worksheet>"
+        )
+    };
+    let rels = |n: u32| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{NS_R}/vmlDrawing\" Target=\"../drawings/vmlDrawing{n}.vml\"/><Relationship Id=\"rId2\" Type=\"{NS_R}/comments\" Target=\"../comments{n}.xml\"/></Relationships>"
+        )
+    };
+    let comments = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><comments xmlns=\"{NS}\"><authors><author>Tester</author></authors><commentList><comment ref=\"A1\" authorId=\"0\"><text><r><t>First &amp; note</t></r></text></comment><comment ref=\"A3\" authorId=\"0\"><text><r><t xml:space=\"preserve\">Third note, ünïcode </t></r></text></comment></commentList></comments>"
+    );
+    let vml = "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><o:shapelayout v:ext=\"edit\"><o:idmap v:ext=\"edit\" data=\"1\"/></o:shapelayout><v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\"><v:stroke joinstyle=\"miter\"/><v:path gradientshapeok=\"t\" o:connecttype=\"rect\"/></v:shapetype><v:shape id=\"_x0000_s1025\" type=\"#_x0000_t202\" style=\"position:absolute;margin-left:80pt;margin-top:5pt;width:120pt;height:40pt;z-index:1;visibility:hidden\" fillcolor=\"#ffffe1\" o:insetmode=\"auto\"><v:textbox/><x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>1, 15, 0, 2, 3, 15, 3, 16</x:Anchor><x:AutoFill>False</x:AutoFill><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>";
+    let ct = "<Override PartName=\"/xl/comments1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/><Override PartName=\"/xl/comments2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/>";
+    raw_xlsx(
+        &src,
+        &[
+            ("Notes", sheet(""), Some(rels(1))),
+            ("More Notes", sheet(""), Some(rels(2))),
+        ],
+        &[
+            ("xl/comments1.xml", comments.clone()),
+            ("xl/comments2.xml", comments),
+            ("xl/drawings/vmlDrawing1.vml", vml.to_string()),
+            ("xl/drawings/vmlDrawing2.vml", vml.to_string()),
+        ],
+        ct,
+    );
+    let mut doc = open_ready(&src);
+    set(&mut doc, 0, "A2", "20");
+    set(&mut doc, 0, "C1", "=SUM(A1:A3)");
+    let mut c = case("comments_cf.xlsx", &["Notes", "More Notes"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    c.cells.push(n("Notes", "A2", 20.0));
+    c.cells.push(n("Notes", "C1", 24.0).formula("SUM(A1:A3)"));
+    c.cells.push(n("More Notes", "A2", 2.0));
+    for sh in ["Notes", "More Notes"] {
+        c.comments
+            .push((sh.into(), "A1".into(), "First & note".into()));
+        c.comments
+            .push((sh.into(), "A3".into(), "Third note, ünïcode ".into()));
+        c.cond_formats.push((sh.into(), "A1:A3".into()));
+        c.cond_formats.push((sh.into(), "B1:B3".into()));
+    }
+    c
+}
+
+/// Sheet names that need quoting in formulas, with formulas across them.
+fn sheets(dir: &Path) -> Case {
+    let src = dir.join("_src_sheets.xlsx");
+    let nm = [
+        "Plain",
+        "With Space",
+        "It's",
+        "2024",
+        "Ünï Çode",
+        "A-B+C",
+        "R1C1x",
+        "TRUE x",
+        "Sheet (2)",
+        "x&y",
+        "100%",
+        "a,b",
+    ];
+    let sheets: Vec<(&str, Vec<Vec<Value>>)> = nm
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (*name, nums(&[&[(i + 1) as f64]])))
+        .collect();
+    write_source(&src, sheets, &[], &[]);
+    let mut doc = open_ready(&src);
+    let quote = |n: &str| format!("'{}'", n.replace('\'', "''"));
+    let mut c = case("sheets.xlsx", &nm);
+    let mut total = 0.0;
+    let mut f = String::from("=");
+    for (i, name) in nm.iter().enumerate() {
+        if i > 0 {
+            f.push('+');
+        }
+        f.push_str(&format!("{}!A1", quote(name)));
+        total += (i + 1) as f64;
+    }
+    // Put the sum on the last sheet and also a per-sheet reference back to the first.
+    set(&mut doc, 0, "B1", &f);
+    set(
+        &mut doc,
+        2,
+        "B1",
+        &format!("={}!A1*10", quote("With Space")),
+    );
+    save_doc(&mut doc, &dir.join(&c.file));
+    for (i, name) in nm.iter().enumerate() {
+        c.cells.push(n(name, "A1", (i + 1) as f64));
+    }
+    c.cells.push(n("Plain", "B1", total).any_formula());
+    c.cells.push(n("It's", "B1", 20.0).any_formula());
+    c
+}
+
+/// Cells at the sheet's far corners.
+fn wide_tall(dir: &Path, big: bool) -> Vec<Case> {
+    let mut out = Vec::new();
+    // Wide: all 16384 columns of three rows.
+    let src = dir.join("_src_wide.xlsx");
+    let wide_rows: Vec<Vec<Value>> = (0..3)
+        .map(|r| {
+            (0..16384u32)
+                .map(|c| Value::Number((r * 100_000 + c as u64) as f64))
+                .collect()
+        })
+        .collect();
+    write_source(&src, vec![("Wide", wide_rows)], &[], &[]);
+    let mut doc = open_ready(&src);
+    set(&mut doc, 0, "XFD4", "=XFA1+XFB2");
+    set(&mut doc, 0, "XFD5", "=SUM(A1:XFD1)");
+    let mut c = case("wide.xlsx", &["Wide"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    for (a, r, col) in [
+        ("A1", 0u64, 0u32),
+        ("XFD1", 0, 16383),
+        ("XFD3", 2, 16383),
+        ("AAA2", 1, 702),
+        ("Z3", 2, 25),
+        ("AA1", 0, 26),
+    ] {
+        c.cells
+            .push(n("Wide", a, (r * 100_000 + col as u64) as f64));
+    }
+    c.cells
+        .push(n("Wide", "XFD4", 16380.0 + 100_000.0 + 16381.0).formula("XFA1+XFB2"));
+    let sum: f64 = (0..16384u64).map(|x| x as f64).sum();
+    c.cells.push(n("Wide", "XFD5", sum).formula("SUM(A1:XFD1)"));
+    c.big = false;
+    out.push(c);
+    if big {
+        let src = dir.join("_src_tall.xlsx");
+        let rows: Vec<Vec<Value>> = (0..1_048_576u64)
+            .map(|r| vec![Value::Number(r as f64)])
+            .collect();
+        write_source(&src, vec![("Tall", rows)], &[], &[]);
+        let mut doc = open_ready(&src);
+        let c0 = case("tall.xlsx", &["Tall"]);
+        let mut c = c0;
+        save_doc(&mut doc, &dir.join(&c.file));
+        for r in [0u64, 1, 65535, 65536, 1_000_000, 1_048_575] {
+            c.cells.push(n("Tall", &addr_of(r, 0), r as f64));
+        }
+        c.big = true;
+        out.push(c);
+    }
+    out
+}
+
+/// An existing ZIP64 fixture, loaded and re-saved by vastgrid.
+fn zip64_resave(dir: &Path) -> Option<Case> {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/zip64.xlsx");
+    if !fixture.exists() {
+        return None;
+    }
+    let mut doc = open_ready(&fixture);
+    let mut c = case("zip64_resave.xlsx", &[]);
+    let metas = doc.sheets();
+    c.sheets = metas.iter().map(|m| m.name.clone()).collect();
+    save_doc(&mut doc, &dir.join(&c.file));
+    c.note = "sparse sheet spanning A1:XFD1048576 (LibreOffice takes minutes to open it, so it is only run with --big); values not asserted".into();
+    c.big = true;
+    Some(c)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(out) = args.first() else {
+        eprintln!("usage: interop_corpus <out-dir> [--no-big]");
+        std::process::exit(2);
+    };
+    let big = !args.iter().any(|a| a == "--no-big");
+    let dir = PathBuf::from(out);
+    std::fs::create_dir_all(&dir).expect("create out dir");
+    let mut cases = vec![
+        scalars(&dir),
+        strings(&dir),
+        dates_formats(&dir),
+        formulas(&dir),
+        shared_and_arrays(&dir),
+        names(&dir),
+        tables(&dir),
+        comments_cf(&dir),
+        sheets(&dir),
+    ];
+    cases.extend(wide_tall(&dir, big));
+    cases.extend(zip64_resave(&dir));
+    // Intermediate sources are not part of the corpus.
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("_src_") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let body: Vec<String> = cases.iter().map(Case::json).collect();
+    let manifest = format!("{{\"cases\":[\n{}\n]}}\n", body.join(",\n"));
+    std::fs::write(dir.join("manifest.json"), manifest).expect("write manifest");
+    eprintln!("wrote {} files to {}", cases.len(), dir.display());
+}
