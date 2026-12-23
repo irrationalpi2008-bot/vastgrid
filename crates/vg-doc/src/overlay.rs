@@ -888,7 +888,12 @@ impl LogicalTable {
             return s;
         }
         if row >= src_rows {
-            return 0;
+            // Below the data only the source's column and row defaults can apply.
+            let past = self.overlay.rows_map.is_none();
+            return match (defaults, self.src_col(col)) {
+                (Some(d), Some(sc)) if past => d.get(row, sc),
+                _ => 0,
+            };
         }
         match self.src_cell_in(src_rows, row, col) {
             Some((sr, sc)) => match self.src.style(sr, sc) {
