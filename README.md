@@ -111,8 +111,8 @@ What works today on `main`:
 XLSX drops charts, pivots, macros, images, comments and conditional formats without a warning yet,
 fails above 1,048,576 rows (save as CSV instead), and writes spilled dynamic-array results as plain
 values rather than dynamic-array formulas ([#23](https://github.com/irrationalpi2008-bot/vastgrid/issues/23));
-undoing a column insert/delete does not restore custom column widths; CJK/emoji glyphs are not in the bundled font, no native macOS menu
-bar, partial screen-reader support.
+no native macOS menu bar, partial screen-reader support; CJK and emoji text relies on fonts installed
+on the system (no colour emoji).
 
 **Limits worth knowing**
 - The XLSX memory budget (`ReadOptions::memory_budget`, 2 GiB recommended) is opt-in and off by
@@ -120,7 +120,10 @@ bar, partial screen-reader support.
   not fit is truncated at a row boundary and a warning says so.
 - Copy and cut of up to 100,000 cells are built on the UI thread (so formulas and formats can be
   pasted back); larger copies are built on a worker as plain text.
-- An XLSX file's first rows appear only after its `sharedStrings.xml` has been parsed.
+- A big XLSX file's first rows appear after the first few thousand of its shared strings have been
+  parsed (the rest is read in the background); a corrupt `sharedStrings.xml` of more than 4 MB
+  can therefore be reported after the file has opened (as a warning and as a load error of the
+  sheets that need the strings) instead of failing the open.
 
 ## Install
 
@@ -249,7 +252,7 @@ Cells: time of the measured operation · peak RSS of its process (decimal MB/GB;
 | scenario | format | 100M | 1G | 5G |
 |---|---|---|---|---|
 | first-rows | csv | 2 ms · 58 MB | 4 ms · 59 MB | 8 ms · 59 MB |
-| first-rows | xlsx | 809 ms · 133 MB | 9.7 s · 1.08 GB | skipped[^1] |
+| first-rows | xlsx | 809 ms · 133 MB[^2] | 50 ms · 13 MB | skipped[^1] |
 | load | csv | 20 ms · 107 MB | 201 ms · 1.01 GB | 1.2 s · 5.01 GB |
 | load | xlsx | 4.7 s · 234 MB | 49.1 s · 2.09 GB | skipped[^1] |
 | sort | csv | 95 ms · 145 MB | 1.6 s · 1.14 GB | 8.8 s · 5.14 GB |
@@ -262,6 +265,8 @@ Cells: time of the measured operation · peak RSS of its process (decimal MB/GB;
 | save | xlsx | 9.6 s · 371 MB | 101 s · 3.16 GB | skipped[^1] |
 
 [^1]: 5G as XLSX = 1048575 rows x 596 cols = 625M cells (the row limit forces width); the reader keeps every cell in RAM (~16 B/cell => ~10.0 GB) which exceeds the memory budget of 9.8 GB
+
+[^2]: Not re-measured after the shared-strings change (progressive parse, 1G only): it was 809 ms when sharedStrings.xml had to be parsed completely first.
 
 How to read it:
 - *first-rows* is the time until the first screen of cells is ready; *load* is until the whole file
