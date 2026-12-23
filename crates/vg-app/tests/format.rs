@@ -316,7 +316,12 @@ fn rows_grow_for_wrapped_text_and_big_fonts_and_shrink_back() {
     let rh = ui.h.state().grid.metrics.row_h;
     assert_eq!(ui.h.state().grid.metrics.row_height(2), rh);
     ui.h.get_by_label("Wrap").click();
-    ui.h.run_steps(6);
+    // The viewport refetches on its own thread; wait for the taller row to show up.
+    let deadline = Instant::now() + T;
+    while ui.h.state().grid.metrics.row_height(2) <= rh && Instant::now() < deadline {
+        ui.settle();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let m = &ui.h.state().grid.metrics;
     assert!(
         m.row_height(2) > rh * 1.8,
@@ -330,7 +335,11 @@ fn rows_grow_for_wrapped_text_and_big_fonts_and_shrink_back() {
     assert!((y2 - m.row_height(2)).abs() < 0.01);
     // Un-wrapping (undo) restores the height.
     ui.h.press_key_modifiers(Modifiers::COMMAND, Key::Z);
-    ui.h.run_steps(6);
+    let deadline = Instant::now() + T;
+    while ui.h.state().grid.metrics.row_height(2) != rh && Instant::now() < deadline {
+        ui.settle();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(ui.h.state().grid.metrics.row_height(2), rh);
 }
 
