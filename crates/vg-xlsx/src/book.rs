@@ -175,6 +175,8 @@ pub(crate) struct Styles {
     /// The `<dxf>` elements of `<dxfs>` (differential formats of conditional formats), in order,
     /// serialised without namespace prefixes and extensions.
     pub dxfs: Vec<Vec<u8>>,
+    /// Some `<dxf>` was replaced by an empty placeholder (malformed, or over the size cap).
+    pub dxf_lossy: bool,
 }
 
 impl Styles {
@@ -188,6 +190,7 @@ impl Styles {
             is_date: vec![false],
             features: Vec::new(),
             dxfs: Vec::new(),
+            dxf_lossy: false,
         }
     }
 
@@ -264,6 +267,7 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
     let mut xfs: Vec<RawXf> = Vec::new();
     let mut dxfs: Vec<Vec<u8>> = Vec::new();
     let mut dxf_bytes = 0usize;
+    let mut dxf_lossy = false;
     let mut in_dxfs = false;
     let mut dxf_cap: Option<RawCapture> = None;
     loop {
@@ -281,6 +285,7 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
                     dxf_bytes += c.out.len();
                     // Over the cap: an empty placeholder keeps the later indices right.
                     dxfs.push(if c.overflow || dxf_bytes > MAX_CF_BYTES {
+                        dxf_lossy = true;
                         b"<dxf/>".to_vec()
                     } else {
                         c.out
@@ -292,6 +297,7 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
                     // Malformed or truncated: an empty placeholder, then the event is handled
                     // as usual (at the end of the file that ends the loop).
                     dxf_cap = None;
+                    dxf_lossy = true;
                     dxfs.push(b"<dxf/>".to_vec());
                 }
             }
@@ -443,6 +449,7 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
     }
     let mut st = build_styles(numfmts, fonts, fills, borders, style_xfs, xfs);
     st.dxfs = dxfs;
+    st.dxf_lossy = dxf_lossy;
     Ok(st)
 }
 
@@ -519,6 +526,7 @@ fn build_styles(
         is_date,
         features,
         dxfs: Vec::new(),
+        dxf_lossy: false,
     }
 }
 

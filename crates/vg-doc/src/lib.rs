@@ -441,6 +441,12 @@ impl Document {
         }
     }
 
+    /// Whether the carried-over parts of the opened XLSX were collected in the background, so
+    /// that `dropped_on_save` does not wait for them (always true for other sources).
+    pub fn dropped_on_save_ready(&self) -> bool {
+        self.xlsx.as_ref().is_none_or(|x| x.kept_ready())
+    }
+
     /// Features the file has that this version will drop when saving as XLSX (show before save).
     /// Cell comments and conditional formatting are carried over, and listed only for sheets
     /// whose rows or columns were inserted or deleted.

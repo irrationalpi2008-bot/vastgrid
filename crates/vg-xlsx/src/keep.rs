@@ -135,6 +135,21 @@ pub(crate) const CF_STOP: &[&[u8]] = &[
     b"drawing",
     b"legacyDrawing",
     b"tableParts",
+    b"protectedRanges",
+    b"scenarios",
+    b"dataConsolidate",
+    b"customSheetViews",
+    b"smartTags",
+    b"cellWatches",
+    b"ignoredErrors",
+    b"oleObjects",
+    b"controls",
+    b"webPublishItems",
+    b"picture",
+    // Content of worksheet-level extensions (sparklines, x14 conditional formats, slicers, ...).
+    b"sparklineGroups",
+    b"conditionalFormattings",
+    b"slicerList",
 ];
 
 /// The same for a `<dxf>` element of styles.xml.
@@ -246,10 +261,13 @@ impl RawCapture {
                 if self.stack.len() >= MAX_CAPTURE_DEPTH {
                     return Capture::Abort;
                 }
+                // Checked even inside a skipped extLst: a worksheet-level extension block that an
+                // unclosed element ran into must not be swallowed.
+                if self.forbidden(name) {
+                    return Capture::Abort;
+                }
                 if self.skip > 0 || (name == b"extLst" && !self.stack.is_empty()) {
                     self.skip += 1;
-                } else if self.forbidden(name) {
-                    return Capture::Abort;
                 } else {
                     self.open(e, false);
                 }
@@ -259,10 +277,10 @@ impl RawCapture {
             Event::Empty(e) => {
                 let ln = e.local_name();
                 let name = ln.as_ref();
+                if self.forbidden(name) {
+                    return Capture::Abort;
+                }
                 if self.skip == 0 && !(name == b"extLst" && !self.stack.is_empty()) {
-                    if self.forbidden(name) {
-                        return Capture::Abort;
-                    }
                     self.open(e, true);
                 }
                 if self.stack.is_empty() {

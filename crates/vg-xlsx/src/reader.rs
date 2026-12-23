@@ -110,6 +110,8 @@ struct KeptState {
     parts: Arc<KeptParts>,
     /// Per sheet: it has conditional formats that were dropped for want of room.
     cf_capped: Vec<bool>,
+    /// Kept conditional formats refer to `<dxf>` styles that could not be read in full.
+    dxf_lossy: bool,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -218,10 +220,10 @@ impl KeptCx<'_> {
         let Ok(b) = usize::try_from(n) else {
             return false;
         };
-        if !self.budget.try_reserve(b) {
+        // Optional memory: never exhausts the budget (which would truncate sheets still loading).
+        if !self.budget.try_reserve_optional(b) {
             return false;
         }
-        self.budget.settle(b, b as isize);
         self.total += n;
         self.charged += b;
         true
@@ -448,6 +450,11 @@ impl XlsxBook {
         self.kept_state().parts.clone()
     }
 
+    /// Whether [`XlsxBook::kept_parts`] (and so `dropped_on_save`) answers without waiting.
+    pub fn kept_ready(&self) -> bool {
+        self.kept.get().is_some()
+    }
+
     fn kept_state(&self) -> &KeptState {
         self.kept.get_or_init(|| self.collect_kept())
     }
@@ -462,15 +469,23 @@ impl XlsxBook {
             total: 0,
             charged: 0,
         };
+        // Charge kept parts only once every sheet is loaded, so they never compete with rows.
+        let loaded: Vec<bool> = (0..self.entries.len())
+            .map(|i| {
+                let t = self.sheet_table(i);
+                t.wait_loaded().is_ok() && t.truncated().is_none()
+            })
+            .collect();
+        self.shared.sst.wait_finished(&self.shared.cancel);
         for (i, e) in self.entries.iter().enumerate() {
             let t = self.sheet_table(i);
-            let loaded = t.wait_loaded().is_ok() && t.truncated().is_none();
+            let loaded = loaded[i];
             let info = t.keep_info();
             let mut k = KeptSheet::default();
             if loaded && !info.cf_overflow {
                 if let Some(cf) = info.cond_formats.filter(|c| !c.is_empty()) {
                     if cx.admit(cf.len() as u64) {
-                        k.cond_formats = Some(Arc::from(cf));
+                        k.cond_formats = Some(cf);
                     } else {
                         cf_capped[i] = true;
                     }
@@ -488,8 +503,11 @@ impl XlsxBook {
         } else {
             Arc::default()
         };
+        let dxf_lossy =
+            self.shared.styles.dxf_lossy && sheets.iter().any(|s| s.cond_formats.is_some());
         KeptState {
             parts: Arc::new(KeptParts { sheets, dxfs }),
+            dxf_lossy,
             cf_capped,
         }
     }
@@ -649,6 +667,9 @@ impl WorkbookSource for XlsxBook {
                 "shared strings (could not be read: {})",
                 e.to_core()
             ));
+        }
+        if self.kept_state().dxf_lossy {
+            v.push("conditional formatting styles (unreadable or too large)".to_string());
         }
         for (i, e) in self.entries.iter().enumerate() {
             match e.kind {

@@ -292,3 +292,34 @@ fn a_format_that_mentions_another_sheet_is_dropped_when_that_sheet_moves() {
     assert!(!k.has_cond_formats(1), "B's format mentions A");
     assert!(k.has_comments(1), "B's comments are untouched");
 }
+
+#[test]
+fn counter_partial_undo_below_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.xlsx");
+    write_source(&src);
+    let mut doc = Document::open(&src, noop()).unwrap();
+    wait_loaded(&doc, 0);
+    wait_loaded(&doc, 1);
+    doc.insert_rows(SheetId(0), 10, 1).unwrap();
+    doc.delete_rows(SheetId(0), 20, 2).unwrap();
+    doc.insert_cols(SheetId(0), 30, 1).unwrap();
+    assert!(!doc.dropped_on_save().is_empty());
+    doc.undo();
+    doc.undo();
+    assert!(!doc.dropped_on_save().is_empty(), "one edit still applied");
+    doc.undo();
+    assert!(
+        doc.dropped_on_save().is_empty(),
+        "{:?}",
+        doc.dropped_on_save()
+    );
+    doc.redo();
+    assert!(!doc.dropped_on_save().is_empty());
+    doc.undo();
+    // Save after all undone: comments and formats survive.
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    let k = kept(&out);
+    assert!(k.has_comments(0) && k.has_cond_formats(0));
+}

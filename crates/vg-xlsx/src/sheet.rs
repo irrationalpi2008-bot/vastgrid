@@ -211,11 +211,23 @@ impl XlsxSheet {
     /// Approximate heap bytes of this sheet's cell store (strings are counted per workbook).
     pub fn memory_bytes(&self) -> usize {
         self.data.read_recursive().bytes()
+            + self
+                .kept
+                .lock()
+                .cond_formats
+                .as_ref()
+                .map_or(0, |c| c.len())
     }
 
     /// What loading found that the writer can carry over (see [`crate::KeptParts`]).
+    /// The conditional formats are moved out (asked for once), not copied.
     pub(crate) fn keep_info(&self) -> SheetKeep {
-        self.kept.lock().clone()
+        let mut k = self.kept.lock();
+        SheetKeep {
+            cond_formats: k.cond_formats.take(),
+            cf_overflow: k.cf_overflow,
+            legacy_rid: k.legacy_rid.clone(),
+        }
     }
 
     /// Sheet-level features found while loading that the writer drops (merged cells, ...).
@@ -652,6 +664,8 @@ struct Parser<'a> {
     /// Capture of the `<conditionalFormatting>` element being read.
     cf_cap: Option<RawCapture>,
     keep: SheetKeep,
+    /// Conditional formats captured so far (becomes `keep.cond_formats` when the sheet ends).
+    cf_bytes: Vec<u8>,
     /// Last row (1-based) of the `<dimension>` element, for the budget-stop estimate.
     dim_rows: Option<u64>,
     /// Admission estimate of the staged batch ([`ESTIMATE_PER_CELL`] per cell plus formulas).
@@ -667,7 +681,7 @@ struct Parser<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct SheetKeep {
     /// The sheet's `<conditionalFormatting>` elements, concatenated.
-    pub cond_formats: Option<Vec<u8>>,
+    pub cond_formats: Option<Arc<[u8]>>,
     /// They were too large to keep.
     pub cf_overflow: bool,
     /// `r:id` of the sheet's `<legacyDrawing>` (the comments' VML drawing).
@@ -749,6 +763,7 @@ impl<'a> Parser<'a> {
             ext_depth: 0,
             cf_cap: None,
             keep: SheetKeep::default(),
+            cf_bytes: Vec::new(),
             dim_rows: None,
             batch_bytes: 0,
             batch_reserved: 0,
@@ -936,7 +951,12 @@ impl<'a> Parser<'a> {
         }
         self.book.warnings.lock().extend(w);
         *self.sheet.features.lock() = std::mem::take(&mut self.features);
-        *self.sheet.kept.lock() = std::mem::take(&mut self.keep);
+        let cf = std::mem::take(&mut self.cf_bytes);
+        let mut keep = std::mem::take(&mut self.keep);
+        if !cf.is_empty() && !keep.cf_overflow {
+            keep.cond_formats = Some(Arc::from(cf));
+        }
+        *self.sheet.kept.lock() = keep;
     }
 
     fn push_text(&mut self, t: &[u8]) {
@@ -1064,12 +1084,12 @@ impl<'a> Parser<'a> {
                     .cf_cap
                     .take()
                     .unwrap_or_else(|| RawCapture::new(0, CF_STOP));
-                let cf = self.keep.cond_formats.get_or_insert_with(Vec::new);
-                if cap.overflow || cf.len() + cap.out.len() > MAX_CF_BYTES {
+                if cap.overflow || self.cf_bytes.len() + cap.out.len() > MAX_CF_BYTES {
                     self.keep.cf_overflow = true;
+                    self.cf_bytes = Vec::new();
                     self.feature("conditional formatting");
-                } else {
-                    cf.extend_from_slice(&cap.out);
+                } else if !self.keep.cf_overflow {
+                    self.cf_bytes.extend_from_slice(&cap.out);
                 }
             }
         }
