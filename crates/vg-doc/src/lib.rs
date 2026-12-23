@@ -669,23 +669,6 @@ impl Document {
             .logical_row(view_row);
         let growth = self.table_growth(sheet, r, col, input);
         let mut pre = Vec::new();
-        let mut view_row = view_row;
-        let mut inserted = false;
-        let mut growth = growth;
-        if let Some(g) = &growth {
-            if matches!(g, autoexpand::Growth::Row { .. }) {
-                // Below a totals row the new row goes where the totals row is.
-                match self.insert_before_totals(sheet, g) {
-                    Some((insert, at)) => {
-                        pre.push(insert);
-                        view_row = at;
-                        inserted = true;
-                    }
-                    None if self.row_growth_has_totals(g) => growth = None,
-                    None => {}
-                }
-            }
-        }
         let (data, r, in_block) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let r = st.logical_row(view_row);
@@ -714,7 +697,7 @@ impl Document {
         self.apply(&cmd, true);
         pre.push(cmd);
         if let Some(g) = &growth {
-            pre.extend(self.grow_table(sheet, g, (r, col), inserted)?);
+            pre.extend(self.grow_table(sheet, g, (r, col))?);
         }
         let cmd = if pre.len() == 1 {
             pre.remove(0)

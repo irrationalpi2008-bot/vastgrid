@@ -12,10 +12,8 @@
 //!   `ListColumn::formula`, used as is: structured references are position independent; a
 //!   formula with plain cell references is not shifted). The typed column keeps what was
 //!   typed.
-//! - With a totals row, the row below the table is under the totals row. The new row is
-//!   inserted where the totals row is (as an ordinary row insert, so the rows below move
-//!   down with it) and the typed value goes into it, the totals row moving down. If that insert
-//!   is refused (file still loading, formula scan pending) the edit is made without growing.
+//! - A table with a totals row does not grow downwards: as in Excel, typing below the totals
+//!   row is just a cell edit (columns still grow).
 //! - The growth and the edit are one undo step. The engine learns the new table range at once,
 //!   so `T[Col]`, `T[#All]` and calculated columns recalculate.
 use crate::overlay::CellEdit;
@@ -79,7 +77,12 @@ impl Document {
                     .enumerate()
                     .any(|(j, o)| j != i && o.sheet == sheet && overlaps(o.range, area))
             };
-            if r == tr.r1 + 1 && col >= tr.c0 && col <= tr.c1 && tr.r1 + 1 < vg_formula::MAX_ROW {
+            if t.totals_rows == 0
+                && r == tr.r1 + 1
+                && col >= tr.c0
+                && col <= tr.c1
+                && tr.r1 + 1 < vg_formula::MAX_ROW
+            {
                 let area = CellRange { r0: r, r1: r, ..tr };
                 if empty(area) && free(area) {
                     return Some(Growth::Row { table: i });
@@ -103,40 +106,13 @@ impl Document {
         None
     }
 
-    /// Prepares a row growth below a totals row: inserts the data row where the totals row is
-    /// and returns the insert's undo entry (taken off the stack, to be grouped with the edit)
-    /// with the row the typed value goes to. None when the table has no totals row (the typed
-    /// row is the new one) or the insert is refused.
-    pub(crate) fn insert_before_totals(
-        &mut self,
-        sheet: SheetId,
-        g: &Growth,
-    ) -> Option<(Command, Row)> {
-        let Growth::Row { table } = g else {
-            return None;
-        };
-        let t = self.tables.get(*table)?;
-        if t.totals_rows == 0 {
-            return None;
-        }
-        let at = t.range.r1;
-        let depth = self.undo.len();
-        self.insert_rows(sheet, at, 1).ok()?;
-        if self.undo.len() != depth + 1 {
-            return None;
-        }
-        Some((self.undo.pop()?, at))
-    }
-
     /// Grows the table for the typed cell (`cmd`, already applied) and fills the new row's
     /// calculated columns; the commands are applied and returned for the undo step.
-    /// `inserted` says the table already grew by the row insert of `insert_before_totals`.
     pub(crate) fn grow_table(
         &mut self,
         sheet: SheetId,
         g: &Growth,
         at: (Row, Col),
-        inserted: bool,
     ) -> Result<Vec<Command>, DocError> {
         let mut out = Vec::new();
         let (table, is_row) = match g {
@@ -149,9 +125,7 @@ impl Document {
         let mut nt = t.clone();
         let mut header_text: Option<(CellRef, String)> = None;
         if is_row {
-            if !inserted {
-                nt.range.r1 += 1;
-            }
+            nt.range.r1 += 1;
         } else {
             let data = self.shared.sheet(sheet).ok_or_else(poisoned)?.data();
             let typed_header = t.header_rows > 0 && at.0 == t.range.r0;
@@ -191,7 +165,7 @@ impl Document {
                 ..Default::default()
             });
         }
-        if !inserted || !is_row {
+        {
             let cmd = Command::Structure(Arc::new(crate::structure::StructureChange {
                 sheets: Vec::new(),
                 names: None,
@@ -276,11 +250,4 @@ fn replace(tables: &[ListObject], at: usize, new: ListObject) -> Vec<ListObject>
     let mut v = tables.to_vec();
     v[at] = new;
     v
-}
-
-impl Document {
-    /// Whether the table a row growth is for has a totals row.
-    pub(crate) fn row_growth_has_totals(&self, g: &Growth) -> bool {
-        matches!(g, Growth::Row { table } if self.tables.get(*table).is_some_and(|t| t.totals_rows > 0))
-    }
 }

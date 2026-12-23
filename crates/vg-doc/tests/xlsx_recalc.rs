@@ -2289,9 +2289,10 @@ fn typing_right_of_a_table_adds_a_column() {
     assert_eq!(doc.tables()[0].columns.len(), 4);
 }
 
-/// With a totals row the new row goes where the totals row is, and the totals row moves down.
+/// Typing below a table that has a totals row does not grow it (as in Excel); a column typed
+/// right of it still does.
 #[test]
-fn typing_below_a_totals_row_inserts_before_it() {
+fn typing_below_a_totals_row_does_not_grow_the_table() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.xlsx");
     let mut t = lt((0, 0, 3, 0), &[("Qty", None)], 1);
@@ -2312,15 +2313,12 @@ fn typing_below_a_totals_row_inserts_before_it() {
     );
     let mut doc = open_ready(&path);
     set(&mut doc, S0, 4, 0, "5");
-    assert_eq!(doc.tables()[0].range.r1, 4);
-    expect(&mut doc, S0, 3, 0, "5");
-    expect(&mut doc, S0, 4, 0, "8");
-    assert_eq!(text(&doc, S0, 5, 0), "");
-    assert!(doc.undo());
-    settle(&mut doc);
     assert_eq!(doc.tables()[0].range.r1, 3);
     expect(&mut doc, S0, 3, 0, "3");
-    assert_eq!(text(&doc, S0, 4, 0), "");
+    assert_eq!(text(&doc, S0, 4, 0), "5");
+    set(&mut doc, S0, 1, 1, "7");
+    assert_eq!(doc.tables()[0].range.c1, 1);
+    assert_eq!(doc.tables()[0].range.r1, 3);
 }
 
 /// What does not grow a table: clearing, an occupied target, paste, a typed edit away from
