@@ -9,6 +9,7 @@ use crate::shift::{restore_xlfn, strip_xlfn};
 use crate::util::{
     push_col_name, push_number, push_ooxml_text, push_xml_attr, truncate_utf16, utf16_len,
 };
+use crate::zipout::{EntryOpts, ZipOut};
 use crate::{WriteBook, WriteOptions};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -21,8 +22,6 @@ use vg_core::{
     Result, SheetFeed, StyleId, StyleSheet, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX,
     MAX_ROWS_XLSX,
 };
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
 
 /// What a successful write produced.
 #[derive(Clone, Debug, Default)]
@@ -450,7 +449,7 @@ struct SheetOut {
 }
 
 struct Writer<'a> {
-    zip: ZipWriter<BufWriter<File>>,
+    zip: ZipOut,
     buf: Vec<u8>,
     sst: Sst,
     styles: StyleOut,
@@ -488,11 +487,10 @@ struct Writer<'a> {
     commented: Vec<(usize, usize)>,
 }
 
-fn opts_for(est_bytes: u64) -> SimpleFileOptions {
-    SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(3))
-        .large_file(est_bytes >= (1u64 << 30))
+/// Entry options: `est_bytes` is the expected uncompressed size (ZIP64 fields and parallel
+/// compression are chosen from it; see `zipout`).
+fn opts_for(est_bytes: u64) -> EntryOpts {
+    EntryOpts { est_bytes }
 }
 
 impl Writer<'_> {
@@ -949,7 +947,7 @@ impl Writer<'_> {
             match &value {
                 Raw::Empty => {}
                 Raw::Text(s) => {
-                    let s = self.limit_text(s, row1 - 1, c).into_owned();
+                    let s = self.limit_text(s, row1 - 1, c);
                     self.buf.extend_from_slice(b"<v>");
                     push_ooxml_text(&mut self.buf, &s);
                     self.buf.extend_from_slice(b"</v>");
@@ -970,7 +968,7 @@ impl Writer<'_> {
                 return Ok(());
             }
             Raw::Text(s) => {
-                let s = self.limit_text(s, row1 - 1, c).into_owned();
+                let s = self.limit_text(s, row1 - 1, c);
                 let idx = self.sst.add(&s)?;
                 self.cell_open(row1, c, style, Some("s"));
                 self.buf.extend_from_slice(b"<v>");
@@ -1114,7 +1112,7 @@ fn write_inner(
         .collect();
     let total_rows: u64 = book.sheets.iter().map(|f| f.rows()).sum::<u64>().max(1);
     let mut w = Writer {
-        zip: ZipWriter::new(BufWriter::with_capacity(1 << 17, file)),
+        zip: ZipOut::new(BufWriter::with_capacity(1 << 17, file)),
         buf: Vec::with_capacity(FLUSH_AT + 4096),
         sst: Sst::new(dir)?,
         styles: StyleOut::build(book.styles),
