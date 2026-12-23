@@ -160,8 +160,10 @@ is written. Files written by vastgrid have not yet been opened in a real Excel. 
 than 1,048,576 rows is saved as XLSX in several worksheets (`Name`, `Name (2)`, ... within Excel's
 31-character limit, each part holding 1,048,576 rows, or 1,048,575 data rows plus the header repeated
 on top when the CSV was opened with a header row); the save dialog names the split first, formulas
-on such a sheet are reported because their references cannot stay right across worksheets, and a
-reopened file shows the parts as separate sheets (they are not rejoined); no native macOS menu bar, partial screen-reader
+on such a sheet are reported because their references cannot stay right across worksheets (so are
+formulas of other sheets that refer into it; its comments, conditional formats, validations,
+hyperlinks, tables that do not fit the first worksheet and defined names that reach past it are not
+saved, and the dialog lists them), and a reopened file shows the parts as separate sheets (they are not rejoined); no native macOS menu bar, partial screen-reader
 support; CJK and emoji text is drawn with fonts found on the system (no colour emoji, weak
 shaping of complex scripts).
 

@@ -47,6 +47,7 @@ mod overlay;
 mod refs;
 mod shared;
 mod source;
+mod split;
 mod structure;
 #[doc(hidden)]
 pub mod testkit;
@@ -737,34 +738,119 @@ impl Document {
         if !self.xlsx_split {
             return Vec::new();
         }
+        let plan = self.split_plan(true);
         let mut out = Vec::new();
-        let mut with_formulas = Vec::new();
-        for sh in self.shared.sheet_list() {
-            let data = sh.data();
-            let rows = data.rows();
-            let header = data.src.info().has_header;
-            let Some(parts) = split_parts(rows, header, self.xlsx_row_limit) else {
+        for s in &plan.sheets {
+            out.push(format!(
+                "{} has {} rows; {SPLIT_MARK} {} worksheets",
+                s.name,
+                group_digits(s.rows),
+                s.parts
+            ));
+        }
+        let sheets = self.shared.sheet_list();
+        for s in &plan.sheets {
+            let Some(sh) = sheets.iter().find(|x| x.id == s.id) else {
                 continue;
             };
-            let name = self
-                .meta
-                .get(sh.id.0 as usize)
-                .map_or_else(|| format!("Sheet{}", sh.id.0 + 1), |m| m.name.clone());
-            out.push(format!(
-                "{name} has {} rows; {SPLIT_MARK} {parts} worksheets",
-                group_digits(rows)
-            ));
             let has_blocks = sh.state.read().is_ok_and(|st| !st.blocks.is_empty());
-            if has_blocks || sheet_has_formulas(&data) {
-                with_formulas.push(name);
+            if has_blocks || sheet_has_formulas(&sh.data()) {
+                out.push(format!(
+                    "{}: formulas keep their cell references in every worksheet it is split \
+                     into, so those that refer to rows in another worksheet will be wrong",
+                    s.name
+                ));
             }
         }
-        for name in with_formulas {
+        // What is tied to addresses of the file and cannot follow the rows to their worksheet.
+        if let Some(book) = &self.xlsx {
+            let kept = book.kept_parts();
+            for s in &plan.sheets {
+                let i = s.id.0 as usize;
+                let mut lost = Vec::new();
+                if kept.has_comments(i) {
+                    lost.push("comments");
+                }
+                if kept.has_cond_formats(i) {
+                    lost.push("conditional formatting");
+                }
+                if kept.has_validations(i) {
+                    lost.push("data validation");
+                }
+                if kept.has_hyperlinks(i) {
+                    lost.push("hyperlinks");
+                }
+                if !lost.is_empty() {
+                    out.push(format!(
+                        "{}: {} are not saved (their cells move to other worksheets)",
+                        s.name,
+                        lost.join(", ")
+                    ));
+                }
+            }
+        }
+        if !plan.dropped_names.is_empty() {
+            let names: Vec<&str> = plan
+                .dropped_names
+                .iter()
+                .map(|&i| self.names[i].name.as_str())
+                .collect();
             out.push(format!(
-                "{name}: formulas keep their cell references in every worksheet it is split into, so those that refer to rows in another worksheet will be wrong"
+                "defined names that refer to rows past the first worksheet of a split sheet \
+                 are not saved: {}",
+                names.join(", ")
             ));
         }
+        for &i in &plan.unfit_tables {
+            let t = &self.tables[i];
+            let sheet = self
+                .meta
+                .get(t.sheet.0 as usize)
+                .map_or("", |m| m.name.as_str());
+            out.push(format!(
+                "table '{}' on {sheet} does not fit its first worksheet and is not saved",
+                t.name
+            ));
+        }
+        let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
+        out.extend(split::dependants(
+            &plan,
+            &sheets,
+            &names,
+            &self.names,
+            &self.tables,
+        ));
         out
+    }
+
+    /// The sheets an XLSX save of the whole document splits (or, with `whole` false, of the
+    /// current views), and the names and tables that cannot be kept.
+    fn split_plan(&self, whole: bool) -> split::Plan {
+        let sheets: Vec<(SheetId, String, u64, bool)> = self
+            .shared
+            .sheet_list()
+            .iter()
+            .map(|s| {
+                let data = s.data();
+                let rows = if whole {
+                    data.rows()
+                } else {
+                    s.state.read().map_or(0, |st| st.view_len())
+                };
+                let name = self
+                    .meta
+                    .get(s.id.0 as usize)
+                    .map_or_else(|| format!("Sheet{}", s.id.0 + 1), |m| m.name.clone());
+                (s.id, name, rows, data.src.info().has_header)
+            })
+            .collect();
+        let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
+        let (defined, tables) = if whole {
+            (&self.names[..], &self.tables[..])
+        } else {
+            (&[][..], &[][..])
+        };
+        split::plan(&sheets, self.xlsx_row_limit, defined, tables, &names)
     }
 
     /// Sheet written by CSV saves (defaults to the last sheet that was edited, sorted or filtered).
@@ -1843,8 +1929,37 @@ impl Document {
         // Without its tables, a file keeps the results of formulas reading them, not the
         // formulas (whose references would dangle), and loses the defined names that read
         // them.
-        let values_for_tables = (tables.is_empty() && !self.tables.is_empty())
-            .then(|| feed::TableReaders::new(&self.tables, &self.names, &names));
+        // Names and tables that refer to rows past the first worksheet of a sheet this save
+        // splits cannot be written right: left out (see `split_on_save`, which lists them).
+        let plan = if self.xlsx_split && matches!(format, SaveFormat::Xlsx) {
+            self.split_plan(scope == SaveScope::WholeSheet)
+        } else {
+            split::Plan::default()
+        };
+        let split_sheets: Vec<SheetId> = plan.sheets.iter().map(|s| s.id).collect();
+        let no_tables_saved = tables.is_empty();
+        let unfit: Vec<ListObject> = plan
+            .unfit_tables
+            .iter()
+            .map(|&i| self.tables[i].clone())
+            .collect();
+        tables.retain(|t| !unfit.iter().any(|u| u.name == t.name));
+        let dropped_names: Vec<(String, Option<SheetId>)> = plan
+            .dropped_names
+            .iter()
+            .map(|&i| (self.names[i].name.to_uppercase(), self.names[i].scope))
+            .collect();
+        defined.retain(|d| !dropped_names.contains(&(d.name.to_uppercase(), d.scope)));
+        // Without its tables, a file keeps the results of formulas reading them, not the
+        // formulas (whose references would dangle), and loses the defined names that read
+        // them.
+        let lost_tables: &[ListObject] = if no_tables_saved {
+            &self.tables
+        } else {
+            &unfit
+        };
+        let values_for_tables = (!lost_tables.is_empty())
+            .then(|| feed::TableReaders::new(lost_tables, &self.names, &names));
         if let Some(r) = &values_for_tables {
             defined.retain(|d| !r.name_reads(&d.name));
         }
@@ -1873,6 +1988,7 @@ impl Document {
                 table_text,
                 split,
                 row_limit,
+                &split_sheets,
                 allow_row_loss,
                 xlsx.as_deref(),
             )?;
@@ -2576,6 +2692,7 @@ fn save_job(
     table_text: Arc<shared::TableText>,
     split: bool,
     row_limit: u64,
+    split_sheets: &[SheetId],
     allow_row_loss: bool,
     xlsx: Option<&vg_xlsx::XlsxBook>,
 ) -> vg_core::Result<()> {
@@ -2681,6 +2798,8 @@ fn save_job(
         )),
         _ => None,
     };
+    // What is tied to the addresses of a sheet split into worksheets cannot follow its rows.
+    let kept = kept.map(|k| k.without_sheets(|i| split_sheets.contains(&SheetId(i as u32))));
     let kept = links::kept_with_links(shared, kept, format, xlsx);
     let any_blocks = parts.iter().any(|p| !p.3.is_empty());
     let provider = any_blocks.then(|| shared.provider());
@@ -2770,13 +2889,6 @@ fn save_job(
 /// What `Document::split_on_save` says about a sheet that is split; the app tells these
 /// entries from "will not keep" ones by it (see `vg-app`'s `save_guard`).
 pub const SPLIT_MARK: &str = "it will be saved as";
-
-/// Worksheets a sheet of `rows` rows is saved as, when more than one (`header`: the first
-/// row of every worksheet repeats the header, so it holds one data row less).
-fn split_parts(rows: u64, header: bool, limit: u64) -> Option<u64> {
-    let cap = limit - header as u64;
-    (rows > cap).then(|| rows.div_ceil(cap))
-}
 
 /// `3200000` as `3,200,000`.
 fn group_digits(n: u64) -> String {
