@@ -499,7 +499,14 @@ fn scalars(dir: &Path) -> Case {
         .push(Ex::new("Scalars", &addr_of(r, 0), V::B(false)));
     r += 1;
     for (e, _) in errs {
-        c.cells.push(Ex::new("Scalars", &addr_of(r, 0), V::E(e)));
+        let mut ex = Ex::new("Scalars", &addr_of(r, 0), V::E(e));
+        // LibreOffice 26.2 (Ubuntu 26.04, the CI runner) imports a literal `#REF!` error cell
+        // as `#NAME?`; 24.2 keeps it. The file is valid (the same `<c t="e"><v>#REF!</v>` that
+        // Excel writes), so only the LibreOffice comparison skips it.
+        if e == "#REF!" {
+            ex = ex.no_lo();
+        }
+        c.cells.push(ex);
         r += 1;
     }
     c.cells.push(s("Scalars", &addr_of(r, 0), "plain"));

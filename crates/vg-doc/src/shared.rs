@@ -178,6 +178,9 @@ impl Sheet {
 }
 
 pub struct DocShared {
+    /// Scans of the sources' array formulas made while the file's arrays are not published
+    /// yet (see `arrays`); dropped once they are.
+    pub array_scans: Mutex<crate::arrays::ScanCache>,
     pub sheets: RwLock<Vec<Arc<Sheet>>>,
     pub names: RwLock<Vec<String>>,
     pub calc: Mutex<Calc>,

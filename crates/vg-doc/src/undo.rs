@@ -214,7 +214,7 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
                     crate::source::restore_range(doc, &mut calc, &sh, &data, &blocks, block.range);
                     for c in removed {
                         if let Some(e) = c.old.as_ref().filter(|e| e.formula) {
-                            let _ = calc.f.set_formula(*sheet, cell(c.key), &e.input[1..]);
+                            register_edit(&mut calc, *sheet, cell(c.key), e);
                         }
                     }
                 }
@@ -283,7 +283,7 @@ pub fn set_cells(
         for ((k, e, _), was_formula) in targets.iter().zip(prev) {
             match e {
                 Some(e) if e.formula => {
-                    let _ = calc.f.set_formula(sheet, cell(*k), &e.input[1..]);
+                    register_edit(&mut calc, sheet, cell(*k), e);
                     calc.any = true;
                 }
                 _ => {

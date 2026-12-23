@@ -335,9 +335,17 @@ fn empty_source() -> Arc<dyn TableSource> {
 }
 
 impl Document {
-    /// Whether the source's array formulas are not published yet (see `arrays`).
-    pub(crate) fn array_scan(&self) -> bool {
-        !self.source_formulas_ready()
+    /// How the guards find the file's arrays: published ones, plus (until the file's formulas
+    /// are registered) a cached scan of the source (see `arrays`).
+    pub(crate) fn array_scan(&self) -> arrays::Scan<'_> {
+        if self.source_formulas_ready() {
+            if let Ok(mut c) = self.shared.array_scans.lock() {
+                c.clear();
+            }
+            arrays::Scan(None)
+        } else {
+            arrays::Scan(Some(&self.shared.array_scans))
+        }
     }
 
     /// By extension + magic. CSV/TSV return immediately (index continues in background).
@@ -407,6 +415,7 @@ impl Document {
                 })
                 .collect();
             DocShared {
+                array_scans: Mutex::new(Default::default()),
                 sheets: RwLock::new(sheets),
                 names: RwLock::new(opened.sheets.iter().map(|(m, _)| m.name.clone()).collect()),
                 calc: Mutex::new(calc),
