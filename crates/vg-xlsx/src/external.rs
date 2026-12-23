@@ -262,6 +262,109 @@ pub(crate) fn parse_link(xml: &[u8], target: String) -> ExternalBook {
     book
 }
 
+/// Serialises `book` as an external link part with its relationship (the target is written
+/// as given, `TargetMode="External"`): used for a link whose target or cached values changed.
+/// Cells are written sorted, in the schema's `sheetData` / `row` / `cell` form; a link that is
+/// not rewritten keeps the bytes it was read from.
+pub fn write_link(book: &ExternalBook) -> KeptExternalLink {
+    use crate::util::{push_col_name, push_number, push_xml_attr, push_xml_text};
+    let mut x: Vec<u8> = Vec::with_capacity(1024);
+    x.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><externalBook r:id=\"rId1\"><sheetNames>");
+    // `<sheetNames>` needs at least one name.
+    let names: Vec<&str> = if book.sheets.is_empty() {
+        vec!["Sheet1"]
+    } else {
+        book.sheets.iter().map(|s| s.name.as_str()).collect()
+    };
+    for n in &names {
+        x.extend_from_slice(b"<sheetName val=\"");
+        push_xml_attr(&mut x, n);
+        x.extend_from_slice(b"\"/>");
+    }
+    x.extend_from_slice(b"</sheetNames>");
+    if !book.names.is_empty() {
+        x.extend_from_slice(b"<definedNames>");
+        for n in &book.names {
+            x.extend_from_slice(b"<definedName name=\"");
+            push_xml_attr(&mut x, &n.name);
+            x.extend_from_slice(b"\" refersTo=\"");
+            push_xml_attr(&mut x, &format!("={}", n.refers_to));
+            x.push(b'"');
+            if let Some(s) = n.sheet {
+                x.extend_from_slice(format!(" sheetId=\"{s}\"").as_bytes());
+            }
+            x.extend_from_slice(b"/>");
+        }
+        x.extend_from_slice(b"</definedNames>");
+    }
+    if book.sheets.iter().any(|s| !s.cells.is_empty()) {
+        x.extend_from_slice(b"<sheetDataSet>");
+        for (i, sh) in book.sheets.iter().enumerate() {
+            if sh.cells.is_empty() {
+                continue;
+            }
+            let mut cells: Vec<&(u64, u32, Value)> = sh.cells.iter().collect();
+            cells.sort_by_key(|c| (c.0, c.1));
+            x.extend_from_slice(format!("<sheetData sheetId=\"{i}\">").as_bytes());
+            let mut row = None;
+            for (r, c, v) in cells {
+                if row != Some(*r) {
+                    if row.is_some() {
+                        x.extend_from_slice(b"</row>");
+                    }
+                    x.extend_from_slice(format!("<row r=\"{}\">", r + 1).as_bytes());
+                    row = Some(*r);
+                }
+                x.extend_from_slice(b"<cell r=\"");
+                push_col_name(&mut x, *c);
+                x.extend_from_slice((r + 1).to_string().as_bytes());
+                x.push(b'"');
+                match v {
+                    Value::Number(n) => {
+                        x.extend_from_slice(b"><v>");
+                        if !push_number(&mut x, *n) {
+                            x.push(b'0');
+                        }
+                    }
+                    Value::Text(t) => {
+                        x.extend_from_slice(b" t=\"str\"><v>");
+                        push_xml_text(&mut x, t);
+                    }
+                    Value::Bool(b) => {
+                        x.extend_from_slice(if *b {
+                            b" t=\"b\"><v>1"
+                        } else {
+                            b" t=\"b\"><v>0"
+                        });
+                    }
+                    Value::Error(e) => {
+                        x.extend_from_slice(b" t=\"e\"><v>");
+                        x.extend_from_slice(e.as_str().as_bytes());
+                    }
+                    Value::Empty | Value::Array(_) => {
+                        x.extend_from_slice(b"><v>");
+                    }
+                }
+                x.extend_from_slice(b"</v></cell>");
+            }
+            if row.is_some() {
+                x.extend_from_slice(b"</row>");
+            }
+            x.extend_from_slice(b"</sheetData>");
+        }
+        x.extend_from_slice(b"</sheetDataSet>");
+    }
+    x.extend_from_slice(b"</externalBook></externalLink>");
+    let mut r: Vec<u8> = Vec::with_capacity(512);
+    r.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"");
+    push_xml_attr(&mut r, &book.target);
+    r.extend_from_slice(b"\" TargetMode=\"External\"/></Relationships>");
+    KeptExternalLink {
+        part: Arc::from(x),
+        rels: Some(Arc::from(r)),
+    }
+}
+
 fn cell_value(t: &str, raw: &[u8]) -> Option<Value> {
     let s = decode_text(raw);
     Some(match t {
@@ -280,6 +383,27 @@ fn cell_value(t: &str, raw: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_links_read_back() {
+        let b = parse_link(LINK.as_bytes(), "file:///C:\\d\\Book2.xlsx".into());
+        let k = write_link(&b);
+        let target = link_target(k.rels.as_deref().unwrap(), &k.part);
+        assert_eq!(target, "file:///C:\\d\\Book2.xlsx");
+        let mut again = parse_link(&k.part, target);
+        let mut b = b;
+        for s in again.sheets.iter_mut().chain(b.sheets.iter_mut()) {
+            s.cells.sort_by_key(|c| (c.0, c.1));
+        }
+        assert_eq!(again, b);
+        // An empty book is still schema-valid.
+        let e = write_link(&ExternalBook::default());
+        let t = String::from_utf8(e.part.to_vec()).unwrap();
+        assert!(
+            t.contains("r:id=\"rId1\"") && t.contains("<sheetName val=\"Sheet1\"/>"),
+            "{t}"
+        );
+    }
 
     const LINK: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">

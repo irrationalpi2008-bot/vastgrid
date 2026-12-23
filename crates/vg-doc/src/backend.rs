@@ -189,6 +189,16 @@ pub trait Backend: Send + Sync {
     fn new_formulas(&self, props: &WorkbookProps) -> Box<dyn Formulas>;
     fn open(&self, path: &Path, notify: Arc<dyn Notifier>)
         -> std::result::Result<Opened, DocError>;
+    /// [`Backend::open`] for a file that is only read (a linked workbook): an XLSX stops
+    /// loading when it holds `memory_budget` bytes. Backends without a budget just open.
+    fn open_limited(
+        &self,
+        path: &Path,
+        notify: Arc<dyn Notifier>,
+        _memory_budget: usize,
+    ) -> std::result::Result<Opened, DocError> {
+        self.open(path, notify)
+    }
     #[allow(clippy::too_many_arguments)]
     fn write_csv(
         &self,
@@ -225,6 +235,97 @@ pub struct RealBackend {
 }
 
 impl RealBackend {
+    fn open_impl(
+        &self,
+        path: &Path,
+        notify: Arc<dyn Notifier>,
+        memory_budget: Option<usize>,
+    ) -> std::result::Result<Opened, DocError> {
+        let ext = ext_of(path);
+        if !path.exists() {
+            return Err(DocError::Core(vg_core::CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} not found", path.display()),
+            ))));
+        }
+        if is_zip(path) || matches!(ext.as_str(), "xlsx" | "xlsm") {
+            if !matches!(ext.as_str(), "xlsx" | "xlsm" | "") {
+                return Err(DocError::Unsupported(format!(
+                    "{}: zip archives other than .xlsx are not supported",
+                    path.display()
+                )));
+            }
+            let book = vg_xlsx::open_workbook(
+                path,
+                &vg_xlsx::ReadOptions {
+                    memory_budget: memory_budget.or(vg_xlsx::ReadOptions::default().memory_budget),
+                    ..vg_xlsx::ReadOptions::default()
+                },
+                &Cancel::new(),
+                notify,
+            )?;
+            let xlsx = Arc::new(book);
+            let book: Arc<dyn WorkbookSource> = xlsx.clone();
+            let metas = book.sheets();
+            let sheets = metas
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.clone(), book.sheet(i)))
+                .collect();
+            return Ok(Opened {
+                sheets,
+                styles: book.styles(),
+                props: book.props(),
+                names: book.defined_names(),
+                tables: book.tables(),
+                // Asked lazily (`Document::dropped_on_save`): the reader's answer waits for
+                // every sheet to finish loading, which must not delay the first paint.
+                dropped: Vec::new(),
+                kind: SourceKind::Xlsx,
+                keep: Some(book),
+                xlsx: Some(xlsx),
+            });
+        }
+        if !matches!(ext.as_str(), "csv" | "tsv" | "txt" | "tab") {
+            return Err(DocError::Unsupported(format!(
+                "{}: unknown file type (expected .csv, .tsv, .txt or .xlsx)",
+                path.display()
+            )));
+        }
+        let opts = vg_csv::CsvOptions {
+            delimiter: matches!(ext.as_str(), "tsv" | "tab").then_some(b'\t'),
+            ..vg_csv::CsvOptions::default()
+        };
+        let table = vg_csv::CsvTable::open(path, opts, notify)?;
+        let sn = table.sniffed().clone();
+        let info = table.info();
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&info.name)
+            .to_string();
+        Ok(Opened {
+            sheets: vec![(
+                SheetMeta {
+                    name,
+                    hidden: false,
+                },
+                table as Arc<dyn TableSource>,
+            )],
+            styles: Arc::new(StyleSheet::default()),
+            props: WorkbookProps::default(),
+            names: Vec::new(),
+            tables: Vec::new(),
+            dropped: Vec::new(),
+            kind: SourceKind::Csv {
+                delimiter: sn.delimiter,
+                bom: sn.bom,
+                eol: sn.eol,
+            },
+            keep: None,
+            xlsx: None,
+        })
+    }
     fn parsed(&self, code: &str) -> Option<Arc<Format>> {
         if let Some(f) = self.formats.read().ok().and_then(|m| m.get(code).cloned()) {
             return f;
@@ -308,87 +409,15 @@ impl Backend for RealBackend {
         path: &Path,
         notify: Arc<dyn Notifier>,
     ) -> std::result::Result<Opened, DocError> {
-        let ext = ext_of(path);
-        if !path.exists() {
-            return Err(DocError::Core(vg_core::CoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("{} not found", path.display()),
-            ))));
-        }
-        if is_zip(path) || matches!(ext.as_str(), "xlsx" | "xlsm") {
-            if !matches!(ext.as_str(), "xlsx" | "xlsm" | "") {
-                return Err(DocError::Unsupported(format!(
-                    "{}: zip archives other than .xlsx are not supported",
-                    path.display()
-                )));
-            }
-            let book = vg_xlsx::open_workbook(
-                path,
-                &vg_xlsx::ReadOptions::default(),
-                &Cancel::new(),
-                notify,
-            )?;
-            let xlsx = Arc::new(book);
-            let book: Arc<dyn WorkbookSource> = xlsx.clone();
-            let metas = book.sheets();
-            let sheets = metas
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (m.clone(), book.sheet(i)))
-                .collect();
-            return Ok(Opened {
-                sheets,
-                styles: book.styles(),
-                props: book.props(),
-                names: book.defined_names(),
-                tables: book.tables(),
-                // Asked lazily (`Document::dropped_on_save`): the reader's answer waits for
-                // every sheet to finish loading, which must not delay the first paint.
-                dropped: Vec::new(),
-                kind: SourceKind::Xlsx,
-                keep: Some(book),
-                xlsx: Some(xlsx),
-            });
-        }
-        if !matches!(ext.as_str(), "csv" | "tsv" | "txt" | "tab") {
-            return Err(DocError::Unsupported(format!(
-                "{}: unknown file type (expected .csv, .tsv, .txt or .xlsx)",
-                path.display()
-            )));
-        }
-        let opts = vg_csv::CsvOptions {
-            delimiter: matches!(ext.as_str(), "tsv" | "tab").then_some(b'\t'),
-            ..vg_csv::CsvOptions::default()
-        };
-        let table = vg_csv::CsvTable::open(path, opts, notify)?;
-        let sn = table.sniffed().clone();
-        let info = table.info();
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&info.name)
-            .to_string();
-        Ok(Opened {
-            sheets: vec![(
-                SheetMeta {
-                    name,
-                    hidden: false,
-                },
-                table as Arc<dyn TableSource>,
-            )],
-            styles: Arc::new(StyleSheet::default()),
-            props: WorkbookProps::default(),
-            names: Vec::new(),
-            tables: Vec::new(),
-            dropped: Vec::new(),
-            kind: SourceKind::Csv {
-                delimiter: sn.delimiter,
-                bom: sn.bom,
-                eol: sn.eol,
-            },
-            keep: None,
-            xlsx: None,
-        })
+        self.open_impl(path, notify, None)
+    }
+    fn open_limited(
+        &self,
+        path: &Path,
+        notify: Arc<dyn Notifier>,
+        memory_budget: usize,
+    ) -> std::result::Result<Opened, DocError> {
+        self.open_impl(path, notify, Some(memory_budget))
     }
     fn write_csv(
         &self,

@@ -67,7 +67,7 @@ mod writer;
 mod zipout;
 
 pub use budget::BudgetStop;
-pub use external::KeptExternalLink;
+pub use external::{write_link, KeptExternalLink};
 pub use keep::{KeptComments, KeptParts, KeptSheet};
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;

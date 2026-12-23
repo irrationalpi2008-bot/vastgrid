@@ -29,6 +29,11 @@ use vg_numfmt::Entry;
 
 mod backend;
 mod calc;
+mod links;
+pub use links::{
+    resolve_link_path, LinkInfo, LinkRefresh, LinkStatus, LinkUpdatePlan, LinkUpdateReport,
+    LINK_MEMORY_BUDGET, MAX_LINK_CELLS,
+};
 mod clipboard;
 mod feed;
 mod fill;
@@ -402,6 +407,7 @@ impl Document {
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
                 calc_epoch: std::sync::atomic::AtomicU64::new(0),
                 table_text: RwLock::new(Arc::new(shared::TableText::new(&opened.tables))),
+                link_dirty: RwLock::new(vec![false; externals.len()]),
                 externals: RwLock::new(Arc::new(externals)),
             }
         });
@@ -1782,6 +1788,9 @@ impl Document {
             calc.f.set_tables(&opened.tables);
             let externals = external_books_of(&opened);
             calc.f.set_externals(&externals);
+            if let Ok(mut d) = self.shared.link_dirty.write() {
+                *d = vec![false; externals.len()];
+            }
             if let Ok(mut e) = self.shared.externals.write() {
                 *e = Arc::new(externals);
             }
@@ -2338,6 +2347,7 @@ fn save_job(
         }
         _ => None,
     };
+    let kept = links::kept_with_links(shared, kept, format, xlsx);
     let any_blocks = parts.iter().any(|p| !p.3.is_empty());
     let provider = any_blocks.then(|| shared.provider());
     let total: u64 = parts

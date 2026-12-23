@@ -200,6 +200,9 @@ pub struct DocShared {
     /// The workbooks external references (`[1]Sheet1!A1`) point into: cached cells and the
     /// file names formulas show for `[n]`.
     pub externals: RwLock<Arc<Vec<vg_core::ExternalBook>>>,
+    /// Per link: its target or cached cells changed since the file was read, so a save writes
+    /// it again (the others are written back byte for byte).
+    pub link_dirty: RwLock<Vec<bool>>,
 }
 
 impl DocShared {

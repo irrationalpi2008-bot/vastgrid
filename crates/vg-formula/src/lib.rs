@@ -25,7 +25,7 @@ mod tables;
 pub use adjust::{
     adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, ColumnEdit, RefEdit,
 };
-pub use external::{display_external, resolve_external_books, ExternalLinks};
+pub use external::{display_external, external_refs, resolve_external_books, ExternalLinks};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
 pub use tables::{TableArea, TableRef};
 

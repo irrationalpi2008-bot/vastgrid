@@ -202,10 +202,16 @@ impl ExternalBook {
     /// The target without a `file:///` prefix.
     fn path(&self) -> &str {
         let t = self.target.as_str();
-        t.strip_prefix("file:///")
-            .or_else(|| t.strip_prefix("file://"))
-            .unwrap_or(t)
-            .trim_end_matches(['/', '\\'])
+        // `file:///C:\x\B.xlsx` (Windows) and `file:///home/x/B.xlsx` (the URI path keeps its
+        // leading '/').
+        let t = match t.strip_prefix("file://") {
+            Some(r) => match r.strip_prefix('/') {
+                Some(d) if d.as_bytes().get(1) == Some(&b':') => d,
+                _ => r,
+            },
+            None => t,
+        };
+        t.trim_end_matches(['/', '\\'])
     }
 
     /// The file name of the target (`Book2.xlsx`).

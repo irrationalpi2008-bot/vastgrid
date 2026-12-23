@@ -258,7 +258,7 @@ impl BookCache {
 }
 
 /// Every external reference of `e`.
-pub(crate) fn external_refs(e: &Expr) -> Vec<&ExtRef> {
+pub fn external_refs(e: &Expr) -> Vec<&ExtRef> {
     let mut out = Vec::new();
     let mut st = vec![e];
     while let Some(e) = st.pop() {
@@ -302,10 +302,6 @@ fn rewrite_prefixes(
     }
     out.push_str(&src[last..]);
     Ok(Some(out))
-}
-
-fn is_dir_char(c: char) -> bool {
-    c == '/' || c == '\\'
 }
 
 /// The formula as the user sees it: `[1]Sheet1!A1` becomes `[Book2.xlsx]Sheet1!A1` (with the
