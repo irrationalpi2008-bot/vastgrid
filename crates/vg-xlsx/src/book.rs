@@ -2,6 +2,7 @@
 //! sharedStrings.xml.
 use crate::budget::Budget;
 use crate::datefmt::numfmt_is_date;
+use crate::keep::{RawCapture, MAX_CF_BYTES};
 use crate::opc::{attr, truthy, xml_err, xml_reader, Package, Rel};
 use crate::shift::strip_xlfn;
 use crate::store::StringPool;
@@ -173,6 +174,9 @@ pub(crate) struct Styles {
     /// Per StyleId: does its number format display a date/time?
     pub is_date: Vec<bool>,
     pub features: Vec<String>,
+    /// The `<dxf>` elements of `<dxfs>` (differential formats of conditional formats), in order,
+    /// serialised without namespace prefixes and extensions.
+    pub dxfs: Vec<Vec<u8>>,
 }
 
 impl Styles {
@@ -185,6 +189,7 @@ impl Styles {
             xf_map: vec![0],
             is_date: vec![false],
             features: Vec::new(),
+            dxfs: Vec::new(),
         }
     }
 
@@ -259,8 +264,43 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
     let mut borders: Vec<bool> = Vec::new();
     let mut style_xfs: Vec<u32> = Vec::new();
     let mut xfs: Vec<RawXf> = Vec::new();
+    let mut dxfs: Vec<Vec<u8>> = Vec::new();
+    let mut dxf_bytes = 0usize;
+    let mut in_dxfs = false;
+    let mut dxf_cap: Option<RawCapture> = None;
     loop {
         let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+        if let Some(c) = dxf_cap.as_mut() {
+            if c.feed(&ev) {
+                let c = dxf_cap.take().unwrap_or_else(|| RawCapture::new(0));
+                dxf_bytes += c.out.len();
+                // Over the cap: an empty placeholder keeps the later indices right.
+                dxfs.push(if c.overflow || dxf_bytes > MAX_CF_BYTES {
+                    b"<dxf/>".to_vec()
+                } else {
+                    c.out
+                });
+            }
+            buf.clear();
+            continue;
+        }
+        if in_dxfs {
+            match &ev {
+                Event::Start(e) if e.local_name().as_ref() == b"dxf" => {
+                    let mut c = RawCapture::new(MAX_CF_BYTES);
+                    c.feed(&ev);
+                    dxf_cap = Some(c);
+                    buf.clear();
+                    continue;
+                }
+                Event::Empty(e) if e.local_name().as_ref() == b"dxf" => {
+                    dxfs.push(b"<dxf/>".to_vec());
+                    buf.clear();
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match ev {
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let start = matches!(ev, Event::Start(_));
@@ -276,7 +316,10 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
                     (
                         Sect::None,
                         b"dxfs" | b"cellStyles" | b"colors" | b"extLst" | b"tableStyles",
-                    ) if start => sect = Sect::Other,
+                    ) if start => {
+                        in_dxfs = n == b"dxfs";
+                        sect = Sect::Other
+                    }
                     (Sect::NumFmts, b"numFmt") => {
                         if let (Some(id), Some(code)) = (
                             attr(e, b"numFmtId").and_then(|v| v.parse().ok()),
@@ -374,7 +417,10 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
                 match ln.as_ref() {
                     b"numFmts" | b"fonts" | b"fills" | b"borders" | b"cellStyleXfs"
                     | b"cellXfs" | b"dxfs" | b"cellStyles" | b"colors" | b"extLst"
-                    | b"tableStyles" => sect = Sect::None,
+                    | b"tableStyles" => {
+                        in_dxfs = false;
+                        sect = Sect::None
+                    }
                     _ => {}
                 }
             }
@@ -383,7 +429,9 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
         }
         buf.clear();
     }
-    Ok(build_styles(numfmts, fonts, fills, borders, style_xfs, xfs))
+    let mut st = build_styles(numfmts, fonts, fills, borders, style_xfs, xfs);
+    st.dxfs = dxfs;
+    Ok(st)
 }
 
 type XfKey = (u32, bool, bool, u8, bool, Option<[u8; 3]>, Option<[u8; 3]>);
@@ -458,6 +506,7 @@ fn build_styles(
         xf_map,
         is_date,
         features,
+        dxfs: Vec::new(),
     }
 }
 

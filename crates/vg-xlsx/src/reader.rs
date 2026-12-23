@@ -3,6 +3,7 @@ use crate::book::{
     read_dynamic_cm, read_sst, read_structure, read_styles, SheetEntry, SheetKind, Styles,
 };
 use crate::budget::{Budget, BudgetStop};
+use crate::keep::{KeptComments, KeptParts, KeptSheet};
 use crate::opc::{Package, Source};
 use crate::sheet::{spawn_load, LoadErr, XlsxSheet};
 use crate::store::StringPool;
@@ -47,6 +48,7 @@ pub struct XlsxBook {
     pkg_features: Vec<String>,
     /// Per sheet: features known from its relationships (comments).
     rel_features: Vec<Vec<&'static str>>,
+    kept: OnceLock<Arc<KeptParts>>,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -81,6 +83,13 @@ fn package_features(pkg: &Package) -> Vec<String> {
     }
     if drawings > 0 && charts == 0 && images == 0 {
         v.push(plural(drawings, "drawing (shapes)", "drawings (shapes)"));
+    }
+    let embedded = pkg
+        .part_names()
+        .filter(|n| n.starts_with("xl/embeddings/"))
+        .count();
+    if embedded > 0 {
+        v.push(plural(embedded, "embedded object", "embedded objects"));
     }
     let pivots = count("spreadsheetml.pivottable+xml");
     let caches = count("spreadsheetml.pivotcachedefinition+xml");
@@ -125,6 +134,56 @@ fn package_features(pkg: &Package) -> Vec<String> {
         }
     }
     v
+}
+
+/// Largest comments / VML part carried over.
+const MAX_KEPT_PART: u64 = 16 << 20;
+
+fn read_all(pkg: &mut Package, part: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let (r, size) = pkg.open_part(part, None).ok()??;
+    if size > MAX_KEPT_PART {
+        return None;
+    }
+    let mut v = Vec::with_capacity(size as usize);
+    r.take(MAX_KEPT_PART + 1).read_to_end(&mut v).ok()?;
+    (v.len() as u64 <= MAX_KEPT_PART).then_some(v)
+}
+
+/// A sheet's legacy comments and their VML drawing, if they can be carried over unchanged:
+/// no threaded comments (they need parts the writer does not produce), the VML is the one the
+/// sheet's `<legacyDrawing>` points at, has no relationships of its own (pictures) and holds
+/// nothing but note shapes (no form controls).
+fn read_comments(
+    pkg: &mut Package,
+    sheet_part: &str,
+    legacy_rid: Option<&str>,
+) -> Option<KeptComments> {
+    let rels = pkg.rels(sheet_part).ok()?;
+    if rels.iter().any(|r| r.is("threadedComment")) {
+        return None;
+    }
+    let mut comments = rels.iter().filter(|r| r.is("comments") && !r.external);
+    let c = comments.next()?;
+    if comments.next().is_some() {
+        return None;
+    }
+    let v = rels
+        .iter()
+        .find(|r| Some(r.id.as_str()) == legacy_rid && r.is("vmlDrawing") && !r.external)?;
+    if !pkg.rels(&v.target).ok()?.is_empty() {
+        return None;
+    }
+    let vml = read_all(pkg, &v.target)?;
+    let lower = String::from_utf8_lossy(&vml).to_ascii_lowercase();
+    let types = lower.matches("objecttype=").count();
+    let notes =
+        lower.matches("objecttype=\"note\"").count() + lower.matches("objecttype='note'").count();
+    if types == 0 || types != notes {
+        return None;
+    }
+    let comments = read_all(pkg, &c.target)?;
+    Some(KeptComments { comments, vml })
 }
 
 impl XlsxBook {
@@ -236,6 +295,7 @@ impl XlsxBook {
             names: st.names,
             pkg_features,
             rel_features,
+            kept: OnceLock::new(),
         };
         if !book.entries.is_empty() {
             let s0 = book.sheet_table(0);
@@ -270,6 +330,40 @@ impl XlsxBook {
                 s
             })
             .clone()
+    }
+
+    /// The comments and conditional formats the writer can carry over (see
+    /// [`crate::WriteBook::keep`]), one entry per sheet. Needs every sheet's XML to have been read,
+    /// so this loads and waits for all sheets not loaded yet (once; the answer is cached). A sheet
+    /// that failed to load keeps nothing.
+    pub fn kept_parts(&self) -> Arc<KeptParts> {
+        self.kept
+            .get_or_init(|| Arc::new(self.collect_kept()))
+            .clone()
+    }
+
+    fn collect_kept(&self) -> KeptParts {
+        let mut sheets = Vec::with_capacity(self.entries.len());
+        let mut pkg = Package::open(&self.shared.src).ok();
+        for (i, e) in self.entries.iter().enumerate() {
+            let t = self.sheet_table(i);
+            let loaded = t.wait_loaded().is_ok() && t.truncated().is_none();
+            let info = t.keep_info();
+            let mut k = KeptSheet::default();
+            if loaded && !info.cf_overflow {
+                k.cond_formats = info.cond_formats.filter(|c| !c.is_empty());
+            }
+            if let (Some(pkg), Some(part)) = (pkg.as_mut(), e.part.as_deref()) {
+                k.comments = read_comments(pkg, part, info.legacy_rid.as_deref());
+            }
+            sheets.push(k);
+        }
+        let dxfs = if sheets.iter().any(|s| s.cond_formats.is_some()) {
+            self.shared.styles.dxfs.clone()
+        } else {
+            Vec::new()
+        };
+        KeptParts { sheets, dxfs }
     }
 
     /// Loads every sheet (one at a time, so at most one extra loader thread runs) and waits for
@@ -415,7 +509,10 @@ impl WorkbookSource for XlsxBook {
             if let Some(stop) = t.truncated() {
                 v.push(stop.dropped());
             }
+            let kept = self.kept_parts();
             let mut feats = self.rel_features[i].clone();
+            // Carried over by the writer (see `kept_parts`).
+            feats.retain(|f| *f != "comments" || !kept.has_comments(i));
             for f in t.features() {
                 if !feats.contains(&f) {
                     feats.push(f);

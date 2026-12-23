@@ -106,8 +106,14 @@ What works today on `main`:
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 
-**Known gaps** (see the [roadmap](docs/index.md#roadmap)): no charts or pivot tables; saving as
-XLSX drops charts, pivots, macros, images, comments and conditional formats without a warning yet,
+**Known gaps** (see the [roadmap](docs/index.md#roadmap)): no charts or pivot tables. Saving an
+opened XLSX as XLSX carries over cell comments (legacy notes with their VML drawing) and
+conditional formatting (with the `dxf` styles it uses) unchanged, except on a sheet where rows or
+columns were inserted or deleted (their addresses moved, so they are dropped) and for threaded
+comments, extended conditional-format rules (x14 data-bar/icon-set extras) and notes that hold
+form controls. Charts, drawings, images, pivot tables, macros, embedded objects, data validation,
+merged cells, hyperlinks, tables, slicers and the like are dropped, and a warning lists each of them
+(per sheet where it applies) in the save confirmation before the file is written. Saving also
 fails above 1,048,576 rows (save as CSV instead), and writes spilled dynamic-array results as plain
 values rather than dynamic-array formulas ([#23](https://github.com/irrationalpi2008-bot/vastgrid/issues/23));
 undoing a column insert/delete does not restore custom column widths; CJK/emoji glyphs are not in the bundled font, no native macOS menu

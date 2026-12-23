@@ -23,6 +23,14 @@
 //! wait forever). `max_cells`, by contrast, is a hard limit that fails with
 //! `CoreError::Unsupported`.
 //!
+//! # Carried-over parts
+//! Cell comments (legacy comments part + VML drawing) and conditional formatting (+ the `dxf`
+//! styles it uses) are collected by [`XlsxBook::kept_parts`] and re-emitted by the writer when
+//! given through [`WriteBook::keep`]; they are tied to cell addresses, so the caller must drop
+//! them for sheets whose rows or columns moved ([`KeptParts::retain_sheets`]).
+//! [`XlsxBook::dropped_on_save`] assumes they are carried over and lists only what is lost anyway
+//! (threaded comments, extended conditional-format rules, data validation, charts, ...).
+//!
 //! # Writer
 //! [`write_workbook`] streams `SheetFeed`s into `<out>.tmp` and renames it over `out`. Memory is
 //! constant apart from the shared-string dedupe map (bounded), see [`WriteReport`].
@@ -44,6 +52,7 @@ use vg_core::{Cancel, DateSystem, DefinedName, Result, SheetFeed, StyleSheet};
 mod book;
 mod budget;
 mod datefmt;
+mod keep;
 mod opc;
 mod reader;
 mod sheet;
@@ -53,6 +62,7 @@ mod util;
 mod writer;
 
 pub use budget::BudgetStop;
+pub use keep::{KeptComments, KeptParts, KeptSheet};
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
 pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};
@@ -148,6 +158,11 @@ pub struct WriteBook<'a> {
     pub sheets: &'a [&'a dyn SheetFeed],
     pub styles: &'a StyleSheet,
     pub names: &'a [DefinedName],
+    /// Comments and conditional formats of the opened file to carry over
+    /// ([`XlsxBook::kept_parts`], filtered by the caller for sheets it changed structurally);
+    /// indexed like `sheets`. `None` writes none. A sheet whose feed has a header row, and the
+    /// continuation sheets of a split sheet, never get any.
+    pub keep: Option<&'a KeptParts>,
 }
 
 /// Streaming writer (constant memory). Writes `<out>.tmp` then renames. Output must open in Excel

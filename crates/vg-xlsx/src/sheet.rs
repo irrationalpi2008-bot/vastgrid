@@ -3,6 +3,7 @@
 use crate::book::MAX_TEXT_BYTES;
 use crate::budget::{BudgetStop, ESTIMATE_PER_CELL, ESTIMATE_PER_FORMULA, RESERVE_STEP};
 use crate::datefmt::iso8601_to_serial;
+use crate::keep::{RawCapture, MAX_CF_BYTES};
 use crate::opc::{xml_err, xml_reader, Package};
 use crate::reader::BookShared;
 use crate::shift::{shared_formula_shift, strip_xlfn};
@@ -82,6 +83,8 @@ pub struct XlsxSheet {
     state: Mutex<LoadState>,
     cv: Condvar,
     features: Mutex<Vec<&'static str>>,
+    /// Conditional formatting and the legacy-drawing relationship id found while loading.
+    kept: Mutex<SheetKeep>,
     truncated: OnceLock<BudgetStop>,
 }
 
@@ -98,6 +101,7 @@ impl XlsxSheet {
             state: Mutex::new(LoadState::Loading { first_rows: false }),
             cv: Condvar::new(),
             features: Mutex::new(Vec::new()),
+            kept: Mutex::new(SheetKeep::default()),
             truncated: OnceLock::new(),
         }
     }
@@ -206,6 +210,11 @@ impl XlsxSheet {
     /// Approximate heap bytes of this sheet's cell store (strings are counted per workbook).
     pub fn memory_bytes(&self) -> usize {
         self.data.read_recursive().bytes()
+    }
+
+    /// What loading found that the writer can carry over (see [`crate::KeptParts`]).
+    pub(crate) fn keep_info(&self) -> SheetKeep {
+        self.kept.lock().clone()
     }
 
     /// Sheet-level features found while loading that the writer drops (merged cells, ...).
@@ -625,6 +634,11 @@ struct Parser<'a> {
     /// Shared-formula dependents whose master was not seen yet (resolved at the end).
     pending_deps: Vec<(u32, u32, u32)>,
     features: Vec<&'static str>,
+    /// Depth of `extLst` elements around the current position.
+    ext_depth: u32,
+    /// Capture of the `<conditionalFormatting>` element being read.
+    cf_cap: Option<RawCapture>,
+    keep: SheetKeep,
     /// Last row (1-based) of the `<dimension>` element, for the budget-stop estimate.
     dim_rows: Option<u64>,
     /// Admission estimate of the staged batch ([`ESTIMATE_PER_CELL`] per cell plus formulas).
@@ -634,6 +648,17 @@ struct Parser<'a> {
     batch_reserved: usize,
     /// The budget refused a new string while parsing the current cell.
     pool_refused: bool,
+}
+
+/// What loading a sheet found that the writer can carry over.
+#[derive(Clone, Default)]
+pub(crate) struct SheetKeep {
+    /// The sheet's `<conditionalFormatting>` elements, concatenated.
+    pub cond_formats: Option<Vec<u8>>,
+    /// They were too large to keep.
+    pub cf_overflow: bool,
+    /// `r:id` of the sheet's `<legacyDrawing>` (the comments' VML drawing).
+    pub legacy_rid: Option<String>,
 }
 
 /// `A1:B3` or `A1` -> (first row, first col, last row, last col), 0-based.
@@ -707,6 +732,9 @@ impl<'a> Parser<'a> {
             skip_row: false,
             pending_deps: Vec::new(),
             features: Vec::new(),
+            ext_depth: 0,
+            cf_cap: None,
+            keep: SheetKeep::default(),
             dim_rows: None,
             batch_bytes: 0,
             batch_reserved: 0,
@@ -781,7 +809,20 @@ impl<'a> Parser<'a> {
         let mut buf = Vec::with_capacity(1 << 12);
         loop {
             let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+            if self.cf_cap.is_some() {
+                self.cf_event(&ev);
+                buf.clear();
+                continue;
+            }
             match ev {
+                Event::Start(ref e)
+                    if self.ext_depth == 0
+                        && e.local_name().as_ref() == b"conditionalFormatting" =>
+                {
+                    let mut c = RawCapture::new(MAX_CF_BYTES);
+                    c.feed(&ev);
+                    self.cf_cap = Some(c);
+                }
                 Event::Start(ref e) => self.start(e, false)?,
                 Event::Empty(ref e) => self.start(e, true)?,
                 Event::End(ref e) => {
@@ -794,6 +835,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                         b"rPh" => self.rph = self.rph.saturating_sub(1),
+                        b"extLst" => self.ext_depth = self.ext_depth.saturating_sub(1),
                         b"c" => self.end_cell()?,
                         b"row" => self.end_row()?,
                         _ => {}
@@ -877,6 +919,7 @@ impl<'a> Parser<'a> {
         }
         self.book.warnings.lock().extend(w);
         *self.sheet.features.lock() = std::mem::take(&mut self.features);
+        *self.sheet.kept.lock() = std::mem::take(&mut self.keep);
     }
 
     fn push_text(&mut self, t: &[u8]) {
@@ -956,8 +999,23 @@ impl<'a> Parser<'a> {
                 }
             }
             b"mergeCells" => self.feature("merged cells"),
+            b"extLst" => {
+                if !empty {
+                    self.ext_depth += 1;
+                }
+            }
+            // An empty block has no rules; inside `extLst` (x14) the rules are not carried over.
+            b"conditionalFormatting" if self.ext_depth == 0 => {}
             b"conditionalFormatting" | b"conditionalFormattings" => {
-                self.feature("conditional formatting")
+                self.feature("conditional formatting (extended rules)")
+            }
+            b"legacyDrawing" => {
+                self.keep.legacy_rid = e
+                    .attributes()
+                    .with_checks(false)
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == b"id")
+                    .map(|a| String::from_utf8_lossy(&a.value).into_owned());
             }
             b"dataValidations" => self.feature("data validation"),
             b"hyperlinks" => self.feature("hyperlinks"),
@@ -968,6 +1026,24 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Feeds one event to the running `<conditionalFormatting>` capture; stores it when done.
+    fn cf_event(&mut self, ev: &Event<'_>) {
+        let Some(cap) = self.cf_cap.as_mut() else {
+            return;
+        };
+        if !cap.feed(ev) {
+            return;
+        }
+        let cap = self.cf_cap.take().unwrap_or_else(|| RawCapture::new(0));
+        let cf = self.keep.cond_formats.get_or_insert_with(Vec::new);
+        if cap.overflow || cf.len() + cap.out.len() > MAX_CF_BYTES {
+            self.keep.cf_overflow = true;
+            self.feature("conditional formatting");
+        } else {
+            cf.extend_from_slice(&cap.out);
+        }
     }
 
     fn begin_row(&mut self, e: &BytesStart<'_>) -> PResult {
