@@ -383,6 +383,106 @@ impl Document {
     }
 }
 
+impl Document {
+    /// After rows `at..at + n` were inserted (the structure change is applied): fills the
+    /// calculated columns of every table that grew by them, as Excel does. The cells are
+    /// written from the column's stored formula (for the table's first data row), shifted
+    /// per row; tables over [`BLOCK_MIN_ROWS`] inserted rows get a calculated block instead.
+    /// The applied commands are returned to be recorded with the structure change.
+    pub(crate) fn fill_inserted_table_rows(
+        &mut self,
+        sheet: SheetId,
+        before: &[ListObject],
+        at: Row,
+        n: u64,
+    ) -> Vec<Command> {
+        let mut out = Vec::new();
+        let Some(grid) = self.shared.sheet(sheet) else {
+            return out;
+        };
+        let last = at + n - 1;
+        let tables = self.tables.clone();
+        for (t, old) in tables
+            .iter()
+            .zip(before)
+            .filter(|(t, o)| t.sheet == sheet && o.sheet == sheet)
+        {
+            // Grown by the insert, with every new row a data row.
+            let Some((first, last_data)) = t.data_rows() else {
+                continue;
+            };
+            if t.range.r1 != old.range.r1 + n || at < first || last > last_data {
+                continue;
+            }
+            for (i, c) in t.columns.iter().enumerate() {
+                let Some(f) = c
+                    .formula
+                    .as_deref()
+                    .map(str::trim)
+                    .map(|f| f.strip_prefix('=').unwrap_or(f))
+                    .filter(|f| !f.is_empty())
+                else {
+                    continue;
+                };
+                let col = t.range.c0 + i as Col;
+                let shift = |row: Row| {
+                    self.shared
+                        .backend
+                        .shift_formula(f, row as i64 - first as i64, 0)
+                };
+                if n > crate::BLOCK_MIN_ROWS {
+                    if let Ok(anchor) = shift(at) {
+                        let cmd = Command::Block {
+                            sheet,
+                            block: crate::shared::Block {
+                                range: CellRange {
+                                    r0: at,
+                                    c0: col,
+                                    r1: last,
+                                    c1: col,
+                                },
+                                anchor,
+                            },
+                            removed: Vec::new(),
+                            add: true,
+                        };
+                        self.apply(&cmd, true);
+                        out.push(cmd);
+                    }
+                    continue;
+                }
+                let data = grid.data();
+                let rows: Result<Vec<Change>, String> = (at..=last)
+                    .map(|row| {
+                        shift(row).map(|f| Change {
+                            key: (row, col),
+                            old: data.edit(row, col).cloned(),
+                            new: Some(CellEdit {
+                                input: format!("={f}").into(),
+                                value: Value::Empty,
+                                formula: true,
+                                array: None,
+                            }),
+                            old_fmt: data.overlay.fmt.get(&(row, col)).cloned(),
+                            new_fmt: data.overlay.fmt.get(&(row, col)).cloned(),
+                        })
+                    })
+                    .collect();
+                if let Ok(changes) = rows {
+                    let cmd = Command::Cells {
+                        sheet,
+                        changes,
+                        appended: (data.overlay.appended, data.overlay.appended),
+                    };
+                    self.apply(&cmd, true);
+                    out.push(cmd);
+                }
+            }
+        }
+        out
+    }
+}
+
 fn replace(tables: &[ListObject], at: usize, new: ListObject) -> Vec<ListObject> {
     let mut v = tables.to_vec();
     v[at] = new;
