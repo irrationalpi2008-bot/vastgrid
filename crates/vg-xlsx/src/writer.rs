@@ -42,6 +42,7 @@ impl Default for WriteOptions {
             full_calc_on_load: true,
             date_system: DateSystem::Y1900,
             split_over_limit: false,
+            max_rows: MAX_ROWS_XLSX,
         }
     }
 }
@@ -117,11 +118,19 @@ fn unique_name(base: &str, taken: &mut FxHashSet<String>) -> String {
     unreachable!("u32 range of suffixes exhausted")
 }
 
-/// Name for the k-th (k >= 2) continuation sheet of `base`.
+/// Name for the k-th (k >= 2) continuation sheet of `base`: "Base (k)", cut so that it fits the
+/// 31 characters of a sheet name, and recorded in `taken`. A number whose name another sheet
+/// (or an earlier part) already has is skipped: parts of "Big" next to a sheet "Big (2)" are
+/// "Big (3)", "Big (4)", ...
 fn split_name(base: &str, k: u32, taken: &mut FxHashSet<String>) -> String {
-    let suffix = format!(" ({k})");
-    let cand = format!("{}{}", truncate_utf16(base, 31 - suffix.len()), suffix);
-    unique_name(&cand, taken)
+    for n in k.. {
+        let suffix = format!(" ({n})");
+        let cand = format!("{}{}", truncate_utf16(base, 31 - suffix.len()), suffix);
+        if taken.insert(cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    unreachable!("u32 range of suffixes exhausted")
 }
 
 /// Adapts any `TableSource` (for example an [`crate::XlsxSheet`]) into a `SheetFeed`, carrying
@@ -747,8 +756,9 @@ impl Writer<'_> {
         self.header.is_some() as u64
     }
 
+    /// Data rows a part holds: the sheet limit less the repeated header row.
     fn cap(&self) -> u64 {
-        MAX_ROWS_XLSX - self.header_rows()
+        self.opts.max_rows.clamp(2, MAX_ROWS_XLSX) - self.header_rows()
     }
 
     /// Starts sheet part for the current feed (part_no 1 = first).
@@ -1562,7 +1572,7 @@ pub fn write_workbook_report(
     }
     if !opts.split_over_limit {
         for f in book.sheets {
-            let cap = MAX_ROWS_XLSX - f.header().is_some() as u64;
+            let cap = opts.max_rows.clamp(2, MAX_ROWS_XLSX) - f.header().is_some() as u64;
             if f.rows() > cap {
                 return Err(CoreError::Unsupported(format!(
                     "sheet '{}' has {} rows; XLSX holds at most {cap} (enable split_over_limit)",
@@ -2106,6 +2116,8 @@ mod tests {
         assert_eq!(n.len(), 31);
         assert_eq!(n2, format!("{} (2)", "x".repeat(27)));
         assert_eq!(split_name("Big", 2, &mut taken), "Big (2)");
+        // A taken number is skipped, not suffixed again.
+        assert_eq!(split_name("Big", 2, &mut taken), "Big (3)");
         assert_eq!(
             split_name(&long, 3, &mut taken),
             format!("{} (3)", "x".repeat(27))

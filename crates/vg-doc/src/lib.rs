@@ -47,6 +47,7 @@ mod overlay;
 mod refs;
 mod shared;
 mod source;
+mod split;
 mod structure;
 #[doc(hidden)]
 pub mod testkit;
@@ -364,6 +365,8 @@ pub struct Document {
     /// Per sheet: (rows, done, last reported index fraction).
     seen_rows: Vec<(u64, bool, f32)>,
     xlsx_split: bool,
+    /// Rows one XLSX sheet holds, header row included (Excel's limit; lower only in tests).
+    xlsx_row_limit: u64,
     active: SheetId,
     /// State of recent find/replace jobs (see `find.rs`).
     find_jobs: find::FindJobs,
@@ -500,7 +503,8 @@ impl Document {
             jobs: Vec::new(),
             next_job: 1,
             seen_rows: vec![(u64::MAX, false, -1.0); n],
-            xlsx_split: false,
+            xlsx_split: true,
+            xlsx_row_limit: vg_core::MAX_ROWS_XLSX,
             active: SheetId(0),
             find_jobs: Vec::new(),
         }
@@ -711,9 +715,142 @@ impl Document {
         v
     }
 
-    /// XLSX saves above 1,048,576 rows: true = continue in extra sheets, false = fail the save.
+    /// XLSX saves above 1,048,576 rows: true (the default) = continue in extra sheets
+    /// ("Name (2)", "Name (3)", ...), false = fail the save. [`Self::split_on_save`] says
+    /// which sheets that splits.
     pub fn set_xlsx_split(&mut self, split: bool) {
         self.xlsx_split = split;
+    }
+
+    /// Lowers the rows one XLSX sheet holds (header row included; clamped to 2..=1,048,576)
+    /// so that tests exercise the split without million-row fixtures.
+    pub fn set_xlsx_row_limit(&mut self, rows: u64) {
+        self.xlsx_row_limit = rows.clamp(2, vg_core::MAX_ROWS_XLSX);
+    }
+
+    /// What an XLSX save of the whole document will split into several worksheets, for the
+    /// confirmation shown before saving: one entry per sheet with more rows than a worksheet
+    /// holds ("Sheet1 has 3,200,000 rows; it will be saved as 4 worksheets"), then one per
+    /// such sheet that has formulas (their references cannot stay right across parts). A
+    /// header row (a CSV opened with headers) is repeated on every part, so each holds one
+    /// data row less. Empty when nothing is split, or splitting is off.
+    pub fn split_on_save(&self) -> Vec<String> {
+        if !self.xlsx_split {
+            return Vec::new();
+        }
+        let plan = self.split_plan(true);
+        let mut out = Vec::new();
+        for s in &plan.sheets {
+            out.push(format!(
+                "{} has {} rows; {SPLIT_MARK} {} worksheets",
+                s.name,
+                group_digits(s.rows),
+                s.parts
+            ));
+        }
+        let sheets = self.shared.sheet_list();
+        for s in &plan.sheets {
+            let Some(sh) = sheets.iter().find(|x| x.id == s.id) else {
+                continue;
+            };
+            let has_blocks = sh.state.read().is_ok_and(|st| !st.blocks.is_empty());
+            if has_blocks || sheet_has_formulas(&sh.data()) {
+                out.push(format!(
+                    "{}: formulas keep their cell references in every worksheet it is split \
+                     into, so those that refer to rows in another worksheet will be wrong",
+                    s.name
+                ));
+            }
+        }
+        // What is tied to addresses of the file and cannot follow the rows to their worksheet.
+        if let Some(book) = &self.xlsx {
+            let kept = book.kept_parts();
+            for s in &plan.sheets {
+                let i = s.id.0 as usize;
+                let mut lost = Vec::new();
+                if kept.has_comments(i) {
+                    lost.push("comments");
+                }
+                if kept.has_cond_formats(i) {
+                    lost.push("conditional formatting");
+                }
+                if kept.has_validations(i) {
+                    lost.push("data validation");
+                }
+                if kept.has_hyperlinks(i) {
+                    lost.push("hyperlinks");
+                }
+                if !lost.is_empty() {
+                    out.push(format!(
+                        "{}: {} are not saved (their cells move to other worksheets)",
+                        s.name,
+                        lost.join(", ")
+                    ));
+                }
+            }
+        }
+        if !plan.dropped_names.is_empty() {
+            let names: Vec<&str> = plan
+                .dropped_names
+                .iter()
+                .map(|&i| self.names[i].name.as_str())
+                .collect();
+            out.push(format!(
+                "defined names that refer to rows past the first worksheet of a split sheet \
+                 are not saved: {}",
+                names.join(", ")
+            ));
+        }
+        for &i in &plan.unfit_tables {
+            let t = &self.tables[i];
+            let sheet = self
+                .meta
+                .get(t.sheet.0 as usize)
+                .map_or("", |m| m.name.as_str());
+            out.push(format!(
+                "table '{}' on {sheet} does not fit its first worksheet and is not saved",
+                t.name
+            ));
+        }
+        let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
+        out.extend(split::dependants(
+            &plan,
+            &sheets,
+            &names,
+            &self.names,
+            &self.tables,
+        ));
+        out
+    }
+
+    /// The sheets an XLSX save of the whole document splits (or, with `whole` false, of the
+    /// current views), and the names and tables that cannot be kept.
+    fn split_plan(&self, whole: bool) -> split::Plan {
+        let sheets: Vec<(SheetId, String, u64, bool)> = self
+            .shared
+            .sheet_list()
+            .iter()
+            .map(|s| {
+                let data = s.data();
+                let rows = if whole {
+                    data.rows()
+                } else {
+                    s.state.read().map_or(0, |st| st.view_len())
+                };
+                let name = self
+                    .meta
+                    .get(s.id.0 as usize)
+                    .map_or_else(|| format!("Sheet{}", s.id.0 + 1), |m| m.name.clone());
+                (s.id, name, rows, data.src.info().has_header)
+            })
+            .collect();
+        let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
+        let (defined, tables) = if whole {
+            (&self.names[..], &self.tables[..])
+        } else {
+            (&[][..], &[][..])
+        };
+        split::plan(&sheets, self.xlsx_row_limit, defined, tables, &names)
     }
 
     /// Sheet written by CSV saves (defaults to the last sheet that was edited, sorted or filtered).
@@ -1746,6 +1883,7 @@ impl Document {
                 ));
             }
         }
+        let row_limit = self.xlsx_row_limit;
         if matches!(format, SaveFormat::Xlsx) && !self.xlsx_split {
             for s in &sheets {
                 let st = s.state.read().map_err(|_| "poisoned".to_string())?;
@@ -1753,12 +1891,11 @@ impl Document {
                     SaveScope::WholeSheet => st.data.rows(),
                     SaveScope::CurrentView => st.view_len(),
                 };
-                if rows > vg_core::MAX_ROWS_XLSX {
+                if rows > row_limit {
                     return Err(format!(
-                        "{} has {rows} rows; XLSX holds at most {} rows per sheet. Save as CSV, \
+                        "{} has {rows} rows; XLSX holds at most {row_limit} rows per sheet. Save as CSV, \
                          or enable splitting into several sheets.",
-                        self.meta[s.id.0 as usize].name,
-                        vg_core::MAX_ROWS_XLSX
+                        self.meta[s.id.0 as usize].name
                     ));
                 }
             }
@@ -1792,8 +1929,37 @@ impl Document {
         // Without its tables, a file keeps the results of formulas reading them, not the
         // formulas (whose references would dangle), and loses the defined names that read
         // them.
-        let values_for_tables = (tables.is_empty() && !self.tables.is_empty())
-            .then(|| feed::TableReaders::new(&self.tables, &self.names, &names));
+        // Names and tables that refer to rows past the first worksheet of a sheet this save
+        // splits cannot be written right: left out (see `split_on_save`, which lists them).
+        let plan = if self.xlsx_split && matches!(format, SaveFormat::Xlsx) {
+            self.split_plan(scope == SaveScope::WholeSheet)
+        } else {
+            split::Plan::default()
+        };
+        let split_sheets: Vec<SheetId> = plan.sheets.iter().map(|s| s.id).collect();
+        let no_tables_saved = tables.is_empty();
+        let unfit: Vec<ListObject> = plan
+            .unfit_tables
+            .iter()
+            .map(|&i| self.tables[i].clone())
+            .collect();
+        tables.retain(|t| !unfit.iter().any(|u| u.name == t.name));
+        let dropped_names: Vec<(String, Option<SheetId>)> = plan
+            .dropped_names
+            .iter()
+            .map(|&i| (self.names[i].name.to_uppercase(), self.names[i].scope))
+            .collect();
+        defined.retain(|d| !dropped_names.contains(&(d.name.to_uppercase(), d.scope)));
+        // Without its tables, a file keeps the results of formulas reading them, not the
+        // formulas (whose references would dangle), and loses the defined names that read
+        // them.
+        let lost_tables: &[ListObject] = if no_tables_saved {
+            &self.tables
+        } else {
+            &unfit
+        };
+        let values_for_tables = (!lost_tables.is_empty())
+            .then(|| feed::TableReaders::new(lost_tables, &self.names, &names));
         if let Some(r) = &values_for_tables {
             defined.retain(|d| !r.name_reads(&d.name));
         }
@@ -1821,6 +1987,8 @@ impl Document {
                 values_for_tables.as_ref(),
                 table_text,
                 split,
+                row_limit,
+                &split_sheets,
                 allow_row_loss,
                 xlsx.as_deref(),
             )?;
@@ -2523,6 +2691,8 @@ fn save_job(
     values_for_tables: Option<&feed::TableReaders>,
     table_text: Arc<shared::TableText>,
     split: bool,
+    row_limit: u64,
+    split_sheets: &[SheetId],
     allow_row_loss: bool,
     xlsx: Option<&vg_xlsx::XlsxBook>,
 ) -> vg_core::Result<()> {
@@ -2628,6 +2798,8 @@ fn save_job(
         )),
         _ => None,
     };
+    // What is tied to the addresses of a sheet split into worksheets cannot follow its rows.
+    let kept = kept.map(|k| k.without_sheets(|i| split_sheets.contains(&SheetId(i as u32))));
     let kept = links::kept_with_links(shared, kept, format, xlsx);
     let any_blocks = parts.iter().any(|p| !p.3.is_empty());
     let provider = any_blocks.then(|| shared.provider());
@@ -2706,11 +2878,46 @@ fn save_job(
                 tables,
                 date_system: shared.date_system(),
                 split,
+                max_rows: row_limit,
                 keep: kept.as_ref(),
             };
             backend.write_xlsx(out, &book, ctl.cancel_token(), &progress)
         }
     }
+}
+
+/// What `Document::split_on_save` says about a sheet that is split; the app tells these
+/// entries from "will not keep" ones by it (see `vg-app`'s `save_guard`).
+pub const SPLIT_MARK: &str = "it will be saved as";
+
+/// `3200000` as `3,200,000`.
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Whether the sheet holds a formula: typed or filled in, or stored in its source.
+fn sheet_has_formulas(data: &overlay::LogicalTable) -> bool {
+    if data.overlay.cells.values().any(|e| e.formula) {
+        return true;
+    }
+    let cancel = vg_core::Cancel::new();
+    let mut found = false;
+    let stop = cancel.clone();
+    // The first formula ends the walk (cancelled, so nothing past it is read).
+    // A source that cannot enumerate its formulas (CSV has none) answers None.
+    let _ = data.src.for_each_formula(&cancel, &mut |_, _, _| {
+        found = true;
+        stop.cancel();
+    });
+    found
 }
 
 /// Why saving would lose rows: a sheet (of those the save writes) whose source stopped

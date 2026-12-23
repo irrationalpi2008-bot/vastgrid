@@ -281,7 +281,7 @@ impl Backend for MockBackend {
     ) -> Result<()> {
         let mut s = String::from("VGMOCKXLSX\n");
         for feed in book.sheets {
-            if feed.rows() > vg_core::MAX_ROWS_XLSX && !book.split {
+            if feed.rows() > book.max_rows && !book.split {
                 return Err(CoreError::Unsupported("too many rows".into()));
             }
             s.push_str(&format!("#sheet {}\n", feed.name()));

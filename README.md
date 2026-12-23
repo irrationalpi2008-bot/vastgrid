@@ -156,8 +156,14 @@ name, range, columns, formulas, totals row, filter buttons, filter and sort stat
 formatting (filter settings of a deleted column are dropped, and the save warning says so). Charts,
 drawings, images, pivot tables, macros, embedded objects, slicers and the like are dropped, and a
 warning lists each of them (per sheet where it applies) in the save confirmation before the file
-is written. Files written by vastgrid have not yet been opened in a real Excel. Saving also fails
-above 1,048,576 rows (save as CSV instead); no native macOS menu bar, partial screen-reader
+is written. Files written by vastgrid have not yet been opened in a real Excel. A sheet with more
+than 1,048,576 rows is saved as XLSX in several worksheets (`Name`, `Name (2)`, ... within Excel's
+31-character limit, each part holding 1,048,576 rows, or 1,048,575 data rows plus the header repeated
+on top when the CSV was opened with a header row); the save dialog names the split first, formulas
+on such a sheet are reported because their references cannot stay right across worksheets (so are
+formulas of other sheets that refer into it; its comments, conditional formats, validations,
+hyperlinks, tables that do not fit the first worksheet and defined names that reach past it are not
+saved, and the dialog lists them), and a reopened file shows the parts as separate sheets (they are not rejoined); no native macOS menu bar, partial screen-reader
 support; CJK and emoji text is drawn with fonts found on the system (no colour emoji, weak
 shaping of complex scripts).
 

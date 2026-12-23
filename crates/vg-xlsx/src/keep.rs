@@ -324,6 +324,19 @@ impl KeptParts {
             .map_or(0, |c| crate::anchored::count_elements(c, b"cfRule"))
     }
 
+    /// A copy with nothing carried over for the sheets for which `drop(index)` is true: no
+    /// comments, conditional formats, validations or hyperlinks (a sheet saved in several
+    /// worksheets, whose cell addresses no longer match the file's).
+    pub fn without_sheets(&self, drop: impl Fn(usize) -> bool) -> KeptParts {
+        let mut k = self.clone();
+        for (i, s) in k.sheets.iter_mut().enumerate() {
+            if drop(i) {
+                *s = KeptSheet::default();
+            }
+        }
+        k
+    }
+
     /// Whether sheet `i` has hyperlinks to carry over.
     pub fn has_hyperlinks(&self, i: usize) -> bool {
         self.sheets.get(i).is_some_and(|s| !s.hyperlinks.is_empty())

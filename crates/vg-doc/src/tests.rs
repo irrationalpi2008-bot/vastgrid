@@ -644,6 +644,8 @@ fn save_xlsx_roundtrip_and_row_limit() {
     }
     let mut big = mock_from_table(Arc::new(Huge), noop());
     big.set_cell(S0, 0, 0, "x").unwrap();
+    // With splitting off the save fails, as it did before splitting existed.
+    big.set_xlsx_split(false);
     let id = big.save(
         &dir.path().join("big.xlsx"),
         SaveFormat::Xlsx,
@@ -653,6 +655,14 @@ fn save_xlsx_roundtrip_and_row_limit() {
         JobResult::Failed(msg) => assert!(msg.contains("1048576"), "{msg}"),
         r => panic!("{r:?}"),
     }
+    // Splitting is the default: the same save is accepted.
+    big.set_xlsx_split(true);
+    let id = big.save(
+        &dir.path().join("big.xlsx"),
+        SaveFormat::Xlsx,
+        SaveScope::WholeSheet,
+    );
+    assert!(matches!(wait_job(&mut big, id), JobResult::Saved(_)));
 }
 
 #[test]

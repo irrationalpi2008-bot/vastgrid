@@ -174,6 +174,8 @@ pub struct XlsxWrite<'a> {
     pub tables: &'a [ListObject],
     pub date_system: DateSystem,
     pub split: bool,
+    /// Rows per sheet, header row included (see `vg_xlsx::WriteOptions::max_rows`).
+    pub max_rows: u64,
     /// Comments and conditional formats of the opened file to carry over, already limited to
     /// the sheets whose cell addresses did not move.
     pub keep: Option<&'a vg_xlsx::KeptParts>,
@@ -464,6 +466,7 @@ impl Backend for RealBackend {
             full_calc_on_load: true,
             date_system: book.date_system,
             split_over_limit: book.split,
+            max_rows: book.max_rows,
         };
         let report = vg_xlsx::write_workbook_report(out, &wb, &opts, cancel, progress)?;
         if let Ok(mut w) = self.write_warnings.lock() {

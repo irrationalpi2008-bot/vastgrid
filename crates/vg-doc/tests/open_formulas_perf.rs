@@ -110,6 +110,7 @@ fn timing(label: &str, b: &dyn Fn(u64) -> String, c1: &str) {
             full_calc_on_load: false,
             date_system: DateSystem::Y1900,
             split_over_limit: false,
+            max_rows: vg_core::MAX_ROWS_XLSX,
         },
         &Cancel::new(),
         &|_| {},
