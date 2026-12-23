@@ -534,8 +534,17 @@ pub fn lift(c: &CallCtx<'_>, args: &[Arg], lift_mask: u64, f: &dyn Fn(&[Value]) 
     Value::Array(Arc::new(ArrayVal { rows, cols, data }))
 }
 
+/// Whether argument `i` is selected by a per-argument bit mask (bit i = argument i). Past the
+/// 64 bits the pattern of the top two bits repeats, so a mask of alternating arguments (the
+/// criteria of COUNTIFS / SUMIFS & co., up to 255 arguments) covers every argument; masks with
+/// bits 62 and 63 clear select no argument past 63.
+pub fn mask_bit(mask: u64, i: usize) -> bool {
+    let bit = if i < 64 { i } else { 62 + i % 2 };
+    mask & (1 << bit) != 0
+}
+
 /// Lifts a function over the inline / computed arrays (`Arg::Val(Value::Array)`) passed in the
-/// argument positions of `lift_mask` (bit i = argument i): `f` runs once per element with that
+/// argument positions of `lift_mask` (see [`mask_bit`]): `f` runs once per element with that
 /// argument replaced by the element, and the results form an array (shape = max of the lifted
 /// arrays, mismatches padded with #N/A as in [`lift`]). A result that is itself an array keeps
 /// its top-left value, as Excel does for nested arrays (unverified). Multi-cell *references* are
@@ -550,9 +559,8 @@ pub fn lift_arrays(
     lift_mask: u64,
     f: &dyn Fn(&CallCtx<'_>, &[Arg]) -> Value,
 ) -> Value {
-    let lifted = |i: usize, a: &Arg| {
-        i < 64 && lift_mask & (1 << i) != 0 && matches!(a, Arg::Val(Value::Array(_)))
-    };
+    let lifted =
+        |i: usize, a: &Arg| mask_bit(lift_mask, i) && matches!(a, Arg::Val(Value::Array(_)));
     if !args.iter().enumerate().any(|(i, a)| lifted(i, a)) {
         return f(c, args);
     }
@@ -970,6 +978,41 @@ mod tests {
         assert!(matches!(text("a".repeat(32767)), Value::Text(_)));
         assert_eq!(text("a".repeat(32768)), Value::Error(ErrorKind::Value));
         assert_eq!(utf16_len("a😀"), 3);
+    }
+
+    #[test]
+    fn mask_bit_cases() {
+        assert!(mask_bit(0b10, 1) && !mask_bit(0b10, 0) && !mask_bit(0b10, 64));
+        assert!(mask_bit(u64::MAX, 200));
+        let odd = 0xAAAA_AAAA_AAAA_AAAA;
+        let even_from_2 = 0x5555_5555_5555_5554;
+        for i in [1usize, 63, 65, 253] {
+            assert!(mask_bit(odd, i) && !mask_bit(odd, i - 1), "odd {i}");
+            assert!(
+                mask_bit(even_from_2, i + 1) && !mask_bit(even_from_2, i),
+                "even {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn lift_arrays_past_64_arguments() {
+        use crate::testutil::{arr, n, vn, Mock};
+        let m = Mock::new();
+        let c = CallCtx { ctx: &m };
+        let mut args = vec![n(0.0); 66];
+        args[65] = arr(vec![vec![vn(1.0)], vec![vn(2.0)]]);
+        // Number(1) when called with an element, Number(0) when called with the whole array.
+        let last = |_: &CallCtx<'_>, a: &[Arg]| match &a[65] {
+            Arg::Val(Value::Array(_)) => Value::Number(0.0),
+            _ => Value::Number(1.0),
+        };
+        let lifted = lift_arrays(&c, &args, 0xAAAA_AAAA_AAAA_AAAA, &last);
+        assert!(
+            matches!(&lifted, Value::Array(a) if a.rows == 2),
+            "{lifted:?}"
+        );
+        assert_eq!(lift_arrays(&c, &args, 0b10, &last), Value::Number(0.0));
     }
 
     #[test]
