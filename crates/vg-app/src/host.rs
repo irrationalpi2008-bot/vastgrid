@@ -1356,6 +1356,9 @@ pub mod doc {
         other_views: HashMap<u32, bool>,
         /// The open-time feature check has not run yet (it waits for every sheet to load).
         warn_pending: bool,
+        /// An XLSX save finished; its dropped-features list is computed once the reloaded file
+        /// is ready (never waiting on the UI thread).
+        save_warn_pending: bool,
     }
 
     impl DocHost {
@@ -1381,6 +1384,7 @@ pub mod doc {
                 reported: 0,
                 other_views: HashMap::new(),
                 warn_pending: true,
+                save_warn_pending: false,
             })
         }
 
@@ -1902,7 +1906,18 @@ pub mod doc {
             let events = self.doc.poll();
             // Once every sheet has loaded and its formulas are registered, so neither list
             // waits for the file (both would otherwise block the UI thread).
-            if self.warn_pending && self.all_loaded() && self.doc.source_formulas_ready() {
+            if self.save_warn_pending && self.all_loaded() && self.doc.dropped_on_save_ready() {
+                self.save_warn_pending = false;
+                let dropped = self.doc.dropped_on_save();
+                if !dropped.is_empty() {
+                    out.push(HostEvent::Dropped(dropped));
+                }
+            }
+            if self.warn_pending
+                && self.all_loaded()
+                && self.doc.dropped_on_save_ready()
+                && self.doc.source_formulas_ready()
+            {
                 self.warn_pending = false;
                 let dropped = self.doc.dropped_on_save();
                 let not_recalculated = self.doc.formulas_not_recalculated();
@@ -1989,11 +2004,8 @@ pub mod doc {
                             JobResult::Saved(p) => {
                                 out.push(HostEvent::Saved(p));
                                 if xlsx_save {
-                                    // The save loaded every sheet, so this does not block.
-                                    let dropped = self.doc.dropped_on_save();
-                                    if !dropped.is_empty() {
-                                        out.push(HostEvent::Dropped(dropped));
-                                    }
+                                    // The saved file is being reopened: ask once that is done.
+                                    self.save_warn_pending = true;
                                 }
                             }
                             JobResult::Failed(msg) => {
@@ -2032,7 +2044,11 @@ pub mod doc {
             let mut all = Vec::new();
             while Instant::now() < deadline {
                 all.extend(h.poll());
-                if h.jobs.is_empty() && h.indexing.is_none() && h.copy_job.is_none() {
+                if h.jobs.is_empty()
+                    && h.indexing.is_none()
+                    && h.copy_job.is_none()
+                    && !h.save_warn_pending
+                {
                     // One more poll picks up anything emitted after the last job finished.
                     all.extend(h.poll());
                     return all;
