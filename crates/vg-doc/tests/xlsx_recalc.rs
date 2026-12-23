@@ -708,6 +708,54 @@ fn array_kinds_survive_row_and_column_inserts() {
 }
 
 #[test]
+fn part_of_a_multi_cell_legacy_array_cannot_be_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    let one = |r, c| vg_core::CellRange {
+        r0: r,
+        c0: c,
+        r1: r,
+        c1: c,
+    };
+    // Typing into, clearing or pasting over a member is refused with Excel's message.
+    let err = doc.set_cell(S0, 1, 1, "5").unwrap_err();
+    assert!(matches!(err, vg_doc::DocError::PartOfArray), "{err:?}");
+    assert_eq!(err.to_string(), "You can't change part of an array.");
+    assert!(
+        doc.set_cell(S0, 0, 1, "5").is_err(),
+        "the anchor is part of it too"
+    );
+    assert!(doc.clear_range(S0, one(2, 1)).is_err());
+    assert!(doc.paste_tsv(S0, (1, 1), "7\n8").is_err());
+    assert!(
+        doc.paste_tsv(S0, (0, 0), "1\t2\n3\t4").is_err(),
+        "a paste that covers only part of the array"
+    );
+    assert_eq!(text(&doc, S0, 1, 1), "20", "nothing was changed");
+    assert!(!doc.is_dirty());
+    // Single-cell arrays (legacy or dynamic) can be typed over.
+    doc.set_cell(S0, 0, 2, "9").unwrap();
+    doc.set_cell(S0, 0, 3, "8").unwrap();
+    // The whole array can be cleared or overwritten.
+    doc.clear_range(
+        S0,
+        vg_core::CellRange {
+            r0: 0,
+            c0: 1,
+            r1: 2,
+            c1: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(text(&doc, S0, 1, 1), "");
+    let mut doc2 = open_ready(&path);
+    doc2.paste_tsv(S0, (0, 1), "1\n2\n3").unwrap();
+    assert_eq!(text(&doc2, S0, 1, 1), "2");
+}
+
+#[test]
 fn single_cell_dynamic_array_from_a_file_stays_an_array_on_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dyn-in.xlsx");

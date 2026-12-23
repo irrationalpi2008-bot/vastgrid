@@ -65,6 +65,9 @@ pub enum DocError {
     Core(vg_core::CoreError),
     Parse(String),
     Unsupported(String),
+    /// An edit that would change part of a multi-cell array formula (Ctrl+Shift+Enter), which
+    /// Excel refuses too: change or clear the whole array instead.
+    PartOfArray,
 }
 impl fmt::Display for DocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -72,6 +75,7 @@ impl fmt::Display for DocError {
             DocError::Core(e) => write!(f, "{e}"),
             DocError::Parse(s) => write!(f, "{s}"),
             DocError::Unsupported(s) => write!(f, "unsupported: {s}"),
+            DocError::PartOfArray => write!(f, "You can't change part of an array."),
         }
     }
 }
@@ -322,6 +326,32 @@ pub struct Document {
 
 fn empty_source() -> Arc<dyn TableSource> {
     Arc::new(MemTable::from_rows(None, Vec::new()))
+}
+
+/// Refuses an edit of `rows` (logical) x `cols` that touches part of a multi-cell legacy array
+/// formula without covering all of it, as Excel does ("You can't change part of an array").
+/// Dynamic arrays (spills) and single-cell arrays are not affected.
+fn guard_arrays(
+    data: &overlay::LogicalTable,
+    rows: &[Row],
+    cols: std::ops::RangeInclusive<Col>,
+) -> Result<(), DocError> {
+    let spill = &data.overlay.spill;
+    for (&(r0, c0), &(r1, c1)) in &spill.anchors {
+        if (r0, c0) == (r1, c1) || !spill.fixed.contains(&(r0, c0)) {
+            continue;
+        }
+        let col_hit = *cols.start() <= c1 && c0 <= *cols.end();
+        if !col_hit || !rows.iter().any(|r| (r0..=r1).contains(r)) {
+            continue;
+        }
+        let covers =
+            *cols.start() <= c0 && c1 <= *cols.end() && (r0..=r1).all(|r| rows.contains(&r));
+        if !covers {
+            return Err(DocError::PartOfArray);
+        }
+    }
+    Ok(())
 }
 
 impl Document {
@@ -676,6 +706,7 @@ impl Document {
             let r = st.logical_row(view_row);
             (st.data.clone(), r, st.block_at(r, col).is_some())
         };
+        guard_arrays(&data, &[r], col..=col)?;
         let appended = self.appended_for(&data, r)?;
         let (new, new_fmt) = self.make_edit(&data, (r, col), input, in_block);
         if let Some(e) = new.as_ref().filter(|e| e.formula) {
@@ -740,6 +771,10 @@ impl Document {
                 .collect();
             (st.data.clone(), rows, st.blocks.clone())
         };
+        let width = grid.iter().map(|l| l.len()).max().unwrap_or(0) as Col;
+        if width > 0 {
+            guard_arrays(&data, &rows, at.1..=at.1 + width - 1)?;
+        }
         let mut appended = data.overlay.appended;
         for &r in &rows {
             appended = appended.max(self.appended_for(&data, r)?);
@@ -806,6 +841,7 @@ impl Document {
         if rows.is_empty() {
             return Ok(());
         }
+        guard_arrays(&data, &rows, range.c0..=range.c1)?;
         // Formula blocks inside the cleared area are removed as a whole.
         let contiguous = rows.windows(2).all(|w| w[1] == w[0] + 1);
         let (rmin, rmax) = (rows[0], rows[rows.len() - 1]);
