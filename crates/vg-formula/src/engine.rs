@@ -258,6 +258,10 @@ impl Dependents {
 struct Deps {
     list: Vec<SheetRange>,
     cube: FxHashSet<SheetRange>,
+    /// Bounding ranges of what an evaluation read past `eval::MAX_DEPS` (one per sheet), always
+    /// indexed as ranges. Not part of `list`: they are supersets, so they are not used to
+    /// decide whether a spill covers cells the formula reads.
+    coarse: Vec<SheetRange>,
 }
 
 impl Deps {
@@ -1741,7 +1745,11 @@ impl EngineImpl {
         out.extend(self.table_deps(s, expr, |t| {
             self.tables.resolve(t, s, at, false).into_iter().collect()
         }));
-        Deps { list: out, cube }
+        Deps {
+            list: out,
+            cube,
+            coarse: Vec::new(),
+        }
     }
 
     /// The ranges the structured references of `expr` (on sheet `s`) read, each resolved by
@@ -2311,6 +2319,7 @@ impl EngineImpl {
                 ranges.push(*d);
             }
         }
+        ranges.extend(deps.coarse.iter().copied());
         if self
             .node_deps
             .get(&n)
@@ -2393,6 +2402,7 @@ impl EngineImpl {
         let v = ev.eval_formula(&expr);
         let deps = Deps {
             list: ev.deps.take(),
+            coarse: ev.take_coarse_deps(),
             cube: ev.cube_deps.take(),
         };
         let vol = ev.volatile.get();
@@ -2563,7 +2573,11 @@ impl EngineImpl {
         out.extend(self.table_deps(b.sheet, &b.expr, |t| {
             self.tables.footprint(t, b.sheet, b.range)
         }));
-        Deps { list: out, cube }
+        Deps {
+            list: out,
+            cube,
+            coarse: Vec::new(),
+        }
     }
 
     fn ensure_block_deps(&mut self, p: &dyn CellProvider) {
