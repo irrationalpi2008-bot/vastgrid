@@ -661,6 +661,8 @@ struct Parser<'a> {
     // diagnostics
     too_long: u64,
     truncated: u64,
+    /// The current cell's over-long text has been counted in `truncated`.
+    trunc_counted: bool,
     bad_sst: u64,
     /// This loader's copy of the published shared-string blocks (lock-free lookups).
     sst_cache: Vec<Arc<[u32]>>,
@@ -792,6 +794,7 @@ impl<'a> Parser<'a> {
             last_wake: Instant::now(),
             too_long: 0,
             truncated: 0,
+            trunc_counted: false,
             bad_sst: 0,
             sst_cache: Vec::new(),
             bad_cells: 0,
@@ -877,7 +880,7 @@ impl<'a> Parser<'a> {
         let mut depth = 0usize;
         loop {
             // Fast path: the common cell element is recognised directly in the buffer.
-            if self.cf_cap.is_none() && !self.in_cell && self.cap == Cap::None {
+            if self.cf_cap.is_none() && !self.in_cell && self.cap == Cap::None && !sc.in_cdata() {
                 let w = sc.window().map_err(io_err)?;
                 if w.starts_with(b"<c ") {
                     if let Some(n) = self.fast_cell(w)? {
@@ -920,6 +923,13 @@ impl<'a> Parser<'a> {
                     // A fresh reader knows no open elements: say when an end tag is stray.
                     c.allow_unmatched_ends = depth > 0;
                     let ev = x.read_event().map_err(xml_err)?;
+                    // The unit is exactly one construct: never drop bytes silently.
+                    if x.buffer_position() != bytes.len() as u64 {
+                        return Err(CoreError::Parse(
+                            "xml: unexpected content after a markup construct".into(),
+                        )
+                        .into());
+                    }
                     match ev {
                         Event::Start(_) => depth += 1,
                         Event::End(_) => depth = depth.saturating_sub(1),
@@ -1135,7 +1145,11 @@ impl<'a> Parser<'a> {
             Cap::None => return,
         };
         if dst.len() + t.len() > MAX_TEXT_BYTES {
-            self.truncated += 1;
+            // Once per cell, however many pieces the text arrives in.
+            if !self.trunc_counted {
+                self.truncated += 1;
+                self.trunc_counted = true;
+            }
             let room = MAX_TEXT_BYTES.saturating_sub(dst.len());
             dst.extend_from_slice(&t[..room.min(t.len())]);
         } else {
@@ -1335,6 +1349,7 @@ impl<'a> Parser<'a> {
         style: u32,
         cm: u32,
     ) {
+        self.trunc_counted = false;
         self.c_t = t;
         self.c_style = style;
         self.c_cm = cm;

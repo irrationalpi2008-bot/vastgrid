@@ -235,6 +235,11 @@ impl<R: Read> Scanner<R> {
         Ok(&self.buf[self.pos..self.end])
     }
 
+    /// True while inside a CDATA section: the bytes of the window are content, not markup.
+    pub(crate) fn in_cdata(&self) -> bool {
+        self.in_cdata
+    }
+
     /// Marks `n` bytes of the current window as consumed.
     pub(crate) fn consume(&mut self, n: usize) {
         debug_assert!(self.pos + n <= self.end);
@@ -322,25 +327,18 @@ impl<R: Read> Scanner<R> {
         }
     }
 
-    /// Relative end of a `<!DOCTYPE ...>` (or other `<!` declaration): the first `>` outside
-    /// quotes and outside an internal subset in `[...]`, as quick-xml balances them.
-    fn find_decl_end(&mut self) -> SResult<Option<usize>> {
-        let (mut i, mut depth, mut quote) = (2usize, 0u32, 0u8);
+    /// Relative end of a `<!DOCTYPE ...>`: quick-xml balances only `<` and `>` (nothing else, not
+    /// even quotes or brackets), so the end is the first `>` with no `<` open since the start.
+    fn find_doctype_end(&mut self) -> SResult<Option<usize>> {
+        let (mut i, mut depth) = (2usize, 0u32);
         loop {
             while i < self.avail() {
                 let c = self.buf[self.pos + i];
                 i += 1;
-                if quote != 0 {
-                    if c == quote {
-                        quote = 0;
-                    }
-                    continue;
-                }
                 match c {
-                    b'"' | b'\'' => quote = c,
-                    b'[' => depth += 1,
-                    b']' => depth = depth.saturating_sub(1),
+                    b'<' => depth += 1,
                     b'>' if depth == 0 => return Ok(Some(i)),
+                    b'>' => depth -= 1,
                     _ => {}
                 }
             }
@@ -400,8 +398,14 @@ impl<R: Read> Scanner<R> {
         }
         let end = if head.starts_with(b"<!--") {
             self.find_seq(4, b"-->")?
+        } else if head.starts_with(b"<![") {
+            // Not a CDATA opener (that is handled above): quick-xml ends it at `]]>`.
+            self.find_seq(3, b"]]>")?
+        } else if head.starts_with(b"<!D") || head.starts_with(b"<!d") {
+            self.find_doctype_end()?
         } else if head.starts_with(b"<!") {
-            self.find_decl_end()?
+            // Invalid markup: one unit up to the first `>`, which the parser reports.
+            self.find_byte(2, b'>')?.map(|i| i + 1)
         } else if head.starts_with(b"<?") {
             self.find_seq(2, b"?>")?
         } else {
@@ -621,9 +625,14 @@ mod tests {
     }
 
     #[test]
-    fn doctype_with_internal_subset_is_one_unit() {
-        let u = units(b"<!DOCTYPE w [<!ENTITY e \"a>b\">]><w/>", 3);
-        assert_eq!(u[0], b"<!DOCTYPE w [<!ENTITY e \"a>b\">]>".to_vec());
+    fn doctype_ends_where_quick_xml_ends_it() {
+        // Only `<` / `>` are balanced; quotes and brackets mean nothing.
+        let u = units(b"<!DOCTYPE w [<!ENTITY e \"ab\">]><w/>", 3);
+        assert_eq!(u[0], b"<!DOCTYPE w [<!ENTITY e \"ab\">]>".to_vec());
         assert_eq!(u[1], b"<w/>".to_vec());
+        let u = units(b"<!DOCTYPE w [<!-- it's -->]><w/>", 5);
+        assert_eq!(u[0], b"<!DOCTYPE w [<!-- it's -->]>".to_vec());
+        let u = units(b"<!doctype x [ ><w/>", 2);
+        assert_eq!(u[0], b"<!doctype x [ >".to_vec());
     }
 }
