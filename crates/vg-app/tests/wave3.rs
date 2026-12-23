@@ -49,6 +49,15 @@ fn text(h: &Harness<'static, VastgridApp>, r: u64, c: u32) -> String {
     h.state().service().unwrap().model().edit_text(r, c)
 }
 
+/// Ctrl+Alt+V; on macOS the app (like Excel for Mac) uses Control+Cmd+V.
+fn paste_special_mods() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::MAC_CMD | Modifiers::CTRL
+    } else {
+        Modifiers::COMMAND | Modifiers::ALT
+    }
+}
+
 #[test]
 fn ctrl_alt_v_opens_paste_special_and_values_pastes() {
     let (_d, mut h) = open("a,b\n1,2\n3,4\n");
@@ -61,7 +70,7 @@ fn ctrl_alt_v_opens_paste_special_and_values_pastes() {
     h.run_steps(2);
     h.state_mut().grid.sel = Selection::cell(1, 0);
     h.run_steps(2);
-    h.press_key_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::V);
+    h.press_key_modifiers(paste_special_mods(), Key::V);
     h.run_steps(4);
     h.get_by_label("Paste Special");
     h.get_by_label("Formats");
@@ -71,7 +80,7 @@ fn ctrl_alt_v_opens_paste_special_and_values_pastes() {
     assert!(h.query_by_label("Formats").is_none());
 
     h.run_steps(2);
-    h.press_key_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::V);
+    h.press_key_modifiers(paste_special_mods(), Key::V);
     h.run_steps(4);
     h.get_by_label("Values").click();
     h.run_steps(2);
@@ -119,4 +128,82 @@ fn dragging_the_fill_handle_fills_the_series_and_selects_it() {
         assert_eq!(text(&h, r, 0), want, "row {r}");
     }
     assert_eq!(h.state().grid.sel.range().r1, 5);
+}
+
+/// Double-clicks the fill handle at the bottom-right corner of the selected rows `0..=last` of
+/// column `col`.
+fn double_click_handle(h: &mut Harness<'static, VastgridApp>, col: u32, last: u64) {
+    h.run_steps(3);
+    let g = &h.state().grid;
+    let right = g.grid_rect.min.x + g.vp.col_left(&g.metrics, col) + g.metrics.col_width(col);
+    let y = g.grid_rect.min.y + g.vp.row_top(&g.metrics, last) + g.metrics.row_h;
+    let p = pos2(right - 1.0, y - 1.0);
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.step();
+    // Both clicks in one frame: the harness's frame time would otherwise exceed egui's
+    // double-click interval.
+    for pressed in [true, false, true, false] {
+        h.input_mut().events.push(Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    h.step();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && (h.state().fill_down_pending() || h.state().jump_pending()) {
+        h.run_steps(2);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle(h);
+}
+
+fn select_rows(h: &mut Harness<'static, VastgridApp>, col: u32, r0: u64, r1: u64) {
+    h.state_mut().grid.sel = Selection::cell(r0, col);
+    h.state_mut().grid.sel.click(r1, col, true, false);
+}
+
+#[test]
+fn double_clicking_the_fill_handle_fills_down_to_the_adjacent_data() {
+    // Column B has data in rows 0..=4 (then a gap and more data that must not count).
+    let (_d, mut h) = open("a,b\n1,x\n2,y\n,z\n,w\n,v\n,\n,late\n");
+    select_rows(&mut h, 0, 0, 1);
+    double_click_handle(&mut h, 0, 1);
+    for (r, want) in [(2, "3"), (3, "4"), (4, "5"), (5, ""), (6, "")] {
+        assert_eq!(text(&h, r, 0), want, "row {r}");
+    }
+    let r = h.state().grid.sel.range();
+    assert_eq!((r.r0, r.r1), (0, 4));
+}
+
+#[test]
+fn fill_handle_double_click_prefers_the_left_column() {
+    // Left column has 3 rows, right column 5: the left one decides.
+    let (_d, mut h) = open("l,m,r\nx,1,p\ny,2,q\nz,,r\n,,s\n,,t\n");
+    select_rows(&mut h, 1, 0, 1);
+    double_click_handle(&mut h, 1, 1);
+    assert_eq!(text(&h, 2, 1), "3");
+    assert_eq!(text(&h, 3, 1), "");
+    // With the left cell blank the right column is used.
+    let (_d2, mut h2) = open("l,m,r\n,1,p\n,2,q\n,,r\n,,s\n,,t\n");
+    select_rows(&mut h2, 1, 0, 1);
+    double_click_handle(&mut h2, 1, 1);
+    for (r, want) in [(2, "3"), (3, "4"), (4, "5")] {
+        assert_eq!(text(&h2, r, 1), want, "row {r}");
+    }
+}
+
+#[test]
+fn fill_handle_double_click_does_nothing_without_adjacent_data_or_at_the_end() {
+    let (_d, mut h) = open("a,b\n1,\n2,\n,\n");
+    select_rows(&mut h, 0, 0, 1);
+    double_click_handle(&mut h, 0, 1);
+    assert_eq!(text(&h, 2, 0), "");
+    // Selection already as long as the adjacent data.
+    let (_d2, mut h2) = open("a,b\n1,x\n2,y\n,\n,\n");
+    select_rows(&mut h2, 0, 0, 1);
+    double_click_handle(&mut h2, 0, 1);
+    assert_eq!(text(&h2, 2, 0), "");
+    assert_eq!(h2.state().grid.sel.range().r1, 1);
 }

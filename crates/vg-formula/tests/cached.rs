@@ -432,7 +432,14 @@ fn unsupported_constructs_are_reported() {
         ("_xlfn.SINGLE(B1)*2", None),
         ("B1*Rate", Some(U::DefinedName)),
         ("LET(x,1,x+Rate)", Some(U::DefinedName)),
-        ("LEN(HYPERLINK(\"http://x/\",\"go\"))", Some(U::Function)),
+        // HYPERLINK is supported; the functions that need a pivot table, the network or a cube
+        // stay unregistered so stored formulas keep their cached values.
+        ("LEN(HYPERLINK(\"http://x/\",\"go\"))", None),
+        ("LEN(WEBSERVICE(\"http://x/\"))", Some(U::Function)),
+        ("IMAGE(\"http://x/a.png\")", Some(U::Function)),
+        ("_xlfn.IMAGE(\"http://x/a.png\")", Some(U::Function)),
+        ("CUBEMEMBER(\"c\",\"[m]\")", Some(U::Function)),
+        ("CUBESETCOUNT(CUBESET(\"c\",\"s\"))", Some(U::Function)),
         ("GETPIVOTDATA(\"x\",A1)", Some(U::Function)),
         ("CUBEVALUE(\"x\")", Some(U::Function)),
         ("_xll.MYUDF(B1)", Some(U::Function)),

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use vg_core::{Cancel, CellProvider, CellRange, CellRef, ErrorKind, Registry, SheetId, Value};
 
+mod adjust;
 mod engine;
 mod eval;
 mod lambda;
@@ -14,6 +15,7 @@ mod parse;
 mod scalar_params;
 mod shift;
 
+pub use adjust::{adjust_refs, RefEdit};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
 
 /// Intersection of two ranges.
