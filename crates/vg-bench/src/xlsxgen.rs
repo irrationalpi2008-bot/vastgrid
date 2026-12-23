@@ -130,6 +130,7 @@ pub fn generate_xlsx(
             sheets: &feeds,
             styles: &styles,
             names: &[],
+            tables: &[],
             keep: None,
         },
         &vg_xlsx::WriteOptions {

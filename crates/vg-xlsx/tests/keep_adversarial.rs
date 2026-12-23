@@ -36,6 +36,7 @@ fn rewrite(book: &XlsxBook, keep: Option<&KeptParts>) -> Vec<u8> {
             sheets: &refs,
             styles: &book.styles(),
             names: &[],
+            tables: &[],
             keep,
         },
         &WriteOptions::default(),

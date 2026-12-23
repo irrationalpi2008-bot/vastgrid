@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use vg_core::{
-    Cancel, CellProvider, CellRange, CellRef, DateSystem, DefinedName, Eol, Locale, Notifier,
-    Result, SheetFeed, SheetId, SheetMeta, StyleSheet, TableSource, Value, WorkbookProps,
+    Cancel, CellProvider, CellRange, CellRef, DateSystem, DefinedName, Eol, ListObject, Locale,
+    Notifier, Result, SheetFeed, SheetId, SheetMeta, StyleSheet, TableSource, Value, WorkbookProps,
     WorkbookSource,
 };
 use vg_numfmt::{Entry, Format, Formatted};
@@ -27,6 +27,8 @@ pub struct Opened {
     pub styles: Arc<StyleSheet>,
     pub props: WorkbookProps,
     pub names: Vec<DefinedName>,
+    /// Excel tables (structured references resolve against them).
+    pub tables: Vec<ListObject>,
     /// Features known at open to be dropped on save. For a workbook reader in `keep`,
     /// `Document::dropped_on_save` also asks the reader itself (lazily).
     pub dropped: Vec<String>,
@@ -130,6 +132,9 @@ pub trait Formulas: Send {
     /// Replaces the workbook defined names formulas can use (see
     /// `vg_formula::Engine::set_names`).
     fn set_names(&mut self, _names: &[DefinedName]) {}
+    /// Replaces the Excel tables structured references use (see
+    /// `vg_formula::Engine::set_tables`).
+    fn set_tables(&mut self, _tables: &[ListObject]) {}
     /// Array semantics of the formula stored at `at` (None: no stored formula there).
     fn array_mode(&self, _s: SheetId, _at: CellRef) -> Option<vg_formula::ArrayMode> {
         None
@@ -162,6 +167,8 @@ pub struct XlsxWrite<'a> {
     pub sheets: &'a [&'a dyn SheetFeed],
     pub styles: &'a StyleSheet,
     pub names: &'a [DefinedName],
+    /// Excel tables (`ListObject::sheet` indexes `sheets`).
+    pub tables: &'a [ListObject],
     pub date_system: DateSystem,
     pub split: bool,
     /// Comments and conditional formats of the opened file to carry over, already limited to
@@ -284,6 +291,7 @@ impl Backend for RealBackend {
         Box::new(EngineFormulas {
             engine: None,
             names: Vec::new(),
+            tables: Vec::new(),
             opts: vg_formula::CalcOptions {
                 manual: props.manual_calc,
                 iterate: props.iterate,
@@ -329,6 +337,7 @@ impl Backend for RealBackend {
                 styles: book.styles(),
                 props: book.props(),
                 names: book.defined_names(),
+                tables: book.tables(),
                 // Asked lazily (`Document::dropped_on_save`): the reader's answer waits for
                 // every sheet to finish loading, which must not delay the first paint.
                 dropped: Vec::new(),
@@ -366,6 +375,7 @@ impl Backend for RealBackend {
             styles: Arc::new(StyleSheet::default()),
             props: WorkbookProps::default(),
             names: Vec::new(),
+            tables: Vec::new(),
             dropped: Vec::new(),
             kind: SourceKind::Csv {
                 delimiter: sn.delimiter,
@@ -405,6 +415,7 @@ impl Backend for RealBackend {
             sheets: book.sheets,
             styles: book.styles,
             names: book.names,
+            tables: book.tables,
             keep: book.keep,
         };
         let opts = vg_xlsx::WriteOptions {
@@ -421,6 +432,8 @@ struct EngineFormulas {
     engine: Option<vg_formula::Engine>,
     /// Defined names, handed to the engine when it is created.
     names: Vec<DefinedName>,
+    /// Excel tables, handed to the engine when it is created.
+    tables: Vec<ListObject>,
     opts: vg_formula::CalcOptions,
 }
 
@@ -435,6 +448,7 @@ impl EngineFormulas {
             let mut e = vg_formula::Engine::new(Arc::new(vg_fn::default_registry()), opts);
             e.set_dynamic_arrays(true);
             e.set_names(&self.names);
+            e.set_tables(&self.tables);
             e
         })
     }
@@ -555,6 +569,12 @@ impl Formulas for EngineFormulas {
         self.names = names.to_vec();
         if let Some(e) = &mut self.engine {
             e.set_names(names);
+        }
+    }
+    fn set_tables(&mut self, tables: &[ListObject]) {
+        self.tables = tables.to_vec();
+        if let Some(e) = &mut self.engine {
+            e.set_tables(tables);
         }
     }
     fn array_mode(&self, s: SheetId, at: CellRef) -> Option<vg_formula::ArrayMode> {

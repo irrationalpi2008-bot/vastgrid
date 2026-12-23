@@ -1265,3 +1265,131 @@ fn relative_names_survive_structural_edits() {
     assert!(refs(&doc)[3].contains("#REF!"), "{:?}", refs(&doc));
     assert_eq!(refs(&doc)[0], "Sheet1!XFD1");
 }
+
+/// Table `T` at B2:D6 of sheet 0: header row 2, data rows 3..=5, totals row 6.
+fn table() -> ListObject {
+    ListObject {
+        name: "T".into(),
+        sheet: S0,
+        range: CellRange {
+            r0: 1,
+            c0: 1,
+            r1: 5,
+            c1: 3,
+        },
+        header_rows: 1,
+        totals_rows: 1,
+        columns: ["A", "B", "C"]
+            .iter()
+            .map(|n| vg_core::ListColumn {
+                name: n.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        auto_filter: true,
+        removed_columns: Vec::new(),
+        style: None,
+    }
+}
+
+fn ax(rows: bool, insert: bool, at: u64, n: u64) -> AxisEdit {
+    AxisEdit {
+        rows,
+        insert,
+        at,
+        n,
+    }
+}
+
+fn adjusted(rows: bool, insert: bool, at: u64, n: u64) -> Result<Option<ListObject>, String> {
+    adjust_tables(&[table()], S0, ax(rows, insert, at, n))
+        .map(|o| o.map(|v| v.into_iter().next().expect("one table")))
+        .map_err(|e| e.to_string())
+}
+
+fn span(t: &ListObject) -> (u64, Col, u64, Col) {
+    (t.range.r0, t.range.c0, t.range.r1, t.range.c1)
+}
+
+#[test]
+fn tables_follow_row_edits() {
+    // Above the table: it moves. At the header row: moves too (Excel inserts above it).
+    let t = adjusted(true, true, 0, 2).unwrap().unwrap();
+    assert_eq!(span(&t), (3, 1, 7, 3));
+    let t = adjusted(true, true, 1, 1).unwrap().unwrap();
+    assert_eq!(span(&t), (2, 1, 6, 3));
+    // Inside the body (after the header, up to the totals row): it grows.
+    for at in [2, 4, 5] {
+        let t = adjusted(true, true, at, 2).unwrap().unwrap();
+        assert_eq!(span(&t), (1, 1, 7, 3), "insert at {at}");
+    }
+    // Below: unchanged.
+    assert_eq!(adjusted(true, true, 6, 3).unwrap(), None);
+    // Deleting data rows shrinks it; rows above move it up.
+    let t = adjusted(true, false, 2, 2).unwrap().unwrap();
+    assert_eq!(span(&t), (1, 1, 3, 3));
+    let t = adjusted(true, false, 0, 1).unwrap().unwrap();
+    assert_eq!(span(&t), (0, 1, 4, 3));
+    assert_eq!(adjusted(true, false, 6, 10).unwrap(), None);
+    // Deleting every row of it removes it.
+    assert_eq!(
+        adjust_tables(&[table()], S0, ax(true, false, 0, 10)).unwrap(),
+        Some(Vec::new())
+    );
+    // Header, totals or every data row alone: refused.
+    for (at, n, what) in [(0, 2, "header"), (5, 1, "totals"), (2, 3, "every data row")] {
+        let e = adjusted(true, false, at, n).unwrap_err();
+        assert!(e.contains(what), "{e}");
+    }
+    // Another sheet's edit leaves it alone.
+    assert_eq!(
+        adjust_tables(&[table()], SheetId(1), ax(true, true, 0, 1)).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn tables_follow_column_edits() {
+    // Inserting inside adds blank, uniquely named columns where the insert is.
+    let t = adjusted(false, true, 2, 2).unwrap().unwrap();
+    assert_eq!(span(&t), (1, 1, 5, 5));
+    let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["A", "Column1", "Column2", "B", "C"]);
+    // At the first column: the table moves.
+    let t = adjusted(false, true, 1, 1).unwrap().unwrap();
+    assert_eq!(span(&t), (1, 2, 5, 4));
+    assert_eq!(t.columns.len(), 3);
+    // Deleting columns drops them.
+    let t = adjusted(false, false, 0, 2).unwrap().unwrap();
+    assert_eq!(span(&t), (1, 0, 5, 1));
+    let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["B", "C"]);
+    // Deleting columns left of it moves it, dropping none.
+    let left = adjusted(false, false, 0, 1).unwrap().unwrap();
+    assert_eq!(span(&left), (1, 0, 5, 2));
+    assert_eq!(left.columns.len(), 3);
+    assert!(left.removed_columns.is_empty());
+    // A deleted column is remembered (references to it are #REF!), with its earlier names.
+    assert_eq!(t.removed_columns, ["A"]);
+    let mut renamed = table();
+    renamed.columns[1].aliases = vec!["Old".into()];
+    let t = adjust_tables(&[renamed], S0, ax(false, false, 2, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(t[0].removed_columns, ["B", "Old"]);
+    // New columns are not named like deleted or earlier names.
+    let mut t = t[0].clone();
+    t.removed_columns.push("Column1".into());
+    t.columns[0].aliases.push("Column2".into());
+    let t = adjust_tables(&[t], S0, ax(false, true, 2, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(t[0].columns[1].name, "Column3");
+    let t = adjusted(false, false, 2, 1).unwrap().unwrap();
+    assert_eq!(span(&t), (1, 1, 5, 2));
+    assert_eq!(t.columns[1].name, "C");
+    assert_eq!(
+        adjust_tables(&[table()], S0, ax(false, false, 1, 3)).unwrap(),
+        Some(Vec::new())
+    );
+}

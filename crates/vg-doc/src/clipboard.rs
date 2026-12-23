@@ -537,6 +537,7 @@ impl Document {
         let sys = self.shared.date_system();
         let mut cells = Vec::with_capacity(n as usize);
         {
+            let tables = self.shared.table_text_of(sheet);
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
             let p = self.shared.provider();
             let in_rows: Option<rustc_hash::FxHashSet<Row>> =
@@ -583,6 +584,12 @@ impl Document {
                             ),
                             None => (data.formula(r, c).map(|f| f.into_owned()), false),
                         },
+                    };
+                    // Copied as the formula bar shows it: renamed table columns by their
+                    // current names (the old ones mean nothing outside this session).
+                    let formula = match (formula, &tables) {
+                        (Some(f), Some((tt, ctx))) => Some(tt.rewrite(&f, ctx, at).unwrap_or(f)),
+                        (f, _) => f,
                     };
                     let mut value = if live {
                         calc.f.ensure(&p, sheet, at)

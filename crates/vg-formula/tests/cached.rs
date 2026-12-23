@@ -446,7 +446,8 @@ fn unsupported_constructs_are_reported() {
         ("SUM(Sheet1:Sheet2!C1)+B1", Some(U::Reference)),
         ("SUM(Sheet1!A1:Sheet2!B2)", Some(U::Reference)),
         ("Missing!A1+1", Some(U::Reference)),
-        ("Table1[Col]+B1", Some(U::Syntax)),
+        // No table named Table1 (`Engine::set_tables`).
+        ("Table1[Col]+B1", Some(U::Table)),
         ("[1]Other!A1+B1", Some(U::Syntax)),
     ];
     for (src, want) in cases {

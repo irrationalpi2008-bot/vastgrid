@@ -404,12 +404,276 @@ fn optional_lambda_parameters() {
         assert_eq!(rt(s), s);
     }
     assert_eq!(rt("LAMBDA(x, [y] , x)"), "LAMBDA(x,[y],x)");
-    for bad in ["[", "[]", "[y", "[a b]", "[$A]", "[y](1)", "LAMBDA([y)"] {
+    for bad in ["[", "[]", "[y", "[y](1)", "LAMBDA([y)"] {
         assert!(parse(bad, &ctx()).is_err(), "{bad}");
     }
+    // Outside the parameters (or not a plain word) a bracketed name is a structured
+    // reference to a column of the table holding the formula.
+    for s in ["[a b]", "[$A]", "LAMBDA([a b],1)"] {
+        assert_eq!(rt(s), s);
+    }
+    assert!(matches!(p("[a b]"), Expr::Table(_)));
+    assert!(matches!(p("x+[y]"), Expr::Binary(_, _, b) if matches!(*b, Expr::Table(_))));
     // Shifting leaves bracketed names alone.
     assert_eq!(
         shift_formula("LAMBDA([A1],A1)", 1, 1).unwrap(),
         "LAMBDA([A1],B2)"
     );
+}
+
+#[test]
+fn reference_like_table_names_are_rejected() {
+    // R1C1 notation (and A1-looking names) never parse as table names, as in Excel.
+    for bad in [
+        "RC[2]",
+        "SUM(C[1])",
+        "R2C[3]",
+        "R[1]C[1]",
+        "r[-1]",
+        "A1[x]",
+        "XFD9[Col]",
+        "TBL1[x]",
+        "R1048576[x]",
+        "C16384[x]",
+    ] {
+        assert!(parse(bad, &ctx()).is_err(), "{bad}");
+    }
+    for ok in [
+        "Rate[x]",
+        "Col[x]",
+        "RCX[x]",
+        "Table1[x]",
+        "ABCD1[x]",
+        "R2D2[x]",
+        // Outside Excel's grid (columns past XFD, rows past 1048576): not references.
+        "XYZ1[x]",
+        "A9999999[x]",
+        "XFE1[x]",
+        "A1048577[x]",
+        "R1048577[x]",
+        "A0[x]",
+        "R_data[x]",
+        "RC_x[x]",
+    ] {
+        assert!(matches!(p(ok), Expr::Table(_)), "{ok}");
+    }
+}
+
+#[test]
+fn structured_references_round_trip() {
+    for s in [
+        "Table1[Col]",
+        "Table1[[#Headers],[Col]]",
+        "Table1[[#Data],[Col1]:[Col3]]",
+        "Table1[#All]",
+        "Table1[#Totals]",
+        "Table1[]",
+        "[@Col]",
+        "Table1[@Col]",
+        "Table1[@[Unit Price]]",
+        "Table1[[#This Row],[Col]]",
+        "Table1[[#Headers],[#Data],[Col]]",
+        "Table1[[#Data], [#Totals], [A]:[B]]",
+        "Table1[Price '[USD']]",
+        "Table1[[It''s '#1]]",
+        "[Col]*2",
+        "SUM(Sales[Qty])/COUNT(Sales[[#Data],[Qty]])",
+        "Sales[Qty]:Sales[Unit Price]",
+        "SINGLE(Sales[Qty])",
+        "IF([@Qty]>0,[@Qty]*[@[Unit Price]],\"\")",
+        "Tbl.2025[Ω col]",
+    ] {
+        assert_eq!(rt(s), s);
+        // Copy/fill never changes a structured reference.
+        assert_eq!(shift_formula(s, 3, 2).unwrap(), s);
+    }
+    match p("Table1[[#Data],[Col1]:[Col3]]") {
+        Expr::Table(t) => {
+            assert_eq!(t.table.as_deref(), Some("Table1"));
+            assert_eq!(t.area, TableArea::Data);
+            assert_eq!(t.cols, Some(("Col1".into(), "Col3".into())));
+        }
+        e => panic!("{e:?}"),
+    }
+    match p("[@[Unit Price]]") {
+        Expr::Table(t) => {
+            assert_eq!(t.table, None);
+            assert_eq!(t.area, TableArea::ThisRow);
+            assert_eq!(t.cols, Some(("Unit Price".into(), "Unit Price".into())));
+        }
+        e => panic!("{e:?}"),
+    }
+    // An intersection of two structured references.
+    assert!(matches!(
+        p("Sales[Qty] Sales[@]"),
+        Expr::Binary(BinOp::Intersect, _, _)
+    ));
+    for bad in [
+        "Table1[",
+        "Table1[[#Headers],[#Totals]]",
+        "Table1[[#Bogus]]",
+        "Table1[[A],[B]]",
+        "Table1[Col",
+        "Table1[Col]]",
+        "Table1[[A]:[B]:[C]]",
+    ] {
+        assert!(parse(bad, &ctx()).is_err(), "{bad}");
+    }
+    // Precedents (the dependency graph's static view) hold no A1 reference for them.
+    assert!(precedents(&p("SUM(Sales[Qty])+A1")).len() == 1);
+}
+
+#[test]
+fn renamed_and_deleted_table_columns_rewrite_references() {
+    let ed = |c: &str, to: Option<&str>| ColumnEdit {
+        table: "Sales".into(),
+        column: c.into(),
+        to: to.map(String::from),
+    };
+    let rename = [ed("qty", Some("Quantity")), ed("Price", Some("Unit Price"))];
+    let adj = |s: &str, home: Option<&str>, e: &[ColumnEdit]| {
+        adjust_table_columns(s, &ctx(), home, e).unwrap()
+    };
+    for (src, want) in [
+        ("SUM(Sales[Qty])", "SUM(Sales[Quantity])"),
+        ("SALES[@Qty]*2", "SALES[@Quantity]*2"),
+        (
+            "Sales[[#Headers],[Qty]:[Price]]",
+            "Sales[[#Headers],[Quantity]:[Unit Price]]",
+        ),
+        ("Sales[Price]", "Sales[Unit Price]"),
+        ("Sales[[#This Row],[Price]]", "Sales[@[Unit Price]]"),
+    ] {
+        assert_eq!(adj(src, None, &rename).as_deref(), Some(want), "{src}");
+    }
+    // Unqualified references are to the table holding the formula.
+    assert_eq!(
+        adj("[@Qty]+1", Some("Sales"), &rename).as_deref(),
+        Some("[@Quantity]+1")
+    );
+    assert_eq!(adj("[@Qty]+1", Some("Other"), &rename), None);
+    assert_eq!(adj("[@Qty]+1", None, &rename), None);
+    // Other tables, other columns and whole-table references are left alone.
+    for src in [
+        "Other[Qty]",
+        "Sales[Item]",
+        "Sales[#All]",
+        "ROWS(Sales)",
+        "\"Sales[Qty]\"",
+    ] {
+        assert_eq!(adj(src, None, &rename), None, "{src}");
+    }
+    // Names needing escapes.
+    let odd = [ed("Qty", Some("Q #1"))];
+    assert_eq!(
+        adj("Sales[@Qty]", None, &odd).as_deref(),
+        Some("Sales[@[Q '#1]]")
+    );
+    assert_eq!(
+        adj("Sales[Qty]", None, &odd).as_deref(),
+        Some("Sales[[Q '#1]]")
+    );
+    // A deleted column (either end of a range) is #REF!.
+    let del = [ed("Price", None)];
+    assert_eq!(
+        adj("SUM(Sales[Price])+1", None, &del).as_deref(),
+        Some("SUM(#REF!)+1")
+    );
+    assert_eq!(
+        adj("SUM(Sales[[Qty]:[Price]])", None, &del).as_deref(),
+        Some("SUM(#REF!)")
+    );
+    // What a rewrite produces parses back to the same reference.
+    for t in [
+        "Sales[@[Q '#1]]",
+        "Sales[[Q '#1]]",
+        "Sales[[#Headers],[Quantity]:[Unit Price]]",
+    ] {
+        assert_eq!(rt(t), t);
+    }
+}
+
+#[test]
+fn column_rename_rewrites_only_structured_references() {
+    let e = [ColumnEdit {
+        table: "Sales".into(),
+        column: "Qty".into(),
+        to: Some("Quantity".into()),
+    }];
+    let run = |src: &str, home: Option<&str>| adjust_table_columns(src, &ctx(), home, &e);
+    for (src, home, want) in [
+        ("SUM(Sales[Qty])", None, Some("SUM(Sales[Quantity])")),
+        (
+            "LEN(\"Sales[Qty]\")+SUM(Sales[Qty])",
+            None,
+            Some("LEN(\"Sales[Qty]\")+SUM(Sales[Quantity])"),
+        ),
+        ("SUM(Other[Qty])", None, None),
+        ("[@Qty]*2", Some("Sales"), Some("[@Quantity]*2")),
+        ("[@Qty]*2", Some("Other"), None),
+        ("Sales[[#This Row],[Qty]]", None, Some("Sales[@Quantity]")),
+        (
+            "SUM(Sales[[#Headers],[Qty]:[Price]])",
+            None,
+            Some("SUM(Sales[[#Headers],[Quantity]:[Price]])"),
+        ),
+        ("SUM(sales[qty])", None, Some("SUM(sales[Quantity])")),
+        (
+            "sum( Sales[Qty] ) + 1",
+            None,
+            Some("SUM(Sales[Quantity])+1"),
+        ),
+        (
+            "SUM(Sales[Qty]) + '[Book.xlsx]Sheet1'!A1",
+            None,
+            Some("SUM(Sales[Quantity])+'[Book.xlsx]Sheet1'!A1"),
+        ),
+        (
+            "LAMBDA(x,[y],x)(1)+SUM(Sales[Qty])",
+            None,
+            Some("LAMBDA(x,[y],x)(1)+SUM(Sales[Quantity])"),
+        ),
+        (
+            "LET(t,Sales,ROWS(t))+SUM(Sales[Qty])",
+            None,
+            Some("LET(t,Sales,ROWS(t))+SUM(Sales[Quantity])"),
+        ),
+    ] {
+        assert_eq!(run(src, home).unwrap().as_deref(), want, "{src}");
+    }
+    // An external reference by index does not parse: the caller keeps the text as it is.
+    assert!(run("SUM(Sales[Qty]) + [1]Sheet1!A1", None).is_err());
+    // Any new name prints so that it parses back to itself.
+    for to in [
+        "Unit Price",
+        "a#b",
+        "x'y",
+        "[z]",
+        "Q 1",
+        " lead",
+        "2024",
+        "@x",
+        "a,b",
+    ] {
+        let e = [ColumnEdit {
+            table: "Sales".into(),
+            column: "Qty".into(),
+            to: Some(to.into()),
+        }];
+        let out = adjust_table_columns("SUM(Sales[Qty])+[@Qty]", &ctx(), Some("Sales"), &e)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rt(&out), out, "{to:?}");
+        let refs: Vec<_> = match p(&out) {
+            Expr::Binary(_, a, b) => vec![*a, *b],
+            other => panic!("{other:?}"),
+        };
+        let Expr::Call { args, .. } = &refs[0] else {
+            panic!("{out}")
+        };
+        for t in [&args[0], &refs[1]] {
+            let Expr::Table(t) = t else { panic!("{out}") };
+            assert_eq!(t.cols, Some((to.to_string(), to.to_string())), "{out}");
+        }
+    }
 }

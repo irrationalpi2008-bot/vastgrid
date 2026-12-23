@@ -84,6 +84,7 @@ fn open_formula_heavy_xlsx_timing() {
             sheets: &[&feed],
             styles: &StyleSheet::default(),
             names: &[],
+            tables: &[],
             keep: None,
         },
         &vg_xlsx::WriteOptions {

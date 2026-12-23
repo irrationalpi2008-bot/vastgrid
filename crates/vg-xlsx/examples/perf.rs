@@ -61,6 +61,7 @@ fn main() -> Result<()> {
             sheets: &feeds,
             styles: &st,
             names: &[],
+            tables: &[],
             keep: None,
         },
         &WriteOptions::default(),

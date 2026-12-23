@@ -2,8 +2,8 @@
 use crate::backend::Backend;
 use crate::calc::{Calc, Provider};
 use crate::overlay::LogicalTable;
-use crate::shared::Block;
-use rustc_hash::FxHashMap;
+use crate::shared::{Block, TableText};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use vg_core::{
@@ -94,6 +94,73 @@ pub struct SaveFeed<'a> {
     pub styles: Option<&'a OutStyles>,
     pub backend: &'a dyn Backend,
     pub with_header: bool,
+    /// Write formulas reading a table as their values: the rows are written in another
+    /// order (an exported view) and the workbook's tables are not.
+    pub values_for_tables: Option<&'a TableReaders>,
+    /// Rewrites formula text for renamed and deleted table columns.
+    pub table_text: Arc<TableText>,
+    /// This sheet and the workbook's sheet names (to parse formula text).
+    pub ctx: vg_formula::ParseCtx,
+}
+
+/// The names whose use reads an Excel table: the tables', and those of the defined names
+/// whose definitions read one (directly or through other names). Upper case.
+#[derive(Default)]
+pub struct TableReaders {
+    names: FxHashSet<String>,
+}
+
+impl TableReaders {
+    pub fn new(
+        tables: &[vg_core::ListObject],
+        defined: &[vg_core::DefinedName],
+        sheet_names: &[String],
+    ) -> TableReaders {
+        let mut names: FxHashSet<String> = tables.iter().map(|t| t.name.to_uppercase()).collect();
+        let parsed: Vec<(String, Option<vg_formula::Expr>)> = defined
+            .iter()
+            .map(|d| {
+                let ctx = vg_formula::ParseCtx {
+                    sheet: d.scope.unwrap_or(SheetId(0)),
+                    sheet_names: sheet_names.to_vec(),
+                };
+                let src = d.refers_to.strip_prefix('=').unwrap_or(&d.refers_to);
+                (d.name.to_uppercase(), vg_formula::parse(src, &ctx).ok())
+            })
+            .collect();
+        // Until no more names join (each round adds one at least, or stops).
+        loop {
+            let more: Vec<String> = parsed
+                .iter()
+                .filter(|(n, e)| {
+                    !names.contains(n)
+                        && e.as_ref().is_some_and(|e| {
+                            vg_formula::reads_tables(e, &|x| names.contains(&x.to_uppercase()))
+                        })
+                })
+                .map(|(n, _)| n.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            names.extend(more);
+        }
+        TableReaders { names }
+    }
+
+    /// Whether the defined name `name` reads a table.
+    pub fn name_reads(&self, name: &str) -> bool {
+        self.names.contains(&name.to_uppercase())
+    }
+
+    /// Whether formula `text` (without '=') reads a table. Text that cannot be parsed does
+    /// when it has a `[`.
+    fn reads(&self, text: &str, ctx: &vg_formula::ParseCtx) -> bool {
+        match vg_formula::parse(text, ctx) {
+            Ok(e) => vg_formula::reads_tables(&e, &|x| self.name_reads(x)),
+            Err(_) => text.contains('['),
+        }
+    }
 }
 
 impl SaveFeed<'_> {
@@ -124,6 +191,17 @@ impl SaveFeed<'_> {
         })
     }
 
+    /// What to write for formula `text` (without '=') of logical cell `at`: None to write
+    /// the value only, `Some(None)` the text as it is, `Some(Some(t))` the text `t`.
+    fn formula_out(&self, text: &str, at: CellRef) -> Option<Option<String>> {
+        if let Some(r) = self.values_for_tables {
+            if r.reads(text, &self.ctx) {
+                return None;
+            }
+        }
+        Some(self.table_text.rewrite(text, &self.ctx, at))
+    }
+
     fn block_value(&self, at: CellRef) -> Value {
         match (self.calc, &self.provider) {
             (Some(calc), Some(p)) => calc
@@ -143,6 +221,7 @@ impl SaveFeed<'_> {
     ) {
         let mut row: Vec<OutCell<'_>> = Vec::with_capacity(cells.len());
         let mut owned: Vec<(usize, Value, String)> = Vec::new();
+        let mut rewritten: Vec<(usize, String)> = Vec::new();
         let src_rows = self.data.src_rows();
         for (k, raw) in cells.iter().enumerate() {
             let c = k as Col;
@@ -174,7 +253,17 @@ impl SaveFeed<'_> {
                 });
                 continue;
             }
-            let formula = self.data.formula_in(src_rows, r, c);
+            let formula = match self.data.formula_in(src_rows, r, c) {
+                Some(f) => match self.formula_out(&f, at) {
+                    None => None,
+                    Some(None) => Some(f),
+                    Some(Some(t)) => {
+                        rewritten.push((k, t));
+                        Some(f)
+                    }
+                },
+                None => None,
+            };
             let array = if formula.is_some() {
                 self.spill_array(r, c)
             } else {
@@ -187,10 +276,22 @@ impl SaveFeed<'_> {
                 array,
             });
         }
+        for (k, t) in &rewritten {
+            row[*k].formula = Some(Cow::Borrowed(t.as_str()));
+        }
         for (k, v, text) in &owned {
+            let at = CellRef {
+                row: r,
+                col: *k as Col,
+            };
+            let formula = match self.formula_out(text, at) {
+                None => None,
+                Some(None) => Some(Cow::Borrowed(text.as_str())),
+                Some(Some(t)) => Some(Cow::Owned(t)),
+            };
             row[*k] = OutCell {
                 value: Raw::from(v),
-                formula: Some(Cow::Borrowed(text.as_str())),
+                formula,
                 style: row[*k].style,
                 array: None,
             };

@@ -79,6 +79,7 @@ fn from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>, kind: Source
         styles: Arc::default(),
         props: WorkbookProps::default(),
         names: Vec::new(),
+        tables: Vec::new(),
         dropped: Vec::new(),
         kind,
         keep: None,
@@ -226,6 +227,7 @@ impl Backend for MockBackend {
             styles: Arc::default(),
             props: WorkbookProps::default(),
             names: Vec::new(),
+            tables: Vec::new(),
             dropped: Vec::new(),
             kind: SourceKind::Csv {
                 delimiter,
@@ -387,6 +389,7 @@ fn open_mock_xlsx(text: &str) -> std::result::Result<Opened, DocError> {
         styles: Arc::new(StyleSheet::default()),
         props: WorkbookProps::default(),
         names: Vec::new(),
+        tables: Vec::new(),
         dropped: vec!["charts".into()],
         kind: SourceKind::Xlsx,
         keep: None,
