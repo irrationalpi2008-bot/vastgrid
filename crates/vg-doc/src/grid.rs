@@ -321,10 +321,12 @@ impl GridModel for Sheet {
         let at = CellRef { row: r, col };
         let tt = doc.table_text_of(self.id);
         let show = |f: &str| -> String {
-            match &tt {
-                Some((tt, ctx)) => format!("={}", tt.show(f, ctx, at)),
-                None => format!("={f}"),
-            }
+            let f = match &tt {
+                Some((tt, ctx)) => tt.show(f, ctx, at),
+                None => f.into(),
+            };
+            // `[1]Sheet1!A1` reads with the name of the linked file, as in Excel.
+            format!("={}", doc.show_externals(&f))
         };
         if let Some(e) = data.edit(r, col) {
             return match e.input.strip_prefix('=').filter(|_| e.formula) {

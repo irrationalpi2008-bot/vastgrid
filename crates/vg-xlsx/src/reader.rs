@@ -129,7 +129,9 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-fn package_features(pkg: &Package) -> Vec<String> {
+/// `linked`: external-link parts the workbook lists (and the writer carries over): only the
+/// others count as lost.
+fn package_features(pkg: &Package, linked: usize) -> Vec<String> {
     let count = |suffix: &str| {
         pkg.part_names()
             .filter(|n| {
@@ -179,6 +181,11 @@ fn package_features(pkg: &Package) -> Vec<String> {
     // Excel tables are read and written back (`crate::tables`); what of them is lost is
     // reported per table when they are read.
     for (suffix, one, many) in [
+        (
+            "spreadsheetml.externallink+xml",
+            "external link",
+            "external links",
+        ),
         ("slicer+xml", "slicer", "slicers"),
         ("timeline+xml", "timeline", "timelines"),
         (
@@ -195,6 +202,11 @@ fn package_features(pkg: &Package) -> Vec<String> {
         ("ctrlprop+xml", "form control", "form controls"),
     ] {
         let n = count(suffix);
+        let n = if suffix.contains("externallink") {
+            n.saturating_sub(linked)
+        } else {
+            n
+        };
         if n > 0 {
             v.push(plural(n, one, many));
         }
@@ -349,7 +361,7 @@ impl XlsxBook {
         };
         let budget = Budget::new(opts.memory_budget);
         let links = read_links(&mut pkg, &st.external_parts);
-        let mut pkg_features = package_features(&pkg);
+        let mut pkg_features = package_features(&pkg, links.kept.len());
         pkg_features.extend(styles.features.iter().cloned());
         let shared = Arc::new(BookShared {
             src,

@@ -32,3 +32,11 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
   boundary, sheets opened afterwards load no rows, and the loss is reported through
   `warnings()` / `dropped_on_save()`. Excel instead refuses to open or reports "not enough
   memory"; there is nothing to verify against Excel here.
+- unverified (`external_link.xlsx`, hand-made, not Excel-authored): an external link's cached
+  `<sheetData>` holds only the cells Excel last needed; cells it does not hold read as empty
+  here (Excel may keep the formula's old cached value or show `#REF!` once the source file is
+  gone). Typing `[Book2.xlsx]Sheet1!A1` is accepted only when the workbook already has a link
+  to a file of that name; Excel would create the link and read the file.
+- unverified: external links are written back byte for byte, part and relationships, in file
+  order, so `[n]` in formulas keeps its meaning; a link part that cannot be read (missing,
+  over 16 MiB, beyond 512 links) is replaced by an empty link so the numbering holds.

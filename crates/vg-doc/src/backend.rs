@@ -135,6 +135,9 @@ pub trait Formulas: Send {
     /// Replaces the Excel tables structured references use (see
     /// `vg_formula::Engine::set_tables`).
     fn set_tables(&mut self, _tables: &[ListObject]) {}
+    /// Replaces the linked workbooks' cached cells external references read (see
+    /// `vg_formula::Engine::set_externals`).
+    fn set_externals(&mut self, _books: &[vg_core::ExternalBook]) {}
     /// Array semantics of the formula stored at `at` (None: no stored formula there).
     fn array_mode(&self, _s: SheetId, _at: CellRef) -> Option<vg_formula::ArrayMode> {
         None
@@ -292,6 +295,7 @@ impl Backend for RealBackend {
             engine: None,
             names: Vec::new(),
             tables: Vec::new(),
+            externals: Vec::new(),
             opts: vg_formula::CalcOptions {
                 manual: props.manual_calc,
                 iterate: props.iterate,
@@ -434,6 +438,8 @@ struct EngineFormulas {
     names: Vec<DefinedName>,
     /// Excel tables, handed to the engine when it is created.
     tables: Vec<ListObject>,
+    /// Linked workbooks (external references), handed to the engine when it is created.
+    externals: Vec<vg_core::ExternalBook>,
     opts: vg_formula::CalcOptions,
 }
 
@@ -449,6 +455,7 @@ impl EngineFormulas {
             e.set_dynamic_arrays(true);
             e.set_names(&self.names);
             e.set_tables(&self.tables);
+            e.set_externals(&self.externals);
             e
         })
     }
@@ -575,6 +582,12 @@ impl Formulas for EngineFormulas {
         self.tables = tables.to_vec();
         if let Some(e) = &mut self.engine {
             e.set_tables(tables);
+        }
+    }
+    fn set_externals(&mut self, books: &[vg_core::ExternalBook]) {
+        self.externals = books.to_vec();
+        if let Some(e) = &mut self.engine {
+            e.set_externals(books);
         }
     }
     fn array_mode(&self, s: SheetId, at: CellRef) -> Option<vg_formula::ArrayMode> {

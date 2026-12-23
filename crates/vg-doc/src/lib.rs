@@ -374,6 +374,8 @@ impl Document {
         let mut calc = Calc::new(backend.new_formulas(&opened.props));
         calc.f.set_names(&opened.names);
         calc.f.set_tables(&opened.tables);
+        let externals = external_books_of(&opened);
+        calc.f.set_externals(&externals);
         let shared = Arc::new_cyclic(|weak: &Weak<DocShared>| {
             let sheets = opened
                 .sheets
@@ -400,6 +402,7 @@ impl Document {
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
                 calc_epoch: std::sync::atomic::AtomicU64::new(0),
                 table_text: RwLock::new(Arc::new(shared::TableText::new(&opened.tables))),
+                externals: RwLock::new(Arc::new(externals)),
             }
         });
         let n = opened.sheets.len();
@@ -640,6 +643,24 @@ impl Document {
         self.edit_gen += 1;
     }
 
+    /// `input` with the linked files a formula names (`[Book2.xlsx]Sheet1!A1`) turned into
+    /// the `[n]` of the existing link, the form formulas are stored in. Typing a formula never
+    /// creates a link: naming a file the workbook has no link to is an error.
+    fn with_link_numbers<'a>(
+        &self,
+        input: &'a str,
+    ) -> Result<std::borrow::Cow<'a, str>, DocError> {
+        let Some(f) = input.strip_prefix('=').filter(|f| f.contains('[')) else {
+            return Ok(input.into());
+        };
+        let books = self.shared.externals();
+        match vg_formula::resolve_external_books(f, &books) {
+            Ok(t) if t == f => Ok(input.into()),
+            Ok(t) => Ok(format!("={t}").into()),
+            Err(e) => Err(DocError::Parse(e)),
+        }
+    }
+
     /// `input` follows Excel entry rules (vg_numfmt::parse_entry): '=' starts a formula.
     pub fn set_cell(
         &mut self,
@@ -648,6 +669,7 @@ impl Document {
         col: Col,
         input: &str,
     ) -> Result<(), DocError> {
+        let input = &*self.with_link_numbers(input)?;
         let sh = self.sheet(sheet)?;
         let (data, r, in_block) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
@@ -718,6 +740,7 @@ impl Document {
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
             for (line, &r) in grid.iter().zip(&rows) {
                 for (j, text) in line.iter().enumerate() {
+                    let text = &*self.with_link_numbers(text).unwrap_or_else(|_| text.into());
                     let c = at.1 + j as Col;
                     let in_block = blocks
                         .iter()
@@ -1743,6 +1766,11 @@ impl Document {
             );
             calc.f.set_names(&opened.names);
             calc.f.set_tables(&opened.tables);
+            let externals = external_books_of(&opened);
+            calc.f.set_externals(&externals);
+            if let Ok(mut e) = self.shared.externals.write() {
+                *e = Arc::new(externals);
+            }
             // An engine holding the formulas of a big file takes a while to free: not on the
             // UI thread.
             if old.any {
@@ -2093,6 +2121,15 @@ struct Parked {
 /// sheet whether its rows or columns were inserted/deleted. A conditional format of an
 /// untouched sheet can still mention a moved sheet (`=A!$B$5>0`), so once any sheet moved those
 /// that mention another sheet go too.
+/// The workbooks external references of the opened file point into.
+fn external_books_of(opened: &Opened) -> Vec<vg_core::ExternalBook> {
+    opened
+        .keep
+        .as_ref()
+        .map(|k| k.external_books())
+        .unwrap_or_default()
+}
+
 fn filter_kept(kept: &vg_xlsx::KeptParts, edited: &[bool]) -> vg_xlsx::KeptParts {
     let k = kept.retain_sheets(|i| edited.get(i).is_some_and(|e| !e));
     if edited.iter().any(|e| *e) {
