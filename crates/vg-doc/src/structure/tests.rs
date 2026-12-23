@@ -1287,6 +1287,7 @@ fn table() -> ListObject {
             })
             .collect(),
         auto_filter: true,
+        removed_columns: Vec::new(),
         style: None,
     }
 }
@@ -1363,6 +1364,22 @@ fn tables_follow_column_edits() {
     assert_eq!(span(&t), (1, 0, 5, 1));
     let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["B", "C"]);
+    // A deleted column is remembered (references to it are #REF!), with its earlier names.
+    assert_eq!(t.removed_columns, ["A"]);
+    let mut renamed = table();
+    renamed.columns[1].aliases = vec!["Old".into()];
+    let t = adjust_tables(&[renamed], S0, ax(false, false, 2, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(t[0].removed_columns, ["B", "Old"]);
+    // New columns are not named like deleted or earlier names.
+    let mut t = t[0].clone();
+    t.removed_columns.push("Column1".into());
+    t.columns[0].aliases.push("Column2".into());
+    let t = adjust_tables(&[t], S0, ax(false, true, 2, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(t[0].columns[1].name, "Column3");
     let t = adjusted(false, false, 2, 1).unwrap().unwrap();
     assert_eq!(span(&t), (1, 1, 5, 2));
     assert_eq!(t.columns[1].name, "C");

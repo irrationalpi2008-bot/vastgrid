@@ -759,7 +759,7 @@ impl Writer<'_> {
                     _ => None,
                 })
                 .collect();
-            let names = t.header_names(&texts);
+            let names = t.header_names(&texts, &[]);
             for (i, name) in names.into_iter().enumerate() {
                 let Some(cell) = out.get_mut(c0 + i) else {
                     continue;

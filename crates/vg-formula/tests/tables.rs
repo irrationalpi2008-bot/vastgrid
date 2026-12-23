@@ -132,6 +132,7 @@ fn table(name: &str, sheet: SheetId, range: &str, cols: &[&str], totals: bool) -
             })
             .collect(),
         auto_filter: true,
+        removed_columns: Vec::new(),
         style: None,
     }
 }
@@ -400,8 +401,8 @@ fn unsupported_reports_unknown_tables() {
     assert_eq!(e.unsupported(&p, "Sales[[#This Row],[Qty]]*2"), None);
     assert_eq!(e.unsupported(&p, "SUM(Nope[Qty])"), Some(U::Table));
     assert_eq!(e.unsupported(&p, "SUM(Nope)"), Some(U::DefinedName));
-    // A missing column is Excel's #REF! too: calculated, not left showing a cached value.
-    assert_eq!(e.unsupported(&p, "SUM(Sales[Nope])"), None);
+    // So is a column the table does not have: Excel would not have saved it.
+    assert_eq!(e.unsupported(&p, "SUM(Sales[Nope])"), Some(U::Table));
     // A stored formula with a known table is registered and recalculates.
     let mut e = e;
     e.set_formula_stored(
@@ -544,4 +545,106 @@ fn bare_table_name_in_binding_positions() {
     assert_eq!(eval(&mut e, &p, "H1", "ROWS(Sales)"), n(3.0));
     assert_eq!(eval(&mut e, &p, "H2", "LET(x,Sales,ROWS(x))"), n(3.0));
     assert_eq!(eval(&mut e, &p, "H3", "SUM(LET(x,Sales[Qty],x))"), n(6.0));
+}
+
+#[test]
+fn column_edits_follow_aliases_and_deleted_columns() {
+    let mut t = table("Sales", S, "A1:B4", &["Q", "Gone"], false);
+    t.columns[0].aliases = vec!["Qty".into(), "Quantity".into()];
+    t.removed_columns = vec!["Price".into(), "gone".into()];
+    let edits = vg_formula::column_edits(std::slice::from_ref(&t));
+    let ctx = vg_formula::ParseCtx {
+        sheet: S,
+        sheet_names: vec!["Sheet1".into()],
+    };
+    let adj = |s: &str| vg_formula::adjust_table_columns(s, &ctx, None, &edits).unwrap();
+    assert_eq!(adj("SUM(Sales[Qty])").as_deref(), Some("SUM(Sales[Q])"));
+    assert_eq!(
+        adj("SUM(Sales[quantity])").as_deref(),
+        Some("SUM(Sales[Q])")
+    );
+    assert_eq!(adj("SUM(Sales[Price])").as_deref(), Some("SUM(#REF!)"));
+    // A deleted name a column has again is that column.
+    assert_eq!(adj("SUM(Sales[Gone])"), None);
+    assert_eq!(adj("SUM(Sales[Q])"), None);
+}
+
+/// A renamed column keeps its old name as an alias: formulas written with it still mean the
+/// column, and renaming recalculates nothing that reads the column by its old name (a
+/// stored formula with a stale cached value shows it). A name that now means the column is
+/// recalculated.
+#[test]
+fn renamed_column_resolves_through_its_alias_without_recalculating() {
+    let (mut e, p, mut tables) = sales();
+    let r = e.set_formula_stored(
+        &p,
+        S,
+        at("H1"),
+        "SUM(Sales[Qty])",
+        ArrayMode::Scalar,
+        Some(n(99.0)),
+    );
+    assert_eq!(r, Ok(()));
+    e.set_formula(S, at("H2"), "SUM(Sales[Quantity])").unwrap();
+    e.set_formula(S, at("H3"), "SUM([Quantity])").unwrap();
+    recalc(&mut e, &p);
+    assert_eq!(e.value(S, at("H2")), Some(Value::Error(ErrorKind::Ref)));
+    tables[0].columns[1].name = "Quantity".into();
+    tables[0].columns[1].aliases = vec!["Qty".into()];
+    e.set_tables(&tables);
+    recalc(&mut e, &p);
+    assert_eq!(e.value(S, at("H1")), Some(n(99.0)));
+    assert_eq!(e.value(S, at("H2")), Some(n(6.0)));
+    assert_eq!(eval(&mut e, &p, "H4", "SUM(Sales[qty])"), n(6.0));
+    assert_eq!(
+        eval(&mut e, &p, "F3", "[@Qty]*[@Quantity]"),
+        n(1.0),
+        "unqualified references follow the alias too"
+    );
+    // The table moving recalculates everything that reads it.
+    tables[0].range.r1 += 1;
+    tables[0].totals_rows = 0;
+    e.set_tables(&tables);
+    recalc(&mut e, &p);
+    assert_eq!(e.value(S, at("H1")), Some(n(12.0)));
+}
+
+/// A deleted column is `#REF!` (also in stored formulas, which Excel would have rewritten);
+/// a column a table never had keeps a stored formula's cached value.
+#[test]
+fn deleted_and_unknown_columns() {
+    let (mut e, p, mut tables) = sales();
+    let mut t = tables[0].clone();
+    t.range.c1 -= 1;
+    t.columns.remove(3);
+    t.removed_columns.push("Price [USD]".into());
+    tables[0] = t;
+    e.set_tables(&tables);
+    recalc(&mut e, &p);
+    let stored = |e: &mut Engine, a1: &str, src: &str| {
+        e.set_formula_stored(&p, S, at(a1), src, ArrayMode::Scalar, Some(n(1.0)))
+    };
+    assert_eq!(stored(&mut e, "H1", "SUM(Sales[Price '[USD']])"), Ok(()));
+    assert_eq!(stored(&mut e, "H2", "SUM(Sales[Nope])"), Err(U::Table));
+    assert_eq!(stored(&mut e, "C3", "[@Nope]"), Err(U::Table));
+    assert_eq!(stored(&mut e, "C4", "[@[Price '[USD']]]"), Ok(()));
+    assert_eq!(e.unsupported(&p, "SUM(Sales[Nope])"), Some(U::Table));
+    assert_eq!(
+        e.unsupported(&p, "SUM(Sales[[Qty]:[Nope]])"),
+        Some(U::Table)
+    );
+    assert_eq!(e.unsupported(&p, "SUM(Sales[Qty])"), None);
+    e.set_names(&[vg_core::DefinedName {
+        name: "Bad".into(),
+        refers_to: "Sales[Nope]".into(),
+        scope: None,
+        hidden: false,
+    }]);
+    assert_eq!(e.unsupported(&p, "SUM(Bad)"), Some(U::Table));
+    e.mark_changed(S, at("H1"));
+    recalc(&mut e, &p);
+    assert_eq!(
+        eval(&mut e, &p, "H5", "SUM(Sales[[Price '[USD']]])"),
+        Value::Error(ErrorKind::Ref)
+    );
 }

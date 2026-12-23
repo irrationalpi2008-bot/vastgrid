@@ -316,8 +316,27 @@ impl GridModel for Sheet {
             let r = st.logical_row(row);
             (st.data.clone(), r, st.block_at(r, col).cloned())
         };
+        // Formula text written before table columns were renamed or deleted reads with
+        // their current names (`TableText`).
+        let at = CellRef { row: r, col };
+        let show = |f: &str| -> String {
+            let tt = doc.table_text.read().map(|t| t.clone()).unwrap_or_default();
+            if !tt.is_empty() {
+                let ctx = vg_formula::ParseCtx {
+                    sheet: self.id,
+                    sheet_names: doc.names.read().map(|n| n.clone()).unwrap_or_default(),
+                };
+                if let Some(t) = tt.rewrite(f, &ctx, at) {
+                    return format!("={t}");
+                }
+            }
+            format!("={f}")
+        };
         if let Some(e) = data.edit(r, col) {
-            return e.input.to_string();
+            return match e.input.strip_prefix('=').filter(|_| e.formula) {
+                Some(f) => show(f),
+                None => e.input.to_string(),
+            };
         }
         // A spilled cell has no formula of its own; like Excel's formula bar, show the
         // anchor's (e.g. "=SEQUENCE(3)"). Editing it types over the spill and blocks it.
@@ -345,19 +364,19 @@ impl GridModel for Sheet {
                 .ok()
                 .and_then(|c| c.f.formula_text(self.id, CellRef { row: r, col }));
             if let Some(t) = engine_text {
-                return format!("={t}");
+                return show(&t);
             }
             let d = r as i64 - b.range.r0 as i64;
             return match doc
                 .backend
                 .shift_formula(&b.anchor, d, col as i64 - b.range.c0 as i64)
             {
-                Ok(f) => format!("={f}"),
+                Ok(f) => show(&f),
                 Err(_) => format!("={}", b.anchor),
             };
         }
         if let Some(f) = data.formula(r, col) {
-            return format!("={f}");
+            return show(&f);
         }
         match data.value(r, col) {
             Value::Number(n) => {

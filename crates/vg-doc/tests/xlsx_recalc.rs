@@ -1171,6 +1171,7 @@ fn structured_references_recalculate_follow_inserted_rows_and_survive_a_save() {
             })
             .collect(),
         auto_filter: true,
+        removed_columns: Vec::new(),
         style: None,
     };
     write_book(
@@ -1281,6 +1282,7 @@ fn sales_book(path: &Path) -> vg_core::ListObject {
             })
             .collect(),
         auto_filter: true,
+        removed_columns: Vec::new(),
         style: None,
     };
     write_book(
@@ -1318,9 +1320,10 @@ fn header_rename_renames_references_and_survives_a_save() {
     assert_eq!(formula_text(&doc, 0, 3), "=SUM(Sales[Quantity])");
     set(&mut doc, S0, 1, 0, "5");
     expect(&mut doc, S0, 0, 3, "10");
-    // Typed formulas use the new name; the old one is gone.
+    // The old name still means the column (it is shown and saved with the new one).
     set(&mut doc, S0, 5, 3, "=SUM(Sales[Qty])");
-    expect(&mut doc, S0, 5, 3, "#REF!");
+    expect(&mut doc, S0, 5, 3, "10");
+    assert_eq!(formula_text(&doc, 5, 3), "=SUM(Sales[Quantity])");
     set(&mut doc, S0, 5, 3, "=SUM(Sales[quantity])");
     expect(&mut doc, S0, 5, 3, "10");
     // Undo the three edits after the rename, then the rename itself.
@@ -1427,6 +1430,7 @@ fn table_growth_recalculates_stored_rows_formula() {
             })
             .collect(),
         auto_filter: true,
+        removed_columns: Vec::new(),
         style: None,
     };
     write_book(
@@ -1493,4 +1497,384 @@ fn view_export_writes_structured_formulas_as_values() {
     assert_eq!(formula_text(&again, 0, 3), "10");
     // Formulas without structured references stay formulas.
     assert_eq!(formula_text(&again, 5, 0), "=A2*2");
+}
+
+// ---------------------------------------------------------------- REVIEW PROBES (uncommitted)
+
+fn edit_text(doc: &Document, sheet: SheetId, row: u64, col: Col) -> String {
+    vg_core::GridModel::edit_text(&*doc.grid(sheet), row, col)
+}
+
+/// A table with a header row and the named columns over (r0, c0)..(r1, c1).
+fn list_object(
+    name: &str,
+    sheet: SheetId,
+    (r0, c0, r1, c1): (u64, Col, u64, Col),
+    cols: &[&str],
+) -> vg_core::ListObject {
+    vg_core::ListObject {
+        name: name.into(),
+        sheet,
+        range: vg_core::CellRange { r0, c0, r1, c1 },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: cols
+            .iter()
+            .map(|n| vg_core::ListColumn {
+                name: n.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        auto_filter: true,
+        removed_columns: Vec::new(),
+        style: None,
+    }
+}
+
+fn column_names(doc: &Document) -> Vec<String> {
+    doc.tables()[0]
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// Sheet S: `Sales` at A1:B4 (Qty 1..3, Price 10..30) and `Other` at F1:F3 (Qty 100, 200);
+/// D1 = SUM(Sales[Qty]), E1 = SUM(Other[Qty]), D2 = LEN("Sales[Qty]"), D3 = TotQ (a name
+/// for SUM(Sales[Qty])), E2 = `e2`. Sheet T: A1 = SUM(Sales[Qty])*2.
+fn two_tables_book(path: &Path, e2: Option<C>) {
+    let sales = list_object("Sales", S0, (0, 0, 3, 1), &["Qty", "Price"]);
+    let other = list_object("Other", S0, (0, 5, 2, 5), &["Qty"]);
+    let names = [vg_core::DefinedName {
+        name: "TotQ".into(),
+        refers_to: "SUM(Sales[Qty])".into(),
+        scope: None,
+        hidden: false,
+    }];
+    let n = |x: f64| Some(C::Num(x));
+    write_book(
+        path,
+        vec![
+            (
+                "S",
+                vec![
+                    vec![
+                        None,
+                        None,
+                        None,
+                        Some(C::F("SUM(Sales[Qty])", Some(6.0))),
+                        Some(C::F("SUM(Other[Qty])", Some(300.0))),
+                        None,
+                    ],
+                    vec![
+                        n(1.0),
+                        n(10.0),
+                        None,
+                        Some(C::F("LEN(\"Sales[Qty]\")", Some(10.0))),
+                        e2,
+                        n(100.0),
+                    ],
+                    vec![
+                        n(2.0),
+                        n(20.0),
+                        None,
+                        Some(C::F("TotQ", Some(6.0))),
+                        None,
+                        n(200.0),
+                    ],
+                    vec![n(3.0), n(30.0)],
+                ],
+            ),
+            ("T", vec![vec![Some(C::F("SUM(Sales[Qty])*2", Some(12.0)))]]),
+        ],
+        &names,
+        &[sales, other],
+    );
+}
+
+/// A header rename reaches every structured reference to the column (on any sheet, in
+/// defined names), and only those: shown with the new name, saved with it.
+#[test]
+fn header_rename_reaches_every_reference_to_the_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    two_tables_book(&path, None);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 0, "Amount");
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["Amount", "Price"]);
+    assert_eq!(edit_text(&doc, S0, 0, 3), "=SUM(Sales[Amount])");
+    assert_eq!(edit_text(&doc, S0, 0, 4), "=SUM(Other[Qty])");
+    assert_eq!(edit_text(&doc, S0, 1, 3), "=LEN(\"Sales[Qty]\")");
+    assert_eq!(edit_text(&doc, S1, 0, 0), "=SUM(Sales[Amount])*2");
+    assert_eq!(doc.defined_names()[0].refers_to, "SUM(Sales[Amount])");
+    set(&mut doc, S0, 1, 0, "5");
+    expect(&mut doc, S0, 0, 3, "10");
+    expect(&mut doc, S0, 2, 3, "10");
+    expect(&mut doc, S1, 0, 0, "20");
+    expect(&mut doc, S0, 0, 4, "300");
+    let out = dir.path().join("o.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut again = open_ready(&out);
+    assert_eq!(column_names(&again), ["Amount", "Price"]);
+    assert_eq!(edit_text(&again, S0, 0, 3), "=SUM(Sales[Amount])");
+    assert_eq!(edit_text(&again, S1, 0, 0), "=SUM(Sales[Amount])*2");
+    assert_eq!(again.defined_names()[0].refers_to, "SUM(Sales[Amount])");
+    assert!(again.formulas_not_recalculated().is_empty());
+    set(&mut again, S0, 2, 0, "7");
+    expect(&mut again, S0, 2, 3, "15");
+}
+
+/// A formula that cannot be parsed (an external reference by index) keeps its text and
+/// does not stop the rename of the others.
+#[test]
+fn unreadable_formula_does_not_stop_a_header_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    two_tables_book(&path, Some(C::F("[1]Sheet1!A1+1", Some(5.0))));
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 0, "Amount");
+    settle(&mut doc);
+    assert_eq!(edit_text(&doc, S0, 0, 3), "=SUM(Sales[Amount])");
+    assert_eq!(edit_text(&doc, S1, 0, 0), "=SUM(Sales[Amount])*2");
+    assert_eq!(edit_text(&doc, S0, 1, 4), "=[1]Sheet1!A1+1");
+    let out = dir.path().join("o.xlsx");
+    save_xlsx(&mut doc, &out);
+    let again = open_ready(&out);
+    assert_eq!(edit_text(&again, S0, 0, 3), "=SUM(Sales[Amount])");
+    assert_eq!(edit_text(&again, S1, 0, 0), "=SUM(Sales[Amount])*2");
+    assert_eq!(edit_text(&again, S0, 1, 4), "=[1]Sheet1!A1+1");
+    assert_eq!(text(&again, S0, 1, 4), "5");
+}
+
+/// Deleting a table column does not parse formulas elsewhere: an unreadable formula on
+/// another sheet does not refuse it (an edit of that sheet's rows still is).
+#[test]
+fn deleting_a_table_column_ignores_unreadable_formulas_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let sales = list_object("Sales", S0, (0, 0, 3, 1), &["Qty", "Price"]);
+    let n = |x: f64| Some(C::Num(x));
+    write_book(
+        &path,
+        vec![
+            (
+                "S",
+                vec![
+                    vec![
+                        None,
+                        None,
+                        None,
+                        Some(C::F("SUM(Sales[Price])", Some(60.0))),
+                    ],
+                    vec![n(1.0), n(10.0)],
+                    vec![n(2.0), n(20.0)],
+                    vec![n(3.0), n(30.0)],
+                ],
+            ),
+            ("T", vec![vec![Some(C::F("[1]Sheet1!A1+1", Some(5.0)))]]),
+        ],
+        &[],
+        &[sales],
+    );
+    let mut doc = open_ready(&path);
+    doc.delete_cols(S0, 1, 1).unwrap();
+    settle(&mut doc);
+    expect(&mut doc, S0, 0, 2, "#REF!");
+    assert_eq!(edit_text(&doc, S0, 0, 2), "=SUM(#REF!)");
+    assert_eq!(doc.tables()[0].removed_columns, ["Price"]);
+    assert!(doc.insert_rows(S1, 3, 1).is_err());
+    let out = dir.path().join("o.xlsx");
+    save_xlsx(&mut doc, &out);
+    let again = open_ready(&out);
+    assert_eq!(edit_text(&again, S0, 0, 2), "=SUM(#REF!)");
+    assert!(again.tables()[0].removed_columns.is_empty());
+}
+
+/// As in Excel: a typed name another column has gets a number, an emptied header cell
+/// names its column `ColumnN`; the cell shows the name. Undo/redo restore the names.
+#[test]
+fn duplicate_and_cleared_header_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    two_tables_book(&path, None);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 1, 1, "=[@Qty]*2");
+    expect(&mut doc, S0, 1, 1, "2");
+    set(&mut doc, S0, 5, 0, "=SUM(Sales[Price])");
+    expect(&mut doc, S0, 5, 0, "52");
+    set(&mut doc, S0, 0, 0, "Price");
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["Price2", "Price"]);
+    assert_eq!(text(&doc, S0, 0, 0), "Price2");
+    assert_eq!(edit_text(&doc, S0, 1, 1), "=[@Price2]*2");
+    assert_eq!(edit_text(&doc, S0, 5, 0), "=SUM(Sales[Price])");
+    assert_eq!(edit_text(&doc, S0, 0, 3), "=SUM(Sales[Price2])");
+    expect(&mut doc, S0, 5, 0, "52");
+    expect(&mut doc, S0, 0, 3, "6");
+    let a1 = vg_core::CellRange {
+        r0: 0,
+        c0: 0,
+        r1: 0,
+        c1: 0,
+    };
+    doc.clear_range(S0, a1).unwrap();
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["Column1", "Price"]);
+    assert_eq!(text(&doc, S0, 0, 0), "Column1");
+    assert_eq!(edit_text(&doc, S0, 0, 3), "=SUM(Sales[Column1])");
+    expect(&mut doc, S0, 0, 3, "6");
+    assert!(doc.undo());
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["Qty", "Price"]);
+    assert_eq!(text(&doc, S0, 0, 0), "Qty");
+    assert_eq!(edit_text(&doc, S0, 0, 3), "=SUM(Sales[Qty])");
+    assert!(doc.redo());
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["Price2", "Price"]);
+    assert_eq!(text(&doc, S0, 0, 0), "Price2");
+    let out = dir.path().join("o.xlsx");
+    save_xlsx(&mut doc, &out);
+    let again = open_ready(&out);
+    assert_eq!(column_names(&again), ["Price2", "Price"]);
+    assert_eq!(text(&again, S0, 0, 0), "Price2");
+    assert_eq!(edit_text(&again, S0, 0, 3), "=SUM(Sales[Price2])");
+    // Saved in the file dialect (`Sales[[#This Row],[Price2]]`).
+    assert!(edit_text(&again, S0, 1, 1).contains("[Price2]"));
+}
+
+/// Sales at A1:A4 (Qty 1..3) with C1 = SUM(Sales[Qty]) stored with `cached`.
+fn one_column_book(path: &Path, cached: f64) {
+    let sales = list_object("Sales", S0, (0, 0, 3, 0), &["Qty"]);
+    let n = |x: f64| Some(C::Num(x));
+    write_book(
+        path,
+        vec![(
+            "S",
+            vec![
+                vec![None, None, Some(C::F("SUM(Sales[Qty])", Some(cached)))],
+                vec![n(1.0)],
+                vec![n(2.0)],
+                vec![n(3.0)],
+            ],
+        )],
+        &[],
+        &[sales],
+    );
+}
+
+/// Renaming before the background scan has found (and registered) the stored formulas:
+/// they still mean the column, are not reported, recalculate and are saved renamed.
+#[test]
+fn header_rename_before_the_formula_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    one_column_book(&path, 6.0);
+    let mut doc = open(&path);
+    // The scan starts at the first poll: rename before it.
+    let start = Instant::now();
+    while doc.set_cell(S0, 0, 0, "Amount").is_err() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "header row never loaded"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!doc.source_formulas_ready());
+    assert_eq!(column_names(&doc), ["Amount"]);
+    wait(&mut doc, "ready", |d| d.source_formulas_ready());
+    settle(&mut doc);
+    assert_eq!(edit_text(&doc, S0, 0, 2), "=SUM(Sales[Amount])");
+    assert!(doc.formulas_not_recalculated().is_empty());
+    set(&mut doc, S0, 1, 0, "11");
+    expect(&mut doc, S0, 0, 2, "16");
+    let out = dir.path().join("o.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut again = open_ready(&out);
+    assert_eq!(edit_text(&again, S0, 0, 2), "=SUM(Sales[Amount])");
+    assert!(again.formulas_not_recalculated().is_empty());
+    set(&mut again, S0, 2, 0, "4");
+    expect(&mut again, S0, 0, 2, "18");
+}
+
+/// A header rename (and its undo) recalculates nothing: a stored formula with a stale cached
+/// value keeps showing it until something it reads changes. Jobs in document coordinates
+/// keep running.
+#[test]
+fn header_rename_recalculates_nothing_and_keeps_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    one_column_book(&path, 99.0);
+    let mut doc = open_ready(&path);
+    expect(&mut doc, S0, 0, 2, "99");
+    let id = doc.column_stats(S0, 0);
+    std::thread::sleep(Duration::from_millis(50)); // finished, not yet polled
+    set(&mut doc, S0, 0, 0, "Amount");
+    assert!(!matches!(wait_job(&mut doc, id), JobResult::Cancelled));
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 0, 2), "99");
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 0, 2), "99");
+    assert!(doc.redo());
+    set(&mut doc, S0, 1, 0, "4");
+    expect(&mut doc, S0, 0, 2, "9");
+}
+
+/// A stored formula naming a column its table does not have is not something Excel saves:
+/// it keeps its cached value and is reported.
+#[test]
+fn stored_formula_with_an_unknown_column_keeps_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let sales = list_object("Sales", S0, (0, 0, 3, 0), &["Qty"]);
+    let n = |x: f64| Some(C::Num(x));
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None, None, Some(C::F("SUM(Sales[Nope])", Some(42.0)))],
+                vec![n(1.0)],
+                vec![n(2.0)],
+                vec![n(3.0)],
+            ],
+        )],
+        &[],
+        &[sales],
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 1, 0, "9");
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 0, 2), "42");
+    let report = doc.formulas_not_recalculated();
+    assert_eq!(report.len(), 1, "{report:?}");
+    assert!(report[0].contains("tables"), "{report:?}");
+}
+
+/// An exported view has no tables: every formula reading one (through a structured
+/// reference, a bare table name or a defined name) is written as its value, and the
+/// defined names reading tables are left out.
+#[test]
+fn view_export_writes_every_table_reader_as_a_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    two_tables_book(&path, None);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 6, 0, "=ROWS(Sales)");
+    set(&mut doc, S0, 7, 0, "=TotQ+1");
+    set(&mut doc, S0, 8, 0, "=A2+1");
+    expect(&mut doc, S0, 7, 0, "7");
+    let out = dir.path().join("view.xlsx");
+    let id = doc.save(&out, SaveFormat::Xlsx, SaveScope::CurrentView);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let again = open_ready(&out);
+    assert!(again.tables().is_empty());
+    assert!(again.defined_names().is_empty());
+    for (r, c, want) in [(6, 0, "3"), (7, 0, "7"), (2, 3, "6"), (0, 4, "300")] {
+        assert_eq!(edit_text(&again, S0, r, c), want, "({r}, {c})");
+        assert_eq!(text(&again, S0, r, c), want, "({r}, {c})");
+    }
+    assert_eq!(edit_text(&again, S0, 8, 0), "=A2+1");
 }

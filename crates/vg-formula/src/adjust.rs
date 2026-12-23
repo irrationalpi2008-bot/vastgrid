@@ -575,6 +575,40 @@ pub fn adjust_table_columns(
     Ok(changed.then(|| print(&out)))
 }
 
+/// The edits that bring formula text up to date with `tables` (see
+/// [`vg_core::ListColumn::aliases`] and [`vg_core::ListObject::removed_columns`]): every
+/// earlier name of a column becomes its current name, and every deleted column that no column
+/// is named like now becomes `#REF!`. For [`adjust_table_columns`].
+pub fn column_edits(tables: &[vg_core::ListObject]) -> Vec<ColumnEdit> {
+    let mut out = Vec::new();
+    for t in tables {
+        for c in &t.columns {
+            for a in &c.aliases {
+                out.push(ColumnEdit {
+                    table: t.name.clone(),
+                    column: a.clone(),
+                    to: Some(c.name.clone()),
+                });
+            }
+        }
+        for r in &t.removed_columns {
+            let key = crate::names::name_key(r);
+            let current = t
+                .columns
+                .iter()
+                .any(|c| crate::names::name_key(&c.name) == key);
+            if !current {
+                out.push(ColumnEdit {
+                    table: t.name.clone(),
+                    column: r.clone(),
+                    to: None,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// `e` with every structured reference `f` returns a replacement for replaced.
 fn map_tables(e: &Expr, f: &mut dyn FnMut(&crate::TableRef) -> Option<Expr>) -> Expr {
     match e {

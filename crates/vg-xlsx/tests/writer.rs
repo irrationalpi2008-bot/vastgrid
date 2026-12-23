@@ -795,6 +795,7 @@ fn table_headers_and_typed_references_are_written_as_excel_needs() {
         totals_rows: 0,
         columns: vec![col("A"), col("B"), col("C"), col("D")],
         auto_filter: true,
+        removed_columns: Vec::new(),
         style: None,
     };
     // A second table with the same name, and one that does not fit, are dropped.
@@ -875,6 +876,7 @@ fn a_table_named_like_a_defined_name_is_dropped() {
             ..Default::default()
         }],
         auto_filter: true,
+        removed_columns: Vec::new(),
         style: None,
     };
     let names = [DefinedName {

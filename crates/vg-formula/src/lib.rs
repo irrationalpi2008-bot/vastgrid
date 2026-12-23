@@ -21,13 +21,49 @@ mod shift;
 mod spill_index;
 mod tables;
 
-pub use adjust::{adjust_name_refs, adjust_refs, adjust_table_columns, ColumnEdit, RefEdit};
+pub use adjust::{
+    adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, ColumnEdit, RefEdit,
+};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
 pub use tables::{TableArea, TableRef};
 
 /// Whether `e` has a structured reference (`Sales[Qty]`, `[@Qty]`).
 pub fn has_table_refs(e: &Expr) -> bool {
     !tables::table_refs(e).is_empty()
+}
+
+/// Whether `e` reads an Excel table: it has a structured reference, or uses a name for
+/// which `reads_table` is true (a table name, or a defined name defined through one; checked
+/// case-insensitively by the caller). A name bound by LET or LAMBDA counts too: the answer
+/// errs on the side of yes.
+pub fn reads_tables(e: &Expr, reads_table: &dyn Fn(&str) -> bool) -> bool {
+    if has_table_refs(e) {
+        return true;
+    }
+    let mut st = vec![e];
+    while let Some(e) = st.pop() {
+        match e {
+            Expr::Name(n) if reads_table(n) => return true,
+            Expr::Call { name, args } => {
+                if reads_table(name) {
+                    return true;
+                }
+                st.extend(args.iter());
+            }
+            Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
+            Expr::Binary(_, a, b) => {
+                st.push(a);
+                st.push(b);
+            }
+            Expr::Array(rows) => st.extend(rows.iter().flatten()),
+            Expr::Invoke(f, args) => {
+                st.push(f);
+                st.extend(args.iter());
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Intersection of two ranges.

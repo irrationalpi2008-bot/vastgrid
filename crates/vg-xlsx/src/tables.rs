@@ -67,6 +67,7 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
         totals_rows: 0,
         columns: Vec::new(),
         auto_filter: false,
+        removed_columns: Vec::new(),
         style: None,
     };
     let mut kind: Option<String> = None;
@@ -105,6 +106,7 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
                         totals_label: attr(e, b"totalsRowLabel")
                             .map(|s| decode_x_escapes(&s).into_owned()),
                         totals_formula: None,
+                        aliases: Vec::new(),
                     }),
                     b"calculatedColumnFormula" if start => {
                         inside = In::Calc;

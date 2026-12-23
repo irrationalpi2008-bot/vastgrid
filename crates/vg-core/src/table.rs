@@ -180,6 +180,10 @@ pub struct ListColumn {
     pub totals_label: Option<String>,
     /// `totalsRowFormula` (with `totals_function == "custom"`), without '='.
     pub totals_formula: Option<String>,
+    /// Earlier names of the column (renamed while editing): references written with them
+    /// still mean this column, and are rewritten to `name` when saved. Never read from or
+    /// written to a file.
+    pub aliases: Vec<String>,
 }
 
 /// Table style of an Excel table (`<tableStyleInfo>`).
@@ -213,6 +217,9 @@ pub struct ListObject {
     /// The table has an AutoFilter (filter buttons in its header row).
     pub auto_filter: bool,
     pub style: Option<ListStyle>,
+    /// Names of columns deleted while editing: references to them are `#REF!` (and are
+    /// saved as `#REF!`). Never read from or written to a file.
+    pub removed_columns: Vec<String>,
 }
 
 impl ListObject {
@@ -223,32 +230,44 @@ impl ListObject {
         (r0 <= r1).then_some((r0, r1))
     }
 
-    /// The column names the header row's cells give the table, as Excel names them: a cell's
-    /// text (`cells[i]`, None for an empty cell, which keeps the column's current name, or
-    /// `ColumnN` when it has none), made unique ignoring case by a numeric suffix (`Qty2`).
-    /// Writers and editors use the same rule so a saved table matches the document's.
-    pub fn header_names(&self, cells: &[Option<String>]) -> Vec<String> {
+    /// The column names the header row's cells give the table, as Excel names them.
+    /// `cells[i]` is the text of column `i`'s header cell (None: empty); `edited[i]` says the
+    /// cell was just typed over. Columns not edited keep their cell's text (an empty one
+    /// its current name) and claim their names first; an edited column takes its text, or
+    /// `ColumnN` when emptied, and yields to the others: a duplicate gets a numeric suffix
+    /// (`Price2`), ignoring case. Writers and editors use the same rule, so a saved table
+    /// matches the document's.
+    pub fn header_names(&self, cells: &[Option<String>], edited: &[bool]) -> Vec<String> {
+        let n = self.columns.len();
         let mut seen = std::collections::HashSet::new();
-        self.columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                let mut name = match cells.get(i) {
-                    Some(Some(t)) if !t.is_empty() => t.clone(),
-                    _ => col.name.clone(),
-                };
-                if name.is_empty() {
-                    name = format!("Column{}", i + 1);
+        let mut out = vec![String::new(); n];
+        let is_edited = |i: usize| edited.get(i).copied().unwrap_or(false);
+        let text = |i: usize| {
+            cells
+                .get(i)
+                .and_then(|c| c.as_ref())
+                .filter(|t| !t.is_empty())
+        };
+        for pass in [false, true] {
+            for (i, col) in self.columns.iter().enumerate() {
+                if is_edited(i) != pass {
+                    continue;
                 }
-                let base = name.clone();
+                let base = match (text(i), pass) {
+                    (Some(t), _) => t.clone(),
+                    (None, false) if !col.name.is_empty() => col.name.clone(),
+                    (None, _) => format!("Column{}", i + 1),
+                };
+                let mut name = base.clone();
                 let mut k = 2;
                 while !seen.insert(name.to_uppercase()) {
                     name = format!("{base}{k}");
                     k += 1;
                 }
-                name
-            })
-            .collect()
+                out[i] = name;
+            }
+        }
+        out
     }
 }
 

@@ -11,6 +11,61 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use vg_core::{CellRange, DateSystem, Notifier, Row, RowMap, SheetId, StyleSheet, TableSource};
 
+/// Rewrites the structured references of formula text for the table columns renamed or
+/// deleted since the file was opened. Such an edit changes only the tables (renamed columns
+/// keep their old names as aliases, deleted ones are remembered, see
+/// `vg_core::ListColumn::aliases`): the formulas themselves keep their text, which the
+/// engine resolves through the aliases, and are rewritten only when shown or saved. A formula
+/// that cannot be parsed keeps its text.
+#[derive(Default)]
+pub struct TableText {
+    edits: Vec<vg_formula::ColumnEdit>,
+    /// Sheet, range and name of every table (for unqualified references).
+    homes: Vec<(SheetId, CellRange, String)>,
+}
+
+impl TableText {
+    pub fn new(tables: &[vg_core::ListObject]) -> TableText {
+        let edits = vg_formula::column_edits(tables);
+        if edits.is_empty() {
+            return TableText::default();
+        }
+        TableText {
+            edits,
+            homes: tables
+                .iter()
+                .map(|t| (t.sheet, t.range, t.name.clone()))
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    /// `text` (formula without '=', of cell `at` of sheet `ctx.sheet`) with references to
+    /// renamed columns by their current names and to deleted ones as `#REF!`; None when it
+    /// stays as it is.
+    pub fn rewrite(
+        &self,
+        text: &str,
+        ctx: &vg_formula::ParseCtx,
+        at: vg_core::CellRef,
+    ) -> Option<String> {
+        if self.edits.is_empty() || !text.contains('[') {
+            return None;
+        }
+        let home = self
+            .homes
+            .iter()
+            .find(|(s, r, _)| *s == ctx.sheet && r.contains(at))
+            .map(|h| h.2.as_str());
+        vg_formula::adjust_table_columns(text, ctx, home, &self.edits)
+            .ok()
+            .flatten()
+    }
+}
+
 /// A virtual calculated column created by `fill_down` (LOGICAL coordinates).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
@@ -126,6 +181,9 @@ pub struct DocShared {
     /// engine checks it under the lock and stops, so it never feeds the new engine formulas
     /// of the old file.
     pub calc_epoch: std::sync::atomic::AtomicU64,
+    /// How formula text written before table columns were renamed or deleted reads now
+    /// (shown in the formula bar and saved that way).
+    pub table_text: RwLock<Arc<TableText>>,
 }
 
 impl DocShared {

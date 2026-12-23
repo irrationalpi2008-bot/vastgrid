@@ -455,12 +455,7 @@ fn frame(t: &NameTable, reg: &Registry, tables: &TableReg, key: FactsKey) -> Fra
         f.ok = Err(u);
     }
     for tr in crate::tables::table_refs(e) {
-        if tr
-            .table
-            .as_deref()
-            .is_some_and(|n| tables.lookup(n).is_none())
-            && f.ok.is_ok()
-        {
+        if tr.table.is_some() && tables.unknown(tr, eff, None) && f.ok.is_ok() {
             f.ok = Err(Unsupported::Table);
         }
         if !f.tables.contains(tr) {

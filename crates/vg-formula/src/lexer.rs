@@ -297,25 +297,44 @@ fn lex_number(src: &str, start: usize) -> Result<(f64, usize), ParseError> {
     Ok((n, i))
 }
 
-/// Whether `w` reads as an A1 (`B12`, `XFD1`) or R1C1 (`R`, `C`, `RC`, `R2`, `C3`, `R2C3`)
-/// reference: not a valid table name.
+/// Whether `w` reads as a reference within Excel's grid (columns up to `XFD` = 16384, rows
+/// up to 1048576): A1 (`B12`, `XFD1`, but not `XYZ1` or `A9999999`) or R1C1 (`R`, `C`,
+/// `RC`, `R2`, `C3`, `R2C3`): not a valid table name.
 fn ref_like(w: &str) -> bool {
+    const ROWS: u64 = 1 << 20;
+    const COLS: u64 = 1 << 14;
     let u = w.to_ascii_uppercase();
     let b = u.as_bytes();
-    let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    // The number `s` spells (all digits, at most `max`); empty is `Some(None)`.
+    let num = |s: &[u8], max: u64| -> Option<Option<u64>> {
+        if s.is_empty() {
+            return Some(None);
+        }
+        if !s.iter().all(u8::is_ascii_digit) || s.len() > 8 {
+            return None;
+        }
+        let n = std::str::from_utf8(s).ok()?.parse::<u64>().ok()?;
+        (1..=max).contains(&n).then_some(Some(n))
+    };
     let letters = b.iter().take_while(|c| c.is_ascii_uppercase()).count();
-    let a1 = (1..=3).contains(&letters) && letters < b.len() && digits(&b[letters..]);
+    let col = b[..letters]
+        .iter()
+        .fold(0u64, |n, c| n * 26 + u64::from(c - b'A' + 1));
+    let a1 = (1..=3).contains(&letters)
+        && col <= COLS
+        && matches!(num(&b[letters..], ROWS), Some(Some(_)));
     let r1c1 = match b.first() {
         Some(b'R') => {
             let rest = &b[1..];
             let n = rest.iter().take_while(|c| c.is_ascii_digit()).count();
-            match rest.get(n) {
-                None => true,
-                Some(b'C') => digits(&rest[n + 1..]),
-                Some(_) => false,
-            }
+            num(&rest[..n], ROWS).is_some()
+                && match rest.get(n) {
+                    None => true,
+                    Some(b'C') => num(&rest[n + 1..], COLS).is_some(),
+                    Some(_) => false,
+                }
         }
-        Some(b'C') => digits(&b[1..]),
+        Some(b'C') => num(&b[1..], COLS).is_some(),
         _ => false,
     };
     a1 || r1c1

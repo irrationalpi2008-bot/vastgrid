@@ -7,8 +7,8 @@
 //! - Table and column names are case-insensitive. Column names in brackets escape `[`, `]`,
 //!   `#` and `'` with a `'` (`Sales[Price '[USD']]`).
 //! - A reference resolves at evaluation time against the engine's table registry
-//!   ([`crate::Engine::set_tables`]) to a plain range; the formula's text never changes, so it
-//!   prints (and is saved) exactly as written.
+//!   ([`crate::Engine::set_tables`]) to a plain range; the engine never changes the
+//!   formula's text (it prints exactly as written).
 //! - `[Col]` / `[@Col]` without a table name refer to the table that contains the formula's
 //!   cell (a calculated column); outside every table they are `#REF!`.
 //! - An unknown table or column, `[#Headers]` of a table without a header row, `[#Totals]` of
@@ -22,11 +22,20 @@
 //! Dependency tracking needs nothing special: the range a reference resolves to is recorded by
 //! the evaluation like any other reference. Formulas registered with a cached value take the
 //! ranges their references resolve to (directly or through defined names) as static
-//! precedents, and replacing the tables dirties every formula that reads a table: through a
-//! structured reference, a bare table name, or a defined name whose definition does.
+//! precedents, and replacing the tables dirties the formulas that read what changed (a table
+//! that appeared, went away or moved; a column name that now means another column or none):
+//! through a structured reference, a bare table name, or a defined name whose definition
+//! does.
 //!
-//! Renaming or deleting a table column rewrites the references to it
-//! ([`crate::adjust_table_columns`]), as Excel does.
+//! - A renamed column keeps its earlier names as aliases ([`vg_core::ListColumn::aliases`]):
+//!   references written with them still mean it. References to a deleted column
+//!   ([`vg_core::ListObject::removed_columns`]) are `#REF!`. Replacing the tables
+//!   recalculates only formulas whose references now resolve differently, so renaming a
+//!   column recalculates nothing. Editors rewrite the text when they show or save it
+//!   ([`crate::column_edits`], [`crate::adjust_table_columns`]), as Excel does.
+//! - A stored formula (registered with its cached value) naming a column its table does not
+//!   have, and never had while editing, is not something Excel would have saved: the engine
+//!   refuses it ([`crate::Unsupported::Table`]) and it keeps its cached value.
 use crate::eval::{Ev, R};
 use rustc_hash::FxHashMap;
 use vg_core::{CellRange, CellRef, Col, ErrorKind, ListObject, Row, SheetId, SheetRange, Value};
@@ -332,8 +341,11 @@ pub(crate) struct TableDef {
     pub range: CellRange,
     pub header: bool,
     pub totals: bool,
-    /// Upper-case column name -> offset from `range.c0` (first wins).
+    /// Upper-case column name -> offset from `range.c0` (first wins; current names before
+    /// earlier names, see [`vg_core::ListColumn::aliases`]).
     cols: FxHashMap<String, u32>,
+    /// Upper-case names of deleted columns (references to them are `#REF!`).
+    removed: rustc_hash::FxHashSet<String>,
 }
 
 impl TableDef {
@@ -342,12 +354,30 @@ impl TableDef {
         self.range.c0.checked_add(off)
     }
 
+    /// Whether `name` is (or was, before it was deleted) a column of the table.
+    fn knows(&self, name: &str) -> bool {
+        let k = crate::names::name_key(name);
+        self.cols.contains_key(&k) || self.removed.contains(&k)
+    }
+
+    /// What every reference to the table resolves against, columns aside.
+    fn geometry(&self) -> (SheetId, CellRange, bool, bool) {
+        (self.sheet, self.range, self.header, self.totals)
+    }
+
     /// Data rows (between header and totals), None when there are none.
     fn data(&self) -> Option<(Row, Row)> {
         let r0 = self.range.r0 + self.header as u64;
         let r1 = self.range.r1.checked_sub(self.totals as u64)?;
         (r0 <= r1).then_some((r0, r1))
     }
+}
+
+/// What [`TableReg::changes`] found.
+#[derive(Default, Debug)]
+pub(crate) struct TableChanges {
+    pub tables: Vec<String>,
+    pub cols: Vec<(String, String)>,
 }
 
 /// The tables formulas can refer to, by (upper-case) name and by sheet.
@@ -384,6 +414,16 @@ impl TableReg {
                 cols.entry(crate::names::name_key(&c.name))
                     .or_insert(i as u32);
             }
+            for (i, c) in lo.columns.iter().enumerate() {
+                for a in &c.aliases {
+                    cols.entry(crate::names::name_key(a)).or_insert(i as u32);
+                }
+            }
+            let removed = lo
+                .removed_columns
+                .iter()
+                .map(|n| crate::names::name_key(n))
+                .collect();
             let id = t.defs.len() as u32;
             t.defs.push(TableDef {
                 sheet: lo.sheet,
@@ -391,6 +431,7 @@ impl TableReg {
                 header: lo.header_rows > 0,
                 totals: lo.totals_rows > 0,
                 cols,
+                removed,
             });
             t.by_name.insert(key, id);
             t.by_sheet.entry(lo.sheet).or_default().push(id);
@@ -413,6 +454,56 @@ impl TableReg {
         }
         let id = *self.by_name.get(&crate::names::name_key(name))?;
         self.defs.get(id as usize)
+    }
+
+    /// Whether `t` names a table or column that is not there and never was while editing (a
+    /// deleted column is `#REF!` and fine): not something Excel would have saved, so a
+    /// stored formula with it keeps its cached value. An unqualified reference is checked
+    /// against the table containing `at`, and is unknown without `at` or outside every table.
+    pub(crate) fn unknown(&self, t: &TableRef, sheet: SheetId, at: Option<CellRef>) -> bool {
+        let d = match (&t.table, at) {
+            (Some(n), _) => self.lookup(n),
+            (None, Some(at)) => self.containing(sheet, at),
+            (None, None) => None,
+        };
+        let Some(d) = d else {
+            return true;
+        };
+        t.cols
+            .as_ref()
+            .is_some_and(|(a, b)| !d.knows(a) || !d.knows(b))
+    }
+
+    /// How the references resolve differently in `new` than in `self`: the (upper-case)
+    /// tables that appeared, went away or moved (every reference to them changes), and the
+    /// (table, column) names that now mean another column or none (or one where there was
+    /// none). A column renamed with its old name kept as an alias changes only its new name.
+    pub(crate) fn changes(&self, new: &TableReg) -> TableChanges {
+        let mut out = TableChanges::default();
+        let names: rustc_hash::FxHashSet<&String> =
+            self.by_name.keys().chain(new.by_name.keys()).collect();
+        for key in names {
+            let def = |r: &TableReg| {
+                r.by_name
+                    .get(key)
+                    .and_then(|&i| r.defs.get(i as usize))
+                    .map(|d| (d.geometry(), d.cols.clone()))
+            };
+            match (def(self), def(new)) {
+                (Some((g0, c0)), Some((g1, c1))) if g0 == g1 => {
+                    let (c0, c1) = (&c0, &c1);
+                    for c in c0.keys().chain(c1.keys()) {
+                        if c0.get(c) != c1.get(c) {
+                            out.cols.push((key.clone(), c.clone()));
+                        }
+                    }
+                }
+                _ => out.tables.push(key.clone()),
+            }
+        }
+        out.cols.sort_unstable();
+        out.cols.dedup();
+        out
     }
 
     /// The table containing cell `at` of `sheet` (tables of one sheet do not overlap; this
