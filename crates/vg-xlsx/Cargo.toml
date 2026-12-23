@@ -15,6 +15,7 @@ vg-numfmt.workspace = true
 vg-datetime.workspace = true
 zip.workspace = true
 flate2.workspace = true
+crc32fast.workspace = true
 memchr.workspace = true
 quick-xml.workspace = true
 itoa.workspace = true

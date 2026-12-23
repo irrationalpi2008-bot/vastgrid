@@ -5,6 +5,7 @@
 //! the ECMA-376 schema so Excel opens the file without a repair prompt.
 use crate::keep::{KeptParts, KeptSheet};
 use crate::opc::zip_err;
+use crate::zipout::{EntryOpts, ZipOut};
 use crate::shift::{restore_xlfn, strip_xlfn};
 use crate::util::{
     push_col_name, push_number, push_ooxml_text, push_xml_attr, truncate_utf16, utf16_len,
@@ -20,8 +21,6 @@ use vg_core::{
     Cancel, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign, OutCell, Raw, Result, SheetFeed,
     StyleId, StyleSheet, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
 };
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
 
 /// What a successful write produced.
 #[derive(Clone, Debug, Default)]
@@ -449,7 +448,7 @@ struct SheetOut {
 }
 
 struct Writer<'a> {
-    zip: ZipWriter<BufWriter<File>>,
+    zip: ZipOut,
     buf: Vec<u8>,
     sst: Sst,
     styles: StyleOut,
@@ -478,11 +477,10 @@ struct Writer<'a> {
     commented: Vec<(usize, usize)>,
 }
 
-fn opts_for(est_bytes: u64) -> SimpleFileOptions {
-    SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(3))
-        .large_file(est_bytes >= (1u64 << 30))
+/// Entry options: `est_bytes` is the expected uncompressed size (ZIP64 fields and parallel
+/// compression are chosen from it; see `zipout`).
+fn opts_for(est_bytes: u64) -> EntryOpts {
+    EntryOpts { est_bytes }
 }
 
 impl Writer<'_> {
@@ -946,7 +944,7 @@ fn write_inner(
         .collect();
     let total_rows: u64 = book.sheets.iter().map(|f| f.rows()).sum::<u64>().max(1);
     let mut w = Writer {
-        zip: ZipWriter::new(BufWriter::with_capacity(1 << 17, file)),
+        zip: ZipOut::new(BufWriter::with_capacity(1 << 17, file)),
         buf: Vec::with_capacity(FLUSH_AT + 4096),
         sst: Sst::new(dir)?,
         styles: StyleOut::build(book.styles),

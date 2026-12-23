@@ -62,6 +62,7 @@ mod sst;
 mod store;
 mod util;
 mod writer;
+mod zipout;
 
 pub use budget::BudgetStop;
 pub use keep::{KeptComments, KeptParts, KeptSheet};
