@@ -91,7 +91,8 @@ What works today on `main`:
   formats.
 - Fill down (`Ctrl+D`) and fill right (`Ctrl+R`). Drag the fill handle (bottom-right corner of the
   selection) to fill a series (numbers, dates, text with numbers), with a preview of the last value;
-  hold `Ctrl` to copy instead. Double-click fill is not implemented yet.
+  hold `Ctrl` to copy instead. Double-click the handle to fill down to the end of the adjacent
+  column's data (left column first, then right), searched off the UI thread.
 - Insert and delete rows and columns anywhere in a sheet (`Ctrl+Shift+=` / `Ctrl+-`), with
   Excel's formula reference updates (`#REF!` for deleted references) and undo.
 - Formulas with Excel semantics: operators and precedence, A1/range/whole-column references,
