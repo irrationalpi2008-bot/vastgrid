@@ -238,8 +238,18 @@ impl Document {
             names: defined,
             tables,
         }));
+        let before = self.tables.clone();
         self.apply(&cmd, true);
         self.after_apply(&cmd, true);
+        let mut cmds = vec![cmd];
+        if ax.rows && ax.insert {
+            cmds.extend(self.fill_inserted_table_rows(sheet, &before, ax.at, ax.n));
+        }
+        let cmd = if cmds.len() == 1 {
+            cmds.remove(0)
+        } else {
+            Command::Group(cmds)
+        };
         self.record(cmd);
         Ok(())
     }
