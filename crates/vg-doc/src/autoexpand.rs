@@ -1,6 +1,7 @@
 //! Excel's "include new rows and columns in table" AutoCorrect behaviour for typed edits.
 //!
-//! What is done (`Document::set_cell` only: one typed cell, never paste, fill or clear):
+//! What is done for a typed cell (`Document::set_cell`; paste and fill are at the end of this
+//! file, see `Document::bulk_growth`):
 //! - Typing into an empty cell directly below a table's last row, in one of the table's
 //!   columns, adds a row to the table. Directly right of the last column, in the header row or
 //!   a data row, adds a column: named after the typed text when typed in the header row,
@@ -20,6 +21,12 @@
 //!   row is just a cell edit (columns still grow).
 //! - The growth and the edit are one undo step. The engine learns the new table range at once,
 //!   so `T[Col]`, `T[#All]` and calculated columns recalculate.
+//! - A paste (`paste`, `paste_tsv`, `paste_external`; not Paste Formats) or fill (Fill Down,
+//!   Right, Up, Left, fill-handle drags) that touches the row below a table (or the column right
+//!   of it) and spans its full width (height) grows it over the written rows (columns), in the
+//!   same undo step. Blank cells of a calculated column in the new rows take its formula; new
+//!   columns are named after the written header cells. It does not grow a table with a totals
+//!   row downwards, in a sorted or filtered view, into another table, or across a merged cell.
 use crate::overlay::CellEdit;
 use crate::undo::{Change, Command};
 use crate::{poisoned, DocError, Document};
@@ -487,4 +494,295 @@ fn replace(tables: &[ListObject], at: usize, new: ListObject) -> Vec<ListObject>
     let mut v = tables.to_vec();
     v[at] = new;
     v
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paste and fill next to a table.
+
+/// How a paste or fill grows a table (see [`Document::bulk_growth`]).
+pub(crate) struct BulkGrowth {
+    /// Index into `Document::tables`.
+    table: usize,
+    /// True: rows were added below the table; false: columns were added to its right.
+    rows: bool,
+    /// The cells the table gains (all new rows across its width, or all new columns down its
+    /// height), in logical coordinates.
+    area: CellRange,
+}
+
+impl Document {
+    /// The growth a paste or fill that writes `written` (view coordinates) causes, if any:
+    /// as in Excel, `written` must touch the row just below a table (or the column just right
+    /// of it) and cover the table's full width (height), starting at the table's data rows
+    /// (columns). Nothing grows for a table with a totals row (downwards), in a sorted or
+    /// filtered view, off the sheet, when the added cells (or `written`) would run into
+    /// another table, or when the added cells cross the edge of a merged cell.
+    pub(crate) fn bulk_growth(&self, sheet: SheetId, written: CellRange) -> Option<BulkGrowth> {
+        if self.tables.is_empty() {
+            return None;
+        }
+        let sh = self.shared.sheet(sheet)?;
+        let data = {
+            let st = sh.state.read().ok()?;
+            if st.view.is_some() {
+                return None;
+            }
+            st.data.clone()
+        };
+        let merges = data.merges();
+        let (max_row, max_col) = (vg_formula::MAX_ROW, vg_formula::MAX_COL);
+        for (i, t) in self
+            .tables
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.sheet == sheet)
+        {
+            let tr = t.range;
+            let area = if t.totals_rows == 0
+                && written.c0 <= tr.c0
+                && written.c1 >= tr.c1
+                && written.r1 > tr.r1
+                && written.r0 <= tr.r1 + 1
+                && written.r0 >= tr.r0 + t.header_rows as u64
+                && tr.r1 + 1 < max_row
+            {
+                CellRange {
+                    r0: tr.r1 + 1,
+                    r1: written.r1.min(max_row - 1),
+                    ..tr
+                }
+            } else if written.r0 <= tr.r0
+                && written.r1 >= tr.r1
+                && written.c1 > tr.c1
+                && written.c0 <= tr.c1 + 1
+                && written.c0 >= tr.c0
+                && (tr.c1 as u64) + 1 < max_col
+            {
+                CellRange {
+                    c0: tr.c1 + 1,
+                    c1: written.c1.min((max_col - 1) as Col),
+                    ..tr
+                }
+            } else {
+                continue;
+            };
+            let rows = area.c0 == tr.c0 && area.c1 == tr.c1;
+            let clear_of_tables = !self
+                .tables
+                .iter()
+                .enumerate()
+                .any(|(j, o)| j != i && o.sheet == sheet && overlaps(o.range, written));
+            let crosses_merge = merges
+                .query(area.r0..area.r1 + 1, area.c0..area.c1 + 1)
+                .any(|m| {
+                    !(area.r0 <= m.r0 && m.r1 <= area.r1 && area.c0 <= m.c0 && m.c1 <= area.c1)
+                });
+            if clear_of_tables && !crosses_merge {
+                return Some(BulkGrowth {
+                    table: i,
+                    rows,
+                    area,
+                });
+            }
+        }
+        None
+    }
+
+    /// Records `cmd` (already applied) as one undo step together with the table growth `g`
+    /// that follows it, if any.
+    pub(crate) fn record_with_growth(
+        &mut self,
+        sheet: SheetId,
+        g: Option<BulkGrowth>,
+        cmd: Command,
+    ) -> Result<(), DocError> {
+        let Some(g) = g else {
+            self.record(cmd);
+            return Ok(());
+        };
+        match self.grow_table_bulk(sheet, &g) {
+            Ok(more) if more.is_empty() => {
+                self.record(cmd);
+                Ok(())
+            }
+            Ok(mut more) => {
+                more.insert(0, cmd);
+                self.record(Command::Group(more));
+                Ok(())
+            }
+            Err(e) => {
+                // The edit itself stands (and can be undone) even though the table did not grow.
+                self.record(cmd);
+                Err(e)
+            }
+        }
+    }
+
+    /// Applies the growth `g` after the paste or fill that caused it: the table's range grows
+    /// (new columns are named after the header cells that were written, else `ColumnN`, and the
+    /// header cells then show the name), and the cells of the new rows that are still blank
+    /// take the formula of their calculated column. Returns the applied commands.
+    fn grow_table_bulk(
+        &mut self,
+        sheet: SheetId,
+        g: &BulkGrowth,
+    ) -> Result<Vec<Command>, DocError> {
+        let mut out = Vec::new();
+        let Some(t) = self.tables.get(g.table).cloned() else {
+            return Ok(out);
+        };
+        let sheet_grid = self.shared.sheet(sheet).ok_or_else(poisoned)?;
+        let (data, blocks) = {
+            let st = sheet_grid.state.read().map_err(|_| poisoned())?;
+            (st.data.clone(), st.blocks.clone())
+        };
+        let mut nt = t.clone();
+        // Header cells whose text is not the column's name: (cell, name).
+        let mut headers: Vec<((Row, Col), String)> = Vec::new();
+        if g.rows {
+            nt.range.r1 = g.area.r1;
+        } else {
+            nt.range.c1 = g.area.c1;
+            for col in g.area.c0..=g.area.c1 {
+                let typed = (t.header_rows > 0)
+                    .then(|| match data.value(t.range.r0, col) {
+                        Value::Text(s) if !s.is_empty() => Some(s.to_string()),
+                        Value::Number(x) => Some(vg_core::header_number_text(x)),
+                        _ => None,
+                    })
+                    .flatten();
+                let taken = |n: &str| {
+                    nt.columns
+                        .iter()
+                        .flat_map(|c| std::iter::once(&c.name).chain(&c.aliases))
+                        .chain(&nt.removed_columns)
+                        .any(|x| x.eq_ignore_ascii_case(n))
+                };
+                let name = match typed.clone() {
+                    Some(n) if !taken(&n) => n,
+                    _ => (1..)
+                        .map(|k| format!("Column{k}"))
+                        .find(|n| !taken(n))
+                        .unwrap_or_default(),
+                };
+                if t.header_rows > 0 && typed.as_deref() != Some(name.as_str()) {
+                    headers.push(((t.range.r0, col), name.clone()));
+                }
+                nt.columns.push(ListColumn {
+                    name,
+                    ..Default::default()
+                });
+            }
+        }
+        let cmd = Command::Structure(Arc::new(crate::structure::StructureChange {
+            sheets: Vec::new(),
+            names: None,
+            tables: Some((
+                self.tables.clone(),
+                replace(&self.tables, g.table, nt.clone()),
+            )),
+        }));
+        self.apply(&cmd, true);
+        self.after_apply(&cmd, true);
+        out.push(cmd);
+
+        let mut changes = Vec::new();
+        let mut put = |key: (Row, Col), edit: CellEdit| {
+            changes.push(Change {
+                key,
+                old: data.edit(key.0, key.1).cloned(),
+                new: Some(edit),
+                old_fmt: data.overlay.fmt.get(&key).cloned(),
+                new_fmt: data.overlay.fmt.get(&key).cloned(),
+            });
+        };
+        let blank = |r: Row, c: Col| {
+            data.value(r, c) == Value::Empty
+                && data.edit(r, c).is_none_or(|e| e.input.is_empty())
+                && !blocks
+                    .iter()
+                    .any(|b| b.range.contains(CellRef { row: r, col: c }))
+        };
+        // Calculated columns fill the blank cells of the new rows. Skipped beyond the size
+        // limit of one operation (the table still grows).
+        let cells = g.area.rows().saturating_mul(g.area.cols() as u64);
+        if g.rows && cells <= crate::MAX_CELL_OP {
+            let last_old = t.data_rows().map(|(_, last)| last);
+            for (i, c) in nt.columns.iter().enumerate() {
+                let col = nt.range.c0 + i as Col;
+                let Some(stored) = c
+                    .formula
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                else {
+                    continue;
+                };
+                // As Excel extends a calculated column: from the formula of the last old data
+                // row's cell. The stored text (written for the first data row) is used only
+                // when that cell has no formula.
+                let above = last_old.and_then(|last| {
+                    GridModel::edit_text(&*sheet_grid, last, col)
+                        .strip_prefix('=')
+                        .map(|b| (b.to_string(), last))
+                });
+                let (base, from) = above.unwrap_or_else(|| {
+                    (
+                        stored.strip_prefix('=').unwrap_or(stored).to_string(),
+                        nt.range.r0 + nt.header_rows as u64,
+                    )
+                });
+                for row in g.area.r0..=g.area.r1 {
+                    if !blank(row, col) {
+                        continue;
+                    }
+                    let Ok(f) =
+                        self.shared
+                            .backend
+                            .shift_formula(&base, row as i64 - from as i64, 0)
+                    else {
+                        break;
+                    };
+                    put(
+                        (row, col),
+                        CellEdit {
+                            input: format!("={f}").into(),
+                            value: Value::Empty,
+                            formula: true,
+                            array: None,
+                        },
+                    );
+                }
+            }
+        }
+        for ((row, col), name) in headers {
+            let plain = matches!(
+                self.shared.backend.parse_entry(&name, self.shared.date_system()),
+                vg_numfmt::Entry::Text(ref t) if t == &name
+            );
+            put(
+                (row, col),
+                CellEdit {
+                    input: if plain {
+                        name.as_str().into()
+                    } else {
+                        format!("'{name}").into()
+                    },
+                    value: Value::Text(name.as_str().into()),
+                    formula: false,
+                    array: None,
+                },
+            );
+        }
+        if !changes.is_empty() {
+            let cmd = Command::Cells {
+                sheet,
+                changes,
+                appended: (data.overlay.appended, data.overlay.appended),
+            };
+            self.apply(&cmd, true);
+            out.push(cmd);
+        }
+        Ok(out)
+    }
 }

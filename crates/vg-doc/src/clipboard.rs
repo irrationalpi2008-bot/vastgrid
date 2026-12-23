@@ -802,6 +802,10 @@ impl Document {
             crate::check_cell_text(&cell.input)?;
         }
         let dest = dest_range(target, pr, pc)?;
+        // A paste next to a table grows it (not "Formats": nothing new is written).
+        let growth = (mode != PasteMode::Formats)
+            .then(|| self.bulk_growth(sheet, dest))
+            .flatten();
         let sh = self.sheet(sheet)?;
         let (data, rows, blocks, has_view) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
@@ -946,7 +950,7 @@ impl Document {
         }
         let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
-        self.record(cmd);
+        self.record_with_growth(sheet, growth, cmd)?;
         Ok(dest)
     }
 

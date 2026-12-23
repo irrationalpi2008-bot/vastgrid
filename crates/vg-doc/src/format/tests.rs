@@ -651,6 +651,7 @@ fn merge_is_refused_inside_an_excel_table() {
         filter: Default::default(),
         style: None,
         removed_columns: Vec::new(),
+        dxfs: Default::default(),
     });
     let e = d.merge(S0, rng(2, 1, 3, 1), MergeKind::Merge).unwrap_err();
     assert!(e.to_string().contains("table"), "{e}");
