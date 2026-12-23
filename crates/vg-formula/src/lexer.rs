@@ -18,6 +18,9 @@ pub(crate) enum Tok {
     },
     /// Sheet prefix (`Sheet1!` or `'My Sheet'!`), unquoted/unescaped name.
     Sheet(String),
+    /// 3D sheet prefix (`Sheet1:Sheet3!` or `'Jan 2024:Mar 2024'!`): first and last sheet,
+    /// unquoted/unescaped. Sheet names cannot contain ':', so a quoted prefix with one is 3D.
+    Sheets(String, String),
     /// Single punctuation / operator: one of `+ - * / ^ & = < > % : , ; ( ) { } @`
     /// or the two-char operators `<= >= <>` (encoded as `L G N`).
     Op(char),
@@ -122,7 +125,17 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             if s.is_empty() {
                 return Err(err("empty sheet name", start));
             }
-            Tok::Sheet(s)
+            // A ':' in a quoted name is a 3D prefix (sheet names cannot hold one), except in
+            // an external reference (`'[1]A:B'!X1`), which is left to that path whole.
+            match s.split_once(':').filter(|_| !s.contains('[')) {
+                Some((a, b)) => {
+                    if a.is_empty() || b.is_empty() || b.contains(':') {
+                        return Err(err("invalid 3D sheet range", start));
+                    }
+                    Tok::Sheets(a.to_string(), b.to_string())
+                }
+                None => Tok::Sheet(s),
+            }
         } else if c == '#' {
             let rest = &src[i..];
             let mut best: Option<(ErrorKind, usize)> = None;
@@ -181,6 +194,11 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             } else if b.get(i) == Some(&b'!') {
                 i += 1;
                 Tok::Sheet(w.to_string())
+            } else if let Some((w2, end)) = sheet_range_end(src, w, i) {
+                // `Sheet1:Sheet3!`: a 3D prefix of two names that need no quotes.
+                let t = Tok::Sheets(w.to_string(), w2.to_string());
+                i = end;
+                t
             } else {
                 Tok::Word(w.to_string())
             }
@@ -222,6 +240,36 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
         ws,
     });
     Ok(out)
+}
+
+/// For the word `w` that ends at `i`: when `:name!` follows immediately (`Sheet1:Sheet3!`)
+/// and neither name would need quotes (so `A1:Sheet2!B2` stays a range between a cell and a
+/// sheet-qualified cell), the second name and the end of the `!`.
+fn sheet_range_end<'s>(src: &'s str, w: &str, i: usize) -> Option<(&'s str, usize)> {
+    if src.as_bytes().get(i) != Some(&b':') {
+        return None;
+    }
+    let j0 = i + 1;
+    let first = src[j0..].chars().next()?;
+    if !is_word_start(first) {
+        return None;
+    }
+    let mut j = j0;
+    while let Some(ch) = src[j..].chars().next() {
+        if is_word_char(ch) {
+            j += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let w2 = &src[j0..j];
+    if src.as_bytes().get(j) != Some(&b'!')
+        || crate::parse::needs_quote(w)
+        || crate::parse::needs_quote(w2)
+    {
+        return None;
+    }
+    Some((w2, j + 1))
 }
 
 /// End (exclusive) of the bracket group starting with the `[` at `i`, nested groups included;

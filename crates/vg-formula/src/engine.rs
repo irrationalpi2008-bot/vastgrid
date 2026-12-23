@@ -252,6 +252,20 @@ impl Dependents {
 }
 
 /// Range dependencies currently registered for a node.
+/// The references a node reads: every range, and among them those read through a 3D
+/// reference (indexed as ranges even when single cells, see [`EngineImpl::register_deps`]).
+#[derive(Default)]
+struct Deps {
+    list: Vec<SheetRange>,
+    cube: Vec<SheetRange>,
+}
+
+impl Deps {
+    fn iter(&self) -> std::slice::Iter<'_, SheetRange> {
+        self.list.iter()
+    }
+}
+
 struct NodeDeps {
     epoch: u64,
     ranges: Vec<SheetRange>,
@@ -982,8 +996,32 @@ impl Host for EHost<'_> {
     }
 }
 
-/// The range a reference of a formula on sheet `s` covers (whole columns/rows extend over the
-/// whole grid); None when its sheet does not exist.
+/// The ranges a reference of a formula on sheet `s` covers, one per sheet (several for a 3D
+/// reference `sheet:sheet_end!...`; whole columns/rows extend over the whole grid); empty when
+/// a named sheet does not exist.
+fn ref_ranges(
+    p: &dyn CellProvider,
+    s: SheetId,
+    sheet: &Option<String>,
+    sheet_end: &Option<String>,
+    kind: &crate::RefKind,
+) -> Vec<SheetRange> {
+    let Some((lo, hi)) = crate::sheet_span_of(p, s, sheet, sheet_end) else {
+        return Vec::new();
+    };
+    let Some(first) = ref_range(p, lo, &None, kind) else {
+        return Vec::new();
+    };
+    (lo.0..=hi.0)
+        .map(|k| SheetRange {
+            sheet: SheetId(k),
+            range: first.range,
+        })
+        .collect()
+}
+
+/// The range an ordinary (one-sheet) reference of a formula on sheet `s` covers (whole
+/// columns/rows extend over the whole grid); None when its sheet does not exist.
 fn ref_range(
     p: &dyn CellProvider,
     s: SheetId,
@@ -1286,7 +1324,7 @@ impl EngineImpl {
         }
         let keys = self.table_keys_of(s, &expr);
         self.file_table_user(Node::Cell(k), keys);
-        let mut deps = Vec::new();
+        let mut deps = Deps::default();
         let (value, spill) = match cached {
             Some((p, v)) => {
                 deps = self.static_deps(p, s, at, &expr);
@@ -1376,9 +1414,7 @@ impl EngineImpl {
             };
             Some(f.ok.and_then(|()| {
                 let missing = f.refs.iter().any(|r| {
-                    r.sheet_name
-                        .as_deref()
-                        .is_some_and(|n| p.sheet_id(n).is_none())
+                    crate::sheet_span_of(p, r.sheet, &r.sheet_name, &r.sheet_end).is_none()
                 });
                 if missing {
                     Err(crate::Unsupported::Reference)
@@ -1398,7 +1434,7 @@ impl EngineImpl {
         }
         let missing_sheet = crate::shift::precedents(expr)
             .iter()
-            .any(|r| r.sheet.as_deref().is_some_and(|n| p.sheet_id(n).is_none()));
+            .any(|r| crate::sheet_span(p, s, r).is_none());
         missing_sheet.then_some(crate::Unsupported::Reference)
     }
 
@@ -1660,25 +1696,28 @@ impl EngineImpl {
     /// evaluating: every reference in the text and in the definitions of the names it uses,
     /// whichever branch would read it (a superset of what an evaluation discovers;
     /// OFFSET/INDIRECT targets are covered by volatility instead).
-    fn static_deps(
-        &self,
-        p: &dyn CellProvider,
-        s: SheetId,
-        at: CellRef,
-        expr: &Expr,
-    ) -> Vec<SheetRange> {
+    fn static_deps(&self, p: &dyn CellProvider, s: SheetId, at: CellRef, expr: &Expr) -> Deps {
         let mut out = Vec::new();
+        let mut cube = Vec::new();
         for r in crate::shift::precedents(expr) {
-            out.extend(ref_range(p, s, &r.sheet, &r.kind));
+            let rs = ref_ranges(p, s, &r.sheet, &r.sheet_end, &r.kind);
+            if r.is_3d() {
+                cube.extend(rs.iter().copied());
+            }
+            out.extend(rs);
         }
         for f in self.used_facts(s, expr) {
             for r in f.refs.iter() {
-                if r.relative {
-                    let kind = crate::names::wrap_kind(&r.kind, at);
-                    out.extend(ref_range(p, r.sheet, &r.sheet_name, &kind));
+                let kind = if r.relative {
+                    crate::names::wrap_kind(&r.kind, at)
                 } else {
-                    out.extend(ref_range(p, r.sheet, &r.sheet_name, &r.kind));
+                    r.kind.clone()
+                };
+                let rs = ref_ranges(p, r.sheet, &r.sheet_name, &r.sheet_end, &kind);
+                if r.sheet_end.is_some() {
+                    cube.extend(rs.iter().copied());
                 }
+                out.extend(rs);
             }
             for t in f.tables.iter() {
                 out.extend(self.tables.resolve(t, s, at, false));
@@ -1687,7 +1726,7 @@ impl EngineImpl {
         out.extend(self.table_deps(s, expr, |t| {
             self.tables.resolve(t, s, at, false).into_iter().collect()
         }));
-        out
+        Deps { list: out, cube }
     }
 
     /// The ranges the structured references of `expr` (on sheet `s`) read, each resolved by
@@ -2235,13 +2274,17 @@ impl EngineImpl {
 
     /// Records the references `n` resolved. Single cells go to the point index; ranges go to
     /// the range index, re-registered only when the set changed (old entries become
-    /// tombstones), so re-evaluating a formula never grows the index.
-    fn register_deps(&mut self, n: Node, deps: &[SheetRange]) {
+    /// tombstones), so re-evaluating a formula never grows the index. Cells read through a 3D
+    /// reference go to the range index too: a structural edit on one sheet does not rewrite
+    /// a 3D reference, so [`Self::mark_range_readers_changed`] must find their readers there
+    /// (only those whose cell on the edited sheet lies in the moved band).
+    fn register_deps(&mut self, n: Node, deps: &Deps) {
         let Some(gen) = self.node_gen(n) else { return };
+        let cube: FxHashSet<&SheetRange> = deps.cube.iter().collect();
         let mut ranges: Vec<SheetRange> = Vec::new();
-        for d in deps {
+        for d in &deps.list {
             let r = d.range;
-            if r.r0 == r.r1 && r.c0 == r.c1 {
+            if r.r0 == r.r1 && r.c0 == r.c1 && !cube.contains(d) {
                 let k = (
                     d.sheet,
                     CellRef {
@@ -2306,7 +2349,7 @@ impl EngineImpl {
         k: Key,
         visiting: &FxHashSet<Key>,
         cancel: &Cancel,
-    ) -> (Step, Vec<SheetRange>, bool) {
+    ) -> (Step, Deps, bool) {
         let host = EHost {
             e: self,
             p,
@@ -2327,14 +2370,17 @@ impl EngineImpl {
                 false,
             )
         } else {
-            return (Step::Done(p.value(k.0, k.1)), Vec::new(), false);
+            return (Step::Done(p.value(k.0, k.1)), Deps::default(), false);
         };
         let mut ev = self.make_ev(p, &host, k.0, k.1);
         ev.shift = shift;
         ev.dynamic = dynamic;
         ev.cancel = Some(cancel);
         let v = ev.eval_formula(&expr);
-        let deps = ev.deps.take();
+        let deps = Deps {
+            list: ev.deps.take(),
+            cube: ev.cube_deps.take(),
+        };
         let vol = ev.volatile.get();
         drop(ev);
         let step = if let Some(c) = host.cycle.get() {
@@ -2391,19 +2437,16 @@ impl EngineImpl {
     }
 
     /// Footprint of a block: union of its template references over all block cells.
-    fn block_footprint(&self, p: &dyn CellProvider, b: &Block) -> Vec<SheetRange> {
+    fn block_footprint(&self, p: &dyn CellProvider, b: &Block) -> Deps {
         let mut out = Vec::new();
+        let mut cube = Vec::new();
         let rows = b.range.r1 - b.range.r0;
         let cols = (b.range.c1 - b.range.c0) as u64;
         let dr0 = b.range.r0 as i64 - b.origin.row as i64;
         let dc0 = b.range.c0 as i64 - b.origin.col as i64;
         for r in crate::shift::precedents(&b.expr) {
-            let sheet = match &r.sheet {
-                None => b.sheet,
-                Some(n) => match p.sheet_id(n) {
-                    Some(s) => s,
-                    None => continue,
-                },
+            let Some((lo, hi)) = crate::sheet_span(p, b.sheet, &r) else {
+                continue;
             };
             let span = |a: crate::Axis, d0: i64, len: u64, max: u64| -> (u64, u64) {
                 if a.abs {
@@ -2463,32 +2506,41 @@ impl EngineImpl {
                     }
                 }
             };
-            out.push(SheetRange { sheet, range });
+            let rs = (lo.0..=hi.0).map(|k| SheetRange {
+                sheet: SheetId(k),
+                range,
+            });
+            if r.is_3d() {
+                cube.extend(rs.clone());
+            }
+            out.extend(rs);
         }
         // Names the template uses: their references, with relative axes (offsets from the
         // cell using the name) widened to the whole grid.
         for f in self.used_facts(b.sheet, &b.expr) {
             for r in f.refs.iter() {
-                let Some(mut sr) = ref_range(p, r.sheet, &r.sheet_name, &r.kind) else {
-                    continue;
-                };
-                let (rows_rel, cols_rel) = match r.kind {
-                    crate::RefKind::Cell { row, col } => (!row.abs, !col.abs),
-                    crate::RefKind::Range { r0, c0, r1, c1 } => {
-                        (!r0.abs || !r1.abs, !c0.abs || !c1.abs)
+                for mut sr in ref_ranges(p, r.sheet, &r.sheet_name, &r.sheet_end, &r.kind) {
+                    let (rows_rel, cols_rel) = match r.kind {
+                        crate::RefKind::Cell { row, col } => (!row.abs, !col.abs),
+                        crate::RefKind::Range { r0, c0, r1, c1 } => {
+                            (!r0.abs || !r1.abs, !c0.abs || !c1.abs)
+                        }
+                        crate::RefKind::Cols { c0, c1 } => (false, !c0.abs || !c1.abs),
+                        crate::RefKind::Rows { r0, r1 } => (!r0.abs || !r1.abs, false),
+                    };
+                    if rows_rel {
+                        sr.range.r0 = 0;
+                        sr.range.r1 = crate::parse::MAX_ROW;
                     }
-                    crate::RefKind::Cols { c0, c1 } => (false, !c0.abs || !c1.abs),
-                    crate::RefKind::Rows { r0, r1 } => (!r0.abs || !r1.abs, false),
-                };
-                if rows_rel {
-                    sr.range.r0 = 0;
-                    sr.range.r1 = crate::parse::MAX_ROW;
+                    if cols_rel {
+                        sr.range.c0 = 0;
+                        sr.range.c1 = crate::parse::MAX_COL as Col;
+                    }
+                    if r.sheet_end.is_some() {
+                        cube.push(sr);
+                    }
+                    out.push(sr);
                 }
-                if cols_rel {
-                    sr.range.c0 = 0;
-                    sr.range.c1 = crate::parse::MAX_COL as Col;
-                }
-                out.push(sr);
             }
             for t in f.tables.iter() {
                 out.extend(self.tables.footprint(t, b.sheet, b.range));
@@ -2497,7 +2549,7 @@ impl EngineImpl {
         out.extend(self.table_deps(b.sheet, &b.expr, |t| {
             self.tables.footprint(t, b.sheet, b.range)
         }));
-        out
+        Deps { list: out, cube }
     }
 
     fn ensure_block_deps(&mut self, p: &dyn CellProvider) {
@@ -2833,8 +2885,9 @@ impl EngineImpl {
         self.propagate(s, range);
     }
 
-    /// Dirties (transitively) the nodes with a RANGE dependency intersecting `range`; readers
-    /// of single cells there are left alone.
+    /// Dirties (transitively) the nodes with a RANGE dependency intersecting `range`, cells
+    /// read through a 3D reference included; readers of other single cells there are left
+    /// alone.
     pub(crate) fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
         let mut ranged: Vec<(Node, u64)> = Vec::new();
         if let Some(ri) = self.range_deps.get(&s) {

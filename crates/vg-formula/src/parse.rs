@@ -220,7 +220,7 @@ impl P<'_> {
             // Intersection: whitespace followed by something that starts a reference operand.
             let starts_operand = matches!(
                 t,
-                Tok::Word(_) | Tok::Sheet(_) | Tok::Struct { .. } | Tok::Op('(')
+                Tok::Word(_) | Tok::Sheet(_) | Tok::Sheets(..) | Tok::Struct { .. } | Tok::Op('(')
             ) || (matches!(t, Tok::Num(_)) && self.tok_at(1) == &Tok::Op(':'));
             if self.tok().ws && starts_operand && is_refish(&lhs) {
                 if BP_INTERSECT.0 < min_bp {
@@ -247,10 +247,7 @@ impl P<'_> {
                         self.bump();
                         self.bump();
                         self.bump();
-                        return Ok(Expr::Ref(RefExpr {
-                            sheet: None,
-                            kind: RefKind::Rows { r0, r1 },
-                        }));
+                        return Ok(Expr::Ref(RefExpr::new(None, RefKind::Rows { r0, r1 })));
                     }
                 }
                 self.bump();
@@ -271,9 +268,21 @@ impl P<'_> {
                     self.bump();
                     return Ok(Expr::Err(ErrorKind::Ref));
                 }
-                match self.ref_atom(Some(name))? {
+                match self.ref_atom(Some(name), None)? {
                     Some(e) => Ok(e),
                     None => perr("expected a reference after sheet name", self.pos()),
+                }
+            }
+            Tok::Sheets(first, last) => {
+                self.bump();
+                let (first, last) = (first.clone(), last.clone());
+                if let Tok::Err(ErrorKind::Ref) = self.peek() {
+                    self.bump();
+                    return Ok(Expr::Err(ErrorKind::Ref));
+                }
+                match self.ref_atom(Some(first), Some(last))? {
+                    Some(e) => Ok(e),
+                    None => perr("expected a reference after sheet range", self.pos()),
                 }
             }
             Tok::Struct { table, body } => {
@@ -292,7 +301,7 @@ impl P<'_> {
                 if self.call_at(0) {
                     return self.call(&w);
                 }
-                if let Some(e) = self.ref_atom(None)? {
+                if let Some(e) = self.ref_atom(None, None)? {
                     return Ok(e);
                 }
                 self.bump();
@@ -354,11 +363,22 @@ impl P<'_> {
         num_token_row(&t.t, self.src, t)
     }
 
-    /// Tries to read a reference atom at the cursor (cell, cell:cell, col:col, row:row).
-    fn ref_atom(&mut self, sheet: Option<String>) -> Result<Option<Expr>, ParseError> {
+    /// Tries to read a reference atom at the cursor (cell, cell:cell, col:col, row:row), on
+    /// `sheet` (to `sheet_end` for a 3D reference).
+    fn ref_atom(
+        &mut self,
+        sheet: Option<String>,
+        sheet_end: Option<String>,
+    ) -> Result<Option<Expr>, ParseError> {
         let t0 = self.tok().clone();
         let colon_next = self.tok_at(1) == &Tok::Op(':') && !self.toks[self.i + 1].ws;
-        let mk = |kind| Some(Expr::Ref(RefExpr { sheet, kind }));
+        let mk = |kind| {
+            Some(Expr::Ref(RefExpr {
+                sheet,
+                sheet_end,
+                kind,
+            }))
+        };
         let w = match &t0.t {
             Tok::Word(w) => w.clone(),
             Tok::Num(_) => {
@@ -806,7 +826,7 @@ pub(crate) fn fmt_num(n: f64) -> String {
     }
 }
 
-fn needs_quote(name: &str) -> bool {
+pub(crate) fn needs_quote(name: &str) -> bool {
     let mut chars = name.chars();
     let first_ok = chars
         .next()
@@ -852,8 +872,25 @@ pub(crate) fn row_text(a: Axis) -> String {
     format!("{}{}", if a.abs { "$" } else { "" }, a.idx + 1)
 }
 
+/// Prints a 3D sheet prefix including the '!': `Sheet1:Sheet3!`, or quoted as a whole
+/// (`'Jan 2024:Mar 2024'!`) when either name needs quotes.
+pub(crate) fn sheets_prefix(first: &str, last: &str) -> String {
+    if needs_quote(first) || needs_quote(last) {
+        format!(
+            "'{}:{}'!",
+            first.replace('\'', "''"),
+            last.replace('\'', "''")
+        )
+    } else {
+        format!("{first}:{last}!")
+    }
+}
+
 pub(crate) fn print_ref(r: &RefExpr) -> String {
-    let mut s = r.sheet.as_deref().map(sheet_prefix).unwrap_or_default();
+    let mut s = match (&r.sheet, &r.sheet_end) {
+        (Some(a), Some(b)) => sheets_prefix(a, b),
+        (sheet, _) => sheet.as_deref().map(sheet_prefix).unwrap_or_default(),
+    };
     match &r.kind {
         RefKind::Cell { row, col } => {
             s += &col_text(*col);
