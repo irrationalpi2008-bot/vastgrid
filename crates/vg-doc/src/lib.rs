@@ -1147,6 +1147,12 @@ impl Document {
         self.recalc.generation()
     }
 
+    /// What the last XLSX save changed in the data or could not write (a text cut to Excel's
+    /// limit, merges dropped, too many cell formats ...); read once after the save finished.
+    pub fn take_save_warnings(&self) -> Vec<String> {
+        self.shared.backend.take_write_warnings()
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.clean != Some(self.undo.len())
     }
@@ -2243,7 +2249,7 @@ pub(crate) fn parse_tsv(s: &str) -> Vec<Vec<String>> {
 
 #[allow(clippy::too_many_arguments)]
 fn save_job(
-    shared: &DocShared,
+    shared: &Arc<DocShared>,
     ctl: &vg_core::JobCtl,
     out: &Path,
     format: &SaveFormat,
@@ -2300,20 +2306,11 @@ fn save_job(
         }
     }
     let backend = &*shared.backend;
-    // Whole-column and whole-row formats resolve (and intern) the formats of the cells under
-    // them lazily: do that now, before the style sheet is copied for the writer.
-    for s in &shared.sheet_list() {
-        if csv_sheet.is_some_and(|c| c != s.id) {
-            continue;
-        }
-        let data = s.data();
-        let l = &data.overlay.style;
-        if !l.rows.is_empty() || !l.cols.is_empty() {
-            feed::resolve_line_formats(s.id, data.clone(), backend, ctl.cancel_token())?;
-        }
-    }
     let styles = shared.style_sheet();
     let mut out_styles = feed::OutStyles::new(&styles);
+    // Formats whole-column and whole-row operations create while the writer streams (they are
+    // resolved lazily) are found through this.
+    out_styles.styles.live = Some(Arc::new(shared::LiveStyles(shared.clone())));
     let sheets = shared.sheet_list();
     let mut parts = Vec::new();
     // Per sheet: rows or columns were inserted/deleted, so addresses of the file moved.

@@ -233,6 +233,7 @@ struct StyleOut {
     /// refer to are written (a document may hold thousands it never shows).
     map: Vec<Option<u32>>,
     src: Vec<CellXf>,
+    live: Option<Arc<dyn vg_core::StyleLookup>>,
     header_xf: u32,
     /// Carried-over `<dxf>` elements (conditional formats refer to them by index).
     dxfs: Arc<Vec<Vec<u8>>>,
@@ -284,6 +285,7 @@ impl StyleOut {
             xfs: vec![xf0],
             map: vec![None; st.xfs.len()],
             src: st.xfs.clone(),
+            live: st.live.clone(),
             header_xf: 0,
             dxfs: Arc::default(),
             id_map,
@@ -379,6 +381,15 @@ impl StyleOut {
 
     /// The output format of style `id` (added on first use).
     fn get(&mut self, id: StyleId) -> u32 {
+        if id as usize >= self.map.len() {
+            // A format the document made after the sheet was copied.
+            let Some(xf) = self.live.as_ref().and_then(|l| l.xf(id)) else {
+                return 0;
+            };
+            self.map.resize(id as usize + 1, None);
+            self.src.resize(id as usize + 1, CellXf::default());
+            self.src[id as usize] = xf;
+        }
         match self.map.get(id as usize).copied() {
             Some(Some(o)) => o,
             Some(None) => {
@@ -1875,6 +1886,7 @@ mod tests {
                 },
             ],
             default_font: None,
+            live: None,
         };
         let mut s = StyleOut::build(&st);
         assert_eq!(s.numfmts, vec![(164, "0.000".into()), (165, "yyyy".into())]);

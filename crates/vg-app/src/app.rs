@@ -956,6 +956,9 @@ impl VastgridApp {
                         false,
                     );
                 }
+                HostEvent::SaveWarnings(w) => {
+                    self.toast(format!("Saved with changes: {}", w.join("; ")), true);
+                }
                 HostEvent::IndexProgress(f) => {
                     self.index_progress = (f < 1.0).then_some(f);
                     if f >= 1.0 {

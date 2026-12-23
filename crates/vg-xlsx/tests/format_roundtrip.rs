@@ -121,6 +121,7 @@ fn sheet_of(xfs: &[CellXf]) -> StyleSheet {
         custom_numfmts: Vec::new(),
         xfs: v,
         default_font: None,
+        live: None,
     }
 }
 
@@ -331,6 +332,7 @@ fn custom_number_formats_survive_with_other_attributes() {
             },
         ],
         default_font: None,
+        live: None,
     };
     let mut f = FmtFeed::new("S", 2, 1);
     f.styles = vec![(0, 0, 1), (1, 0, 2)];
@@ -855,6 +857,7 @@ fn default_font_is_kept_and_long_names_are_clamped() {
             },
         ],
         default_font: Some(("Arial".into(), 20)),
+        live: None,
     };
     let mut f = FmtFeed::new("S", 1, 1);
     f.styles = vec![(0, 0, 1)];

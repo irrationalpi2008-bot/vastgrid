@@ -921,3 +921,54 @@ fn one_tall_merge_does_not_slow_every_lookup() {
     assert!(t.elapsed().as_millis() < 300, "{:?}", t.elapsed());
     assert_eq!(set.at(4_000_000, 3), Some(rng(0, 3, 5_000_000, 3)));
 }
+
+#[test]
+fn select_all_and_a_bold_row_make_no_per_cell_entries_in_the_save_feed() {
+    use vg_core::{OutCell, SheetFeed};
+    let mut d = doc(1000, 3);
+    d.set_style(
+        S0,
+        rng(0, 0, MAX_SHEET_ROW, MAX_SHEET_COL),
+        &StylePatch {
+            font_size: Some(24),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    d.set_style(S0, rng(0, 0, 0, MAX_SHEET_COL), &bold())
+        .unwrap();
+    let backend = crate::testkit::MockBackend::default();
+    let feed = crate::feed::SaveFeed {
+        name: "s".into(),
+        sheet: S0,
+        data: d.shared.sheet(S0).unwrap().data(),
+        order: crate::feed::Order::All,
+        blocks: Vec::new(),
+        calc: None,
+        provider: None,
+        styles: None,
+        backend: &backend,
+        with_header: false,
+        values_for_tables: None,
+        table_text: Default::default(),
+        ctx: vg_formula::ParseCtx {
+            sheet: S0,
+            sheet_names: vec!["s".into()],
+        },
+    };
+    // The extent is the data, not the 16,384 columns the formats cover.
+    assert_eq!((feed.rows(), feed.cols()), (1000, 3));
+    let mut cells = 0u64;
+    feed.for_each_row(&vg_core::Cancel::new(), &mut |_, row: &[OutCell<'_>]| {
+        cells += row.len() as u64;
+    })
+    .unwrap();
+    assert_eq!(cells, 3000);
+    // The sheet-wide font size is one column style per column; the header row's `s` already
+    // holds both operations.
+    assert_eq!(feed.row_styles().len(), 1);
+    let (row, id) = feed.row_styles()[0];
+    let x = d.shared.xf(id);
+    assert_eq!(row, 0);
+    assert!(x.bold && x.font_size == 24, "{x:?}");
+}

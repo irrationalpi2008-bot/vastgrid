@@ -120,6 +120,15 @@ pub struct StyleSheet {
     /// The file's default font (font 0) when it is not Calibri 11: family and size in
     /// half-points. What `CellXf::font_name == None` / `font_size == 0` mean when saving.
     pub default_font: Option<(Arc<str>, u16)>,
+    /// Formats the document adds while a save is writing (whole-column and whole-row formats
+    /// are resolved lazily): ids past `xfs` are looked up here. `None` for a plain sheet.
+    pub live: Option<Arc<dyn StyleLookup>>,
+}
+
+/// Where a writer finds formats that were created after its copy of the style sheet.
+pub trait StyleLookup: Send + Sync + std::fmt::Debug {
+    /// The format of style `id`, if it exists.
+    fn xf(&self, id: StyleId) -> Option<CellXf>;
 }
 
 impl StyleSheet {

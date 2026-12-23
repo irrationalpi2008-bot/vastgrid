@@ -127,7 +127,9 @@ What works today on `main`:
   however long the sheet is (a million-row column costs the same as a cell); a CSV keeps values
   only, and saving a formatted sheet as CSV asks first and says formatting is lost. Copy, cut, paste (not Paste Special Values/Formulas), the fill handle and `Ctrl+D`/`Ctrl+R` carry
   formats; Paste Special **Formats** pastes only them. Rows grow to fit wrapped text and larger
-  fonts in the cells shown. Merged cells
+  fonts in the cells shown. A formatted cell below or right of the data extends the sheet's used
+  range, as in Excel: it is saved (as an empty cell) and a CSV save writes the empty rows and columns
+  up to it. Merged cells
   are not shown while a sort or filter is active. Limits: the bundled font has no bold face, so
   bold is drawn by overstriking; font names other than monospace families draw in the app font;
   row heights are not saved to files; merged cells are not copied by paste; theme and indexed

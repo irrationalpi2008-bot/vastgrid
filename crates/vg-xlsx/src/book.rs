@@ -188,6 +188,7 @@ impl Styles {
                 custom_numfmts: Vec::new(),
                 xfs: vec![CellXf::default()],
                 default_font: None,
+                live: None,
             }),
             xf_map: vec![0],
             is_date: vec![false],
@@ -626,6 +627,7 @@ fn build_styles(
         custom_numfmts: numfmts,
         xfs,
         default_font,
+        live: None,
     };
     let is_date = sheet
         .xfs

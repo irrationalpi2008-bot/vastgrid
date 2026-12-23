@@ -309,3 +309,18 @@ impl DocShared {
         self.push_event(Some(DocEvent::Invalidated(s)));
     }
 }
+
+/// The document's style sheet as a [`vg_core::StyleLookup`] (see `StyleSheet::live`).
+pub struct LiveStyles(pub Arc<DocShared>);
+
+impl std::fmt::Debug for LiveStyles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveStyles")
+    }
+}
+
+impl vg_core::StyleLookup for LiveStyles {
+    fn xf(&self, id: StyleId) -> Option<CellXf> {
+        self.0.style_sheet().xfs.get(id as usize).cloned()
+    }
+}

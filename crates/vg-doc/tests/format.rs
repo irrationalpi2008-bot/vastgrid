@@ -279,3 +279,60 @@ fn stacked_row_and_column_formats_survive_a_save() {
     let x = d2.cell_xf(S0, 4, 3);
     assert!(x.italic && !x.bold);
 }
+
+#[test]
+fn select_all_font_size_with_a_bold_header_row_saves_small_and_fast() {
+    use vg_doc::{MAX_SHEET_COL, MAX_SHEET_ROW};
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::new_empty(noop());
+    let tsv: String = (0..1000).map(|r| format!("{r}\t{}\tx\n", r * 2)).collect();
+    doc.paste_tsv(S0, (0, 0), &tsv).unwrap();
+    // Select All (every column, every row) sets a font size; then the header row goes bold.
+    doc.set_style(
+        S0,
+        rng(0, 0, MAX_SHEET_ROW, MAX_SHEET_COL),
+        &StylePatch {
+            font_size: Some(24),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    doc.set_style(
+        S0,
+        rng(0, 0, 0, MAX_SHEET_COL),
+        &StylePatch {
+            bold: Some(true),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    let out = dir.path().join("all.xlsx");
+    let t = Instant::now();
+    save(&mut doc, &out, SaveFormat::Xlsx);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    let size = std::fs::metadata(&out).unwrap().len();
+    assert!(size < 200_000, "the file is {size} bytes");
+    let d2 = reopen(&out);
+    let h = d2.cell_xf(S0, 0, 1);
+    assert!(h.bold && h.font_size == 24, "{h:?}");
+    let x = d2.cell_xf(S0, 500, 1);
+    assert!(!x.bold && x.font_size == 24, "{x:?}");
+    // Empty cells past the data keep the sheet-wide size (and the header row's bold).
+    assert_eq!(d2.cell_xf(S0, 3000, 2).font_size, 24);
+    assert!(d2.cell_xf(S0, 0, 40).bold);
+}
+
+#[test]
+fn xlsx_save_reports_what_the_writer_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::new_empty(noop());
+    doc.set_cell(S0, 0, 0, &"x".repeat(40_000)).unwrap();
+    let out = dir.path().join("long.xlsx");
+    save(&mut doc, &out, SaveFormat::Xlsx);
+    let w = doc.take_save_warnings();
+    assert!(
+        !w.is_empty(),
+        "the 40,000-character text is cut to Excel's limit"
+    );
+    assert!(doc.take_save_warnings().is_empty(), "read once");
+}

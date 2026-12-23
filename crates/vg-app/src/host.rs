@@ -61,6 +61,9 @@ pub enum HostEvent {
     /// tables, ...). Computed only once the save finished (it has loaded every sheet by then),
     /// never on the UI thread before or while saving.
     Dropped(Vec<String>),
+    /// Sent right after `Saved` of an XLSX save that changed or could not write something (a
+    /// text cut to Excel's length limit, too many cell formats, ...).
+    SaveWarnings(Vec<String>),
     /// Reported once the whole file has loaded, for a dismissible info bar: features this
     /// version cannot keep when saving (charts, pivot tables, ...) and formulas it cannot
     /// recalculate. At least one list is non-empty.
@@ -2136,6 +2139,10 @@ pub mod doc {
                                 if xlsx_save {
                                     // The saved file is being reopened: ask once that is done.
                                     self.save_warn_pending = true;
+                                    let w = self.doc.take_save_warnings();
+                                    if !w.is_empty() {
+                                        out.push(HostEvent::SaveWarnings(w));
+                                    }
                                 }
                             }
                             JobResult::Failed(msg) => {

@@ -258,6 +258,7 @@ impl SaveFeed<'_> {
         r: Row,
         cells: &[Raw<'_>],
         defaults: Option<&SrcDefaults>,
+        infer: Option<&dyn Fn(Col) -> StyleId>,
         f: &mut dyn FnMut(Row, &[OutCell<'_>]),
     ) {
         let mut row: Vec<OutCell<'_>> = Vec::with_capacity(cells.len());
@@ -267,10 +268,17 @@ impl SaveFeed<'_> {
         for (k, raw) in cells.iter().enumerate() {
             let c = k as Col;
             let own = self.data.style_with(src_rows, r, c, defaults);
-            let style = match (self.styles, self.data.fmt_override(r, c)) {
+            let mut style = match (self.styles, self.data.fmt_override(r, c)) {
                 (Some(s), Some(code)) => s.get_over(own, code).unwrap_or(0),
                 _ => own,
             };
+            // Past the data an empty cell with the format a reader infers for it (its row's
+            // `s`, else its column's) is not written.
+            if let Some(infer) = infer {
+                if matches!(raw, Raw::Empty) && infer(c) == style {
+                    style = 0;
+                }
+            }
             let at = CellRef { row: r, col: c };
             let block = if !self.blocks.is_empty() && self.data.edit(r, c).is_none() {
                 self.blocks.iter().rev().find(|b| b.range.contains(at))
@@ -343,8 +351,19 @@ impl SaveFeed<'_> {
 }
 
 impl SaveFeed<'_> {
+    /// The column format every formatted column has (Select All): when all of them share the
+    /// same operations, a row's `<row s>` can include them and no cell is needed where a row
+    /// and a column meet.
+    fn common_col(&self) -> Option<&crate::overlay::LineStyle> {
+        let mut it = self.data.overlay.style.cols.values();
+        let first = it.next()?;
+        it.all(|l| l.ops == first.ops).then_some(first)
+    }
+
     /// Rows and columns the user's cell formats and number formats reach (past the data they
-    /// are written as empty cells; whole-column and whole-row formats are not cells).
+    /// are written as empty cells; whole-column and whole-row formats are not cells). Like
+    /// Excel's used range this is deliberate, and a CSV save writes the empty rows and columns
+    /// up to it.
     fn styled_extent(&self) -> (u64, Col) {
         if !matches!(self.order, Order::All) {
             return (0, 0);
@@ -357,7 +376,7 @@ impl SaveFeed<'_> {
             cols = cols.max(c + 1);
         }
         // A row format and a column format meet in cells (past the data too) that carry both.
-        if !o.style.rows.is_empty() && !o.style.cols.is_empty() {
+        if !o.style.rows.is_empty() && !o.style.cols.is_empty() && self.common_col().is_none() {
             rows = rows.max(o.style.rows.keys().max().map_or(0, |r| r + 1));
             cols = cols.max(o.style.cols.keys().max().map_or(0, |c| c + 1));
         }
@@ -436,9 +455,10 @@ impl SheetFeed for SaveFeed<'_> {
                 by_row.insert(r, s);
             }
         }
+        let common = self.common_col();
         for (&r, l) in &self.data.overlay.style.rows {
             let base = by_row.get(&r).copied().unwrap_or(0);
-            by_row.insert(r, l.apply(base));
+            by_row.insert(r, crate::overlay::apply_lines(Some(l), common, base));
         }
         by_row.into_iter().filter(|r| r.1 != 0).collect()
     }
@@ -468,7 +488,7 @@ impl SheetFeed for SaveFeed<'_> {
                     start..start + len,
                     cols.clone(),
                     &mut |r, cells| {
-                        self.emit_row(base_out + (r - start), r, cells, defaults.as_ref(), f);
+                        self.emit_row(base_out + (r - start), r, cells, defaults.as_ref(), None, f);
                     },
                 )?;
                 k += len;
@@ -479,46 +499,27 @@ impl SheetFeed for SaveFeed<'_> {
         let data_rows = self.data.rows();
         if matches!(self.order, Order::All) && n > data_rows {
             let empty = vec![Raw::Empty; self.cols() as usize];
+            let col_s: std::collections::BTreeMap<Col, StyleId> = self
+                .col_styles()
+                .into_iter()
+                .flat_map(|(a, b, s)| (a..=b).map(move |c| (c, s)))
+                .collect();
+            let row_s: std::collections::BTreeMap<Row, StyleId> =
+                self.row_styles().into_iter().collect();
             for r in data_rows..n {
                 if r % 4096 == 0 && cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                self.emit_row(r, r, &empty, defaults.as_ref(), f);
+                let infer = |c: Col| {
+                    row_s
+                        .get(&r)
+                        .or_else(|| col_s.get(&c))
+                        .copied()
+                        .unwrap_or(0)
+                };
+                self.emit_row(r, r, &empty, defaults.as_ref(), Some(&infer), f);
             }
         }
         Ok(())
     }
-}
-
-/// Looks up the format of every cell of `data` once, so that the formats the whole-column and
-/// whole-row operations give cells with formats of their own are in the style sheet before a
-/// save snapshots it (they are interned on first use). Only needed for sheets with such
-/// operations.
-pub fn resolve_line_formats(
-    sheet: SheetId,
-    data: Arc<LogicalTable>,
-    backend: &dyn Backend,
-    cancel: &Cancel,
-) -> Result<()> {
-    let feed = SaveFeed {
-        name: String::new(),
-        sheet,
-        data,
-        order: Order::All,
-        blocks: Vec::new(),
-        calc: None,
-        provider: None,
-        styles: None,
-        backend,
-        with_header: false,
-        values_for_tables: None,
-        table_text: Arc::default(),
-        ctx: vg_formula::ParseCtx {
-            sheet,
-            sheet_names: Vec::new(),
-        },
-    };
-    // The column and row defaults the writer asks for resolve formats too.
-    let _ = (feed.col_styles(), feed.row_styles());
-    feed.for_each_row(cancel, &mut |_, _| {})
 }
