@@ -615,14 +615,50 @@ impl Document {
                     *slot = e;
                 }
             }
-            let left = filter_kept(&kept, &edited);
+            let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
+            let remaps: Vec<Option<keep_remap::SheetRemap>> = self
+                .shared
+                .sheet_list()
+                .iter()
+                .map(|sh| {
+                    let st = sh.state.read().ok()?;
+                    keep_remap::remap_of(&st, sh.id, &names)
+                })
+                .collect();
+            let left = keep_remap::adjust_kept((*kept).clone(), &edited, &remaps, &names);
             let any_edited = edited.iter().any(|e| *e);
             let ref_ok = kept.without_reference_validations(any_edited, &edited);
+            // `what` for all of a kind lost, `K of N what` for some.
+            let lost = |gone: usize, all: usize, name: &str, all_of: &str, some_of: &str| {
+                if gone >= all {
+                    format!("{all_of} on {name}")
+                } else {
+                    format!("{gone} of {all} {some_of} on {name}")
+                }
+            };
             for (i, m) in self.meta.iter().enumerate().take(kept.sheets.len()) {
                 let name = m.name.as_str();
-                const WHY: &str = "rows or columns were inserted or deleted";
-                if kept.has_comments(i) && !left.has_comments(i) {
-                    v.push(format!("comments on {name} ({WHY})"));
+                let (all, now) = (kept.comment_count(i), left.comment_count(i));
+                if now < all {
+                    let why = if edited[i] {
+                        "their cells were deleted, or rows or columns moved where they \
+                         could not be followed"
+                    } else {
+                        "rows or columns were inserted or deleted"
+                    };
+                    let what = lost(all - now, all, name, "comments", "comments");
+                    v.push(format!("{what} ({why})"));
+                }
+                let threaded = |k: &vg_xlsx::KeptParts| {
+                    k.sheets[i]
+                        .comments
+                        .as_ref()
+                        .is_some_and(|c| c.threaded.is_some())
+                };
+                if threaded(&kept) && !threaded(&left) && now > 0 {
+                    v.push(format!(
+                        "threaded comments on {name} (all of its threads were deleted)"
+                    ));
                 }
                 if kept.sheets[i].validations.len() > ref_ok.sheets[i].validations.len() {
                     v.push(format!(
@@ -630,15 +666,29 @@ impl Document {
                          were inserted or deleted in the workbook)"
                     ));
                 }
-                if kept.has_cond_formats(i) && !left.has_cond_formats(i) {
-                    if edited[i] {
-                        v.push(format!("conditional formatting on {name} ({WHY})"));
+                let (all, now) = (
+                    kept.cond_format_rule_count(i),
+                    left.cond_format_rule_count(i),
+                );
+                if now < all {
+                    let why = if edited[i] {
+                        "their areas or the cells they refer to were deleted, or they \
+                         refer to another sheet"
+                    } else if all - now == 1 {
+                        "it refers to another sheet, and rows or columns were inserted or \
+                         deleted in the workbook"
                     } else {
-                        v.push(format!(
-                            "conditional formatting on {name} (it refers to another sheet, \
-                             and rows or columns were inserted or deleted in the workbook)"
-                        ));
-                    }
+                        "they refer to another sheet, and rows or columns were inserted or \
+                         deleted in the workbook"
+                    };
+                    let what = lost(
+                        all - now,
+                        all,
+                        name,
+                        "conditional formatting",
+                        "conditional formatting rules",
+                    );
+                    v.push(format!("{what} ({why})"));
                 }
             }
         }
@@ -2371,19 +2421,6 @@ fn external_books_of(opened: &Opened) -> Vec<vg_core::ExternalBook> {
         .unwrap_or_default()
 }
 
-/// What of the opened file's comments and conditional formats a save may carry over, given per
-/// sheet whether its rows or columns were inserted/deleted. A conditional format of an
-/// untouched sheet can still mention a moved sheet (`=A!$B$5>0`), so once any sheet moved those
-/// that mention another sheet go too.
-fn filter_kept(kept: &vg_xlsx::KeptParts, edited: &[bool]) -> vg_xlsx::KeptParts {
-    let k = kept.retain_sheets(|i| edited.get(i).is_some_and(|e| !e));
-    if edited.iter().any(|e| *e) {
-        k.without_cross_sheet_cond_formats()
-    } else {
-        k
-    }
-}
-
 /// Collects the carried-over parts of a freshly opened XLSX on a background thread, so that
 /// asking what a save drops (on the UI thread) finds them ready.
 fn warm_kept(xlsx: &Option<Arc<vg_xlsx::XlsxBook>>) {
@@ -2553,12 +2590,7 @@ fn save_job(
             .map_err(|_| CoreError::Unsupported("poisoned".into()))?;
         let edited = st.data.overlay.structurally_edited();
         moved.push(edited);
-        remaps.push(edited.then(|| {
-            keep_remap::SheetRemap::new(
-                st.data.overlay.file_rows.as_deref(),
-                st.data.overlay.cols_map.as_deref(),
-            )
-        }));
+        remaps.push(keep_remap::remap_of(&st, s.id, names));
         let order = match (scope, &st.view) {
             (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
             _ => feed::Order::All,
@@ -2583,15 +2615,16 @@ fn save_job(
         }
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));
     }
-    // Comments, conditional formats, data validations and hyperlinks are tied to cell addresses:
-    // carried over only for a whole-sheet save. Comments and conditional formats only for sheets
-    // whose rows and columns did not move (and, for conditional formats, only while no sheet's
-    // did, if they mention another sheet); validations and hyperlinks follow the move.
+    // Comments (threaded ones too), conditional formats, data validations and hyperlinks are tied
+    // to cell addresses: carried over only for a whole-sheet save. On sheets whose rows or
+    // columns moved they follow the move; what cannot (rules that refer to other sheets or to
+    // deleted cells, validation formulas) is dropped and listed by `dropped_on_save`.
     let kept = match (format, xlsx, scope) {
         (SaveFormat::Xlsx, Some(book), SaveScope::WholeSheet) => Some(keep_remap::adjust_kept(
-            filter_kept(&book.kept_parts(), &moved),
+            (*book.kept_parts()).clone(),
             &moved,
             &remaps,
+            names,
         )),
         _ => None,
     };

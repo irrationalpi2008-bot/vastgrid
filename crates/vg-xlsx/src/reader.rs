@@ -294,8 +294,7 @@ fn is_transitional_main(xml: &[u8]) -> bool {
     }
 }
 
-/// A sheet's legacy comments and their VML drawing, if they can be carried over unchanged:
-/// no threaded comments (they need parts the writer does not produce), the VML is the one the
+/// A sheet's legacy comments and their VML drawing, if they can be carried over: the VML is the one the
 /// sheet's `<legacyDrawing>` points at, has no relationships of its own (pictures) and holds
 /// nothing but note shapes (no form controls), and the comments are in the transitional
 /// namespace.
@@ -304,9 +303,19 @@ fn read_comments(
     cx: &mut KeptCx<'_>,
     sheet_part: &str,
     legacy_rid: Option<&str>,
+    persons: bool,
 ) -> Option<KeptComments> {
     let rels = pkg.rels(sheet_part).ok()?;
-    if rels.iter().any(|r| r.is("threadedComment")) {
+    // Threaded comments come with their legacy-note fallback; they are carried over when the
+    // workbook's persons part is too and there is one threaded part in the transitional form.
+    let mut threaded_rels = rels
+        .iter()
+        .filter(|r| r.is("threadedComment") && !r.external);
+    let threaded_rel = threaded_rels.next();
+    if (threaded_rel.is_some() && !persons)
+        || threaded_rels.next().is_some()
+        || rels.iter().any(|r| r.is("threadedComment") && r.external)
+    {
         return None;
     }
     let mut comments = rels.iter().filter(|r| r.is("comments") && !r.external);
@@ -332,7 +341,36 @@ fn read_comments(
     if !is_transitional_main(&comments) {
         return None;
     }
-    Some(KeptComments { comments, vml })
+    let threaded = match threaded_rel {
+        None => None,
+        Some(t) => {
+            let x = cx.read(pkg, &t.target)?;
+            if !pkg.rels(&t.target).ok()?.is_empty() || !is_threaded_root(&x) {
+                return None;
+            }
+            Some(x)
+        }
+    };
+    Some(KeptComments {
+        comments,
+        vml,
+        threaded,
+    })
+}
+
+/// Whether the part's root element is `ThreadedComments`.
+fn is_threaded_root(xml: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    let mut r = quick_xml::Reader::from_reader(xml);
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) => {
+                return e.local_name().as_ref() == b"ThreadedComments"
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
 }
 
 impl XlsxBook {
@@ -407,8 +445,11 @@ impl XlsxBook {
             let mut f = Vec::new();
             if let Some(p) = &e.part {
                 for r in pkg.rels(p)? {
-                    if (r.is("comments") || r.is("threadedComment")) && !f.contains(&"comments") {
+                    if r.is("comments") && !f.contains(&"comments") {
                         f.push("comments");
+                    }
+                    if r.is("threadedComment") && !f.contains(&"threaded comments") {
+                        f.push("threaded comments");
                     }
                     if r.is("table") && !r.external && e.kind == SheetKind::Work {
                         read_list_object(
@@ -507,6 +548,22 @@ impl XlsxBook {
             total: 0,
             charged: 0,
         };
+        // The persons part (authors of threaded comments), found through the workbook's rels.
+        let persons = pkg.as_mut().and_then(|pkg| {
+            let root = pkg.rels("").ok()?;
+            let wb = root
+                .iter()
+                .find(|r| r.is("officeDocument") && !r.external)?
+                .target
+                .clone();
+            let rel = pkg
+                .rels(&wb)
+                .ok()?
+                .into_iter()
+                .find(|r| r.is("person") && !r.external)?;
+            let x = cx.read(pkg, &rel.target)?;
+            (pkg.rels(&rel.target).ok()?.is_empty()).then_some(x)
+        });
         // Charge kept parts only once every sheet is loaded, so they never compete with rows.
         let loaded: Vec<bool> = (0..self.entries.len())
             .map(|i| {
@@ -530,7 +587,13 @@ impl XlsxBook {
                 }
             }
             if let (Some(pkg), Some(part)) = (pkg.as_mut(), e.part.as_deref()) {
-                k.comments = read_comments(pkg, &mut cx, part, info.legacy_rid.as_deref());
+                k.comments = read_comments(
+                    pkg,
+                    &mut cx,
+                    part,
+                    info.legacy_rid.as_deref(),
+                    persons.is_some(),
+                );
             }
             if loaded {
                 let (mut dv_lost, mut link_lost) = (info.dv_lost, info.link_lost);
@@ -598,6 +661,7 @@ impl XlsxBook {
                 sheets,
                 dxfs,
                 external_links: self.external_kept.clone(),
+                persons,
             }),
             dxf_lossy,
             cf_capped,
@@ -839,6 +903,11 @@ impl WorkbookSource for XlsxBook {
             feats.extend(state.extra_lost[i].iter().copied());
             // Carried over by the writer (see `kept_parts`).
             feats.retain(|f| *f != "comments" || !kept.has_comments(i));
+            let threaded = kept.sheets[i]
+                .comments
+                .as_ref()
+                .is_some_and(|c| c.threaded.is_some());
+            feats.retain(|f| *f != "threaded comments" || !threaded);
             for f in t.features() {
                 if !feats.contains(&f) {
                     feats.push(f);
