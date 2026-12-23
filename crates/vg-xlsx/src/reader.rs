@@ -117,6 +117,9 @@ struct KeptState {
     parts: Arc<KeptParts>,
     /// Per sheet: it has conditional formats that were dropped for want of room.
     cf_capped: Vec<bool>,
+    /// Per sheet: validations / hyperlinks that were dropped (too large, unreadable, a link to
+    /// a relationship that does not exist).
+    extra_lost: Vec<Vec<&'static str>>,
     /// Kept conditional formats refer to `<dxf>` styles that could not be read in full.
     dxf_lossy: bool,
 }
@@ -496,6 +499,7 @@ impl XlsxBook {
     fn collect_kept(&self) -> KeptState {
         let mut sheets = Vec::with_capacity(self.entries.len());
         let mut cf_capped = vec![false; self.entries.len()];
+        let mut extra_lost: Vec<Vec<&'static str>> = vec![Vec::new(); self.entries.len()];
         let mut pkg = Package::open(&self.shared.src).ok();
         let mut cx = KeptCx {
             budget: &self.shared.budget,
@@ -528,6 +532,54 @@ impl XlsxBook {
             if let (Some(pkg), Some(part)) = (pkg.as_mut(), e.part.as_deref()) {
                 k.comments = read_comments(pkg, &mut cx, part, info.legacy_rid.as_deref());
             }
+            if loaded {
+                let (mut dv_lost, mut link_lost) = (info.dv_lost, info.link_lost);
+                let dv_size: usize = info.validations.iter().map(|v| v.size()).sum();
+                if !info.validations.is_empty() {
+                    if cx.admit(dv_size as u64) {
+                        k.validations = info.validations;
+                    } else {
+                        dv_lost = true;
+                    }
+                }
+                let link_size: usize = info.links.iter().map(|l| l.size()).sum();
+                if !info.links.is_empty() {
+                    if cx.admit(link_size as u64) {
+                        let rels = if info.link_rids.iter().any(|r| r.is_some()) {
+                            match (pkg.as_mut(), e.part.as_deref()) {
+                                (Some(pkg), Some(part)) => pkg.rels(part).ok(),
+                                _ => None,
+                            }
+                        } else {
+                            Some(Vec::new())
+                        };
+                        let rels = rels.unwrap_or_default();
+                        for (mut l, rid) in info.links.into_iter().zip(info.link_rids) {
+                            if let Some(rid) = rid {
+                                match rels
+                                    .iter()
+                                    .find(|r| r.id == rid && r.is("hyperlink") && r.external)
+                                {
+                                    Some(r) => l.target = Some(r.raw_target.clone()),
+                                    None => {
+                                        link_lost = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            k.hyperlinks.push(l);
+                        }
+                    } else {
+                        link_lost = true;
+                    }
+                }
+                if dv_lost {
+                    extra_lost[i].push("data validation");
+                }
+                if link_lost {
+                    extra_lost[i].push("hyperlinks");
+                }
+            }
             sheets.push(k);
         }
         self.kept_bytes
@@ -549,6 +601,7 @@ impl XlsxBook {
             }),
             dxf_lossy,
             cf_capped,
+            extra_lost,
         }
     }
 
@@ -653,6 +706,7 @@ pub fn list_sheets(path: &Path) -> Result<Vec<SheetMeta>> {
         .map(|e| SheetMeta {
             name: e.name,
             hidden: e.hidden,
+            very_hidden: e.very_hidden,
         })
         .collect())
 }
@@ -695,6 +749,7 @@ impl WorkbookSource for XlsxBook {
             .map(|e| SheetMeta {
                 name: e.name.clone(),
                 hidden: e.hidden,
+                very_hidden: e.very_hidden,
             })
             .collect()
     }
@@ -729,13 +784,17 @@ impl WorkbookSource for XlsxBook {
         let mut v = self.pkg_features.clone();
         // Not waited for here: this runs on the UI thread once every sheet is loaded, and
         // every worksheet loader ends only after the strings parser did.
-        if let Some(info) = self.shared.sst.summary() {
-            if info.counters.rich > 0 {
-                v.push(format!(
-                    "rich text formatting in {}",
-                    plural(info.counters.rich, "string", "strings")
-                ));
-            }
+        // Formatted runs are written back for cells that were not edited; what is lost is what
+        // was too large or too many to keep (see `crate::rich`). Inline strings count too, so
+        // this does not depend on a sharedStrings part.
+        let lost = self.shared.sst.rich.dropped();
+        if lost > 0 {
+            v.push(format!(
+                "rich text formatting in {} (too large or too many to keep; saved as plain text)",
+                plural(lost, "cell", "cells")
+            ));
+        }
+        if self.shared.sst.summary().is_some() {
         } else if let Some(e) = self
             .shared
             .sst
@@ -777,6 +836,7 @@ impl WorkbookSource for XlsxBook {
             if state.cf_capped[i] {
                 feats.push("conditional formatting");
             }
+            feats.extend(state.extra_lost[i].iter().copied());
             // Carried over by the writer (see `kept_parts`).
             feats.retain(|f| *f != "comments" || !kept.has_comments(i));
             for f in t.features() {

@@ -196,6 +196,8 @@ pub struct DocShared {
     pub array_scans: Mutex<crate::arrays::ScanCache>,
     pub sheets: RwLock<Vec<Arc<Sheet>>>,
     pub names: RwLock<Vec<String>>,
+    /// Which workbook defined names stand for ranges (`@` in the formula bar).
+    pub range_names: RwLock<Arc<crate::source::RangeNames>>,
     pub calc: Mutex<Calc>,
     pub backend: Arc<dyn Backend>,
     pub styles: RwLock<Arc<StyleSheet>>,
@@ -235,6 +237,21 @@ pub struct XfIndex {
 }
 
 impl DocShared {
+    /// Updates [`Self::range_names`] to the defined names `names`.
+    pub fn set_range_names(&self, names: &[vg_core::DefinedName]) {
+        if let Ok(mut r) = self.range_names.write() {
+            *r = Arc::new(crate::source::RangeNames::new(names));
+        }
+    }
+
+    /// The current [`Self::range_names`].
+    pub fn range_names(&self) -> Arc<crate::source::RangeNames> {
+        self.range_names
+            .read()
+            .map(|r| r.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
     /// The id of format `xf` in the shared style sheet, appending it when the sheet has no such
     /// entry yet. Entries are never removed (undo only changes which ids cells use), so ids
     /// stay valid for the life of the document.

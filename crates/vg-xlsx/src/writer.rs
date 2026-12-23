@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vg_core::{
     BorderStyle, Borders, Cancel, CellRange, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign,
-    ListObject, OutCell, Raw, Result, Row, SheetFeed, StyleId, StyleSheet, TableSource, Underline,
-    VAlign, DEFAULT_FONT_HALF_PTS, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
+    ListObject, OutCell, Raw, Result, Row, SheetFeed, SheetState, StyleId, StyleSheet, TableSource,
+    Underline, VAlign, DEFAULT_FONT_HALF_PTS, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
 };
 
 /// What a successful write produced.
@@ -567,6 +567,9 @@ struct Sst {
     map: FxHashMap<Box<str>, u32>,
     /// Approximate heap bytes held by `map`; deduplication stops past [`SST_DEDUPE_BYTES`].
     map_bytes: usize,
+    /// Rich-text items (inner XML of the `<si>`) -> index, kept in full (the number of rich
+    /// items is bounded at read time, see `crate::rich`).
+    rich: FxHashMap<Box<str>, u32>,
     unique: u32,
     count: u64,
 }
@@ -581,9 +584,27 @@ impl Sst {
             file: BufWriter::with_capacity(1 << 16, f),
             map: FxHashMap::default(),
             map_bytes: 0,
+            rich: FxHashMap::default(),
             unique: 0,
             count: 0,
         })
+    }
+
+    /// Adds the shared-string item made of the formatted runs `runs` (inner XML of `<si>`).
+    fn add_rich(&mut self, runs: &str) -> io::Result<u32> {
+        self.count += 1;
+        if let Some(&i) = self.rich.get(runs) {
+            return Ok(i);
+        }
+        let id = self.unique;
+        self.unique += 1;
+        if self.rich.len() < crate::rich::MAX_ENTRIES {
+            self.rich.insert(runs.into(), id);
+        }
+        self.file.write_all(b"<si>")?;
+        self.file.write_all(runs.as_bytes())?;
+        self.file.write_all(b"</si>")?;
+        Ok(id)
     }
 
     fn add(&mut self, s: &str) -> io::Result<u32> {
@@ -670,10 +691,16 @@ struct Writer<'a> {
     /// Table parts to write: (sheet part number, relationship number in that sheet, table
     /// id, XML).
     table_parts: Vec<(usize, usize, usize, Vec<u8>)>,
+    /// External hyperlink targets: (sheet part number, relationship number in that sheet, target).
+    link_rels: Vec<(usize, usize, String)>,
     /// Comments and conditional formats to carry over (see `WriteBook::keep`).
     keep: Option<&'a KeptParts>,
     /// Output sheet numbers (1-based) written with legacy comments.
     commented: Vec<(usize, usize)>,
+    /// The feed being written when it may hold rich text, and the feed's number of the row
+    /// being written (None: write plain text, e.g. for a table header row).
+    rich_feed: Option<&'a dyn SheetFeed>,
+    rich_row: Option<u64>,
 }
 
 /// Entry options: `est_bytes` is the expected uncompressed size (ZIP64 fields and parallel
@@ -971,17 +998,22 @@ impl Writer<'_> {
         if let Some(cf) = kept.as_ref().and_then(|k| k.cond_formats.as_ref()) {
             self.buf.extend_from_slice(cf);
         }
+        // The sheet's relationships: rId1/rId2 for kept comments (VML drawing, comments), then
+        // one per external hyperlink and per table part (`write_inner` writes them as one rels
+        // part).
+        let commented = kept.as_ref().is_some_and(|k| k.comments.is_some());
+        let mut next_rid = if commented { 3 } else { 1 };
+        if let Some(k) = kept.as_ref() {
+            self.write_validations(&k.validations);
+            self.write_hyperlinks(&k.hyperlinks, &mut next_rid);
+        }
         self.buf.extend_from_slice(
             b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>",
         );
-        // The sheet's relationships: rId1/rId2 for kept comments (VML drawing, comments), then
-        // one per table part (`write_inner` writes them as one rels part).
-        let mut next_rid = 1;
-        if kept.is_some_and(|k| k.comments.is_some()) {
+        if commented {
             self.buf
                 .extend_from_slice(b"<legacyDrawing r:id=\"rId1\"/>");
             self.commented.push((self.sheets.len(), self.feed_idx));
-            next_rid = 3;
         }
         if self.part_no == 1 && !self.feed_tables.is_empty() {
             // `tableParts` comes after the page setup, drawings and controls.
@@ -1005,6 +1037,88 @@ impl Writer<'_> {
         }
         self.buf.extend_from_slice(b"</worksheet>");
         self.flush()
+    }
+
+    /// Writes the kept `<dataValidations>` (ranges cut to the sheet; a validation without a
+    /// range left is skipped).
+    fn write_validations(&mut self, vals: &[crate::KeptValidation]) {
+        let cap = self.cap().min(MAX_ROWS_XLSX) as u32;
+        let items: Vec<(&crate::KeptValidation, String)> = vals
+            .iter()
+            .filter_map(|v| {
+                let ranges: Vec<String> = v
+                    .ranges
+                    .iter()
+                    .filter_map(|r| r.clamp(cap, MAX_COLS_XLSX))
+                    .map(|r| r.to_a1())
+                    .collect();
+                (!ranges.is_empty()).then(|| (v, ranges.join(" ")))
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.buf
+            .extend_from_slice(format!("<dataValidations count=\"{}\">", items.len()).as_bytes());
+        for (v, sqref) in items {
+            self.buf.extend_from_slice(b"<dataValidation");
+            for (k, val) in &v.attrs {
+                self.buf.push(b' ');
+                self.buf.extend_from_slice(k.as_bytes());
+                self.buf.extend_from_slice(b"=\"");
+                push_xml_attr(&mut self.buf, val);
+                self.buf.push(b'"');
+            }
+            self.buf.extend_from_slice(b" sqref=\"");
+            push_xml_attr(&mut self.buf, &sqref);
+            if v.body.is_empty() {
+                self.buf.extend_from_slice(b"\"/>");
+            } else {
+                self.buf.extend_from_slice(b"\">");
+                self.buf.extend_from_slice(&v.body);
+                self.buf.extend_from_slice(b"</dataValidation>");
+            }
+        }
+        self.buf.extend_from_slice(b"</dataValidations>");
+    }
+
+    /// Writes the kept `<hyperlinks>`; each external target gets a relationship
+    /// (`TargetMode="External"`) numbered from `next_rid`.
+    fn write_hyperlinks(&mut self, links: &[crate::KeptHyperlink], next_rid: &mut usize) {
+        let cap = self.cap().min(MAX_ROWS_XLSX) as u32;
+        let items: Vec<(&crate::KeptHyperlink, crate::Rect)> = links
+            .iter()
+            .filter_map(|l| Some((l, l.range.clamp(cap, MAX_COLS_XLSX)?)))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let part = self.sheets.len();
+        self.buf.extend_from_slice(b"<hyperlinks>");
+        for (l, r) in items {
+            self.buf.extend_from_slice(b"<hyperlink ref=\"");
+            self.buf.extend_from_slice(r.to_a1().as_bytes());
+            self.buf.push(b'"');
+            if let Some(t) = &l.target {
+                self.buf
+                    .extend_from_slice(format!(" r:id=\"rId{}\"", *next_rid).as_bytes());
+                self.link_rels.push((part, *next_rid, t.clone()));
+                *next_rid += 1;
+            }
+            for (name, val) in [
+                ("location", &l.location),
+                ("tooltip", &l.tooltip),
+                ("display", &l.display),
+            ] {
+                if let Some(v) = val {
+                    self.buf.extend_from_slice(format!(" {name}=\"").as_bytes());
+                    push_xml_attr(&mut self.buf, v);
+                    self.buf.push(b'"');
+                }
+            }
+            self.buf.extend_from_slice(b"/>");
+        }
+        self.buf.extend_from_slice(b"</hyperlinks>");
     }
 
     /// Picks the tables of the current feed that can be written (see `WriteBook::tables`).
@@ -1179,6 +1293,8 @@ impl Writer<'_> {
                 .any(|t| t.header_rows > 0 && t.range.r0 == row1 - 1)
         {
             fixed = self.table_headers(row1 - 1, cells);
+            // A table header is written as its column name: no rich text there.
+            self.rich_row = None;
             &fixed[..]
         } else {
             cells
@@ -1320,8 +1436,17 @@ impl Writer<'_> {
                 return Ok(());
             }
             Raw::Text(s) => {
-                let s = self.limit_text(s, row1 - 1, c);
-                let idx = self.sst.add(&s)?;
+                let rich = match (self.rich_feed, self.rich_row) {
+                    (Some(f), Some(r)) if s.len() <= MAX_CELL_CHARS => f.rich_text(r, c),
+                    _ => None,
+                };
+                let idx = match rich {
+                    Some(runs) => self.sst.add_rich(&runs)?,
+                    None => {
+                        let s = self.limit_text(s, row1 - 1, c);
+                        self.sst.add(&s)?
+                    }
+                };
                 self.cell_open(row1, c, style, Some("s"));
                 self.buf.extend_from_slice(b"<v>");
                 self.buf
@@ -1493,8 +1618,11 @@ fn write_inner(
         table_names: FxHashSet::default(),
         defined_names: book.names.iter().map(|n| n.name.to_uppercase()).collect(),
         table_parts: Vec::new(),
+        link_rels: Vec::new(),
         keep: book.keep,
         commented: Vec::new(),
+        rich_feed: None,
+        rich_row: None,
     };
     w.styles.dxfs = match book.keep {
         Some(k) if k.any_cond_formats() || book.tables.iter().any(ListObject::uses_dxfs) => {
@@ -1526,10 +1654,12 @@ fn write_inner(
         w.load_layout(*feed);
         w.begin_part()?;
         let mut err: Option<CoreError> = None;
-        let res = feed.for_each_row(cancel, &mut |_, cells| {
+        w.rich_feed = feed.has_rich_text().then_some(*feed);
+        let res = feed.for_each_row(cancel, &mut |feed_row, cells| {
             if err.is_some() {
                 return;
             }
+            w.rich_row = Some(feed_row);
             if w.done_rows % 4096 == 0 {
                 if cancel.is_cancelled() {
                     err = Some(CoreError::Cancelled);
@@ -1637,13 +1767,40 @@ fn write_inner(
     } else {
         wb.extend_from_slice(b"<workbookPr/>");
     }
-    wb.extend_from_slice(b"<bookViews><workbookView activeTab=\"0\"/></bookViews><sheets>");
+    // Split parts of one feed share its state. The active tab must be a visible sheet.
+    let state_of = |s: &SheetOut| {
+        book.sheets
+            .get(s.feed)
+            .map_or(SheetState::Visible, |f| f.state())
+    };
+    let first_visible = w
+        .sheets
+        .iter()
+        .position(|s| state_of(s) == SheetState::Visible);
+    // Excel needs one visible sheet (it repairs the file otherwise): when every sheet is
+    // hidden, the first is written visible.
+    let active = first_visible.unwrap_or(0);
+    let force_visible = first_visible.is_none() && !w.sheets.is_empty();
+    if force_visible {
+        let name = w.sheets[0].name.clone();
+        w.warn(format!(
+            "every sheet was hidden; '{name}' is saved visible (Excel needs one visible sheet)"
+        ));
+    }
+    wb.extend_from_slice(
+        format!("<bookViews><workbookView activeTab=\"{active}\"/></bookViews><sheets>").as_bytes(),
+    );
     for (i, s) in w.sheets.iter().enumerate() {
         wb.extend_from_slice(b"<sheet name=\"");
         push_xml_attr(&mut wb, &s.name);
-        wb.extend_from_slice(
-            format!("\" sheetId=\"{}\" r:id=\"rId{}\"/>", i + 1, i + 1).as_bytes(),
-        );
+        wb.extend_from_slice(format!("\" sheetId=\"{}\"", i + 1).as_bytes());
+        match state_of(s) {
+            _ if force_visible && i == 0 => {}
+            SheetState::Visible => {}
+            SheetState::Hidden => wb.extend_from_slice(b" state=\"hidden\""),
+            SheetState::VeryHidden => wb.extend_from_slice(b" state=\"veryHidden\""),
+        }
+        wb.extend_from_slice(format!(" r:id=\"rId{}\"/>", i + 1).as_bytes());
     }
     wb.extend_from_slice(b"</sheets>");
     // External links of the opened file, parts verbatim: formulas keep their `[n]`.
@@ -1730,6 +1887,15 @@ fn write_inner(
                 r,
             )?;
         }
+    }
+    // External hyperlink targets.
+    for (sheet, rid, target) in std::mem::take(&mut w.link_rels) {
+        let mut t = Vec::new();
+        push_xml_attr(&mut t, &target);
+        sheet_rels.entry(sheet).or_default().push_str(&format!(
+            "<Relationship Id=\"rId{rid}\" Type=\"{NS_R}/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
+            String::from_utf8_lossy(&t)
+        ));
     }
     // Table parts and their relationships.
     let parts = std::mem::take(&mut w.table_parts);

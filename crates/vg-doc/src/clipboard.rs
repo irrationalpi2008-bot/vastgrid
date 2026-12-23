@@ -648,7 +648,11 @@ impl Document {
                                 }),
                                 true,
                             ),
-                            None => (data.formula(r, c).map(|f| f.into_owned()), false),
+                            None => (
+                                data.formula_shown(r, c, sheet, &self.shared.range_names())
+                                    .map(|f| f.into_owned()),
+                                false,
+                            ),
                         },
                     };
                     // Copied as the formula bar shows it: renamed table columns by their
@@ -793,6 +797,9 @@ impl Document {
             return Err(DocError::Unsupported(format!(
                 "pasting {n} cells (limit {MAX_CELL_OP})"
             )));
+        }
+        for cell in &clip.cells {
+            crate::check_cell_text(&cell.input)?;
         }
         let dest = dest_range(target, pr, pc)?;
         // A paste next to a table grows it (not "Formats": nothing new is written).

@@ -941,6 +941,7 @@ fn select_all_and_a_bold_row_make_no_per_cell_entries_in_the_save_feed() {
     let backend = crate::testkit::MockBackend::default();
     let feed = crate::feed::SaveFeed {
         name: "s".into(),
+        state: Default::default(),
         sheet: S0,
         data: d.shared.sheet(S0).unwrap().data(),
         order: crate::feed::Order::All,
@@ -952,6 +953,7 @@ fn select_all_and_a_bold_row_make_no_per_cell_entries_in_the_save_feed() {
         with_header: false,
         values_for_tables: None,
         table_text: Default::default(),
+        range_names: Default::default(),
         ctx: vg_formula::ParseCtx {
             sheet: S0,
             sheet_names: vec!["s".into()],

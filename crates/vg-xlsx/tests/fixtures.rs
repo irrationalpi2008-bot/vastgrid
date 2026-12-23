@@ -100,10 +100,12 @@ fn cell_types_fixture() {
     assert_eq!(names[0].refers_to, "'Types & Formulas'!$A$1:$H$6");
     assert_eq!(names[2].scope, Some(SheetId(1)));
     assert_eq!(cell(&*b.sheet(1), 0, 0), text("Ünïcödé 😀 & <xml>"));
-    assert!(b
+    // Its rich text is carried over (not listed as lost).
+    assert!(!b
         .dropped_on_save()
         .iter()
         .any(|d| d.starts_with("rich text")));
+    assert!(b.sheet(1).has_rich_text());
 }
 
 #[test]
@@ -134,8 +136,6 @@ fn dropped_fixture() {
         "1 chart",
         "1 pivot table",
         "comments on Report",
-        "data validation on Report",
-        "hyperlinks on Report",
         "autofilter on Report",
         "sheet protection on Report",
         "hidden columns on Report",
@@ -147,6 +147,11 @@ fn dropped_fixture() {
     // Conditional formatting is carried over by the writer, so it is not reported as lost.
     assert!(!d.iter().any(|f| f.starts_with("conditional formatting")));
     assert!(b.kept_parts().has_cond_formats(0));
+    // Data validation and hyperlinks are carried over too.
+    assert!(!d.iter().any(|f| f.starts_with("data validation")), "{d:?}");
+    assert!(!d.iter().any(|f| f.starts_with("hyperlinks")), "{d:?}");
+    assert!(b.kept_parts().has_validations(0));
+    assert!(b.kept_parts().has_hyperlinks(0));
 }
 
 #[test]

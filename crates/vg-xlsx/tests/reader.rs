@@ -95,10 +95,22 @@ fn shared_strings_rich_phonetic_and_escapes() {
     assert_eq!(cell(&*t, 1, 2), text("_x0041_ literal"));
     // A1's row element said r=1, but the second cell's own reference (A2) wins.
     assert_eq!(t.info().rows, 2);
-    assert!(b
-        .dropped_on_save()
-        .iter()
-        .any(|f| f == "rich text formatting in 1 string"));
+    // The runs are kept for the save, so nothing is reported as lost.
+    assert!(
+        !b.dropped_on_save().iter().any(|f| f.contains("rich text")),
+        "{:?}",
+        b.dropped_on_save()
+    );
+    let runs = t.rich_text(0, 0).expect("rich runs kept");
+    assert!(
+        runs.contains("<b/>") && runs.contains("xml:space=\"preserve\""),
+        "{runs}"
+    );
+    assert!(
+        !runs.contains("ボールド"),
+        "phonetic runs are not carried: {runs}"
+    );
+    assert_eq!(t.rich_text(1, 0), None, "plain strings have none");
 }
 
 #[test]
@@ -369,7 +381,6 @@ fn dropped_features_are_reported() {
         "1 external link",
         "query table 'Q' on Data",
         "comments on Data",
-        "data validation on Data",
         "hidden rows on Data",
     ] {
         assert!(d.iter().any(|f| f == want), "missing {want:?} in {d:?}");
@@ -384,6 +395,10 @@ fn dropped_features_are_reported() {
     );
     assert!(b.kept_parts().has_cond_formats(0));
     assert!(!b.kept_parts().has_cond_formats(1));
+    // So are data validations.
+    assert!(!d.iter().any(|f| f.starts_with("data validation")), "{d:?}");
+    assert!(b.kept_parts().has_validations(0));
+    assert!(!b.kept_parts().has_validations(1));
     assert!(
         !d.iter().any(|f| f.contains("drawing")),
         "drawing counted via charts: {d:?}"
@@ -855,4 +870,94 @@ fn for_each_formula_is_none_while_loading() {
     let r = t.for_each_formula(&Cancel::new(), &mut |_, _, _| n += 1);
     assert!(matches!(r, Some(Ok(()))));
     assert_eq!(n, 200_000);
+}
+
+#[test]
+fn rich_text_runs_are_kept_per_cell_and_bounded() {
+    let rich = r#"<si><r><rPr><i/></rPr><t>It</t></r><r><t> is</t></r></si>"#;
+    let data = r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="inlineStr"><is><r><rPr><b/></rPr><t>In</t></r><r><t>line</t></r></is></c><c r="D1" t="inlineStr"><is><r><t>no format</t></r></is></c></row>"#;
+    let b = open_all(
+        Book::new()
+            .sheet("S", sheet_xml(data, ""))
+            .sst(&[rich, "<si><t>It is</t></si>"])
+            .build(),
+    );
+    let t = sheet0(&b);
+    assert_eq!(cell(&*t, 0, 0), text("It is"));
+    assert_eq!(cell(&*t, 0, 1), text("It is"));
+    // Same text, but only the formatted one has runs.
+    assert!(t.has_rich_text());
+    assert!(t.rich_text(0, 0).unwrap().contains("<i/>"));
+    assert_eq!(t.rich_text(0, 1), None);
+    let inline = t.rich_text(0, 2).unwrap();
+    assert!(
+        inline.contains("<b/>") && inline.contains("<t>In</t>"),
+        "{inline}"
+    );
+    assert_eq!(cell(&*t, 0, 2), text("Inline"));
+    // Runs without any formatting are plain text.
+    assert_eq!(t.rich_text(0, 3), None);
+    assert!(b.dropped_on_save().iter().all(|f| !f.contains("rich")));
+}
+
+#[test]
+fn oversized_or_too_many_rich_strings_fall_back_to_plain_text_and_are_reported() {
+    // One run bigger than the per-run cap.
+    let big = "x".repeat(20_000);
+    let huge = format!("<si><r><rPr><b/></rPr><t>{big}</t></r></si>");
+    let b = open_all(
+        Book::new()
+            .sheet(
+                "S",
+                sheet_xml(r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#, ""),
+            )
+            .sst(&[&huge])
+            .build(),
+    );
+    let t = sheet0(&b);
+    assert_eq!(cell(&*t, 0, 0), text(&big), "the text itself is kept");
+    assert_eq!(t.rich_text(0, 0), None);
+    assert!(
+        b.dropped_on_save()
+            .iter()
+            .any(|f| f.starts_with("rich text formatting in 1 cell")),
+        "{:?}",
+        b.dropped_on_save()
+    );
+}
+
+#[test]
+fn odd_runs_never_break_the_load() {
+    let deep = format!(
+        "<si><r><rPr><b/></rPr>{}<t>a</t>{}</r></si>",
+        "<x>".repeat(200),
+        "</x>".repeat(200)
+    );
+    let many = format!(
+        "<si>{}</si>",
+        "<r><rPr><b/></rPr><t>a</t></r>".repeat(5_000)
+    );
+    for item in [
+        // Well-formed but not what a run looks like: nested run, run holding a string, depth.
+        "<si><r><r><rPr><b/></rPr><t>a</t></r></r></si>",
+        "<si><r><rPr><b/></rPr><si><t>a</t></si></r></si>",
+        deep.as_str(),
+        many.as_str(),
+    ] {
+        let b = open_all(
+            Book::new()
+                .sheet(
+                    "S",
+                    sheet_xml(r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#, ""),
+                )
+                .sst(&[item, "<si><t>after</t></si>"])
+                .build(),
+        );
+        let t = sheet0(&b);
+        let _ = t.info();
+        if let Some(r) = t.rich_text(0, 0) {
+            // Whatever is kept is well formed.
+            assert!(r.starts_with("<r>") && r.ends_with("</r>"), "{item}: {r}");
+        }
+    }
 }

@@ -1179,3 +1179,48 @@ proptest! {
         prop_assert_eq!(parts.iter().map(|r| r.end - r.start).sum::<u64>(), info.rows);
     }
 }
+
+#[test]
+fn fields_over_a_cells_capacity_are_cut_in_utf16_units_with_a_note() {
+    use vg_core::MAX_CELL_CHARS;
+    let ascii = "a".repeat(MAX_CELL_CHARS + 5);
+    // 32,766 ASCII + a 4-byte char (2 units) fits exactly; the next one would not.
+    let edge = format!(
+        "{}{}{}",
+        "b".repeat(MAX_CELL_CHARS - 2),
+        "\u{1F600}",
+        "\u{1F600}"
+    );
+    let data = format!("h1,h2\n{ascii},ok\n\"{edge}\",ok\nshort,ok\n");
+    let (_d, p) = tmp_file(data.as_bytes(), "csv");
+    let t = open_plain(&p, 1 << 20, true);
+    t.wait_indexed();
+    assert!(
+        t.read_notes().is_empty(),
+        "nothing is cut before it is read"
+    );
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    t.read(0..3, 0..2, &mut |_, cells| {
+        rows.push(
+            cells
+                .iter()
+                .map(|c| match c {
+                    Raw::Text(s) => s.to_string(),
+                    v => panic!("{v:?}"),
+                })
+                .collect(),
+        )
+    })
+    .unwrap();
+    let text = |r: usize, c: usize| rows[r][c].clone();
+    assert_eq!(text(0, 0).len(), MAX_CELL_CHARS);
+    assert_eq!(text(0, 1), "ok");
+    let e = text(1, 0);
+    assert_eq!(e.encode_utf16().count(), MAX_CELL_CHARS);
+    assert!(e.ends_with('\u{1F600}'), "the char that fits stays whole");
+    assert_eq!(text(2, 0), "short");
+    let notes = t.read_notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("32767"));
+    assert_eq!(t.warnings().len(), 1);
+}

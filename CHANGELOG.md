@@ -8,6 +8,10 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- Data validation and hyperlinks of an opened XLSX are kept when it is saved (external link targets
+  as relationships). After rows or columns are inserted or deleted their ranges follow the edit and
+  deleted parts go; a validation whose formula refers to cells is dropped then, and listed in the
+  save warning.
 - External workbook references (`[1]Sheet1!A1`, `[1]Sheet1!A1:B2`, `[1]!Name`, `'[1]My Sheet'!A1`): the
   `externalLink` parts of an XLSX are read, formulas calculate from the cached values, the formula
   bar shows the linked file name (`[Book2.xlsx]Sheet1!A1`) and accepts it when the link exists, and
@@ -16,6 +20,11 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   XLSX/CSV (on request only), change a link's source, or break a link (one undo step).
 
 ### Fixed
+- Ordinary formulas of an XLSX file (a plain `<f>`, no dynamic-array flag) are evaluated with
+  legacy implicit intersection, as Excel 365 does: `=SUM(H1:H3*2)` in row 7 is `#VALUE!`, not 12.
+  The formula bar shows the intersection with `@` (`=SUM(@H1:H3*2)`), copy and fill keep it, and
+  saving writes the formula back unchanged (without `@` or `cm`). Typed formulas keep dynamic-array
+  semantics; a typed `@` is saved as `_xlfn.SINGLE`.
 - Functions now lift a single-value parameter that receives an array, as Excel 365 does:
   `SUM(COUNTIF(A1:A3,D1:D3))`, `SUMIFS`/`MAXIFS`/`MINIFS`/`AVERAGEIF(S)`/`SUMIF`/`COUNTIFS`
   criteria, the `VLOOKUP`/`HLOOKUP` index (`VLOOKUP(1,A1:C3,{2,3},0)`), `RANK`/`RANK.EQ`/

@@ -42,6 +42,7 @@ mod fill;
 mod find;
 mod format;
 mod grid;
+mod keep_remap;
 mod overlay;
 mod refs;
 mod shared;
@@ -99,6 +100,30 @@ impl From<vg_core::CoreError> for DocError {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
+
+/// Length of `s` in UTF-16 code units (what Excel counts), or None when it fits a cell.
+/// A string of at most `MAX_CELL_CHARS` bytes always fits, so ordinary input costs O(1).
+pub(crate) fn text_too_long(s: &str) -> Option<usize> {
+    if s.len() <= vg_core::MAX_CELL_CHARS {
+        return None;
+    }
+    let n: usize = s.chars().map(char::len_utf16).sum();
+    (n > vg_core::MAX_CELL_CHARS).then_some(n)
+}
+
+/// The error for text Excel would refuse: more than 32,767 characters in one cell.
+pub(crate) fn too_long_error(units: usize) -> DocError {
+    DocError::Parse(format!(
+        "Text is too long: {units} characters, but a cell holds at most {} (Excel's limit). \
+         Nothing was changed.",
+        vg_core::MAX_CELL_CHARS
+    ))
+}
+
+/// Refuses text longer than a cell holds.
+pub(crate) fn check_cell_text(s: &str) -> Result<(), DocError> {
+    text_too_long(s).map_or(Ok(()), |n| Err(too_long_error(n)))
+}
 
 #[derive(Clone, Debug)]
 pub enum SaveFormat {
@@ -315,6 +340,9 @@ pub struct Document {
     /// Excel tables (ranges follow structural edits; see `structure.rs`).
     tables: Vec<ListObject>,
     dropped: Vec<String>,
+    /// What the last XLSX save could not keep, taken from the source it was saved from (the
+    /// reopened copy of the saved file no longer knows).
+    last_save_lost: Arc<Mutex<Vec<String>>>,
     keep: Option<Arc<dyn WorkbookSource>>,
     /// The opened XLSX reader (same object as `keep`), for the parts a save carries over.
     xlsx: Option<Arc<vg_xlsx::XlsxBook>>,
@@ -379,6 +407,7 @@ impl Document {
                 SheetMeta {
                     name: "Sheet1".into(),
                     hidden: false,
+                    very_hidden: false,
                 },
                 empty_source(),
             )],
@@ -432,6 +461,7 @@ impl Document {
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
                 calc_epoch: std::sync::atomic::AtomicU64::new(0),
                 table_text: RwLock::new(Arc::new(shared::TableText::new(&opened.tables))),
+                range_names: RwLock::new(Arc::new(source::RangeNames::new(&opened.names))),
                 xf_index: Mutex::default(),
                 src_xfs: std::sync::atomic::AtomicUsize::new(opened.styles.xfs.len()),
                 link_dirty: RwLock::new(vec![false; externals.len()]),
@@ -450,6 +480,7 @@ impl Document {
             names: opened.names,
             tables: opened.tables,
             dropped: opened.dropped,
+            last_save_lost: Arc::default(),
             keep: opened.keep,
             xlsx: {
                 warm_kept(&opened.xlsx);
@@ -522,14 +553,35 @@ impl Document {
         self.xlsx.as_ref().is_none_or(|x| x.kept_ready())
     }
 
+    /// What the last XLSX save did not keep, as `dropped_on_save` listed it from the source the
+    /// file was saved from. Unlike `dropped_on_save`, it is still known after the document
+    /// reopened the saved file (which no longer has the lost features). Empty until a save
+    /// finished.
+    pub fn dropped_by_last_save(&self) -> Vec<String> {
+        self.last_save_lost
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
     /// Features the file has that this version will drop when saving as XLSX (show before save).
-    /// Cell comments and conditional formatting are carried over, and listed only for sheets
-    /// whose rows or columns were inserted or deleted.
+    /// Cell comments, conditional formatting, data validation and hyperlinks are carried over.
+    /// Comments and conditional formats are listed for sheets whose rows or columns were
+    /// inserted or deleted; so are validations that refer to cells (their formulas are not
+    /// rewritten). Validations and hyperlinks otherwise follow the edit. See also [`Self::dropped_by_last_save`].
     ///
     /// For an XLSX source this waits until every sheet has finished loading (sheet-level
     /// features are only known then), so call it when the user saves, not while opening.
     pub fn dropped_on_save(&self) -> Vec<String> {
         let mut v = self.dropped.clone();
+        // Data a source changed while reading it (CSV text cut to a cell's capacity).
+        for sh in self.shared.sheet_list() {
+            for note in sh.data().src.read_notes() {
+                if !v.contains(&note) {
+                    v.push(note);
+                }
+            }
+        }
         if let Some(book) = &self.keep {
             v.extend(book.dropped_on_save());
         }
@@ -542,8 +594,8 @@ impl Document {
                 v.push(format!("{l} of table '{}' on {name}", t.name));
             }
         }
-        // The reader assumes comments and conditional formats are carried over. They are tied
-        // to cell addresses, so what `save_job` drops is listed here.
+        // The reader assumes comments, conditional formats, validations and hyperlinks are
+        // carried over. They are tied to cell addresses, so what `save_job` drops is listed here.
         if let Some(book) = &self.xlsx {
             let kept = book.kept_parts();
             let mut edited = vec![false; kept.sheets.len()];
@@ -558,11 +610,19 @@ impl Document {
                 }
             }
             let left = filter_kept(&kept, &edited);
+            let any_edited = edited.iter().any(|e| *e);
+            let ref_ok = kept.without_reference_validations(any_edited, &edited);
             for (i, m) in self.meta.iter().enumerate().take(kept.sheets.len()) {
                 let name = m.name.as_str();
                 const WHY: &str = "rows or columns were inserted or deleted";
                 if kept.has_comments(i) && !left.has_comments(i) {
                     v.push(format!("comments on {name} ({WHY})"));
+                }
+                if kept.sheets[i].validations.len() > ref_ok.sheets[i].validations.len() {
+                    v.push(format!(
+                        "data validation on {name} (it refers to cells, and rows or columns \
+                         were inserted or deleted in the workbook)"
+                    ));
                 }
                 if kept.has_cond_formats(i) && !left.has_cond_formats(i) {
                     if edited[i] {
@@ -728,6 +788,7 @@ impl Document {
         col: Col,
         input: &str,
     ) -> Result<(), DocError> {
+        check_cell_text(input)?;
         let sh = self.sheet(sheet)?;
         let r = sh
             .state
@@ -794,6 +855,9 @@ impl Document {
     pub fn paste_tsv(&mut self, sheet: SheetId, at: (u64, Col), tsv: &str) -> Result<(), DocError> {
         let sh = self.sheet(sheet)?;
         let grid = parse_tsv(tsv);
+        for text in grid.iter().flatten() {
+            check_cell_text(text)?;
+        }
         let cells: u64 = grid.iter().map(|r| r.len() as u64).sum();
         if cells > MAX_CELL_OP {
             return Err(DocError::Unsupported(format!(
@@ -1018,7 +1082,9 @@ impl Document {
                                 c as i64 - b.range.c0 as i64,
                             )
                             .ok(),
-                        None => data.formula(top, c).map(|f| f.into_owned()),
+                        None => data
+                            .formula_shown(top, c, sheet, &self.shared.range_names())
+                            .map(|f| f.into_owned()),
                     },
                 };
                 let input = match data.edit(top, c) {
@@ -1612,6 +1678,7 @@ impl Document {
             SaveFormat::Xlsx => None,
         };
         let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
+        let states: Vec<vg_core::SheetState> = self.meta.iter().map(|m| m.state()).collect();
         if let Some(msg) = incomplete_save(&sheets, &names, csv_sheet) {
             if !allow_row_loss {
                 return Err(msg);
@@ -1676,6 +1743,12 @@ impl Document {
         }
         let split = self.xlsx_split;
         let xlsx = self.xlsx.clone();
+        let is_xlsx = matches!(format, SaveFormat::Xlsx);
+        let lost_slot = self.last_save_lost.clone();
+        if let Ok(mut l) = lost_slot.lock() {
+            l.clear();
+        }
+        let pre_dropped = self.dropped.clone();
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
             save_job(
@@ -1686,6 +1759,7 @@ impl Document {
                 scope,
                 csv_sheet,
                 &names,
+                &states,
                 &defined,
                 &tables,
                 values_for_tables.as_ref(),
@@ -1694,6 +1768,15 @@ impl Document {
                 allow_row_loss,
                 xlsx.as_deref(),
             )?;
+            if is_xlsx {
+                let mut lost = pre_dropped;
+                if let Some(b) = &xlsx {
+                    lost.extend(WorkbookSource::dropped_on_save(&**b));
+                }
+                if let Ok(mut l) = lost_slot.lock() {
+                    *l = lost;
+                }
+            }
             Ok(SaveDone {
                 target,
                 staged,
@@ -1986,6 +2069,7 @@ impl Document {
         self.kind = opened.kind;
         self.props = opened.props;
         self.names = opened.names;
+        self.shared.set_range_names(&self.names);
         self.tables = opened.tables;
         self.tables_changed();
         self.dropped = opened.dropped;
@@ -2386,6 +2470,7 @@ fn save_job(
     scope: SaveScope,
     csv_sheet: Option<SheetId>,
     names: &[String],
+    states: &[vg_core::SheetState],
     defined: &[DefinedName],
     tables: &[ListObject],
     values_for_tables: Option<&feed::TableReaders>,
@@ -2445,6 +2530,9 @@ fn save_job(
     let mut parts = Vec::new();
     // Per sheet: rows or columns were inserted/deleted, so addresses of the file moved.
     let mut moved = Vec::new();
+    // Per sheet: where the file's rows and columns went (edited sheets only), to move the
+    // validations and hyperlinks.
+    let mut remaps: Vec<Option<keep_remap::SheetRemap>> = Vec::new();
     for s in &sheets {
         if csv_sheet.is_some_and(|c| c != s.id) {
             continue;
@@ -2453,7 +2541,14 @@ fn save_job(
             .state
             .read()
             .map_err(|_| CoreError::Unsupported("poisoned".into()))?;
-        moved.push(st.data.overlay.structurally_edited());
+        let edited = st.data.overlay.structurally_edited();
+        moved.push(edited);
+        remaps.push(edited.then(|| {
+            keep_remap::SheetRemap::new(
+                st.data.overlay.file_rows.as_deref(),
+                st.data.overlay.cols_map.as_deref(),
+            )
+        }));
         let order = match (scope, &st.view) {
             (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
             _ => feed::Order::All,
@@ -2478,13 +2573,16 @@ fn save_job(
         }
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));
     }
-    // Comments and conditional formats are tied to cell addresses: carried over only for a
-    // whole-sheet save, and only for sheets whose rows and columns did not move (and, for
-    // conditional formats, only while no sheet's did, if they mention another sheet).
+    // Comments, conditional formats, data validations and hyperlinks are tied to cell addresses:
+    // carried over only for a whole-sheet save. Comments and conditional formats only for sheets
+    // whose rows and columns did not move (and, for conditional formats, only while no sheet's
+    // did, if they mention another sheet); validations and hyperlinks follow the move.
     let kept = match (format, xlsx, scope) {
-        (SaveFormat::Xlsx, Some(book), SaveScope::WholeSheet) => {
-            Some(filter_kept(&book.kept_parts(), &moved))
-        }
+        (SaveFormat::Xlsx, Some(book), SaveScope::WholeSheet) => Some(keep_remap::adjust_kept(
+            filter_kept(&book.kept_parts(), &moved),
+            &moved,
+            &remaps,
+        )),
         _ => None,
     };
     let kept = links::kept_with_links(shared, kept, format, xlsx);
@@ -2499,6 +2597,7 @@ fn save_job(
         .sum::<u64>()
         .max(1);
     ctl.set_total(total);
+    let range_names = Arc::new(source::RangeNames::new(defined));
     let feeds: Vec<feed::SaveFeed<'_>> = parts
         .into_iter()
         .map(|(id, data, order, blocks)| {
@@ -2508,6 +2607,7 @@ fn save_job(
                     .get(id.0 as usize)
                     .cloned()
                     .unwrap_or_else(|| format!("Sheet{}", id.0 + 1)),
+                state: states.get(id.0 as usize).copied().unwrap_or_default(),
                 sheet: id,
                 data,
                 order,
@@ -2523,6 +2623,7 @@ fn save_job(
                 with_header,
                 values_for_tables,
                 table_text: table_text.clone(),
+                range_names: range_names.clone(),
                 ctx: vg_formula::ParseCtx {
                     sheet: id,
                     sheet_names: names.to_vec(),
