@@ -575,7 +575,7 @@ fn a_column_format_changes_only_the_attribute_set_on_styled_source_cells() {
         inner: MemTable::synthetic(rows, 2),
         style: 0,
     };
-    let mut d = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
+    let d = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
     let yellow_date = d.shared.intern_xf(CellXf {
         numfmt_id: 14,
         fill: Some([255, 255, 0]),
@@ -675,7 +675,7 @@ fn many_merges_are_found_without_scanning_them_all() {
     assert_eq!(set.at(11, 1), Some(rng(10, 0, 11, 1)));
     assert_eq!(set.at(11, 2), None);
     // Fetching a window of a sheet with many merges only looks at the visible ones.
-    let mut d = doc(20, 4);
+    let d = doc(20, 4);
     d.shared
         .sheet(S0)
         .unwrap()
@@ -739,7 +739,7 @@ fn file_column_defaults_apply_to_empty_cells_only() {
         inner: MemTable::from_rows(None, rows),
         style: 0,
     };
-    let mut d = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
+    let d = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
     let id = d.shared.intern_xf(CellXf {
         fill: Some([1, 2, 3]),
         ..CellXf::default()
@@ -772,7 +772,6 @@ fn file_column_defaults_apply_to_empty_cells_only() {
         Some([1, 2, 3]),
         "below the data"
     );
-    let _ = &mut d;
 }
 
 #[test]

@@ -225,10 +225,6 @@ enum Target {
 /// The sheet state a style operation reads.
 struct Ctx {
     data: Arc<LogicalTable>,
-    /// Number of view rows.
-    len: u64,
-    /// Columns of the sheet.
-    cols: Col,
     has_view: bool,
     src_defaults: crate::overlay::SrcDefaults,
     /// Logical rows of the requested view rows (empty when too many to list).
@@ -248,8 +244,6 @@ impl Document {
         };
         Ok(Ctx {
             data: st.data.clone(),
-            len: st.view_len(),
-            cols: st.data.cols(),
             has_view: st.view.is_some(),
             src_defaults: crate::overlay::SrcDefaults::new(&*st.data.src),
             rows_of,

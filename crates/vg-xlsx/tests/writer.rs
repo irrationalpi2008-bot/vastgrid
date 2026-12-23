@@ -55,6 +55,7 @@ fn styles() -> StyleSheet {
                 ..Default::default()
             },
         ],
+        default_font: None,
     }
 }
 

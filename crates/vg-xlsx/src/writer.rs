@@ -1824,6 +1824,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            default_font: None,
         };
         let s = StyleOut::build(&st);
         assert_eq!(s.numfmts, vec![(164, "0.000".into()), (165, "yyyy".into())]);
