@@ -2172,3 +2172,9 @@ note = "delimiter array from the end"
 formula = "TEXTAFTER(\"a-b_c\",{\"_\",\"-\"},2)"
 expected = "c"
 status = "verified"
+
+[[case]]
+formula = "BAHTTEXT(1000001)"
+expected = "หนึ่งล้านเอ็ดบาทถ้วน"
+status = "unverified"
+note = "a final 1 after a million is read เอ็ด (standard Thai reading); not in the documentation"
