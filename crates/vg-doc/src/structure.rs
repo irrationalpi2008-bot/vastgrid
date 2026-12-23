@@ -40,7 +40,10 @@
 //!   (`crate::shared::TableText`). References to a table deleted whole are left as they are
 //!   and evaluate to `#REF!`. The engine gets the new tables and recalculates the formulas
 //!   whose references resolve differently. Typing over a table's header cell renames the
-//!   column the same way, keeping the old name as an alias (`Document::header_followup`).
+//!   column the same way, keeping the old name as an alias (`Document::header_followup`) While an earlier or
+//!   deleted name is held this way (until the file is saved and reopened, which rewrites the
+//!   text), a header edit giving another column that name gets a number instead (`Qty2`,
+//!   shown in the cell), so references written with it never silently change meaning.
 //!
 //! A formula that cannot be parsed and is affected (on the edited sheet, or mentioning it)
 //! makes the edit fail with a message naming the cell, rather than being left silently wrong.
@@ -1667,7 +1670,8 @@ pub(crate) fn adjust_tables(
                         )));
                     }
                 }
-            } else {
+            } else if end >= lo {
+                // The delete reaches into the table (one entirely left of it only moves it).
                 let first = (ax.at.max(lo) - lo) as usize;
                 let last = (end.min(hi) - lo) as usize;
                 if first <= last && last < nt.columns.len() {

@@ -1364,6 +1364,11 @@ fn tables_follow_column_edits() {
     assert_eq!(span(&t), (1, 0, 5, 1));
     let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["B", "C"]);
+    // Deleting columns left of it moves it, dropping none.
+    let left = adjusted(false, false, 0, 1).unwrap().unwrap();
+    assert_eq!(span(&left), (1, 0, 5, 2));
+    assert_eq!(left.columns.len(), 3);
+    assert!(left.removed_columns.is_empty());
     // A deleted column is remembered (references to it are #REF!), with its earlier names.
     assert_eq!(t.removed_columns, ["A"]);
     let mut renamed = table();

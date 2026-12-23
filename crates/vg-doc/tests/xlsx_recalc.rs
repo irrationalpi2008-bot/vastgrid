@@ -1878,3 +1878,47 @@ fn view_export_writes_every_table_reader_as_a_value() {
     }
     assert_eq!(edit_text(&again, S0, 8, 0), "=A2+1");
 }
+
+/// While a column's earlier name still means it (until the file is saved and reopened), a
+/// header edit giving another column that name gets a number instead: `Sales[Qty]` written
+/// before keeps its meaning. Once saved over the open file, the name is free again.
+#[test]
+fn earlier_column_names_stay_reserved_until_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    two_tables_book(&path, None);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 0, "X");
+    set(&mut doc, S0, 0, 1, "qty");
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["X", "qty2"]);
+    assert_eq!(text(&doc, S0, 0, 1), "qty2");
+    assert_eq!(edit_text(&doc, S0, 0, 3), "=SUM(Sales[X])");
+    expect(&mut doc, S0, 0, 3, "6");
+    // The same for a deleted column's name.
+    doc.delete_cols(S0, 1, 1).unwrap();
+    set(&mut doc, S0, 0, 0, "Price");
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["Price2"]);
+    assert_eq!(text(&doc, S0, 0, 0), "Price2");
+    for _ in 0..3 {
+        assert!(doc.undo());
+    }
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["X", "Price"]);
+    assert_eq!(doc.tables()[0].columns[0].aliases, ["Qty"]);
+    // Saved over the open file: the text names X, the alias is gone, Qty is free.
+    save_xlsx(&mut doc, &path);
+    wait(&mut doc, "reopened", |d| {
+        d.tables()[0].columns[0].aliases.is_empty() && d.source_formulas_ready()
+    });
+    settle(&mut doc);
+    assert_eq!(edit_text(&doc, S0, 0, 3), "=SUM(Sales[X])");
+    set(&mut doc, S0, 0, 1, "Qty");
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["X", "Qty"]);
+    assert_eq!(text(&doc, S0, 0, 1), "Qty");
+    expect(&mut doc, S0, 0, 3, "6");
+    assert_eq!(edit_text(&doc, S0, 0, 3), "=SUM(Sales[X])");
+    expect(&mut doc, S0, 0, 4, "300");
+}
