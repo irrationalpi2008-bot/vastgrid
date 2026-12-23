@@ -1358,6 +1358,69 @@ fn stored_3d_references_recalculate_follow_edits_and_round_trip() {
 }
 
 #[test]
+fn undo_and_redo_of_structural_edits_under_3d_readers_recalculate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("3d-undo.xlsx");
+    let month = |b2: f64, b3: f64| {
+        vec![
+            vec![None],
+            vec![None, Some(C::Num(b2))],
+            vec![None, Some(C::Num(b3))],
+        ]
+    };
+    write(
+        &path,
+        vec![
+            ("Jan", month(1.0, 0.0)),
+            ("Feb", month(2.0, 8.0)),
+            ("Mar", month(4.0, 0.0)),
+            (
+                "Sum",
+                vec![
+                    vec![Some(C::F("SUM(Jan:Mar!B2)", Some(7.0)))],
+                    vec![Some(C::F("MAX(Jan:Mar!$B$2)*10", Some(40.0)))],
+                ],
+            ),
+        ],
+    );
+    let (feb, sum) = (SheetId(1), SheetId(3));
+    let mut doc = open_ready(&path);
+    // A typed reader too (evaluated, not cached).
+    set(&mut doc, sum, 2, 0, "=PRODUCT(Jan:Mar!B2)");
+    expect(&mut doc, sum, 2, 0, "8");
+    let check = |doc: &mut Document, a1: &str, a2: &str, a3: &str| {
+        expect(doc, sum, 0, 0, a1);
+        expect(doc, sum, 1, 0, a2);
+        expect(doc, sum, 2, 0, a3);
+        assert_eq!(doc.grid(sum).edit_text(0, 0), "=SUM(Jan:Mar!B2)");
+        assert_eq!(doc.grid(sum).edit_text(1, 0), "=MAX(Jan:Mar!$B$2)*10");
+        assert_eq!(doc.grid(sum).edit_text(2, 0), "=PRODUCT(Jan:Mar!B2)");
+    };
+    // A row inserted above B2 on Feb: Feb!B2 is empty now (PRODUCT skips it).
+    doc.insert_rows(feb, 1, 1).unwrap();
+    check(&mut doc, "5", "40", "4");
+    assert!(doc.undo());
+    check(&mut doc, "7", "40", "8");
+    assert!(doc.redo());
+    check(&mut doc, "5", "40", "4");
+    assert!(doc.undo());
+    check(&mut doc, "7", "40", "8");
+    // Feb's row 2 deleted: its 8 moves up into B2.
+    doc.delete_rows(feb, 1, 1).unwrap();
+    check(&mut doc, "13", "80", "32");
+    assert!(doc.undo());
+    check(&mut doc, "7", "40", "8");
+    assert!(doc.redo());
+    check(&mut doc, "13", "80", "32");
+    // An edit below the cell the readers use changes nothing.
+    doc.insert_rows(feb, 5, 3).unwrap();
+    check(&mut doc, "13", "80", "32");
+    assert!(doc.undo());
+    assert!(doc.undo());
+    check(&mut doc, "7", "40", "8");
+}
+
+#[test]
 fn defined_names_follow_inserted_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("names-rows.xlsx");

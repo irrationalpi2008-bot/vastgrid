@@ -37,6 +37,11 @@ pub(crate) trait Host {
     fn spill_range(&self, _ev: &Ev<'_>, _s: SheetId, _at: CellRef) -> Option<CellRange> {
         None
     }
+    /// Formula text of the cell (no leading `=`); None when it holds no formula or the host does
+    /// not track formulas. May flag `ev` as aborted when the answer is not available yet.
+    fn formula_text(&self, _ev: &Ev<'_>, _s: SheetId, _at: CellRef) -> Option<String> {
+        None
+    }
 }
 
 /// Host over a bare `CellProvider`.
@@ -90,12 +95,20 @@ pub(crate) struct Ev<'a> {
     pub cancel: Option<&'a Cancel>,
     /// Set when a needed formula cell was not computed yet (the engine retries later).
     pub aborted: Cell<bool>,
-    /// References resolved during evaluation (dynamic dependency discovery).
+    /// References resolved during evaluation (dynamic dependency discovery), at most
+    /// [`MAX_DEPS`]; see [`Ev::dep`].
     pub deps: RefCell<Vec<SheetRange>>,
+    /// The members of `deps` (O(1) deduplication).
+    pub(crate) dep_seen: RefCell<rustc_hash::FxHashSet<SheetRange>>,
+    /// References resolved past [`MAX_DEPS`], merged into one bounding range per sheet (a
+    /// superset: the formula still recalculates when any of them changes).
+    pub coarse_deps: RefCell<rustc_hash::FxHashMap<SheetId, CellRange>>,
     /// The ranges of `deps` read through a 3D reference (one per covered sheet). A structural
     /// edit does not rewrite a 3D reference, so the engine indexes even their single cells as
     /// ranges, to find their readers when the cells move.
-    pub cube_deps: RefCell<Vec<SheetRange>>,
+    /// A set: deduplicated in O(1) and never capped, so no 3D cell falls back to the point
+    /// index.
+    pub cube_deps: RefCell<rustc_hash::FxHashSet<SheetRange>>,
     /// A volatile function was called.
     pub volatile: Cell<bool>,
     /// Offset applied to relative references (formula blocks evaluate one template).
@@ -142,6 +155,9 @@ pub(crate) const CUBE_FUNCTIONS: [&str; 24] = [
     "STDEV", "STDEV.P", "STDEV.S", "STDEVA", "STDEVP", "STDEVPA", "SUM", "VAR", "VAR.P", "VAR.S",
     "VARA", "VARP", "VARPA", "VSTACK",
 ];
+
+/// Distinct references an evaluation records exactly (see [`Ev::dep`]).
+pub(crate) const MAX_DEPS: usize = 4096;
 
 fn verr(e: ErrorKind) -> Value {
     Value::Error(e)
@@ -438,7 +454,9 @@ impl<'a> Ev<'a> {
             cancel: None,
             aborted: Cell::new(false),
             deps: RefCell::new(Vec::new()),
-            cube_deps: RefCell::new(Vec::new()),
+            dep_seen: RefCell::new(rustc_hash::FxHashSet::default()),
+            coarse_deps: RefCell::new(rustc_hash::FxHashMap::default()),
+            cube_deps: RefCell::new(rustc_hash::FxHashSet::default()),
             volatile: Cell::new(false),
             shift: (0, 0),
             dynamic: false,
@@ -450,11 +468,49 @@ impl<'a> Ev<'a> {
         }
     }
 
+    /// Records a reference the formula read. The first [`MAX_DEPS`] distinct ones are kept
+    /// exactly; later ones are merged into a bounding range per sheet ([`Ev::coarse_dep`]),
+    /// never dropped: a formula must recalculate when anything it read changes.
     pub(crate) fn dep(&self, sr: SheetRange) {
-        let mut d = self.deps.borrow_mut();
-        if d.len() < 4096 && !d.contains(&sr) {
-            d.push(sr);
+        if self.dep_seen.borrow().contains(&sr) {
+            return;
         }
+        let mut d = self.deps.borrow_mut();
+        if d.len() < MAX_DEPS {
+            d.push(sr);
+            self.dep_seen.borrow_mut().insert(sr);
+        } else {
+            drop(d);
+            self.coarse_dep(sr);
+        }
+    }
+
+    /// Widens the bounding range of the references past [`MAX_DEPS`] on `sr.sheet` to cover
+    /// `sr`.
+    pub(crate) fn coarse_dep(&self, sr: SheetRange) {
+        self.coarse_deps
+            .borrow_mut()
+            .entry(sr.sheet)
+            .and_modify(|b| {
+                b.r0 = b.r0.min(sr.range.r0);
+                b.c0 = b.c0.min(sr.range.c0);
+                b.r1 = b.r1.max(sr.range.r1);
+                b.c1 = b.c1.max(sr.range.c1);
+            })
+            .or_insert(sr.range);
+    }
+
+    /// The bounding ranges of the references past [`MAX_DEPS`] (see [`Ev::dep`]), taken, in
+    /// sheet order (stable, so an unchanged set is not re-registered).
+    pub(crate) fn take_coarse_deps(&self) -> Vec<SheetRange> {
+        let mut v: Vec<SheetRange> = self
+            .coarse_deps
+            .take()
+            .into_iter()
+            .map(|(sheet, range)| SheetRange { sheet, range })
+            .collect();
+        v.sort_unstable_by_key(|sr| sr.sheet);
+        v
     }
 
     /// Evaluates a whole formula and collapses the result to a cell value.
@@ -583,12 +639,7 @@ impl<'a> Ev<'a> {
         let v: Vec<SheetRange> = (lo.0..=hi.0)
             .map(|s| self.resolve_on(&r, SheetId(s)))
             .collect();
-        let mut cube = self.cube_deps.borrow_mut();
-        for sr in &v {
-            if cube.len() < 4096 && !cube.contains(sr) {
-                cube.push(*sr);
-            }
-        }
+        self.cube_deps.borrow_mut().extend(v.iter().copied());
         Ok(v)
     }
 
@@ -1548,6 +1599,9 @@ impl EvalCtx for SkipSubtotals<'_, '_> {
     fn used_range(&self, sheet: SheetId) -> CellRange {
         self.ev.used_range(sheet)
     }
+    fn formula_text(&self, sheet: SheetId, at: CellRef) -> Option<String> {
+        self.ev.formula_text(sheet, at)
+    }
     fn rand(&self) -> f64 {
         self.ev.rand()
     }
@@ -1768,6 +1822,9 @@ impl EvalCtx for Ev<'_> {
     }
     fn cancelled(&self) -> bool {
         self.cancel.is_some_and(Cancel::is_cancelled)
+    }
+    fn formula_text(&self, sheet: SheetId, at: CellRef) -> Option<String> {
+        self.host.formula_text(self, sheet, at)
     }
 }
 

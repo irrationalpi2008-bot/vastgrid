@@ -299,7 +299,16 @@ pub fn parse(src: &str, ctx: &ParseCtx) -> Result<Expr, ParseError> {
 /// Canonical text without leading '='.
 pub fn print(e: &Expr) -> String {
     let mut s = String::new();
-    parse::print_into(&mut s, e);
+    parse::print_into(&mut s, e, false);
+    s
+}
+
+/// Like [`print`] for showing to the user (FORMULATEXT): `A1#` and `@A1:A3` instead of the
+/// stored `ANCHORARRAY(A1)` / `SINGLE(A1:A3)` calls, and numbers as Excel's General format
+/// writes them (15 significant digits, `1E+20`). Not for the XLSX writer.
+pub fn print_display(e: &Expr) -> String {
+    let mut s = String::new();
+    parse::print_into(&mut s, e, true);
     s
 }
 /// Copy/fill/shared-formula translation: relative parts move, `$` parts stay, off-grid => #REF!.
