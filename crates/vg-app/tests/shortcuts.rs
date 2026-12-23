@@ -4,6 +4,8 @@
 use egui::{Event, Key, Modifiers};
 #[path = "common/keys.rs"]
 mod keys;
+#[path = "common/wait.rs"]
+mod wait;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use keys::chord;
@@ -59,29 +61,7 @@ fn cmd_shift() -> Modifiers {
 
 impl Ui {
     fn settle(&mut self) {
-        self.h.run_steps(4);
-        let deadline = Instant::now() + T;
-        loop {
-            assert!(self.h.state().wait_for_fetch(T), "viewport fetch timed out");
-            self.h.run_steps(4);
-            let busy = self
-                .h
-                .state()
-                .host()
-                .is_some_and(|h| h.job_status().is_some())
-                || self.h.state().jump_pending();
-            let fetched = self
-                .h
-                .state()
-                .service()
-                .is_none_or(|s| s.generation() >= self.h.state().grid.last_gen);
-            if (!busy && fetched) || Instant::now() > deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-        self.h.run_steps(4);
+        wait::settle(&mut self.h);
     }
 
     fn app(&self) -> &VastgridApp {
@@ -337,6 +317,9 @@ impl DocumentHost for SlowHost {
             });
         }
         self.inner.job_status()
+    }
+    fn busy(&self) -> bool {
+        self.model.hang_copy.load(Ordering::Relaxed) || self.inner.busy()
     }
     fn cancel_jobs(&mut self) {
         self.model.hang_copy.store(false, Ordering::Relaxed);
@@ -904,11 +887,9 @@ fn open_recent_greys_out_missing_files() {
     ui.h.get_by_label("Open Recent").click();
     ui.h.run_steps(2);
     // The existence check runs off the UI thread; its answer arrives a few frames later.
-    let deadline = Instant::now() + T;
-    while ui.app().recent_missing().is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-        ui.h.run_steps(1);
-    }
+    wait::until(&mut ui.h, "the recent-files check", |a| {
+        !a.recent_missing().is_empty()
+    });
     ui.h.run_steps(2);
     assert!(ui.app().recent_missing().contains(&gone));
     assert!(!ui.app().recent_missing().contains(&kept));
@@ -1359,11 +1340,7 @@ fn a_jump_survives_indexing_finishing() {
     model.epoch_bump.store(6, Ordering::Relaxed);
     ui.h.step();
     model.delay_ms.store(0, Ordering::Relaxed);
-    let deadline = Instant::now() + T;
-    while ui.app().jump_pending() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-        ui.h.step();
-    }
+    wait::until(&mut ui.h, "the Ctrl+Down jump", |a| !a.jump_pending());
     assert_eq!(ui.active(), (9, 1), "the jump landed");
     // Once the count is exact, an epoch change (an edit) still cancels a running jump.
     model.delay_ms.store(300, Ordering::Relaxed);

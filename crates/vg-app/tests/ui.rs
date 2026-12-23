@@ -49,33 +49,10 @@ fn app(demo: Option<(u64, Col)>, theme: ThemeChoice) -> Ui {
 }
 
 impl Ui {
-    /// Runs frames until the viewport service delivered the visible cells and background jobs
-    /// reported back.
+    /// Runs frames until the viewport fetch, host jobs (selection summaries included) and
+    /// Ctrl+Arrow jumps are done; fails the test if they take longer than `wait::TIMEOUT`.
     fn settle(&mut self) {
-        self.h.run_steps(4);
-        let deadline = Instant::now() + T;
-        loop {
-            assert!(self.h.state().wait_for_fetch(T), "viewport fetch timed out");
-            self.h.run_steps(4);
-            let busy = self
-                .h
-                .state()
-                .host()
-                .is_some_and(|h| h.job_status().is_some());
-            let fetched = self
-                .h
-                .state()
-                .service()
-                .is_none_or(|s| s.generation() >= self.h.state().grid.last_gen);
-            let jumping = self.h.state().jump_pending();
-            if (!busy && fetched && !jumping) || Instant::now() > deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // Background summaries are reported through `poll`; give them a frame.
-        std::thread::sleep(Duration::from_millis(20));
-        self.h.run_steps(4);
+        common::wait::settle(&mut self.h);
     }
 
     fn app(&self) -> &VastgridApp {
@@ -175,6 +152,37 @@ fn demo_first_screen() {
     );
     assert_eq!(ui.app().title(), "Demo 1,000 x 12 — vastgrid");
     ui.snapshot("demo_first_screen");
+}
+
+/// `background_work` (what `settle` waits on) names a queued open and covers the selection
+/// summary, which the status bar's job display leaves out: whenever a multi-cell selection has
+/// no summary yet, the app still reports work to wait for.
+#[test]
+fn background_work_covers_opening_and_the_selection_summary() {
+    let fresh = VastgridApp::new(AppOptions {
+        args: Args {
+            file: None,
+            demo: Some((1000, 12)),
+        },
+        ..AppOptions::default()
+    });
+    assert_eq!(fresh.background_work(), Some("opening a document"));
+    let mut ui = app(Some((1000, 12)), ThemeChoice::Light);
+    assert_eq!(ui.app().background_work(), None);
+    for key in [Key::ArrowDown, Key::ArrowRight, Key::ArrowDown] {
+        ui.h.press_key_modifiers(Modifiers::SHIFT, key);
+        for _ in 0..3 {
+            ui.h.step();
+            let a = ui.app();
+            if a.grid.sel.cell_count() > 1 && a.summary().is_none() {
+                assert!(a.background_work().is_some(), "summary pending");
+            }
+        }
+    }
+    ui.settle();
+    assert_eq!(ui.app().background_work(), None);
+    assert_eq!(ui.app().grid.sel.cell_count(), 6);
+    assert!(ui.app().summary().is_some(), "summary delivered");
 }
 
 #[test]

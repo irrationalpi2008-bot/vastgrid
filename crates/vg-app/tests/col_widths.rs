@@ -1,9 +1,10 @@
 //! Custom column widths follow column insert/delete and come back with undo/redo, through the
 //! real app on a CSV document.
 #![cfg(feature = "doc")]
+#[path = "common/wait.rs"]
+mod wait;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
-use std::time::{Duration, Instant};
 use vg_app::args::Args;
 use vg_app::{AppOptions, VastgridApp};
 
@@ -31,18 +32,7 @@ fn open() -> (tempfile::TempDir, H) {
 }
 
 fn settle(h: &mut H) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        h.run_steps(4);
-        h.state().wait_for_fetch(Duration::from_secs(5));
-        let busy = h.state().host().is_some_and(|x| x.job_status().is_some());
-        if !busy || Instant::now() > deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::thread::sleep(Duration::from_millis(30));
-    h.run_steps(4);
+    wait::settle(h);
 }
 
 fn key(h: &mut H, key: Key) {

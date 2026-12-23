@@ -677,7 +677,11 @@ fn csv_formatted_budgets() {
         "csv formatted",
     );
     let wait = Instant::now();
-    while b.indexing() && wait.elapsed() < Duration::from_secs(60) {
+    while b.indexing() {
+        assert!(
+            wait.elapsed() < Duration::from_secs(60),
+            "csv formatted: still loading after 60 s (whole-column formatting needs the file)"
+        );
         b.frame();
         std::thread::sleep(Duration::from_millis(16));
     }
@@ -764,10 +768,20 @@ fn xlsx_many_merges_budgets() {
         b.frame();
         std::thread::sleep(Duration::from_millis(16));
     }
-    // Let the sheet finish loading (merges are read after the cells).
-    for _ in 0..50 {
+    // Let the sheet finish loading (merges are read after the cells): wait until they are in.
+    let first = CellRange {
+        r0: 0,
+        c0: 0,
+        r1: 0,
+        c1: 1,
+    };
+    while !b.app().host().is_some_and(|h| h.is_merged(first)) {
+        assert!(
+            wait.elapsed() < Duration::from_secs(120),
+            "xlsx merges: merged cells not loaded after 120 s"
+        );
         b.frame();
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(16));
     }
     let run = scroll_workload(&mut b, frames, 0x5eed_0005);
     run.print("xlsx merges");

@@ -1,10 +1,11 @@
 //! Paste Special, the fill handle and the open-time info bar, through the real app on a CSV
 //! document (the demo host has none of them).
 #![cfg(feature = "doc")]
+#[path = "common/wait.rs"]
+mod wait;
 use egui::{pos2, Event, Key, Modifiers, PointerButton};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use std::time::{Duration, Instant};
 use vg_app::args::Args;
 use vg_app::{AppOptions, VastgridApp};
 use vg_grid::Selection;
@@ -31,18 +32,7 @@ fn open(body: &str) -> (tempfile::TempDir, Harness<'static, VastgridApp>) {
 }
 
 fn settle(h: &mut Harness<'static, VastgridApp>) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        h.run_steps(4);
-        h.state().wait_for_fetch(Duration::from_secs(5));
-        let busy = h.state().host().is_some_and(|x| x.job_status().is_some());
-        if !busy || Instant::now() > deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::thread::sleep(Duration::from_millis(30));
-    h.run_steps(4);
+    wait::settle(h);
 }
 
 fn text(h: &Harness<'static, VastgridApp>, r: u64, c: u32) -> String {
@@ -151,11 +141,7 @@ fn double_click_handle(h: &mut Harness<'static, VastgridApp>, col: u32, last: u6
         });
     }
     h.step();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && (h.state().fill_down_pending() || h.state().jump_pending()) {
-        h.run_steps(2);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // `settle` waits for the fill-handle search and any jump too.
     settle(h);
 }
 

@@ -72,6 +72,10 @@ pub const MAX_CELL_OP: u64 = 4_000_000;
 /// Fill-down of a formula over more rows than this becomes a virtual calculated column.
 pub const BLOCK_MIN_ROWS: u64 = 10_000;
 
+/// The largest `DocEvent::IndexProgress` fraction of a sheet that is still loading (1.0 is
+/// reported only once it is done).
+const LOADING_MAX_FRACTION: f32 = 0.999;
+
 #[derive(Debug)]
 pub enum DocError {
     Core(vg_core::CoreError),
@@ -152,6 +156,8 @@ pub enum JobResult {
 
 #[derive(Debug, Clone)]
 pub enum DocEvent {
+    /// Loading progress of a sheet: `fraction` is 1.0 exactly when the sheet finished loading
+    /// (and below 1.0 until then, even once every byte was read).
     IndexProgress {
         sheet: SheetId,
         fraction: f32,
@@ -2156,10 +2162,14 @@ impl Document {
                 out.push(DocEvent::RowsGrown(id));
             }
             if !info.done || !seen.1 {
+                // 1.0 means "loaded": a source may have read every byte before it is done
+                // (vg-csv publishes the byte count before its done flag), so hold just below
+                // until it is. That also makes `done` itself always change the fraction, and so
+                // always reported.
                 let f = if info.done {
                     1.0
                 } else {
-                    info.progress.fraction()
+                    info.progress.fraction().min(LOADING_MAX_FRACTION)
                 };
                 if (f - seen.2).abs() > f32::EPSILON {
                     out.push(DocEvent::IndexProgress {

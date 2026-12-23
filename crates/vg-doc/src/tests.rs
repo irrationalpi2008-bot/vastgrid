@@ -868,6 +868,37 @@ fn num_rows(n: u64) -> Vec<Vec<Value>> {
     (0..n).map(|i| vec![Value::Number(i as f64)]).collect()
 }
 
+/// `IndexProgress` reaches 1.0 only once the sheet is done. A source can report all of its
+/// bytes read (progress 1.0) before it finishes (vg-csv publishes the byte count before it
+/// sets its done flag); hosts take 1.0 to mean loaded, so reporting it early made the app look
+/// idle while edits that need the whole file (merging) were still refused, and the real end
+/// of loading was never reported because the fraction did not change.
+#[test]
+fn index_progress_is_one_only_when_done() {
+    let fractions = |evs: Vec<DocEvent>| -> Vec<f32> {
+        evs.into_iter()
+            .filter_map(|e| match e {
+                DocEvent::IndexProgress { fraction, .. } => Some(fraction),
+                _ => None,
+            })
+            .collect()
+    };
+    // `Loading` takes its progress from a MemTable (always 1/1) but is not done yet.
+    let src = Loading::new(num_rows(100), 10, Duration::ZERO);
+    assert_eq!(src.info().progress.fraction(), 1.0);
+    assert!(!src.info().done);
+    let mut doc = mock_from_table(src.clone(), noop());
+    let before = fractions(doc.poll());
+    assert!(
+        !before.is_empty() && before.iter().all(|&f| f < 1.0),
+        "{before:?}"
+    );
+    assert!(fractions(doc.poll()).is_empty());
+    src.finish();
+    assert_eq!(fractions(doc.poll()), vec![1.0]);
+    assert!(fractions(doc.poll()).is_empty());
+}
+
 /// Review #2: a whole-sheet save of a file that is still indexing waits for all its rows
 /// instead of writing only the rows indexed so far.
 #[test]
