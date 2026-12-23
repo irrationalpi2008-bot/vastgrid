@@ -380,7 +380,7 @@ impl Ev<'_> {
                 Some(self.ref_array_full(&sr))
             }
             R::Ref(_) => None,
-            R::Union(_) => Some(err(ErrorKind::Value)),
+            R::Union(_) | R::Cube(_) => Some(err(ErrorKind::Value)),
         }
     }
 
@@ -621,7 +621,7 @@ impl Ev<'_> {
         let v = match self.eval_any(e, false) {
             Bound::Val(R::V(v)) => v,
             Bound::Val(R::Ref(sr)) => self.ref_array_full(&sr),
-            Bound::Val(R::Union(_)) | Bound::Fn(_) => return Err(ErrorKind::Value),
+            Bound::Val(R::Union(_) | R::Cube(_)) | Bound::Fn(_) => return Err(ErrorKind::Value),
             Bound::Omitted => Value::Empty,
         };
         let a = match v {
@@ -645,7 +645,7 @@ impl Ev<'_> {
         let v = match b {
             Bound::Val(R::V(v)) => v,
             Bound::Val(R::Ref(sr)) => self.ref_array_full(&sr),
-            Bound::Val(R::Union(_)) => return Ok(err(ErrorKind::Value)),
+            Bound::Val(R::Union(_) | R::Cube(_)) => return Ok(err(ErrorKind::Value)),
             Bound::Fn(_) => return Err(ErrorKind::Calc),
             Bound::Omitted => Value::Empty,
         };
@@ -663,7 +663,7 @@ impl Ev<'_> {
         let v = match self.eval_any(e, false) {
             Bound::Val(R::V(v)) => first_of(v),
             Bound::Val(R::Ref(sr)) => first_of(self.ref_array_full(&sr)),
-            Bound::Val(R::Union(_)) | Bound::Fn(_) => return Err(ErrorKind::Value),
+            Bound::Val(R::Union(_) | R::Cube(_)) | Bound::Fn(_) => return Err(ErrorKind::Value),
             Bound::Omitted => Value::Empty,
         };
         to_number(&v, Locale::en_us()).map(f64::trunc)
@@ -848,9 +848,9 @@ pub(crate) type DefinedCheck<'a> = &'a dyn Fn(&str) -> Option<Result<(), crate::
 
 /// The first construct of `e` the evaluator cannot calculate (see [`crate::Unsupported`]):
 /// a name that no LET/LAMBDA of the formula binds and that is not a defined name `defined`
-/// accepts (an unknown name, or the first sheet of a 3D reference `Sheet1:Sheet3!A1`), a
-/// function that is neither registered, nor a special form, nor a defined name (add-in, cube,
-/// web and pivot functions), or a range between references on different sheets. Scoping is
+/// accepts, a function that is neither registered, nor a special form, nor a defined name
+/// (add-in, cube, web and pivot functions), a range between references on different sheets,
+/// or a reference operator (range, intersection, union) applied to a 3D reference. Scoping is
 /// approximated: a name bound anywhere in the formula counts as bound.
 pub(crate) fn unsupported_in(
     e: &Expr,
@@ -974,8 +974,18 @@ fn check(
         }
         Expr::Unary(_, a) | Expr::Percent(a) => check(a, reg, bound, defined, out),
         Expr::Binary(op, a, b) => {
+            let is_3d = |e: &Expr| matches!(e, Expr::Ref(r) if r.is_3d());
+            let ref_op = matches!(
+                op,
+                crate::BinOp::Range | crate::BinOp::Intersect | crate::BinOp::Union
+            );
+            if ref_op && (is_3d(a) || is_3d(b)) {
+                // A reference operator applied to a 3D reference.
+                *out = Some(crate::Unsupported::Reference);
+                return;
+            }
             match (op, &**a, &**b) {
-                // `S1!A1:S2!B2`, and `S1:S2!A1` (parsed as the name S1, a range, S2!A1).
+                // `S1!A1:S2!B2`, and `x:S2!A1` (the name x, a range, S2!A1).
                 (crate::BinOp::Range, Expr::Ref(x), Expr::Ref(y)) if x.sheet != y.sheet => {
                     *out = Some(crate::Unsupported::Reference);
                     return;

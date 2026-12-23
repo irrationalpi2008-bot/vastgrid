@@ -44,6 +44,9 @@
 //!   deleted name is held this way (until the file is saved and reopened, which rewrites the
 //!   text), a header edit giving another column that name gets a number instead (`Qty2`,
 //!   shown in the cell), so references written with it never silently change meaning.
+//!   A table's filter and sort settings follow their columns (`vg_core::ListFilter`); those of
+//!   a deleted column are dropped and listed by `Document::dropped_on_save`.
+//!   Typing next to a table grows it (see `crate::autoexpand`).
 //!   Everything that shows or hands out formula text (formula bar, find/replace in
 //!   formulas, copy) and saving read it with the current names; edits inside the session
 //!   (fill, moves) may keep the earlier names, which still resolve.
@@ -199,7 +202,16 @@ impl Document {
                 )));
             }
         }
-        let tables = adjust_tables(&self.tables, sheet, ax)?.map(|new| (self.tables.clone(), new));
+        let tables = {
+            let mut new = adjust_tables(&self.tables, sheet, ax)?;
+            // Calculated-column and totals formulas hold cell references too.
+            let mut moved = new.clone().unwrap_or_else(|| self.tables.clone());
+            adjust_table_refs(&mut moved, &self.tables, &names, sheet, &edit);
+            if new.is_some() || moved != self.tables {
+                new = Some(moved);
+            }
+            new.map(|new| (self.tables.clone(), new))
+        };
         let src_formulas = self.source_formulas(&sheets, &snaps)?;
         let mut budget = MAX_CELL_OP;
         let mut deltas = Vec::new();
@@ -524,7 +536,7 @@ impl Document {
     }
 
     /// Formulas stored in the workbook that this version cannot calculate (undefined or
-    /// circular names, unknown tables, functions it does not implement, 3D or external
+    /// circular names, unknown tables, functions it does not implement, external
     /// references): they keep showing the values saved in the file and are not recalculated
     /// when their inputs change. One message per sheet and reason, e.g. "Sheet1: 3 formulas
     /// use unsupported functions ...". Known once [`Document::source_formulas_ready`] (empty
@@ -793,15 +805,17 @@ fn probe_source_formulas(
     Some(out)
 }
 
-/// True when formula text might refer to sheet `name` (`name!` or `'name'!`, ignoring case).
-/// A cheap filter: a false positive only costs a parse.
+/// True when formula text might refer to sheet `name` (`name!`, `'name'!`, or as the last
+/// sheet of a 3D prefix: `First:name!`, `'First:name'!`; ignoring case). A cheap filter: a
+/// false positive only costs a parse.
 fn mentions_sheet(text: &str, name: &str) -> bool {
     if !text.contains('!') {
         return false;
     }
     let t = text.to_lowercase();
     let n = name.to_lowercase();
-    t.contains(&format!("{n}!")) || t.contains(&format!("'{}'!", n.replace('\'', "''")))
+    let q = n.replace('\'', "''");
+    t.contains(&format!("{n}!")) || t.contains(&format!("{q}'!"))
 }
 
 // ------------------------------------------------------------------ the edit and its delta
@@ -1630,9 +1644,13 @@ impl SheetJob<'_> {
         let target_name = self.names.get(self.target.0 as usize);
         let mut cuts = Vec::new();
         for r in refs {
-            let targets = match &r.sheet {
-                None => self.id == self.target,
-                Some(n) => target_name.is_some_and(|t| t.eq_ignore_ascii_case(n)),
+            let is_target = |n: &str| target_name.is_some_and(|t| t.eq_ignore_ascii_case(n));
+            // As `vg_formula::adjust_refs`: a 3D reference follows an edit only when it spans
+            // the edited sheet alone.
+            let targets = match (&r.sheet, &r.sheet_end) {
+                (None, _) => self.id == self.target,
+                (Some(n), None) => is_target(n),
+                (Some(a), Some(b)) => is_target(a) && is_target(b),
             };
             if !targets {
                 continue;
@@ -1761,6 +1779,7 @@ pub(crate) fn adjust_tables(
             }
             if !ax.rows && ax.at > lo {
                 let pos = (ax.at - lo) as usize;
+                nt.filter.insert_columns(pos as u32, ax.n as u32);
                 for i in 0..ax.n as usize {
                     let name = fresh_column_name(&nt);
                     let col = vg_core::ListColumn {
@@ -1808,6 +1827,10 @@ pub(crate) fn adjust_tables(
                 if first <= last && last < nt.columns.len() {
                     // References to a deleted column (by any of its names) are #REF! now.
                     let gone: Vec<vg_core::ListColumn> = nt.columns.drain(first..=last).collect();
+                    // Filter and sort settings of those columns go with them (reported on
+                    // save); the later ones follow their columns.
+                    let names: Vec<String> = gone.iter().map(|c| c.name.clone()).collect();
+                    nt.filter.delete_columns(first as u32, last as u32, &names);
                     for c in gone {
                         nt.removed_columns.push(c.name);
                         nt.removed_columns.extend(c.aliases);
@@ -1877,6 +1900,102 @@ pub(crate) fn rewrite_name_columns(
             d.refers_to = format!("{eq}{t}");
         }
     }
+}
+
+/// Rewrites the cell references of the calculated-column and totals-row formulas of `tables`
+/// for the row/column edit `edit` of `target`, as for the formula of a cell on their sheet.
+/// (A formula that cannot be parsed keeps its text.)
+pub(crate) fn adjust_table_refs(
+    tables: &mut [ListObject],
+    before: &[ListObject],
+    sheet_names: &[String],
+    target: SheetId,
+    edit: &RefEdit,
+) {
+    for t in tables.iter_mut() {
+        let ctx = RefCtx {
+            formula_sheet: t.sheet,
+            target_sheet: target,
+            sheet_names,
+        };
+        let old = before
+            .iter()
+            .find(|o| o.sheet == t.sheet && o.name.eq_ignore_ascii_case(&t.name));
+        // A calculated column's text is written for the table's first data row. That row may
+        // be the one an edit deletes or inserts at, so the text is moved to a row that
+        // survives, adjusted there as a cell's formula would be, and moved back to the new
+        // first data row.
+        let anchor = old
+            .filter(|o| o.sheet == target)
+            .and_then(|o| first_row_anchor(o, t, edit));
+        for c in &mut t.columns {
+            if let Some(f) = c.formula.as_mut() {
+                let body = f.strip_prefix('=').unwrap_or(f).to_string();
+                match anchor {
+                    Some((from, surviving, after, new_first)) => {
+                        let moved =
+                            vg_formula::shift_formula(&body, surviving as i64 - from as i64, 0)
+                                .ok()
+                                .and_then(|x| match adjust_formula(&x, &ctx, edit) {
+                                    Ok(Some(adj)) => Some(adj),
+                                    Ok(None) => Some(x),
+                                    Err(_) => None,
+                                })
+                                .and_then(|x| {
+                                    vg_formula::shift_formula(
+                                        &x,
+                                        new_first as i64 - after as i64,
+                                        0,
+                                    )
+                                    .ok()
+                                });
+                        if let Some(new) = moved {
+                            *f = new;
+                        }
+                    }
+                    None => {
+                        if let Ok(Some(new)) = adjust_formula(&body, &ctx, edit) {
+                            *f = new;
+                        }
+                    }
+                }
+            }
+            if let Some(f) = c.totals_formula.as_mut() {
+                let body = f.strip_prefix('=').unwrap_or(f).to_string();
+                if let Ok(Some(new)) = adjust_formula(&body, &ctx, edit) {
+                    *f = new;
+                }
+            }
+        }
+    }
+}
+
+/// For a row edit of `old`'s sheet: (old first data row, the first old data row that
+/// survives, that row after the edit, the table's new first data row). None for other edits,
+/// or when no data row survives.
+fn first_row_anchor(
+    old: &ListObject,
+    new: &ListObject,
+    edit: &RefEdit,
+) -> Option<(Row, Row, Row, Row)> {
+    let (first, last) = old.data_rows()?;
+    let (surviving, after) = match *edit {
+        RefEdit::InsertRows { at, n } => (first, if first >= at { first + n } else { first }),
+        RefEdit::DeleteRows { at, n } => {
+            let s = if first >= at && first < at + n {
+                at + n
+            } else {
+                first
+            };
+            if s > last {
+                return None;
+            }
+            (s, if s >= at + n { s - n } else { s })
+        }
+        _ => return None,
+    };
+    let (new_first, _) = new.data_rows()?;
+    Some((first, surviving, after, new_first))
 }
 
 /// Rewrites the calculated-column and totals-row formulas of `tables` for `cols`.

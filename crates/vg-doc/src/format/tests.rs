@@ -648,6 +648,7 @@ fn merge_is_refused_inside_an_excel_table() {
         totals_rows: 0,
         columns: Vec::new(),
         auto_filter: false,
+        filter: Default::default(),
         style: None,
         removed_columns: Vec::new(),
     });

@@ -443,7 +443,14 @@ fn unsupported_constructs_are_reported() {
         ("GETPIVOTDATA(\"x\",A1)", Some(U::Function)),
         ("CUBEVALUE(\"x\")", Some(U::Function)),
         ("_xll.MYUDF(B1)", Some(U::Function)),
-        ("SUM(Sheet1:Sheet2!C1)+B1", Some(U::Reference)),
+        // 3D references are calculated; one to a sheet the workbook lacks is not, nor a
+        // reference operator applied to one.
+        ("SUM(Sheet1:Sheet2!C1)+B1", None),
+        ("SUM('Sheet1:Sheet2'!C1:D4)", None),
+        ("SUM(Sheet1:Missing!C1)", Some(U::Reference)),
+        ("SUM(Missing:Sheet2!C1)", Some(U::Reference)),
+        ("SUM((Sheet1:Sheet2!C1,B1))", Some(U::Reference)),
+        ("SUM(Sheet1:Sheet2!C1:B1)", None),
         ("SUM(Sheet1!A1:Sheet2!B2)", Some(U::Reference)),
         ("Missing!A1+1", Some(U::Reference)),
         // No table named Table1 (`Engine::set_tables`).

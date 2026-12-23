@@ -3,21 +3,121 @@
 //!
 //! What is kept: the name (`displayName`, which formulas use), the range, header and totals
 //! row counts, every column's name, calculated-column formula and totals-row function, label
-//! and formula, whether the table has an AutoFilter, and its table style. What is not: the
-//! AutoFilter's filter and sort settings, column formatting (`dxf`s), XML mappings and query
-//! tables (tables fed by a data connection are not exposed at all); these are reported by
-//! `dropped_on_save`.
+//! and formula, whether the table has an AutoFilter with its filter and sort settings
+//! (`filterColumn`, `sortState`: kept as XML text, attached to column indices that follow
+//! column edits), and its table style (`tableStyleInfo`). What is not: filter settings with
+//! extensions (`extLst`) or that name a column the table does not have, column formatting
+//! (`dxf`s), XML mappings and query tables (tables fed by a data connection are not exposed
+//! at all); these are reported by `dropped_on_save`.
 use crate::opc::{attr, truthy, xml_err, xml_reader};
 use crate::shift::{restore_xlfn, skip_bracket, strip_xlfn};
 use crate::util::{decode_text, decode_x_escapes, push_ooxml_text, push_xml_attr};
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use std::io::Read;
-use vg_core::{CellRange, ListColumn, ListObject, ListStyle, Result, SheetId};
+use vg_core::{
+    CellRange, FilterColumn, ListColumn, ListObject, ListStyle, Result, SheetId, SortCondition,
+    SortState,
+};
+
+/// The attributes of `e` except `skip`, unescaped, in file order. Namespace declarations and
+/// prefixed attributes (extensions such as `xr:uid`) are left out: they would not be written
+/// back with their prefix, and Excel treats them as optional.
+fn attrs_except(e: &BytesStart, skip: &[&str]) -> Vec<(String, String)> {
+    e.attributes()
+        .flatten()
+        .filter_map(|a| {
+            let key = a.key.as_ref();
+            if key == b"xmlns" || key.contains(&b':') {
+                return None;
+            }
+            let k = String::from_utf8_lossy(key).into_owned();
+            let v = a.unescape_value().ok()?.into_owned();
+            (!skip.contains(&k.as_str())).then_some((k, v))
+        })
+        .collect()
+}
+
+fn push_attrs(out: &mut Vec<u8>, attrs: &[(String, String)]) {
+    for (k, v) in attrs {
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        out.push(b' ');
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(b"=\"");
+        push_xml_attr(out, v);
+        out.push(b'"');
+    }
+}
+
+/// Reads the children of the element just opened up to its end tag and returns them as XML
+/// text; None when they hold an `extLst` (its namespaces would be lost) or are not well formed.
+fn capture_children<R: Read>(
+    x: &mut quick_xml::Reader<std::io::BufReader<R>>,
+    main: Option<&str>,
+) -> Result<Option<String>> {
+    let mut w = quick_xml::Writer::new(Vec::new());
+    let mut depth = 0usize;
+    let mut buf = Vec::new();
+    let mut ok = true;
+    loop {
+        let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+        // Elements are rewritten without the prefix of the main namespace (the output uses
+        // it as the default one); elements of any other namespace make the setting
+        // unsupported.
+        let rewrite = |e: &BytesStart| -> Option<BytesStart<'static>> {
+            let prefix = e
+                .name()
+                .prefix()
+                .map(|p| String::from_utf8_lossy(p.as_ref()).into_owned());
+            let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+            // A default namespace redeclared on an element makes it (and its children)
+            // foreign.
+            let redeclares = e.attributes().flatten().any(|a| a.key.as_ref() == b"xmlns");
+            if prefix.as_deref() != main || local == "extLst" || redeclares {
+                return None;
+            }
+            let mut out = BytesStart::new(local);
+            for (k, v) in attrs_except(e, &[]) {
+                out.push_attribute((k.as_str(), v.as_str()));
+            }
+            Some(out)
+        };
+        let out = match &ev {
+            Event::Start(e) => {
+                depth += 1;
+                rewrite(e).map(Event::Start)
+            }
+            Event::Empty(e) => rewrite(e).map(Event::Empty),
+            Event::End(e) => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                Some(Event::End(quick_xml::events::BytesEnd::new(local)))
+            }
+            Event::Eof => return Ok(None),
+            other => Some(other.clone().into_owned()),
+        };
+        match out {
+            Some(o) if ok => {
+                if w.write_event(o).is_err() {
+                    ok = false;
+                }
+            }
+            Some(_) => {}
+            None => ok = false,
+        }
+        buf.clear();
+    }
+    Ok(ok.then(|| String::from_utf8(w.into_inner()).ok()).flatten())
+}
 
 /// A table part as read: the table, or why it is not exposed.
 pub(crate) enum ReadTable {
     Table {
-        table: ListObject,
+        table: Box<ListObject>,
         /// Parts of it the writer will not keep ("filter settings").
         lost: Vec<&'static str>,
     },
@@ -67,6 +167,7 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
         totals_rows: 0,
         columns: Vec::new(),
         auto_filter: false,
+        filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
     };
@@ -75,6 +176,10 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
     let mut lost = Vec::new();
     let mut inside = In::None;
     let mut text = Vec::new();
+    let mut main: Option<String> = None;
+    let mut sort: Option<SortState> = None;
+    let mut in_sort = false;
+    let mut sort_bad = false;
     loop {
         let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
         match ev {
@@ -82,6 +187,10 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
                 let start = matches!(ev, Event::Start(_));
                 match e.local_name().as_ref() {
                     b"table" => {
+                        main = e
+                            .name()
+                            .prefix()
+                            .map(|p| String::from_utf8_lossy(p.as_ref()).into_owned());
                         t.name = attr(e, b"displayName")
                             .or_else(|| attr(e, b"name"))
                             .unwrap_or_default();
@@ -94,9 +203,40 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
                         kind = attr(e, b"tableType");
                     }
                     b"autoFilter" => t.auto_filter = true,
-                    b"filterColumn" | b"sortState" => {
-                        if !lost.contains(&"filter and sort settings") {
-                            lost.push("filter and sort settings");
+                    b"filterColumn" => {
+                        let col = attr(e, b"colId").and_then(|v| v.trim().parse::<u32>().ok());
+                        let xml = if start {
+                            capture_children(&mut x, main.as_deref())?
+                        } else {
+                            Some(String::new())
+                        };
+                        match (col, xml) {
+                            (Some(col), Some(xml)) => t.filter.columns.push(FilterColumn {
+                                col,
+                                attrs: attrs_except(e, &["colId"]),
+                                xml,
+                            }),
+                            _ => lost.push("a filter setting (unsupported or malformed)"),
+                        }
+                    }
+                    b"sortState" => {
+                        sort = Some(SortState {
+                            attrs: attrs_except(e, &["ref"]),
+                            conditions: Vec::new(),
+                        });
+                        in_sort = start;
+                    }
+                    b"sortCondition" if in_sort || sort.is_some() => {
+                        let c = attr(e, b"ref")
+                            .as_deref()
+                            .and_then(parse_range)
+                            .and_then(|r| r.c0.checked_sub(t.range.c0));
+                        match (c, sort.as_mut()) {
+                            (Some(col), Some(s)) => s.conditions.push(SortCondition {
+                                col,
+                                attrs: attrs_except(e, &["ref"]),
+                            }),
+                            _ => sort_bad = true,
                         }
                     }
                     b"tableColumn" => t.columns.push(ListColumn {
@@ -136,6 +276,7 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
                 }
             }
             Event::End(ref e) => match e.local_name().as_ref() {
+                b"sortState" => in_sort = false,
                 b"calculatedColumnFormula" | b"totalsRowFormula" => {
                     let f = strip_xlfn(decode_text(&text).trim());
                     if let Some(c) = t.columns.last_mut() {
@@ -173,7 +314,25 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
             "Excel table '{name}' (its definition is invalid)"
         )));
     }
-    Ok(ReadTable::Table { table: t, lost })
+    // Settings of a column the table does not have cannot be kept.
+    let n = t.columns.len() as u32;
+    let before = t.filter.columns.len();
+    t.filter.columns.retain(|f| f.col < n);
+    if t.filter.columns.len() != before {
+        lost.push("a filter setting (it names a missing column)");
+    }
+    if let Some(s) = sort {
+        let fits = s.conditions.iter().all(|c| c.col < n);
+        if sort_bad || !fits || s.conditions.is_empty() {
+            lost.push("sort settings (unsupported or malformed)");
+        } else {
+            t.filter.sort = Some(s);
+        }
+    }
+    Ok(ReadTable::Table {
+        table: Box::new(t),
+        lost,
+    })
 }
 
 /// A1 text of a range.
@@ -242,7 +401,60 @@ pub(crate) fn table_xml(t: &ListObject, id: usize) -> Vec<u8> {
         f.r1 -= t.totals_rows as u64;
         b.extend_from_slice(b"<autoFilter ref=\"");
         push_range(&mut b, f);
-        b.extend_from_slice(b"\"/>");
+        b.push(b'"');
+        let n = t.columns.len() as u32;
+        let cols: Vec<&FilterColumn> = t.filter.columns.iter().filter(|c| c.col < n).collect();
+        let sort = t
+            .filter
+            .sort
+            .as_ref()
+            .filter(|s| !s.conditions.is_empty() && s.conditions.iter().all(|c| c.col < n));
+        if cols.is_empty() && sort.is_none() {
+            b.extend_from_slice(b"/>");
+        } else {
+            b.push(b'>');
+            for c in cols {
+                b.extend_from_slice(b"<filterColumn colId=\"");
+                b.extend_from_slice(itoa::Buffer::new().format(c.col).as_bytes());
+                b.push(b'"');
+                push_attrs(&mut b, &c.attrs);
+                if c.xml.is_empty() {
+                    b.extend_from_slice(b"/>");
+                } else {
+                    b.push(b'>');
+                    b.extend_from_slice(c.xml.as_bytes());
+                    b.extend_from_slice(b"</filterColumn>");
+                }
+            }
+            if let Some(s) = sort {
+                // The sorted area: the data rows (the header and totals row stay out).
+                let (first, last) = t.data_rows().unwrap_or((f.r0, f.r1));
+                let area = CellRange {
+                    r0: first,
+                    r1: last,
+                    ..f
+                };
+                b.extend_from_slice(b"<sortState");
+                push_attrs(&mut b, &s.attrs);
+                b.extend_from_slice(b" ref=\"");
+                push_range(&mut b, area);
+                b.extend_from_slice(b"\">");
+                for c in &s.conditions {
+                    let col = CellRange {
+                        c0: f.c0 + c.col,
+                        c1: f.c0 + c.col,
+                        ..area
+                    };
+                    b.extend_from_slice(b"<sortCondition");
+                    push_attrs(&mut b, &c.attrs);
+                    b.extend_from_slice(b" ref=\"");
+                    push_range(&mut b, col);
+                    b.extend_from_slice(b"\"/>");
+                }
+                b.extend_from_slice(b"</sortState>");
+            }
+            b.extend_from_slice(b"</autoFilter>");
+        }
     }
     b.extend_from_slice(b"<tableColumns count=\"");
     b.extend_from_slice(itoa::Buffer::new().format(t.columns.len()).as_bytes());
@@ -465,7 +677,13 @@ mod tests {
         assert_eq!(parse_range("B2:D6"), Some(t.range));
         assert_eq!((t.header_rows, t.totals_rows), (1, 1));
         assert!(t.auto_filter);
-        assert_eq!(lost, vec!["filter and sort settings"]);
+        assert!(lost.is_empty());
+        assert_eq!(t.filter.columns.len(), 1);
+        assert_eq!(t.filter.columns[0].col, 0);
+        assert_eq!(
+            t.filter.columns[0].xml,
+            "<filters><filter val=\"a\"/></filters>"
+        );
         assert_eq!(t.columns[1].name, "Qty\n(units)");
         assert_eq!(t.columns[0].totals_label.as_deref(), Some("Total"));
         assert_eq!(t.columns[1].totals_function.as_deref(), Some("sum"));
@@ -480,7 +698,7 @@ mod tests {
         let st = t.style.clone().unwrap();
         assert_eq!(st.name.as_deref(), Some("TableStyleMedium2"));
         assert!(st.row_stripes && !st.first_column);
-        // Written back, it reads the same (filter settings aside).
+        // Written back, it reads the same.
         let out = table_xml(&t, 7);
         let ReadTable::Table { table: back, lost } = read_table(&out[..], SheetId(2)).unwrap()
         else {
@@ -490,8 +708,142 @@ mod tests {
         assert!(lost.is_empty());
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("id=\"7\""), "{s}");
-        assert!(s.contains("<autoFilter ref=\"B2:D5\"/>"), "{s}");
+        assert!(
+            s.contains(
+                "<autoFilter ref=\"B2:D5\"><filterColumn colId=\"0\"><filters><filter val=\"a\"/>\
+                 </filters></filterColumn></autoFilter>"
+            ),
+            "{s}"
+        );
         assert!(s.contains("_xlfn.XLOOKUP"), "{s}");
+    }
+
+    fn read(xml: &str) -> (Box<ListObject>, Vec<&'static str>) {
+        match read_table(xml.as_bytes(), SheetId(0)).unwrap() {
+            ReadTable::Table { table, lost } => (table, lost),
+            ReadTable::Dropped(m) => panic!("dropped: {m}"),
+        }
+    }
+
+    const FILTERED: &str = r#"<table xmlns="x" id="1" name="T" displayName="T" ref="B2:D6">
+<autoFilter ref="B2:D6"><filterColumn colId="1" hiddenButton="1"><customFilters and="1"><customFilter operator="greaterThan" val="5"/></customFilters></filterColumn>
+<filterColumn colId="2"><top10 val="3"/></filterColumn>
+<sortState ref="B3:D6" caseSensitive="1"><sortCondition descending="1" ref="C3:C6"/></sortState></autoFilter>
+<tableColumns count="3"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/><tableColumn id="3" name="c"/></tableColumns>
+<tableStyleInfo name="TableStyleLight9" showFirstColumn="1" showLastColumn="1" showRowStripes="0" showColumnStripes="1"/></table>"#;
+
+    #[test]
+    fn filter_sort_and_style_round_trip() {
+        let (t, lost) = read(FILTERED);
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!(t.filter.columns.len(), 2);
+        assert_eq!(
+            t.filter.columns[0].attrs,
+            vec![("hiddenButton".into(), "1".into())]
+        );
+        let s = t.filter.sort.clone().unwrap();
+        assert_eq!(s.conditions[0].col, 1);
+        assert_eq!(s.attrs, vec![("caseSensitive".into(), "1".into())]);
+        let out = table_xml(&t, 1);
+        let (back, lost) = read(std::str::from_utf8(&out).unwrap());
+        assert!(lost.is_empty());
+        assert_eq!(back, t);
+        let xml = String::from_utf8(out).unwrap();
+        assert!(
+            xml.contains("<sortState caseSensitive=\"1\" ref=\"B3:D6\">"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<sortCondition descending=\"1\" ref=\"C3:C6\"/>"),
+            "{xml}"
+        );
+        assert!(xml.contains("showFirstColumn=\"1\" showLastColumn=\"1\" showRowStripes=\"0\" showColumnStripes=\"1\""), "{xml}");
+    }
+
+    /// Excel 365 writes `xmlns:xlrd2` on every sortState and `xr:uid` on filter columns: the
+    /// extension attributes are left out, never written back with their prefix stripped.
+    #[test]
+    fn namespaced_attributes_are_not_mangled() {
+        let xml = FILTERED
+            .replace(
+                "<sortState ref=",
+                "<sortState xmlns:xlrd2=\"http://schemas.microsoft.com/office/spreadsheetml/2017/richdata2\" ref=",
+            )
+            .replace(
+                "<filterColumn colId=\"1\"",
+                "<filterColumn xmlns:xr=\"http://schemas.microsoft.com/office/spreadsheetml/2014/revision\" xr:uid=\"{X}\" colId=\"1\"",
+            );
+        let (t, lost) = read(&xml);
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!(
+            t.filter.columns[0].attrs,
+            vec![("hiddenButton".into(), "1".into())]
+        );
+        let out = String::from_utf8(table_xml(&t, 1)).unwrap();
+        for bad in ["xlrd2", "uid=", " xr=", "xmlns:"] {
+            assert!(!out.contains(bad), "{bad}: {out}");
+        }
+        assert!(out.contains("<sortState caseSensitive=\"1\" ref="), "{out}");
+        assert!(read_table(out.as_bytes(), SheetId(0)).is_ok());
+    }
+
+    /// A part written with a prefixed main namespace (`<x:table xmlns:x=...>`, as the OpenXML
+    /// SDK does) gives well-formed filter XML back.
+    #[test]
+    fn prefixed_main_namespace_stays_well_formed() {
+        let xml = r#"<x:table xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="B2:D6">
+<x:autoFilter ref="B2:D6"><x:filterColumn colId="0"><x:filters><x:filter val="a"/></x:filters></x:filterColumn>
+<x:sortState ref="B3:D6"><x:sortCondition ref="B3:B6"/></x:sortState></x:autoFilter>
+<x:tableColumns count="3"><x:tableColumn id="1" name="a"/><x:tableColumn id="2" name="b"/><x:tableColumn id="3" name="c"/></x:tableColumns></x:table>"#;
+        let (t, lost) = read(xml);
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!(
+            t.filter.columns[0].xml,
+            "<filters><filter val=\"a\"/></filters>"
+        );
+        let out = String::from_utf8(table_xml(&t, 1)).unwrap();
+        assert!(!out.contains("x:"), "{out}");
+        let (back, lost) = read(&out);
+        assert!(lost.is_empty());
+        assert_eq!(back.filter, t.filter);
+        // Elements of another namespace inside a filter: dropped and reported.
+        let foreign = xml.replace(
+            "<x:filters><x:filter val=\"a\"/></x:filters>",
+            "<q:thing xmlns:q=\"urn:q\"/>",
+        );
+        let (t, lost) = read(&foreign);
+        assert!(t.filter.columns.is_empty());
+        assert_eq!(lost.len(), 1);
+    }
+
+    #[test]
+    fn redeclared_default_namespace_is_unsupported() {
+        let xml = FILTERED.replace(
+            "<top10 val=\"3\"/>",
+            "<top10 xmlns=\"urn:foreign\" val=\"3\"/>",
+        );
+        let (t, lost) = read(&xml);
+        assert_eq!(t.filter.columns.len(), 1);
+        assert_eq!(lost.len(), 1);
+    }
+
+    #[test]
+    fn unsupported_filter_parts_are_reported() {
+        let ext = FILTERED.replace(
+            "<top10 val=\"3\"/>",
+            "<extLst><ext uri=\"u\"><x14:f xmlns:x14=\"y\"/></ext></extLst>",
+        );
+        let (t, lost) = read(&ext);
+        assert_eq!(t.filter.columns.len(), 1);
+        assert_eq!(lost.len(), 1);
+        let missing = FILTERED.replace("colId=\"2\"", "colId=\"9\"");
+        let (t, lost) = read(&missing);
+        assert_eq!(t.filter.columns.len(), 1);
+        assert_eq!(lost.len(), 1);
+        let off = FILTERED.replace("ref=\"C3:C6\"", "ref=\"A3:A6\"");
+        let (t, lost) = read(&off);
+        assert!(t.filter.sort.is_none());
+        assert_eq!(lost.len(), 1);
     }
 
     #[test]

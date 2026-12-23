@@ -211,6 +211,111 @@ pub struct ListStyle {
     pub column_stripes: bool,
 }
 
+/// A column's filter of a table AutoFilter (`<filterColumn>`), kept as the file has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterColumn {
+    /// Index of the column within the table (the file's `colId`), 0-based.
+    pub col: u32,
+    /// The element's other attributes (`hiddenButton`, `showButton`), in file order.
+    pub attrs: Vec<(String, String)>,
+    /// The element's children (`<filters>`, `<customFilters>`, ...) as XML text.
+    pub xml: String,
+}
+
+/// One sort key of a table's [`SortState`] (`<sortCondition>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SortCondition {
+    /// Index of the sorted column within the table, 0-based.
+    pub col: u32,
+    /// The element's attributes except `ref` (`descending`, `sortBy`, ...), in file order.
+    pub attrs: Vec<(String, String)>,
+}
+
+/// A table AutoFilter's sort settings (`<sortState>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SortState {
+    /// The element's attributes except `ref` (`columnSort`, `caseSensitive`, ...).
+    pub attrs: Vec<(String, String)>,
+    pub conditions: Vec<SortCondition>,
+}
+
+/// Filter and sort settings of a table's AutoFilter. They follow the columns they belong to
+/// through edits; settings of a deleted column are dropped and listed in `lost`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListFilter {
+    pub columns: Vec<FilterColumn>,
+    pub sort: Option<SortState>,
+    /// What an edit dropped (e.g. "filter on deleted column 'Qty'"); shown by
+    /// `dropped_on_save`. Never read from or written to a file.
+    pub lost: Vec<String>,
+}
+
+impl ListFilter {
+    /// Whether there is nothing to save.
+    pub fn is_empty(&self) -> bool {
+        self.columns.is_empty() && self.sort.is_none()
+    }
+
+    /// Follows the deletion of the table columns `first..=last` (`names` are their names,
+    /// for the report): settings of those columns are dropped, later columns shift left.
+    pub fn delete_columns(&mut self, first: u32, last: u32, names: &[String]) {
+        let name = |c: u32| {
+            names
+                .get(c.wrapping_sub(first) as usize)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let n = last - first + 1;
+        let mut lost = Vec::new();
+        self.columns.retain_mut(|f| {
+            if f.col >= first && f.col <= last {
+                lost.push(format!("filter on deleted column '{}'", name(f.col)));
+                return false;
+            }
+            if f.col > last {
+                f.col -= n;
+            }
+            true
+        });
+        if let Some(s) = &mut self.sort {
+            let hit: Vec<u32> = s
+                .conditions
+                .iter()
+                .map(|c| c.col)
+                .filter(|c| *c >= first && *c <= last)
+                .collect();
+            if !hit.is_empty() {
+                // A sort by a column that is gone is not the same sort any more.
+                lost.push(format!("sort by deleted column '{}'", name(hit[0])));
+                self.sort = None;
+            } else {
+                for c in &mut s.conditions {
+                    if c.col > last {
+                        c.col -= n;
+                    }
+                }
+            }
+        }
+        self.lost.extend(lost);
+    }
+
+    /// Follows `n` columns inserted before table column `at`.
+    pub fn insert_columns(&mut self, at: u32, n: u32) {
+        for f in &mut self.columns {
+            if f.col >= at {
+                f.col += n;
+            }
+        }
+        if let Some(s) = &mut self.sort {
+            for c in &mut s.conditions {
+                if c.col >= at {
+                    c.col += n;
+                }
+            }
+        }
+    }
+}
+
 /// An Excel table (a ListObject, `xl/tables/tableN.xml`): a named range of a sheet with an
 /// optional header row and totals row whose columns have names. Formulas refer to its parts
 /// with structured references (`Sales[Amount]`, `Sales[@Amount]`, `Sales[#Totals]`).
@@ -231,6 +336,8 @@ pub struct ListObject {
     pub columns: Vec<ListColumn>,
     /// The table has an AutoFilter (filter buttons in its header row).
     pub auto_filter: bool,
+    /// The AutoFilter's filter and sort settings (empty when it has none).
+    pub filter: ListFilter,
     pub style: Option<ListStyle>,
     /// Names of columns deleted while editing: references to them are `#REF!` (and are
     /// saved as `#REF!`). Never read from or written to a file.

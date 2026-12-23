@@ -812,7 +812,7 @@ fn unsupported_stored_formulas_keep_their_cached_values() {
                         "LEN(WEBSERVICE(\"http://x/\"&B1))+B1",
                         Some(5.0),
                     ))],
-                    vec![Some(C::F("SUM(S:T!C1)+B1", Some(16.0)))],
+                    vec![Some(C::F("SUM([1]T!C1)+B1", Some(16.0)))],
                     vec![Some(C::F("GETPIVOTDATA(\"x\",B1)", Some(7.0)))],
                     // Supported: LET names are not defined names.
                     vec![Some(C::F("_xlfn.LET(_xlpm.x,B1,_xlpm.x*2)", Some(6.0)))],
@@ -847,7 +847,7 @@ fn unsupported_stored_formulas_keep_their_cached_values() {
         joined.contains("S: 2 formulas use unsupported functions"),
         "{joined}"
     );
-    assert!(joined.contains("S: 1 formula uses 3D"), "{joined}");
+    assert!(joined.contains("S: 1 formula uses external"), "{joined}");
     // Editing a cell they read does not change them either (no #NAME?).
     set(&mut doc, S0, 0, 2, "20");
     settle(&mut doc);
@@ -1035,6 +1035,98 @@ fn stored_formulas_using_defined_names_recalculate_and_names_survive_a_save() {
     expect(&mut again, S0, 4, 0, "16.25");
 }
 
+// ------------------------------------------------------------------ 3D references
+
+#[test]
+fn stored_3d_references_recalculate_follow_edits_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("3d.xlsx");
+    let names = [vg_core::DefinedName {
+        name: "Quarter1".into(),
+        refers_to: "Jan:Mar!$B$2".into(),
+        scope: None,
+        hidden: false,
+    }];
+    let month = |v: f64| {
+        vec![
+            vec![None, Some(C::Num(v * 10.0))],
+            vec![None, Some(C::Num(v))],
+        ]
+    };
+    write_named(
+        &path,
+        vec![
+            ("Jan", month(1.0)),
+            ("Feb", month(2.0)),
+            ("Mar", month(4.0)),
+            (
+                "Sum",
+                vec![
+                    vec![Some(C::F("SUM(Jan:Mar!B2)", Some(7.0)))],
+                    vec![Some(C::F("SUM('Jan:Mar'!B1:B2)", Some(77.0)))],
+                    vec![Some(C::F("SUM(Quarter1)*2", Some(14.0)))],
+                    vec![Some(C::F("AVERAGE(Feb:Mar!B2)", Some(3.0)))],
+                    // Excel's results are kept until an input changes.
+                    vec![Some(C::F("MAX(Jan:Mar!B2)", Some(-1.0)))],
+                ],
+            ),
+        ],
+        &names,
+    );
+    let sum = SheetId(3);
+    let feb = SheetId(1);
+    let mut doc = open_ready(&path);
+    assert!(
+        doc.formulas_not_recalculated().is_empty(),
+        "{:?}",
+        doc.formulas_not_recalculated()
+    );
+    assert_eq!(text(&doc, sum, 4, 0), "-1");
+    // An input on the middle sheet.
+    set(&mut doc, feb, 1, 1, "20");
+    expect(&mut doc, sum, 0, 0, "25");
+    expect(&mut doc, sum, 1, 0, "95");
+    expect(&mut doc, sum, 2, 0, "50");
+    expect(&mut doc, sum, 3, 0, "12");
+    expect(&mut doc, sum, 4, 0, "20");
+    // On the first and last sheets.
+    set(&mut doc, SheetId(0), 0, 1, "0");
+    expect(&mut doc, sum, 1, 0, "85");
+    set(&mut doc, SheetId(2), 1, 1, "40");
+    expect(&mut doc, sum, 0, 0, "61");
+    // A typed 3D formula.
+    set(&mut doc, sum, 5, 0, "=COUNT(Jan:Mar!A1:B2)+Jan:Mar!B2");
+    expect(&mut doc, sum, 5, 0, "#VALUE!");
+    set(&mut doc, sum, 5, 0, "=COUNT(Jan:Mar!A1:B2)");
+    expect(&mut doc, sum, 5, 0, "6");
+    // A row inserted on Feb above row 2: the references stay (as in Excel), Feb's 20 moves
+    // to B3 and the readers are recalculated.
+    doc.insert_rows(feb, 1, 1).unwrap();
+    expect(&mut doc, sum, 0, 0, "41");
+    expect(&mut doc, sum, 2, 0, "82");
+    assert_eq!(doc.grid(sum).edit_text(0, 0), "=SUM(Jan:Mar!B2)");
+    assert_eq!(doc.grid(sum).edit_text(1, 0), "=SUM('Jan:Mar'!B1:B2)");
+    assert!(doc.undo());
+    expect(&mut doc, sum, 0, 0, "61");
+
+    let out = dir.path().join("3d-saved.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut again = open_ready(&out);
+    assert!(again.formulas_not_recalculated().is_empty());
+    assert_eq!(again.defined_names(), &names[..]);
+    for (r, f, v) in [
+        (0, "=SUM(Jan:Mar!B2)", "61"),
+        (1, "=SUM('Jan:Mar'!B1:B2)", "121"),
+        (2, "=SUM(Quarter1)*2", "122"),
+        (5, "=COUNT(Jan:Mar!A1:B2)", "6"),
+    ] {
+        assert_eq!(again.grid(sum).edit_text(r, 0), f);
+        assert_eq!(text(&again, sum, r, 0), v, "row {r}");
+    }
+    set(&mut again, feb, 1, 1, "0");
+    expect(&mut again, sum, 0, 0, "41");
+}
+
 #[test]
 fn defined_names_follow_inserted_rows() {
     let dir = tempfile::tempdir().unwrap();
@@ -1171,6 +1263,7 @@ fn structured_references_recalculate_follow_inserted_rows_and_survive_a_save() {
             })
             .collect(),
         auto_filter: true,
+        filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
     };
@@ -1282,6 +1375,7 @@ fn sales_book(path: &Path) -> vg_core::ListObject {
             })
             .collect(),
         auto_filter: true,
+        filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
     };
@@ -1430,6 +1524,7 @@ fn table_growth_recalculates_stored_rows_formula() {
             })
             .collect(),
         auto_filter: true,
+        filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
     };
@@ -1526,6 +1621,7 @@ fn list_object(
             })
             .collect(),
         auto_filter: true,
+        filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
     }
@@ -2059,9 +2155,11 @@ fn undo_redo_across_column_rename_delete_and_insert() {
     assert_eq!(edit_text(&doc, S0, 1, 2), "=SUM(#REF!)");
     doc.insert_cols(S0, 1, 1).unwrap();
     settle(&mut doc);
+    // Typed right of the one-column table: the table grows (as in Excel). "Price" is still
+    // held by the references that became #REF!, so the new column gets a number.
     set(&mut doc, S0, 0, 1, "Price");
     settle(&mut doc);
-    assert_eq!(column_names(&doc), ["Qty"]);
+    assert_eq!(column_names(&doc), ["Qty", "Price2"]);
     expect(&mut doc, S0, 1, 3, "#REF!");
     for _ in 0..4 {
         assert!(doc.undo());
@@ -2078,7 +2176,7 @@ fn undo_redo_across_column_rename_delete_and_insert() {
     save_xlsx(&mut doc, &out);
     let again = open_ready(&out);
     assert_eq!(formula_text(&again, 1, 3), "=SUM(#REF!)");
-    assert_eq!(column_names(&again), ["Qty"]);
+    assert_eq!(column_names(&again), ["Qty", "Price2"]);
 }
 
 /// One paste over two header cells cannot move a name from one column to the other within
@@ -2114,4 +2212,542 @@ fn pasting_header_names_cannot_move_a_name_to_another_column() {
     assert_eq!(formula_text(&doc, 1, 3), "=SUM(Sales[Qty2])");
     expect(&mut doc, S0, 0, 3, "6");
     expect(&mut doc, S0, 1, 3, "60");
+}
+
+// ---------------------------------------------------------------- table auto-expansion
+
+fn lt(
+    range: (u64, Col, u64, Col),
+    cols: &[(&str, Option<&str>)],
+    totals: u32,
+) -> vg_core::ListObject {
+    vg_core::ListObject {
+        name: "Sales".into(),
+        sheet: S0,
+        range: vg_core::CellRange {
+            r0: range.0,
+            c0: range.1,
+            r1: range.2,
+            c1: range.3,
+        },
+        header_rows: 1,
+        totals_rows: totals,
+        columns: cols
+            .iter()
+            .map(|(n, f)| vg_core::ListColumn {
+                name: n.to_string(),
+                formula: f.map(str::to_string),
+                ..Default::default()
+            })
+            .collect(),
+        auto_filter: true,
+        filter: Default::default(),
+        removed_columns: Vec::new(),
+        style: None,
+    }
+}
+
+/// Typing below a table grows it by a row (same undo step as the edit), a calculated column
+/// fills the new row, and formulas over the table recalculate; undo/redo and a save agree.
+#[test]
+fn typing_below_a_table_grows_it_and_fills_calculated_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let calc = "Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]";
+    let t = lt(
+        (0, 0, 3, 2),
+        &[("Qty", None), ("Price", None), ("Total", Some(calc))],
+        0,
+    );
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    None,
+                    None,
+                    None,
+                    Some(C::F("SUM(Sales[Total])", Some(80.0))),
+                ],
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::Num(10.0)),
+                    Some(C::F(calc, Some(10.0))),
+                ],
+                vec![
+                    Some(C::Num(2.0)),
+                    Some(C::Num(20.0)),
+                    Some(C::F(calc, Some(40.0))),
+                ],
+                vec![
+                    Some(C::Num(3.0)),
+                    Some(C::Num(10.0)),
+                    Some(C::F(calc, Some(30.0))),
+                ],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    expect(&mut doc, S0, 0, 3, "80");
+    set(&mut doc, S0, 4, 1, "5");
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    expect(&mut doc, S0, 4, 2, "0"); // Qty still empty
+    set(&mut doc, S0, 4, 0, "4"); // inside the table now: no further growth
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    expect(&mut doc, S0, 4, 2, "20");
+    expect(&mut doc, S0, 0, 3, "100");
+    // Not directly below (two rows down), or right of the table: nothing grows.
+    set(&mut doc, S0, 6, 0, "x");
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    // One undo step per typed edit: the first (value + growth + fill) goes back as one.
+    assert!(doc.undo());
+    assert!(doc.undo());
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    assert_eq!(text(&doc, S0, 4, 1), "");
+    assert_eq!(text(&doc, S0, 4, 2), "");
+    expect(&mut doc, S0, 0, 3, "80");
+    assert!(doc.redo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    expect(&mut doc, S0, 4, 2, "0");
+    assert!(doc.redo());
+    settle(&mut doc);
+    expect(&mut doc, S0, 0, 3, "100");
+    assert!(doc.redo());
+    let out = dir.path().join("t2.xlsx");
+    save_xlsx(&mut doc, &out);
+    let again = open_ready(&out);
+    assert_eq!(again.tables()[0].range.r1, 4);
+    assert_eq!(again.tables()[0].columns.len(), 3);
+}
+
+/// A calculated column written with plain references (`A2*B2`, for the first data row) is
+/// shifted to the new row; one with structured references is used as it is.
+#[test]
+fn calculated_column_fill_shifts_plain_references() {
+    let sref = "Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]";
+    for (calc, rows, want, text_want) in [
+        ("A2*B2", ["A2*B2", "A3*B3", "A4*B4"], "=A5*B5", "20"),
+        (sref, [sref; 3], &format!("={sref}")[..], "20"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.xlsx");
+        let t = lt(
+            (0, 0, 3, 2),
+            &[("Qty", None), ("Price", None), ("Total", Some(calc))],
+            0,
+        );
+        write_book(
+            &path,
+            vec![(
+                "S",
+                vec![
+                    vec![None],
+                    vec![
+                        Some(C::Num(1.0)),
+                        Some(C::Num(10.0)),
+                        Some(C::F(rows[0], Some(10.0))),
+                    ],
+                    vec![
+                        Some(C::Num(2.0)),
+                        Some(C::Num(20.0)),
+                        Some(C::F(rows[1], Some(40.0))),
+                    ],
+                    vec![
+                        Some(C::Num(3.0)),
+                        Some(C::Num(10.0)),
+                        Some(C::F(rows[2], Some(30.0))),
+                    ],
+                ],
+            )],
+            &[],
+            std::slice::from_ref(&t),
+        );
+        let mut doc = open_ready(&path);
+        set(&mut doc, S0, 4, 0, "4");
+        set(&mut doc, S0, 4, 1, "5");
+        expect(&mut doc, S0, 4, 2, text_want);
+        assert_eq!(formula_text(&doc, 4, 2), want, "{calc}");
+    }
+}
+
+/// After the table moved (rows inserted above, a column left of it), the calculated column
+/// still fills new rows correctly, and the saved `calculatedColumnFormula` follows the move.
+#[test]
+fn calculated_column_follows_a_moved_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let t = lt(
+        (0, 0, 3, 2),
+        &[("Qty", None), ("Price", None), ("Total", Some("A2*B2"))],
+        0,
+    );
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None],
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::Num(10.0)),
+                    Some(C::F("A2*B2", Some(10.0))),
+                ],
+                vec![
+                    Some(C::Num(2.0)),
+                    Some(C::Num(20.0)),
+                    Some(C::F("A3*B3", Some(40.0))),
+                ],
+                vec![
+                    Some(C::Num(3.0)),
+                    Some(C::Num(10.0)),
+                    Some(C::F("A4*B4", Some(30.0))),
+                ],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    doc.insert_rows(S0, 0, 2).unwrap();
+    settle(&mut doc);
+    doc.insert_cols(S0, 0, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(
+        doc.tables()[0].range,
+        vg_core::CellRange {
+            r0: 2,
+            c0: 1,
+            r1: 5,
+            c1: 3
+        }
+    );
+    assert_eq!(doc.tables()[0].columns[2].formula.as_deref(), Some("B4*C4"));
+    // Type into the row below (row 7): the fill is built from the last data row.
+    set(&mut doc, S0, 6, 1, "4");
+    set(&mut doc, S0, 6, 2, "5");
+    expect(&mut doc, S0, 6, 3, "20");
+    assert_eq!(formula_text(&doc, 6, 3), "=B7*C7");
+    let out = dir.path().join("t2.xlsx");
+    save_xlsx(&mut doc, &out);
+    let again = open_ready(&out);
+    assert_eq!(again.tables()[0].range.r1, 6);
+    assert_eq!(
+        again.tables()[0].columns[2].formula.as_deref(),
+        Some("B4*C4")
+    );
+}
+
+/// The stored calculated-column text stays right when the first data row is deleted or
+/// inserted at, or rows are inserted above or deleted inside the table.
+#[test]
+fn calculated_column_text_survives_edits_at_the_first_data_row() {
+    // (action, expected saved calculatedColumnFormula)
+    type Edit = fn(&mut Document);
+    let cases: [(&str, Edit, &str); 4] = [
+        (
+            "insert 2 rows above",
+            |d| d.insert_rows(S0, 0, 2).unwrap(),
+            "A4*B4",
+        ),
+        (
+            "delete 2nd data row",
+            |d| d.delete_rows(S0, 2, 1).unwrap(),
+            "A2*B2",
+        ),
+        (
+            "insert at first data row",
+            |d| d.insert_rows(S0, 1, 1).unwrap(),
+            "A2*B2",
+        ),
+        (
+            "delete first data row",
+            |d| d.delete_rows(S0, 1, 1).unwrap(),
+            "A2*B2",
+        ),
+    ];
+    for (what, edit, want) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.xlsx");
+        let t = lt(
+            (0, 0, 3, 2),
+            &[("Qty", None), ("Price", None), ("Total", Some("A2*B2"))],
+            0,
+        );
+        write_book(
+            &path,
+            vec![(
+                "S",
+                vec![
+                    vec![None],
+                    vec![
+                        Some(C::Num(1.0)),
+                        Some(C::Num(10.0)),
+                        Some(C::F("A2*B2", Some(10.0))),
+                    ],
+                    vec![
+                        Some(C::Num(2.0)),
+                        Some(C::Num(20.0)),
+                        Some(C::F("A3*B3", Some(40.0))),
+                    ],
+                    vec![
+                        Some(C::Num(3.0)),
+                        Some(C::Num(10.0)),
+                        Some(C::F("A4*B4", Some(30.0))),
+                    ],
+                ],
+            )],
+            &[],
+            std::slice::from_ref(&t),
+        );
+        let mut doc = open_ready(&path);
+        edit(&mut doc);
+        settle(&mut doc);
+        assert_eq!(
+            doc.tables()[0].columns[2].formula.as_deref(),
+            Some(want),
+            "{what}"
+        );
+        let out = dir.path().join("o.xlsx");
+        save_xlsx(&mut doc, &out);
+        let again = open_ready(&out);
+        assert_eq!(
+            again.tables()[0].columns[2].formula.as_deref(),
+            Some(want),
+            "{what}: saved"
+        );
+    }
+}
+
+/// Typing right of a table adds a column: named after the header text, or `ColumnN` when
+/// typed in a data row (the header cell then shows the name).
+#[test]
+fn typing_right_of_a_table_adds_a_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let t = lt((0, 0, 3, 1), &[("Qty", None), ("Price", None)], 0);
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(C::F("COLUMNS(Sales)", Some(2.0))),
+                ],
+                vec![Some(C::Num(1.0)), Some(C::Num(10.0))],
+                vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+                vec![Some(C::Num(3.0)), Some(C::Num(30.0))],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 2, "Tax");
+    assert_eq!(doc.tables()[0].range.c1, 2);
+    assert_eq!(doc.tables()[0].columns[2].name, "Tax");
+    assert_eq!(text(&doc, S0, 0, 2), "Tax");
+    expect(&mut doc, S0, 0, 5, "3");
+    // Further right again, from a data row: the header cell gets the generated name.
+    set(&mut doc, S0, 2, 3, "7");
+    assert_eq!(doc.tables()[0].range.c1, 3);
+    assert_eq!(doc.tables()[0].columns[3].name, "Column1");
+    assert_eq!(text(&doc, S0, 0, 3), "Column1");
+    expect(&mut doc, S0, 0, 5, "4");
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.c1, 2);
+    assert_eq!(text(&doc, S0, 0, 3), "");
+    assert_eq!(text(&doc, S0, 2, 3), "");
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.c1, 1);
+    assert_eq!(text(&doc, S0, 0, 2), "");
+    assert!(doc.redo());
+    assert!(doc.redo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].columns.len(), 4);
+}
+
+/// Typing below a table that has a totals row does not grow it (as in Excel); a column typed
+/// right of it still does.
+#[test]
+fn typing_below_a_totals_row_does_not_grow_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let mut t = lt((0, 0, 3, 0), &[("Qty", None)], 1);
+    t.columns[0].totals_function = Some("sum".into());
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None],
+                vec![Some(C::Num(1.0))],
+                vec![Some(C::Num(2.0))],
+                vec![Some(C::F("SUBTOTAL(109,Sales[Qty])", Some(3.0)))],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 4, 0, "5");
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    expect(&mut doc, S0, 3, 0, "3");
+    assert_eq!(text(&doc, S0, 4, 0), "5");
+    set(&mut doc, S0, 1, 1, "7");
+    assert_eq!(doc.tables()[0].range.c1, 1);
+    assert_eq!(doc.tables()[0].range.r1, 3);
+}
+
+/// What does not grow a table: clearing, an occupied target, paste, a typed edit away from
+/// the table's edge.
+#[test]
+fn only_plain_typing_at_the_edge_grows_a_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let t = lt((0, 0, 2, 1), &[("Qty", None), ("Price", None)], 0);
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None],
+                vec![Some(C::Num(1.0)), Some(C::Num(10.0))],
+                vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+                vec![None, Some(C::Num(99.0))],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    // The row below is not empty (B4): no growth.
+    set(&mut doc, S0, 3, 0, "x");
+    assert_eq!(doc.tables()[0].range.r1, 2);
+    // Empty input does not grow.
+    set(&mut doc, S0, 3, 0, "");
+    assert_eq!(doc.tables()[0].range.r1, 2);
+    // Pasting does not grow (not a single typed edit).
+    doc.paste_tsv(S0, (3, 0), "a\tb").unwrap();
+    assert_eq!(doc.tables()[0].range.r1, 2);
+    // Diagonal (below and right of the corner): no growth.
+    set(&mut doc, S0, 3, 2, "x");
+    assert_eq!(
+        doc.tables()[0].range,
+        vg_core::CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 2,
+            c1: 1
+        }
+    );
+}
+
+/// Table style and filter/sort settings are saved back; a column delete that invalidates a
+/// filter is reported by `dropped_on_save` (and the report goes away with the undo).
+#[test]
+fn table_style_and_filter_survive_a_save_and_deletes_are_reported() {
+    use vg_core::{FilterColumn, ListStyle, SortCondition, SortState};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let mut t = lt((0, 0, 2, 2), &[("A", None), ("B", None), ("C", None)], 0);
+    t.style = Some(ListStyle {
+        name: Some("TableStyleMedium9".into()),
+        first_column: true,
+        last_column: false,
+        row_stripes: true,
+        column_stripes: true,
+    });
+    t.filter.columns = vec![
+        FilterColumn {
+            col: 1,
+            attrs: Vec::new(),
+            xml: "<filters><filter val=\"10\"/></filters>".into(),
+        },
+        FilterColumn {
+            col: 2,
+            attrs: Vec::new(),
+            xml: "<top10 val=\"2\"/>".into(),
+        },
+    ];
+    t.filter.sort = Some(SortState {
+        attrs: Vec::new(),
+        conditions: vec![SortCondition {
+            col: 2,
+            attrs: vec![("descending".into(), "1".into())],
+        }],
+    });
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None],
+                vec![Some(C::Num(1.0)), Some(C::Num(10.0)), Some(C::Num(5.0))],
+                vec![Some(C::Num(2.0)), Some(C::Num(20.0)), Some(C::Num(6.0))],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    assert_eq!(doc.tables()[0].filter, t.filter);
+    assert_eq!(doc.tables()[0].style, t.style);
+    assert!(
+        !doc.dropped_on_save().iter().any(|d| d.contains("filter")),
+        "{:?}",
+        doc.dropped_on_save()
+    );
+    // Untouched: saved and read back the same.
+    let out = dir.path().join("same.xlsx");
+    save_xlsx(&mut doc, &out);
+    let back = open_ready(&out);
+    assert_eq!(back.tables()[0].filter, t.filter);
+    assert_eq!(back.tables()[0].style, t.style);
+    // Deleting B: its filter goes (reported), C's filter and sort follow their column.
+    doc.delete_cols(S0, 1, 1).unwrap();
+    settle(&mut doc);
+    let f = &doc.tables()[0].filter;
+    assert_eq!(f.columns.len(), 1);
+    assert_eq!(f.columns[0].col, 1);
+    assert_eq!(f.sort.as_ref().unwrap().conditions[0].col, 1);
+    let dropped = doc.dropped_on_save();
+    assert!(
+        dropped
+            .iter()
+            .any(|d| d.contains("filter on deleted column 'B'") && d.contains("'Sales'")),
+        "{dropped:?}"
+    );
+    // Deleting the sorted column too drops the sort.
+    doc.delete_cols(S0, 1, 1).unwrap();
+    settle(&mut doc);
+    assert!(doc.tables()[0].filter.is_empty());
+    assert_eq!(
+        doc.dropped_on_save()
+            .iter()
+            .filter(|d| d.contains("deleted column"))
+            .count(),
+        3
+    );
+    // Undo restores the settings and clears the report.
+    assert!(doc.undo());
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].filter, t.filter);
+    assert!(!doc
+        .dropped_on_save()
+        .iter()
+        .any(|d| d.contains("deleted column")));
 }
