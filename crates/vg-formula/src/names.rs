@@ -259,6 +259,7 @@ impl<'a> Ev<'a> {
         sub.cancel = self.cancel;
         sub.dynamic = self.dynamic;
         sub.names = self.names;
+        sub.tables = self.tables;
         sub.shift = home.shift;
         sub.wrap = home.wrap;
         sub.name_chain = self.name_chain.clone();

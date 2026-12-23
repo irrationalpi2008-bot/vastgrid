@@ -1,5 +1,5 @@
 //! The seam between file formats and everything else.
-use crate::addr::{Col, Row, SheetId};
+use crate::addr::{CellRange, Col, Row, SheetId};
 use crate::error::Result;
 use crate::job::{Cancel, Progress};
 use crate::query::SearchQuery;
@@ -166,6 +166,64 @@ pub struct DefinedName {
     pub hidden: bool,
 }
 
+/// One column of an Excel table ([`ListObject`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListColumn {
+    /// Column name: the text of its header cell, what structured references use (`Tbl[Name]`).
+    pub name: String,
+    /// `calculatedColumnFormula`: the formula Excel fills new rows of a calculated column
+    /// with (file dialect, without '='). The cells themselves store their own formulas.
+    pub formula: Option<String>,
+    /// `totalsRowFunction` as in the file (`sum`, `average`, `count`, `custom`, ...).
+    pub totals_function: Option<String>,
+    /// `totalsRowLabel`.
+    pub totals_label: Option<String>,
+    /// `totalsRowFormula` (with `totals_function == "custom"`), without '='.
+    pub totals_formula: Option<String>,
+}
+
+/// Table style of an Excel table (`<tableStyleInfo>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListStyle {
+    pub name: Option<String>,
+    pub first_column: bool,
+    pub last_column: bool,
+    pub row_stripes: bool,
+    pub column_stripes: bool,
+}
+
+/// An Excel table (a ListObject, `xl/tables/tableN.xml`): a named range of a sheet with an
+/// optional header row and totals row whose columns have names. Formulas refer to its parts
+/// with structured references (`Sales[Amount]`, `Sales[@Amount]`, `Sales[#Totals]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListObject {
+    /// The name formulas use (`displayName` in the file).
+    pub name: String,
+    /// Sheet (index into `WorkbookSource::sheets`).
+    pub sheet: SheetId,
+    /// The whole table, header and totals rows included, in sheet coordinates (row 0 is the
+    /// sheet's first row, as in formulas).
+    pub range: CellRange,
+    /// Header rows at the top of `range` (0 or 1).
+    pub header_rows: u32,
+    /// Totals rows at the bottom of `range` (0 or 1).
+    pub totals_rows: u32,
+    /// One entry per column of `range`, left to right.
+    pub columns: Vec<ListColumn>,
+    /// The table has an AutoFilter (filter buttons in its header row).
+    pub auto_filter: bool,
+    pub style: Option<ListStyle>,
+}
+
+impl ListObject {
+    /// The data rows (between the header and totals rows), None when there are none.
+    pub fn data_rows(&self) -> Option<(Row, Row)> {
+        let r0 = self.range.r0.checked_add(self.header_rows as u64)?;
+        let r1 = self.range.r1.checked_sub(self.totals_rows as u64)?;
+        (r0 <= r1).then_some((r0, r1))
+    }
+}
+
 /// A multi-sheet source (XLSX). CSV/TSV are a one-sheet workbook created by vg-doc.
 pub trait WorkbookSource: Send + Sync {
     fn sheets(&self) -> Vec<SheetMeta>;
@@ -173,6 +231,10 @@ pub trait WorkbookSource: Send + Sync {
     fn styles(&self) -> Arc<StyleSheet>;
     fn props(&self) -> WorkbookProps;
     fn defined_names(&self) -> Vec<DefinedName>;
+    /// The workbook's Excel tables (none for sources without them).
+    fn tables(&self) -> Vec<ListObject> {
+        Vec::new()
+    }
     /// Human-readable list of features present in the file that v1 will drop on save
     /// (charts, pivots, images, conditional formats, macros ...). Empty = lossless.
     fn dropped_on_save(&self) -> Vec<String>;

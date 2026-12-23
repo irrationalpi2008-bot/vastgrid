@@ -404,12 +404,83 @@ fn optional_lambda_parameters() {
         assert_eq!(rt(s), s);
     }
     assert_eq!(rt("LAMBDA(x, [y] , x)"), "LAMBDA(x,[y],x)");
-    for bad in ["[", "[]", "[y", "[a b]", "[$A]", "[y](1)", "LAMBDA([y)"] {
+    for bad in ["[", "[]", "[y", "[y](1)", "LAMBDA([y)"] {
         assert!(parse(bad, &ctx()).is_err(), "{bad}");
     }
+    // Outside the parameters (or not a plain word) a bracketed name is a structured
+    // reference to a column of the table holding the formula.
+    for s in ["[a b]", "[$A]", "LAMBDA([a b],1)"] {
+        assert_eq!(rt(s), s);
+    }
+    assert!(matches!(p("[a b]"), Expr::Table(_)));
+    assert!(matches!(p("x+[y]"), Expr::Binary(_, _, b) if matches!(*b, Expr::Table(_))));
     // Shifting leaves bracketed names alone.
     assert_eq!(
         shift_formula("LAMBDA([A1],A1)", 1, 1).unwrap(),
         "LAMBDA([A1],B2)"
     );
+}
+
+#[test]
+fn structured_references_round_trip() {
+    for s in [
+        "Table1[Col]",
+        "Table1[[#Headers],[Col]]",
+        "Table1[[#Data],[Col1]:[Col3]]",
+        "Table1[#All]",
+        "Table1[#Totals]",
+        "Table1[]",
+        "[@Col]",
+        "Table1[@Col]",
+        "Table1[@[Unit Price]]",
+        "Table1[[#This Row],[Col]]",
+        "Table1[[#Headers],[#Data],[Col]]",
+        "Table1[[#Data], [#Totals], [A]:[B]]",
+        "Table1[Price '[USD']]",
+        "Table1[[It''s '#1]]",
+        "[Col]*2",
+        "SUM(Sales[Qty])/COUNT(Sales[[#Data],[Qty]])",
+        "Sales[Qty]:Sales[Unit Price]",
+        "SINGLE(Sales[Qty])",
+        "IF([@Qty]>0,[@Qty]*[@[Unit Price]],\"\")",
+        "Tbl.2025[Ω col]",
+    ] {
+        assert_eq!(rt(s), s);
+        // Copy/fill never changes a structured reference.
+        assert_eq!(shift_formula(s, 3, 2).unwrap(), s);
+    }
+    match p("Table1[[#Data],[Col1]:[Col3]]") {
+        Expr::Table(t) => {
+            assert_eq!(t.table.as_deref(), Some("Table1"));
+            assert_eq!(t.area, TableArea::Data);
+            assert_eq!(t.cols, Some(("Col1".into(), "Col3".into())));
+        }
+        e => panic!("{e:?}"),
+    }
+    match p("[@[Unit Price]]") {
+        Expr::Table(t) => {
+            assert_eq!(t.table, None);
+            assert_eq!(t.area, TableArea::ThisRow);
+            assert_eq!(t.cols, Some(("Unit Price".into(), "Unit Price".into())));
+        }
+        e => panic!("{e:?}"),
+    }
+    // An intersection of two structured references.
+    assert!(matches!(
+        p("Sales[Qty] Sales[@]"),
+        Expr::Binary(BinOp::Intersect, _, _)
+    ));
+    for bad in [
+        "Table1[",
+        "Table1[[#Headers],[#Totals]]",
+        "Table1[[#Bogus]]",
+        "Table1[[A],[B]]",
+        "Table1[Col",
+        "Table1[Col]]",
+        "Table1[[A]:[B]:[C]]",
+    ] {
+        assert!(parse(bad, &ctx()).is_err(), "{bad}");
+    }
+    // Precedents (the dependency graph's static view) hold no A1 reference for them.
+    assert!(precedents(&p("SUM(Sales[Qty])+A1")).len() == 1);
 }

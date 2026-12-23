@@ -299,6 +299,11 @@ pub struct EngineImpl {
     /// definition is evaluated on, name id): computed on first use, cleared when the names
     /// change.
     name_facts: RefCell<FxHashMap<crate::names::FactsKey, Arc<crate::names::NameFacts>>>,
+    /// Excel tables (structured references).
+    tables: crate::tables::TableReg,
+    /// Nodes whose formula has a structured reference or a name (recalculated when the tables
+    /// change). May hold nodes that no longer exist.
+    table_users: FxHashSet<Node>,
     /// Fixed clock / random value (tests and golden runs).
     pub(crate) fixed_now: Option<f64>,
     pub(crate) fixed_rand: Option<f64>,
@@ -660,6 +665,7 @@ impl EHost<'_> {
         }
         let reg: &Registry = &self.e.reg;
         let names = &self.e.names;
+        let tables = &self.e.tables;
         let now = self.e.now;
         let expr: &Expr = &b.expr;
         let (sheet, origin) = (b.sheet, b.origin);
@@ -677,6 +683,7 @@ impl EHost<'_> {
                         let at = CellRef { row, col };
                         let mut sub = Ev::new(host.p, host, reg, sheet, at, now, Rand::Fixed(0.0));
                         sub.names = Some(names);
+                        sub.tables = Some(tables);
                         sub.shift = (
                             row as i64 - origin.row as i64,
                             col as i64 - origin.col as i64,
@@ -1102,6 +1109,8 @@ impl EngineImpl {
             names: crate::names::NameTable::default(),
             name_users: FxHashSet::default(),
             name_facts: RefCell::new(FxHashMap::default()),
+            tables: crate::tables::TableReg::default(),
+            table_users: FxHashSet::default(),
             fixed_now: None,
             fixed_rand: None,
         }
@@ -1140,6 +1149,7 @@ impl EngineImpl {
         };
         let mut ev = Ev::new(p, host, &self.reg, s, at, self.now, rand);
         ev.names = Some(&self.names);
+        ev.tables = Some(&self.tables);
         ev
     }
 
@@ -1256,6 +1266,11 @@ impl EngineImpl {
         } else {
             self.name_users.remove(&Node::Cell(k));
         }
+        if crate::tables::uses_tables(&expr) {
+            self.table_users.insert(Node::Cell(k));
+        } else {
+            self.table_users.remove(&Node::Cell(k));
+        }
         let mut deps = Vec::new();
         let (value, spill) = match cached {
             Some((p, v)) => {
@@ -1340,7 +1355,10 @@ impl EngineImpl {
         expr: &Expr,
     ) -> Option<crate::Unsupported> {
         let defined = |n: &str| {
-            let f = self.name_facts_of(s, n)?;
+            let Some(f) = self.name_facts_of(s, n) else {
+                // A bare table name is a reference to its data body.
+                return self.tables.lookup(n).map(|_| Ok(()));
+            };
             Some(f.ok.and_then(|()| {
                 let missing = f.refs.iter().any(|r| {
                     r.sheet_name
@@ -1356,6 +1374,14 @@ impl EngineImpl {
         };
         if let Some(u) = crate::lambda::unsupported_in(expr, &self.reg, &defined) {
             return Some(u);
+        }
+        let unknown_table = crate::tables::table_refs(expr).iter().any(|t| {
+            t.table
+                .as_deref()
+                .is_some_and(|n| self.tables.lookup(n).is_none())
+        });
+        if unknown_table {
+            return Some(crate::Unsupported::Table);
         }
         let missing_sheet = crate::shift::precedents(expr)
             .iter()
@@ -1474,6 +1500,39 @@ impl EngineImpl {
         }
     }
 
+    /// Replaces the tables; formulas with a structured reference or a name are recalculated.
+    pub(crate) fn set_tables(&mut self, tables: &[vg_core::ListObject]) {
+        if self.tables.same_source(tables) {
+            return;
+        }
+        self.tables = crate::tables::TableReg::new(tables);
+        self.version += 1;
+        let users: Vec<Node> = self.table_users.iter().copied().collect();
+        for n in users {
+            match n {
+                Node::Cell(k) => {
+                    if self.cells.contains_key(&k) {
+                        self.dirty_cell(k);
+                    } else {
+                        self.table_users.remove(&n);
+                    }
+                }
+                Node::Block(i) => {
+                    let Some(Some(b)) = self.blocks.get_mut(i as usize) else {
+                        self.table_users.remove(&n);
+                        continue;
+                    };
+                    b.deps_known = false;
+                    b.stale.set(true);
+                    b.cache.borrow_mut().clear();
+                    let (sheet, range) = (b.sheet, b.range);
+                    self.changed.push((sheet, range));
+                    self.propagate(sheet, range);
+                }
+            }
+        }
+    }
+
     /// Precedents of `expr` (written at sheet `s`, cell `at`) as ranges, resolved without
     /// evaluating: every reference in the text and in the definitions of the names it uses,
     /// whichever branch would read it (a superset of what an evaluation discovers;
@@ -1499,6 +1558,37 @@ impl EngineImpl {
                 }
             }
         }
+        out.extend(self.table_deps(s, expr, |t| {
+            self.tables.resolve(t, s, at, false).into_iter().collect()
+        }));
+        out
+    }
+
+    /// The ranges the structured references of `expr` (on sheet `s`) read, each resolved by
+    /// `each`, and the data bodies of the bare table names it uses (that are not defined
+    /// names).
+    fn table_deps(
+        &self,
+        s: SheetId,
+        expr: &Expr,
+        each: impl Fn(&crate::TableRef) -> Vec<SheetRange>,
+    ) -> Vec<SheetRange> {
+        let mut out = Vec::new();
+        if self.tables.is_empty() {
+            return out;
+        }
+        for t in crate::tables::table_refs(expr) {
+            out.extend(each(t));
+        }
+        let mut found = Vec::new();
+        crate::lambda::names_in(expr, &self.reg, &mut found);
+        for n in found {
+            if self.names.lookup(s, n).is_none() {
+                if let Some(Ok(sr)) = self.tables.data_of(n) {
+                    out.push(sr);
+                }
+            }
+        }
         out
     }
 
@@ -1517,6 +1607,10 @@ impl EngineImpl {
         let volatile = self.is_volatile(s, &expr);
         if self.mentions_names(&expr) {
             self.name_users
+                .insert(Node::Block(self.blocks.len() as u32));
+        }
+        if crate::tables::uses_tables(&expr) {
+            self.table_users
                 .insert(Node::Block(self.blocks.len() as u32));
         }
         self.blocks.push(Some(Block {
@@ -2279,6 +2373,9 @@ impl EngineImpl {
                 out.push(sr);
             }
         }
+        out.extend(self.table_deps(b.sheet, &b.expr, |t| {
+            self.tables.footprint(t, b.sheet, b.range)
+        }));
         out
     }
 

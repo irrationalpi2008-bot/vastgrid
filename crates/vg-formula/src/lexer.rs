@@ -7,9 +7,15 @@ pub(crate) enum Tok {
     Num(f64),
     Str(String),
     Err(ErrorKind),
-    /// Identifier-like run: cell refs, names, function names, TRUE/FALSE, `$A`, `$1`, and a
-    /// bracketed optional LAMBDA parameter `[name]` (brackets included).
+    /// Identifier-like run: cell refs, names, function names, TRUE/FALSE, `$A`, `$1`.
     Word(String),
+    /// A structured (table) reference: `Table1[...]` (the table name immediately followed by a
+    /// bracket group) or an unqualified `[...]` (also an optional LAMBDA parameter `[name]`).
+    /// `body` is the text between the outer brackets, escapes (`'`) kept.
+    Struct {
+        table: Option<String>,
+        body: String,
+    },
     /// Sheet prefix (`Sheet1!` or `'My Sheet'!`), unquoted/unescaped name.
     Sheet(String),
     /// Single punctuation / operator: one of `+ - * / ^ & = < > % : , ; ( ) { } @`
@@ -32,7 +38,7 @@ fn is_word_start(c: char) -> bool {
     c.is_alphabetic() || c == '_' || c == '\\' || c == '$'
 }
 
-fn is_word_char(c: char) -> bool {
+pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '\\' || c == '?'
 }
 
@@ -142,20 +148,12 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                 }
             }
         } else if c == '[' {
-            // `[name]`: an optional LAMBDA parameter (`LAMBDA(x,[y],...)`).
-            let mut j = i + 1;
-            while let Some(ch) = src[j..].chars().next() {
-                if is_word_char(ch) && ch != '$' && ch != '?' {
-                    j += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            if j == i + 1 || b.get(j) != Some(&b']') {
-                return Err(err("expected a name in brackets", start));
-            }
-            i = j + 1;
-            Tok::Word(src[start..i].to_string())
+            // Unqualified structured reference `[Col]`, `[@Col]`, `[[#Headers],[Col]]`, or an
+            // optional LAMBDA parameter `[name]` (told apart by the parser).
+            let end = bracket_end(src, i).ok_or_else(|| err("unclosed '['", start))?;
+            let body = src[i + 1..end - 1].to_string();
+            i = end;
+            Tok::Struct { table: None, body }
         } else if is_word_start(c) {
             let mut j = i;
             while let Some(ch) = src[j..].chars().next() {
@@ -167,7 +165,16 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             }
             let w = &src[i..j];
             i = j;
-            if b.get(i) == Some(&b'!') {
+            if b.get(i) == Some(&b'[') {
+                // `Table1[...]`: a structured reference.
+                let end = bracket_end(src, i).ok_or_else(|| err("unclosed '['", i))?;
+                let body = src[i + 1..end - 1].to_string();
+                i = end;
+                Tok::Struct {
+                    table: Some(w.to_string()),
+                    body,
+                }
+            } else if b.get(i) == Some(&b'!') {
                 i += 1;
                 Tok::Sheet(w.to_string())
             } else {
@@ -211,6 +218,29 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
         ws,
     });
     Ok(out)
+}
+
+/// End (exclusive) of the bracket group starting with the `[` at `i`, nested groups included;
+/// `'` escapes the character after it (`[Price '[USD']]`). None when it is not closed.
+pub(crate) fn bracket_end(src: &str, i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut it = src[i..].char_indices();
+    while let Some((k, ch)) = it.next() {
+        match ch {
+            '\'' => {
+                it.next()?;
+            }
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + k + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(crate) const ALL_ERRORS: [ErrorKind; 14] = [

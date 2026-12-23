@@ -218,8 +218,10 @@ impl P<'_> {
                 continue;
             }
             // Intersection: whitespace followed by something that starts a reference operand.
-            let starts_operand = matches!(t, Tok::Word(_) | Tok::Sheet(_) | Tok::Op('('))
-                || (matches!(t, Tok::Num(_)) && self.tok_at(1) == &Tok::Op(':'));
+            let starts_operand = matches!(
+                t,
+                Tok::Word(_) | Tok::Sheet(_) | Tok::Struct { .. } | Tok::Op('(')
+            ) || (matches!(t, Tok::Num(_)) && self.tok_at(1) == &Tok::Op(':'));
             if self.tok().ws && starts_operand && is_refish(&lhs) {
                 if BP_INTERSECT.0 < min_bp {
                     break;
@@ -274,11 +276,16 @@ impl P<'_> {
                     None => perr("expected a reference after sheet name", self.pos()),
                 }
             }
-            Tok::Word(w) if w.starts_with('[') => {
-                // Optional LAMBDA parameter; never a call or a reference.
-                let w = w.clone();
+            Tok::Struct { table, body } => {
+                let text = &self.src[tok.start..tok.end];
+                let t = crate::tables::parse_table_ref(table.as_deref(), body, text).map_err(
+                    |msg| ParseError {
+                        msg,
+                        pos: tok.start,
+                    },
+                )?;
                 self.bump();
-                Ok(Expr::Name(w))
+                Ok(Expr::Table(Box::new(t)))
             }
             Tok::Word(w) => {
                 let w = w.clone();
@@ -417,7 +424,17 @@ impl P<'_> {
         if bare.is_empty() {
             return perr("empty function name", start);
         }
-        let args = self.arg_list()?;
+        let mut args = self.arg_list()?;
+        if name == "LAMBDA" {
+            // `[name]` among the parameters is an optional parameter, not a structured
+            // reference.
+            let params = args.len().saturating_sub(1);
+            for a in &mut args[..params] {
+                if let Some(n) = optional_param(a) {
+                    *a = Expr::Name(n);
+                }
+            }
+        }
         Ok(Expr::Call { name, args })
     }
 
@@ -670,9 +687,21 @@ pub(crate) fn canonical_fn_name(w: &str) -> String {
     }
 }
 
+/// `[name]` (an unqualified one-column structured reference whose column is a plain word)
+/// read as an optional LAMBDA parameter, brackets included.
+fn optional_param(e: &Expr) -> Option<String> {
+    let Expr::Table(t) = e else { return None };
+    let inner = t.text.strip_prefix('[')?.strip_suffix(']')?;
+    let word = !inner.is_empty()
+        && inner
+            .chars()
+            .all(|c| crate::lexer::is_word_char(c) && c != '$' && c != '?');
+    (t.table.is_none() && word).then(|| t.text.clone())
+}
+
 fn is_refish(e: &Expr) -> bool {
     match e {
-        Expr::Ref(_) | Expr::Name(_) => true,
+        Expr::Ref(_) | Expr::Name(_) | Expr::Table(_) => true,
         Expr::Binary(BinOp::Range | BinOp::Intersect | BinOp::Union, _, _) => true,
         Expr::Call { name, .. } => matches!(
             name.as_str(),
@@ -918,6 +947,7 @@ pub(crate) fn print_into(out: &mut String, e: &Expr) {
         Expr::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
         Expr::Err(k) => out.push_str(k.as_str()),
         Expr::Ref(r) => out.push_str(&print_ref(r)),
+        Expr::Table(t) => out.push_str(&t.text),
         Expr::Name(n) => out.push_str(n),
         Expr::Missing => {}
         Expr::Unary(op, x) => {

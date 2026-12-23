@@ -5,7 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use vg_core::{
-    Cancel, CellProvider, CellRange, CellRef, DefinedName, ErrorKind, Registry, SheetId, Value,
+    Cancel, CellProvider, CellRange, CellRef, DefinedName, ErrorKind, ListObject, Registry,
+    SheetId, Value,
 };
 
 mod adjust;
@@ -17,9 +18,11 @@ mod names;
 mod parse;
 mod scalar_params;
 mod shift;
+mod tables;
 
 pub use adjust::{adjust_name_refs, adjust_refs, RefEdit};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
+pub use tables::{TableArea, TableRef};
 
 /// Intersection of two ranges.
 pub(crate) fn util_intersect(a: CellRange, b: CellRange) -> Option<CellRange> {
@@ -74,8 +77,7 @@ pub enum BinOp {
 /// A construct of a formula the engine cannot calculate ([`Engine::unsupported`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Unsupported {
-    /// The text does not parse (structured table references `Table1[Col]`, external workbook
-    /// references `[1]Sheet!A1`, ...).
+    /// The text does not parse (external workbook references `[1]Sheet!A1`, ...).
     Syntax,
     /// A name that is neither a LET/LAMBDA name nor a workbook defined name of the engine
     /// ([`Engine::set_names`]), or a defined name that refers to itself.
@@ -86,16 +88,19 @@ pub enum Unsupported {
     /// A 3D reference (`Sheet1:Sheet3!A1`, `Sheet1!A1:Sheet2!B2`) or a reference to a sheet
     /// the workbook does not have.
     Reference,
+    /// A structured reference to a table the engine does not know ([`Engine::set_tables`]).
+    Table,
 }
 
 impl Unsupported {
     /// Short description for messages ("defined names", ...).
     pub fn describe(self) -> &'static str {
         match self {
-            Unsupported::Syntax => "structured, external or other unsupported references",
+            Unsupported::Syntax => "external or other unsupported references",
             Unsupported::DefinedName => "undefined or circular names",
             Unsupported::Function => "unsupported functions",
             Unsupported::Reference => "3D or unresolvable sheet references",
+            Unsupported::Table => "references to unknown tables",
         }
     }
 }
@@ -151,6 +156,9 @@ pub enum Expr {
     Bool(bool),
     Err(ErrorKind),
     Ref(RefExpr),
+    /// A structured reference to an Excel table (`Sales[Amount]`, `[@Qty]`), resolved
+    /// against the engine's tables when evaluated; printed exactly as written.
+    Table(Box<TableRef>),
     /// A name as written: a LET/LAMBDA name, or `[name]` (brackets included) for an optional
     /// LAMBDA parameter.
     Name(String),
@@ -433,6 +441,14 @@ impl Engine {
     /// When the names change, every formula that mentions a name is recalculated.
     pub fn set_names(&mut self, names: &[DefinedName]) {
         self.inner.set_names(names)
+    }
+    /// Replaces the Excel tables structured references (`Sales[Amount]`, `[@Qty]`,
+    /// `Sales[#Totals]`) and bare table names (`SUM(Sales)`) refer to. Table and column names
+    /// are case-insensitive; see the `tables` module for the semantics of each specifier.
+    /// When the tables change, every formula with a structured reference or a name is
+    /// recalculated.
+    pub fn set_tables(&mut self, tables: &[ListObject]) {
+        self.inner.set_tables(tables)
     }
     /// Input cells of `range` changed: dirty their dependents (like [`Engine::mark_changed`]
     /// for every cell of the range, in one step).

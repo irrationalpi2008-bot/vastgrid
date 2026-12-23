@@ -103,6 +103,8 @@ pub(crate) struct Ev<'a> {
     pub(crate) scope: RefCell<Vec<crate::lambda::Binding>>,
     /// Workbook defined names visible to the formula (None: no names, `#NAME?`).
     pub(crate) names: Option<&'a crate::names::NameTable>,
+    /// Excel tables structured references resolve against (None: none, `#REF!`).
+    pub(crate) tables: Option<&'a crate::tables::TableReg>,
     /// `shift` resolves the relative references of a defined name: offsets from A1 that wrap
     /// around the grid (see `names.rs`) rather than a move that fails off the grid.
     pub(crate) wrap: bool,
@@ -418,6 +420,7 @@ impl<'a> Ev<'a> {
             dynamic: false,
             scope: RefCell::new(Vec::new()),
             names: None,
+            tables: None,
             wrap: false,
             name_chain: smallvec::SmallVec::new(),
         }
@@ -711,6 +714,7 @@ impl<'a> Ev<'a> {
                 Ok(sr) => R::Ref(sr),
                 Err(k) => R::V(verr(k)),
             },
+            Expr::Table(t) => self.table_ref(t),
             Expr::Unary(..) | Expr::Percent(..) => {
                 // Iterate over chains of prefix/postfix operators.
                 let mut ops = Vec::new();
@@ -1367,15 +1371,19 @@ impl<'a> Ev<'a> {
             parse_r1c1(text.trim(), self.at)
         };
         if let Some(Expr::Name(n)) = &parsed {
-            // A defined name that refers to a range.
+            // A defined name that refers to a range, else a table name.
             return match self.defined_name(n, false) {
                 Some(crate::lambda::Bound::Val(R::Ref(sr))) => R::Ref(sr),
-                _ => R::V(verr(ErrorKind::Ref)),
+                Some(_) => R::V(verr(ErrorKind::Ref)),
+                None => match self.table_name(n) {
+                    Some(R::Ref(sr)) => R::Ref(sr),
+                    _ => R::V(verr(ErrorKind::Ref)),
+                },
             };
         }
         let ok = matches!(
             &parsed,
-            Some(Expr::Ref(_)) | Some(Expr::Binary(BinOp::Range, _, _))
+            Some(Expr::Ref(_)) | Some(Expr::Table(_)) | Some(Expr::Binary(BinOp::Range, _, _))
         );
         match parsed {
             Some(e) if ok => match self.eval(&e, false, false) {
