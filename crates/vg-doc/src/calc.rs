@@ -337,9 +337,10 @@ impl DocShared {
                     if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
                         fixed.insert((r, c));
                     }
-                } else if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
-                    // A single-cell legacy array: no spill, but it saves as an array formula.
-                    anchors.insert((r, c), (r, c));
+                } else if let Some(ArrayMode::Fixed(range)) = f.array_mode(sheet.id, at) {
+                    // A legacy array without a computed spill (a single cell, or not
+                    // calculated yet): it still saves as an array formula over its range.
+                    anchors.insert((r, c), (range.r1.max(r), range.c1.max(c)));
                     fixed.insert((r, c));
                 }
             }
@@ -365,10 +366,16 @@ impl DocShared {
                     } else if let Some(mode @ (ArrayMode::Fixed(_) | ArrayMode::Dynamic)) =
                         f.array_mode(sheet.id, at)
                     {
-                        // A single-cell array of the file: no spill, still saved as an array.
-                        anchors.insert(key, key);
-                        if matches!(mode, ArrayMode::Fixed(_)) {
-                            fixed.insert(key);
+                        // An array of the file without a computed spill (a single cell, or not
+                        // calculated yet): still saved as an array over its range.
+                        match mode {
+                            ArrayMode::Fixed(range) => {
+                                anchors.insert(key, (range.r1.max(key.0), range.c1.max(key.1)));
+                                fixed.insert(key);
+                            }
+                            _ => {
+                                anchors.insert(key, key);
+                            }
                         }
                     } else if f.formula_text(sheet.id, at).is_none() && !old.stale {
                         // Not registered yet (registration runs in slices): keep the cached

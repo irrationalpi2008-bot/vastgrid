@@ -699,6 +699,7 @@ proptest! {
                 src: Some(CellRef { row: 5, col: 3 + k as u32 }),
                 typed: true,
                 spill: super::SpillPart::No,
+                array: None,
             }
         }).collect();
         let clip = Clipboard { rows: 1, cols: n as Col, cells, origin: None, src_range: None, cut: None };

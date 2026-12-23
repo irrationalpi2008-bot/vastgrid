@@ -76,3 +76,10 @@ relevant paths + weekly) and uploads the corpus and the report as an artifact.
 Add a function to `interop_corpus.rs` that builds a source (`write_source`, `raw_xlsx` for hand-written
 XML), edits it through `Document` (`set`, `numfmt`), saves with `save_doc` and pushes expectations
 (`n`, `s`, `Ex::new(..)` with `.formula()`, `.fmt()`, `.date()`, `.no_lo()`), then register it in `main`.
+
+## LibreOffice version differences
+
+Ubuntu 24.04 ships LibreOffice 24.2, the CI runner (Ubuntu 26.04) 26.2. Known differences:
+
+* A literal `#REF!` error cell (`<c t="e"><v>#REF!</v>`) comes back as `#NAME?` in 26.2 (24.2 keeps `#REF!`).
+  The cell is valid OOXML, so `scalars.xlsx` marks it `lo: false`; openpyxl still checks it.

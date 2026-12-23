@@ -882,6 +882,77 @@ fn edits_before_the_formulas_are_registered_are_guarded_too() {
 }
 
 #[test]
+fn replace_keeps_single_cell_legacy_arrays_and_guards_multi_cell_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replace.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    let q = |text: &str| vg_doc::FindQuery::new(text, vg_doc::FindScope::Sheet(S0));
+    // The anchor of {=A1:A3*10} (B1:B3) is part of a multi-cell array.
+    assert!(is_part_of_array(doc.replace_one(
+        &q("A1:A3"),
+        "A1:A2",
+        (S0, 0, 1)
+    )));
+    // replace_all skips it (and counts it) while changing the single-cell array in C1.
+    let id = doc.replace_all(q("A1:A3"), "A1:A2");
+    assert!(matches!(wait_job(&mut doc, id), JobResult::ViewChanged));
+    expect(&mut doc, S0, 0, 2, "5");
+    assert_eq!(formula_text(&doc, 0, 1), "=A1:A3*10", "B1 untouched");
+    // One-by-one on the single-cell legacy array in C1.
+    assert!(doc
+        .replace_one(&q("A1:A2*A1:A2"), "A1:A3*2", (S0, 0, 2))
+        .unwrap());
+    expect(&mut doc, S0, 0, 2, "12");
+    let out = dir.path().join("replace-out.xlsx");
+    save_xlsx(&mut doc, &out);
+    let c = array_in(&out, 0, 2).expect("still an array formula");
+    assert!(!c.dynamic, "stays a legacy array: {c:?}");
+    let b = array_in(&out, 0, 1).expect("the multi-cell array is intact");
+    assert!(!b.dynamic && (b.last_row, b.last_col) == (2, 1), "{b:?}");
+}
+
+#[test]
+fn copy_and_cut_paste_of_a_whole_legacy_array_keep_its_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("move.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    // Copy {=A1:A3*10} (B1:B3) and paste it at F1 (column index 5).
+    let clip = doc.copy(S0, range(0, 1, 2, 1)).unwrap();
+    doc.paste(S0, range(0, 5, 0, 5), &clip, vg_doc::PasteMode::All)
+        .unwrap();
+    // A copy shifts relative references: the array now reads E1:E3 (empty).
+    wait(&mut doc, "pasted", |_| true);
+    assert_eq!(
+        formula_text(&doc, 2, 5),
+        "=E1:E3*10",
+        "all of F1:F3 is the array"
+    );
+    expect(&mut doc, S0, 2, 5, "0");
+    let out = dir.path().join("copied.xlsx");
+    save_xlsx(&mut doc, &out);
+    assert!(
+        array_in(&out, 0, 1).is_some_and(|a| !a.dynamic),
+        "original kept"
+    );
+    let a = array_in(&out, 0, 5).expect("the copy is an array formula");
+    assert!(!a.dynamic && (a.last_row, a.last_col) == (2, 5), "{a:?}");
+    // Cut it from B1:B3 and move it to H1 (column index 7).
+    let cut = doc.cut(S0, range(0, 1, 2, 1)).unwrap();
+    doc.paste(S0, range(0, 7, 0, 7), &cut, vg_doc::PasteMode::All)
+        .unwrap();
+    expect(&mut doc, S0, 1, 7, "20");
+    let out = dir.path().join("moved.xlsx");
+    save_xlsx(&mut doc, &out);
+    assert!(array_in(&out, 0, 1).is_none(), "the source is gone");
+    let a = array_in(&out, 0, 7).expect("the moved array is an array formula");
+    assert!(!a.dynamic && (a.last_row, a.last_col) == (2, 7), "{a:?}");
+    let again = open_ready(&out);
+    assert_eq!(text(&again, S0, 2, 7), "30");
+}
+
+#[test]
 fn single_cell_dynamic_array_from_a_file_stays_an_array_on_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dyn-in.xlsx");
