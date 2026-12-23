@@ -81,6 +81,10 @@ fn parse_cell(t: &[u8]) -> Option<(Part, Part)> {
     let c0 = i;
     let mut col: i64 = 0;
     while i < t.len() && t[i].is_ascii_alphabetic() {
+        // Column names have at most three letters; stop before the accumulator can overflow.
+        if i - c0 >= 3 {
+            return None;
+        }
         col = col * 26 + (t[i].to_ascii_uppercase() - b'A' + 1) as i64;
         i += 1;
     }
@@ -145,7 +149,8 @@ fn shift_part(p: Part, d: i64, max: i64) -> Option<Part> {
     if p.abs {
         return Some(p);
     }
-    let v = p.v + d;
+    // `d` comes from untrusted shared-formula positions: overflow means out of the grid.
+    let v = p.v.checked_add(d)?;
     (0..max).contains(&v).then_some(Part { abs: p.abs, v })
 }
 
@@ -542,6 +547,7 @@ pub(crate) fn restore_xlfn(formula: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn sh(f: &str, dr: i64, dc: i64) -> String {
         shared_formula_shift(f, dr, dc)
@@ -718,5 +724,54 @@ mod tests {
             restore_xlfn("LET(_xlpm.x,\"MAP(\",'SCAN'!A1&_xlpm.x)"),
             "_xlfn.LET(_xlpm.x,\"MAP(\",'SCAN'!A1&_xlpm.x)"
         );
+    }
+
+    #[test]
+    fn overlong_column_names_do_not_overflow() {
+        // 20+ letters used to overflow the i64 accumulator in `parse_cell`.
+        let long = "A".repeat(40);
+        let f = format!("{long}1+ZZZZZZZZZZZZZZZZZZZZZZZZZZ9");
+        assert_eq!(sh(&f, 1, 1), f);
+    }
+
+    #[test]
+    fn extreme_offsets_become_ref_error() {
+        for (dr, dc) in [
+            (i64::MAX, 0),
+            (i64::MIN, 0),
+            (0, i64::MAX),
+            (0, i64::MIN),
+            (i64::MAX, i64::MIN),
+        ] {
+            assert_eq!(sh("A1", dr, dc), "#REF!", "A1 {dr} {dc}");
+            assert_eq!(sh("SUM(A1:B2)", dr, dc), "SUM(#REF!)");
+            assert_eq!(sh("A:B", dr, dc), if dc == 0 { "A:B" } else { "#REF!" });
+            assert_eq!(sh("1:2", dr, dc), if dr == 0 { "1:2" } else { "#REF!" });
+        }
+        // Absolute parts never move, whatever the offset.
+        assert_eq!(sh("$A$1", i64::MAX, i64::MAX), "$A$1");
+    }
+
+    #[test]
+    fn out_of_grid_shift_is_ref_error() {
+        assert_eq!(sh("A1", -1, 0), "#REF!");
+        assert_eq!(sh("A1", 0, -1), "#REF!");
+        assert_eq!(sh("XFD1048576", 1, 0), "#REF!");
+        assert_eq!(sh("XFD1", 0, 1), "#REF!");
+    }
+
+    proptest! {
+        #[test]
+        fn shift_never_panics(
+            f in prop_oneof![
+                any::<String>(),
+                "[A-Za-z0-9$:!'\"\\[\\]#(),+*/ ._-]{0,60}",
+                "(\\$?[A-Z]{0,30}\\$?[0-9]{0,12}(:\\$?[A-Z]{0,30}\\$?[0-9]{0,12})?[,+ ]?){0,6}",
+            ],
+            dr in prop_oneof![any::<i64>(), -3_000_000i64..3_000_000],
+            dc in prop_oneof![any::<i64>(), -20_000i64..20_000],
+        ) {
+            let _ = shared_formula_shift(&f, dr, dc);
+        }
     }
 }
