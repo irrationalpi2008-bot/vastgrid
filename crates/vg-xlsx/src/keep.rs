@@ -6,11 +6,11 @@
 //!
 //! The reader collects them ([`crate::XlsxBook::kept_parts`]); a caller hands them back through
 //! [`crate::WriteBook::keep`]. All of them are tied to cell addresses, so a caller that inserts
-//! or deletes rows/columns or reorders rows must adjust or drop them for the affected sheets.
-//! Comments and conditional formats are carried over verbatim, so they can only be dropped
-//! ([`KeptParts::retain_sheets`], [`KeptParts::without_cond_formats`]). Validations and
-//! hyperlinks are kept structured, so their ranges can follow the edit
-//! ([`KeptParts::remap_sheet`]).
+//! or deletes rows/columns or reorders rows must adjust or drop them for the affected sheets
+//! ([`KeptParts::remap_sheet`] moves all of them, [`KeptParts::retain_sheets`] drops comments
+//! and conditional formats). Comments (legacy and threaded) and conditional formats are carried
+//! as the file's XML and rewritten in place when they move; validations and hyperlinks are kept
+//! structured.
 use quick_xml::events::{BytesStart, Event};
 use std::sync::Arc;
 
@@ -18,10 +18,47 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct KeptComments {
     /// The comments part (`xl/commentsN.xml`), verbatim. Shared between the sheets that point at
-    /// the same part and between copies of [`KeptParts`].
+    /// the same part and between copies of [`KeptParts`]. For a threaded comment this holds its
+    /// legacy-note fallback (Excel writes both).
     pub comments: Arc<[u8]>,
     /// The VML drawing part (`xl/drawings/vmlDrawingN.vml`) holding the note shapes, verbatim.
     pub vml: Arc<[u8]>,
+    /// The sheet's threaded comments part (`xl/threadedComments/threadedCommentN.xml`),
+    /// verbatim. Only kept together with [`KeptParts::persons`], which its `personId`s refer to.
+    pub threaded: Option<Arc<[u8]>>,
+}
+
+impl KeptComments {
+    /// The comments after rows and columns moved (`m` says where the cells of the opened file
+    /// are now; the grid is `rows` x `cols`): refs of the comments, of the threaded comments
+    /// and of the VML note shapes follow, those of deleted cells are removed everywhere. `None`
+    /// when no comment is left, or when a part is not understood (then all of them must go).
+    pub fn remap(&self, m: &dyn AxisRemap, rows: u32, cols: u32) -> Option<KeptComments> {
+        use crate::anchored::{mapper, remap_ref_elements, remap_vml};
+        let map = mapper(m, rows, cols);
+        let (comments, left) = remap_ref_elements(&self.comments, b"comment", &map)?;
+        if left == 0 {
+            return None;
+        }
+        let vml = remap_vml(&self.vml, &map)?;
+        let threaded = match &self.threaded {
+            None => None,
+            Some(t) => {
+                let (t, n) = remap_ref_elements(t, b"threadedComment", &map)?;
+                (n > 0).then(|| Arc::from(t))
+            }
+        };
+        Some(KeptComments {
+            comments: Arc::from(comments),
+            vml: Arc::from(vml),
+            threaded,
+        })
+    }
+
+    /// Number of comments (notes, threaded ones included through their fallback note).
+    pub fn count(&self) -> usize {
+        crate::anchored::count_elements(&self.comments, b"comment")
+    }
 }
 
 /// What of one sheet is carried over.
@@ -71,6 +108,22 @@ pub trait AxisRemap {
     fn rows(&self, lo: u32, hi: u32) -> Option<(u32, u32)>;
     /// The same for columns.
     fn cols(&self, lo: u32, hi: u32) -> Option<(u32, u32)>;
+    /// A formula of the sheet (file dialect, no leading `=`) with its references moved the same
+    /// way. The default cannot rewrite formulas: rules that refer to cells are then dropped.
+    fn formula(&self, _text: &str) -> FormulaEdit {
+        FormulaEdit::Unsupported
+    }
+}
+
+/// What [`AxisRemap::formula`] made of a formula.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormulaEdit {
+    /// No reference moved: keep the text as written.
+    Same,
+    /// The text after the references moved (deleted cells become `#REF!`).
+    Changed(String),
+    /// Not understood, or it points at another sheet (which may have moved too).
+    Unsupported,
 }
 
 impl Rect {
@@ -228,6 +281,9 @@ pub struct KeptParts {
     /// The workbook's external links (`[1]Sheet1!A1` reads link 1), parts and relationships
     /// verbatim, in file order. Workbook-wide: unaffected by edits to sheets.
     pub external_links: Arc<Vec<crate::external::KeptExternalLink>>,
+    /// The workbook's persons part (`xl/persons/person.xml`), verbatim: the authors of threaded
+    /// comments. Workbook-wide, unaffected by edits.
+    pub persons: Option<Arc<[u8]>>,
 }
 
 impl KeptParts {
@@ -248,13 +304,30 @@ impl KeptParts {
             .is_some_and(|s| !s.validations.is_empty())
     }
 
+    /// Number of comments on sheet `i`.
+    pub fn comment_count(&self, i: usize) -> usize {
+        self.sheets
+            .get(i)
+            .and_then(|s| s.comments.as_ref())
+            .map_or(0, KeptComments::count)
+    }
+
+    /// Number of conditional-format rules on sheet `i`.
+    pub fn cond_format_rule_count(&self, i: usize) -> usize {
+        self.sheets
+            .get(i)
+            .and_then(|s| s.cond_formats.as_ref())
+            .map_or(0, |c| crate::anchored::count_elements(c, b"cfRule"))
+    }
+
     /// Whether sheet `i` has hyperlinks to carry over.
     pub fn has_hyperlinks(&self, i: usize) -> bool {
         self.sheets.get(i).is_some_and(|s| !s.hyperlinks.is_empty())
     }
 
     /// A copy that keeps the comments and conditional formats of the sheets for which
-    /// `keep(index)` is true and none of the others. Validations and hyperlinks are kept for
+    /// `keep(index)` is true and none of the others (use [`KeptParts::remap_sheet`] to move
+    /// them instead). Validations and hyperlinks are kept for
     /// every sheet: they are structured, so [`KeptParts::remap_sheet`] can move them instead.
     pub fn retain_sheets(&self, keep: impl Fn(usize) -> bool) -> KeptParts {
         KeptParts {
@@ -276,20 +349,30 @@ impl KeptParts {
                 .collect(),
             dxfs: self.dxfs.clone(),
             external_links: self.external_links.clone(),
+            persons: self.persons.clone(),
         }
     }
 
-    /// A copy where the validations and hyperlinks of sheet `i` follow rows and columns that
-    /// were inserted or deleted (`m` says where the cells of the opened file are now). A range
-    /// grows when rows are inserted inside it and shrinks when some of its rows are deleted; one
-    /// whose rows or columns are all deleted is dropped, as Excel does (a validation that loses
-    /// every range goes with them). Ranges are cut at the grid's edge (`rows` x `cols`).
+    /// A copy where the comments, conditional formats, validations and hyperlinks of sheet `i`
+    /// follow rows and columns that were inserted or deleted (`m` says where the cells of the
+    /// opened file are now). A range grows when rows are inserted inside it and shrinks when some
+    /// of its rows are deleted; one whose rows or columns are all deleted is dropped, as Excel
+    /// does (a validation that loses every range goes with them). Ranges are cut at the grid's
+    /// edge (`rows` x `cols`).
+    ///
+    /// Comments move with their cells (a deleted cell's comment goes, its VML shape and threaded
+    /// comment with it). Conditional-format areas follow like validation ranges and the
+    /// formulas of their rules are rewritten through [`AxisRemap::formula`]; a rule whose
+    /// formulas refer to cells and cannot be rewritten is dropped. If a part is not understood
+    /// the sheet's comments or conditional formats are dropped whole.
     pub fn remap_sheet(&self, i: usize, m: &dyn AxisRemap, rows: u32, cols: u32) -> KeptParts {
         let mut k = self.clone();
         let Some(s) = k.sheets.get_mut(i) else {
             return k;
         };
         let go = |r: Rect| r.remap(m).and_then(|r| r.clamp(rows, cols));
+        s.comments = s.comments.as_ref().and_then(|c| c.remap(m, rows, cols));
+        s.cond_formats = remap_cf(s.cond_formats.as_ref(), m, rows, cols);
         s.validations = std::mem::take(&mut s.validations)
             .into_iter()
             .filter_map(|mut v| {
@@ -304,6 +387,24 @@ impl KeptParts {
                 Some(h)
             })
             .collect();
+        k
+    }
+
+    /// A copy where only the conditional formats of sheet `i` are moved, like
+    /// [`KeptParts::remap_sheet`] does (comments, validations and hyperlinks stay as they are).
+    /// With a remap that moves nothing this drops the rules that `m.formula` cannot keep, e.g.
+    /// those that name another sheet while rows or columns moved elsewhere.
+    pub fn remap_cond_formats(
+        &self,
+        i: usize,
+        m: &dyn AxisRemap,
+        rows: u32,
+        cols: u32,
+    ) -> KeptParts {
+        let mut k = self.clone();
+        if let Some(s) = k.sheets.get_mut(i) {
+            s.cond_formats = remap_cf(s.cond_formats.as_ref(), m, rows, cols);
+        }
         k
     }
 
@@ -351,6 +452,11 @@ impl KeptParts {
     pub(crate) fn any_cond_formats(&self) -> bool {
         self.sheets.iter().any(|s| s.cond_formats.is_some())
     }
+}
+
+fn remap_cf(cf: Option<&Arc<[u8]>>, m: &dyn AxisRemap, rows: u32, cols: u32) -> Option<Arc<[u8]>> {
+    let map = crate::anchored::mapper(m, rows, cols);
+    crate::anchored::remap_cond_formats(cf?, m, &map)?.map(Arc::from)
 }
 
 /// Most bytes of conditional formatting kept per sheet; more is dropped (and reported).

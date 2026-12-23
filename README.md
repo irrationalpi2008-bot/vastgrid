@@ -58,7 +58,8 @@ What works today on `main`:
 - Open from the File menu, the command line, drag and drop, or *Open Recent*.
 - Save as CSV or as an Excel workbook (`.xlsx`). Saves are streamed to a temporary file and
   atomically renamed, and run in the background with progress. A workbook opened from XLSX keeps
-  its defined names, Excel tables, cell comments and conditional formatting when saved again.
+  its defined names, Excel tables, cell comments (threaded ones too), conditional formatting, data
+  validation and hyperlinks when saved again, also after rows or columns were inserted or deleted.
 - Asks before closing a window with unsaved edits.
 - The CSV reader/indexer, the XLSX reader, the formula parser and the number-format and date code
   have cargo-fuzz targets that run nightly in CI.
@@ -143,14 +144,18 @@ What works today on `main`:
 external-workbook references (`[1]Sheet1!A1`) calculate from the values cached in the file and are
 refreshed only on request (Data > Edit Links); `GETPIVOTDATA`, `WEBSERVICE`,
 `IMAGE` and the `CUBE*` functions are not supported. Saving an opened XLSX as XLSX carries over
-cell comments (legacy notes with their VML drawing), conditional formatting (with the `dxf` styles
-it uses), defined names and Excel tables, except that comments and conditional formats are dropped
-on a sheet where rows or columns were inserted or deleted (their addresses moved) and that
-threaded comments, extended conditional-format rules (x14 data-bar/icon-set extras) and notes that
-hold form controls are not kept. A table keeps its name, range, columns, formulas, totals row,
-filter buttons, filter and sort state, style and column formatting (filter settings
-of a deleted column are dropped, and the save warning says so). Charts, drawings, images, pivot tables, macros, embedded
-objects, data validation, hyperlinks, slicers and the like are dropped, and a
+cell comments (legacy notes with their VML drawing, and threaded comments with their persons
+part), conditional formatting (with the `dxf` styles it uses), data validation, hyperlinks, defined
+names and Excel tables. On a sheet where rows or columns were inserted or deleted, comments (and
+the threads and their fallback notes) move with their cells, conditional-format areas follow like
+Excel's and the formulas of their rules are rewritten; what cannot follow is dropped and listed in
+the save warning: comments of deleted cells, conditional-format rules whose areas were deleted,
+that refer to another sheet or whose relative formulas lost their anchor cell (the top-left cell of
+the area), and data validations whose formulas refer to cells. Extended conditional-format rules
+(x14 data-bar/icon-set extras) and notes that hold form controls are not kept. A table keeps its
+name, range, columns, formulas, totals row, filter buttons, filter and sort state, style and column
+formatting (filter settings of a deleted column are dropped, and the save warning says so). Charts,
+drawings, images, pivot tables, macros, embedded objects, slicers and the like are dropped, and a
 warning lists each of them (per sheet where it applies) in the save confirmation before the file
 is written. Files written by vastgrid have not yet been opened in a real Excel. Saving also fails
 above 1,048,576 rows (save as CSV instead); no native macOS menu bar, partial screen-reader

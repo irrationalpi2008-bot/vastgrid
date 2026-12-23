@@ -248,7 +248,7 @@ fn comments_that_cannot_be_carried_over_stay_reported() {
     assert!(!b.kept_parts().has_comments(0));
     assert!(b.dropped_on_save().iter().any(|f| f == "comments on Data"));
 
-    // Threaded comments need parts the writer does not produce.
+    // Threaded comments without the workbook's persons part cannot be carried over.
     let threaded = r#"<Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/>"#;
     let b = open_all(commented(VML, threaded));
     assert!(!b.kept_parts().has_comments(0));
