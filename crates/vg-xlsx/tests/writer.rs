@@ -92,16 +92,19 @@ fn roundtrip_values_formulas_styles_and_props() {
             name: "Rate".into(),
             refers_to: "=Data!$A$1".into(),
             scope: None,
+            hidden: false,
         },
         DefinedName {
             name: "Local".into(),
             refers_to: "Data!$B$1:$B$2".into(),
             scope: Some(SheetId(0)),
+            hidden: false,
         },
         DefinedName {
             name: "Bad".into(),
             refers_to: "1".into(),
             scope: Some(SheetId(7)),
+            hidden: false,
         },
     ];
     let opts = WriteOptions {
@@ -573,4 +576,68 @@ fn table_feed_roundtrips_arrays_read_from_a_file() {
     assert!(!t2.array_formula(0, 1).unwrap().dynamic);
     assert_eq!(t2.array_formula(0, 1).unwrap().last_row, 1);
     assert_eq!(t2.formula(0, 0).as_deref(), Some("SEQUENCE(2)"));
+}
+
+#[test]
+fn defined_names_round_trip_with_scope_formula_and_hidden_flag() {
+    // A file with workbook- and sheet-scoped names of every kind.
+    let mut book = Book::new()
+        .sheet(
+            "Data",
+            sheet_xml(
+                r#"<row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>A1*Rate</f><v>0.14</v></c></row>"#,
+                "",
+            ),
+        )
+        .sheet("Other Sheet", sheet_xml("", ""));
+    book.defined_names = r#"<definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">Data!$A$1:$B$2</definedName><definedName name="Rate">0.07</definedName><definedName name="Sales">Data!$A$1:$A$100</definedName><definedName name="Twice" hidden="1">Data!$A$1*2</definedName><definedName name="Rate" localSheetId="1">'Other Sheet'!$C$1</definedName><definedName name="Pick">_xlfn.XLOOKUP(Data!$A$1,Data!$A:$A,Data!$B:$B)</definedName><definedName name="Esc">"a&lt;b"&amp;Data!$A$1</definedName></definedNames>"#.into();
+    let b = open_all(book.build());
+    let want = |name: &str, refers_to: &str, scope: Option<u32>, hidden: bool| DefinedName {
+        name: name.into(),
+        refers_to: refers_to.into(),
+        scope: scope.map(SheetId),
+        hidden,
+    };
+    let expected = vec![
+        want("_xlnm.Print_Area", "Data!$A$1:$B$2", Some(0), false),
+        want("Rate", "0.07", None, false),
+        want("Sales", "Data!$A$1:$A$100", None, false),
+        want("Twice", "Data!$A$1*2", None, true),
+        want("Rate", "'Other Sheet'!$C$1", Some(1), false),
+        want(
+            "Pick",
+            "XLOOKUP(Data!$A$1,Data!$A:$A,Data!$B:$B)",
+            None,
+            false,
+        ),
+        want("Esc", "\"a<b\"&Data!$A$1", None, false),
+    ];
+    assert_eq!(b.defined_names(), expected);
+    assert_eq!(b.sheet(0).formula(0, 1).as_deref(), Some("A1*Rate"));
+
+    // Written back unchanged: the same names come back, `_xlfn.` restored in the file.
+    let d = MemFeed::values("Data", vec![vec![n(2.0)]]);
+    let o = MemFeed::values("Other Sheet", vec![]);
+    let feeds: [&dyn SheetFeed; 2] = [&d, &o];
+    let (_dir, p) = write(
+        &feeds,
+        &StyleSheet::default(),
+        &b.defined_names(),
+        &WriteOptions::default(),
+    );
+    let bytes = std::fs::read(&p).unwrap();
+    let wb = part(&bytes, "xl/workbook.xml");
+    assert!(wb.contains("_xlfn.XLOOKUP("), "{wb}");
+    assert!(
+        wb.contains(r#"<definedName name="Twice" hidden="1">Data!$A$1*2</definedName>"#),
+        "{wb}"
+    );
+    assert!(
+        wb.contains(
+            r#"<definedName name="Rate" localSheetId="1">'Other Sheet'!$C$1</definedName>"#
+        ),
+        "{wb}"
+    );
+    let again = open_all(bytes);
+    assert_eq!(again.defined_names(), expected);
 }

@@ -368,7 +368,8 @@ impl Document {
         opened: Opened,
         pad: (u64, Col),
     ) -> Document {
-        let calc = Calc::new(backend.new_formulas(&opened.props));
+        let mut calc = Calc::new(backend.new_formulas(&opened.props));
+        calc.f.set_names(&opened.names);
         let shared = Arc::new_cyclic(|weak: &Weak<DocShared>| {
             let sheets = opened
                 .sheets
@@ -432,6 +433,11 @@ impl Document {
 
     pub fn sheets(&self) -> Vec<SheetMeta> {
         self.meta.clone()
+    }
+
+    /// The workbook's defined names (formulas use them; they are saved with an XLSX).
+    pub fn defined_names(&self) -> &[DefinedName] {
+        &self.names
     }
 
     pub fn grid(&self, sheet: SheetId) -> Arc<dyn GridModel> {
@@ -1663,6 +1669,7 @@ impl Document {
                 &mut *calc,
                 Calc::new(self.shared.backend.new_formulas(&opened.props)),
             );
+            calc.f.set_names(&opened.names);
             // An engine holding the formulas of a big file takes a while to free: not on the
             // UI thread.
             if old.any {

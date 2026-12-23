@@ -30,8 +30,36 @@ pub fn adjust_refs(
     target: SheetId,
     edit: &RefEdit,
 ) -> Result<Option<String>, ParseError> {
+    adjust(src, ctx, target, edit, false)
+}
+
+/// [`adjust_refs`] for the definition of a defined name. Its relative references are offsets
+/// from the cell using the name (stored relative to A1, wrapping around the grid), not
+/// positions: as in Excel, only absolute (`$`) axes follow the edit, relative axes keep their
+/// meaning unchanged (and so never become `#REF!`). In a mixed reference only the `$` axis
+/// moves.
+pub fn adjust_name_refs(
+    src: &str,
+    ctx: &ParseCtx,
+    target: SheetId,
+    edit: &RefEdit,
+) -> Result<Option<String>, ParseError> {
+    adjust(src, ctx, target, edit, true)
+}
+
+fn adjust(
+    src: &str,
+    ctx: &ParseCtx,
+    target: SheetId,
+    edit: &RefEdit,
+    abs_only: bool,
+) -> Result<Option<String>, ParseError> {
     let e = parse(src, ctx)?;
-    let t = Target { ctx, target };
+    let t = Target {
+        ctx,
+        target,
+        abs_only,
+    };
     let mut changed = false;
     let out = walk(&e, &t, edit, &mut changed);
     Ok(changed.then(|| print(&out)))
@@ -41,6 +69,8 @@ pub fn adjust_refs(
 struct Target<'a> {
     ctx: &'a ParseCtx,
     target: SheetId,
+    /// Only absolute axes are adjusted ([`adjust_name_refs`]).
+    abs_only: bool,
 }
 
 impl Target<'_> {
@@ -58,7 +88,7 @@ impl Target<'_> {
 
 fn walk(e: &Expr, ctx: &Target<'_>, edit: &RefEdit, changed: &mut bool) -> Expr {
     match e {
-        Expr::Ref(r) if ctx.targets(r) => match adjust_kind(&r.kind, edit) {
+        Expr::Ref(r) if ctx.targets(r) => match adjust_kind(&r.kind, edit, ctx.abs_only) {
             Adjusted::Same => e.clone(),
             Adjusted::To(kind) => {
                 *changed = true;
@@ -146,6 +176,17 @@ fn delete_span(lo: u64, hi: u64, at: u64, n: u64) -> Span {
 }
 
 /// Applies an axis edit to the (lo, hi) axes of a reference, keeping `$` markers and order.
+/// [`axis_pair`] moving only absolute axes: two relative axes stay, and of a mixed pair only
+/// the absolute one moves (as a single position; deleted => `#REF!`).
+fn abs_axis_pair(a: Axis, b: Axis, f: impl Fn(u64, u64) -> Span) -> Option<Option<(Axis, Axis)>> {
+    match (a.abs, b.abs) {
+        (true, true) => axis_pair(a, b, f),
+        (false, false) => Some(None),
+        (true, false) => Some(axis_pair(a, a, f)?.map(|(x, _)| (x, b))),
+        (false, true) => Some(axis_pair(b, b, f)?.map(|(x, _)| (a, x))),
+    }
+}
+
 fn axis_pair(a: Axis, b: Axis, f: impl Fn(u64, u64) -> Span) -> Option<Option<(Axis, Axis)>> {
     let (lo, hi) = (a.idx.min(b.idx), a.idx.max(b.idx));
     match f(lo, hi) {
@@ -190,7 +231,7 @@ impl AxisEdit {
     }
 }
 
-fn adjust_kind(k: &RefKind, edit: &RefEdit) -> Adjusted {
+fn adjust_kind(k: &RefKind, edit: &RefEdit, abs_only: bool) -> Adjusted {
     let (rows, ax) = match *edit {
         RefEdit::InsertRows { at, n } => (true, AxisEdit::Insert(at, n)),
         RefEdit::DeleteRows { at, n } => (true, AxisEdit::Delete(at, n)),
@@ -202,7 +243,14 @@ fn adjust_kind(k: &RefKind, edit: &RefEdit) -> Adjusted {
         return Adjusted::Same;
     }
     let max = if rows { MAX_ROW } else { MAX_COL };
-    let pair = |a: Axis, b: Axis| axis_pair(a, b, |lo, hi| ax.apply(lo, hi, max));
+    let pair = |a: Axis, b: Axis| {
+        let f = |lo, hi| ax.apply(lo, hi, max);
+        if abs_only {
+            abs_axis_pair(a, b, f)
+        } else {
+            axis_pair(a, b, f)
+        }
+    };
     let res = match k {
         RefKind::Cell { row, col } => {
             let (a, b) = if rows { (*row, *row) } else { (*col, *col) };

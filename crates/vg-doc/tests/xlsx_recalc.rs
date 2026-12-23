@@ -784,6 +784,7 @@ fn unsupported_stored_formulas_keep_their_cached_values() {
         name: "Rate".into(),
         refers_to: "S!$C$1".into(),
         scope: None,
+        hidden: false,
     }];
     write_named(
         &path,
@@ -792,7 +793,7 @@ fn unsupported_stored_formulas_keep_their_cached_values() {
                 "S",
                 vec![
                     vec![
-                        Some(C::F("B1*Rate", Some(30.0))),
+                        Some(C::F("B1*NoSuchName", Some(30.0))),
                         Some(C::Num(3.0)),
                         Some(C::Num(10.0)),
                     ],
@@ -805,9 +806,9 @@ fn unsupported_stored_formulas_keep_their_cached_values() {
                     // Supported: LET names are not defined names.
                     vec![Some(C::F("_xlfn.LET(_xlpm.x,B1,_xlpm.x*2)", Some(6.0)))],
                     // No cached value and unsupported: stays empty, not #NAME?.
-                    vec![Some(C::F("B1*Rate", None))],
-                    // A dynamic array with a defined name keeps its cached spill.
-                    vec![Some(C::A("B1*{1;2}*Rate", 30.0, (7, 0), true))],
+                    vec![Some(C::F("B1*NoSuchName", None))],
+                    // A dynamic array with an undefined name keeps its cached spill.
+                    vec![Some(C::A("B1*{1;2}*NoSuchName", 30.0, (7, 0), true))],
                     vec![Some(C::Num(60.0))],
                 ],
             ),
@@ -828,7 +829,7 @@ fn unsupported_stored_formulas_keep_their_cached_values() {
     let msgs = doc.formulas_not_recalculated();
     let joined = msgs.join("\n");
     assert!(
-        joined.contains("S: 3 formulas use defined names"),
+        joined.contains("S: 3 formulas use undefined or circular names"),
         "{joined}"
     );
     assert!(
@@ -850,6 +851,7 @@ fn unsupported_stored_formulas_survive_structural_edits_and_undo() {
         name: "Rate".into(),
         refers_to: "S!$C$1".into(),
         scope: None,
+        hidden: false,
     }];
     write_named(
         &path,
@@ -857,7 +859,7 @@ fn unsupported_stored_formulas_survive_structural_edits_and_undo() {
             "S",
             vec![
                 vec![None, Some(C::Num(3.0)), Some(C::Num(10.0))],
-                vec![Some(C::F("$B$1*Rate", Some(30.0)))],
+                vec![Some(C::F("$B$1*NoSuchName", Some(30.0)))],
             ],
         )],
         &names,
@@ -925,4 +927,204 @@ fn registration_never_feeds_the_engine_of_a_retargeted_document() {
         assert_eq!(text(&doc, S0, r, 1), (2 * r).to_string(), "B{}", r + 1);
         assert_eq!(doc.grid(S0).edit_text(r, 1), (2 * r).to_string());
     }
+}
+
+// ------------------------------------------------------------------ workbook defined names
+
+#[test]
+fn stored_formulas_using_defined_names_recalculate_and_names_survive_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("names.xlsx");
+    let names = [
+        vg_core::DefinedName {
+            name: "Rate".into(),
+            refers_to: "S!$C$1".into(),
+            scope: None,
+            hidden: false,
+        },
+        vg_core::DefinedName {
+            name: "Sales".into(),
+            refers_to: "S!$B$1:$B$3".into(),
+            scope: None,
+            hidden: true,
+        },
+        // Sheet-scoped on T: shadows the workbook-scoped Rate there.
+        vg_core::DefinedName {
+            name: "rate".into(),
+            refers_to: "T!$A$1".into(),
+            scope: Some(S1),
+            hidden: false,
+        },
+    ];
+    write_named(
+        &path,
+        vec![
+            (
+                "S",
+                vec![
+                    vec![
+                        Some(C::F("B1*Rate", Some(30.0))),
+                        Some(C::Num(3.0)),
+                        Some(C::Num(10.0)),
+                    ],
+                    vec![Some(C::F("SUM(Sales)", Some(6.0))), Some(C::Num(2.0))],
+                    vec![Some(C::F("A1+1", Some(31.0))), Some(C::Num(1.0))],
+                ],
+            ),
+            (
+                "T",
+                vec![vec![Some(C::Num(5.0)), Some(C::F("Rate*2", Some(10.0)))]],
+            ),
+        ],
+        &names,
+    );
+    let mut doc = open_ready(&path);
+    assert!(
+        doc.formulas_not_recalculated().is_empty(),
+        "{:?}",
+        doc.formulas_not_recalculated()
+    );
+    assert_eq!(text(&doc, S0, 0, 0), "30");
+    // The cell Rate points to.
+    set(&mut doc, S0, 0, 2, "100");
+    expect(&mut doc, S0, 0, 0, "300");
+    expect(&mut doc, S0, 2, 0, "301");
+    // A cell inside Sales.
+    set(&mut doc, S0, 2, 1, "11");
+    expect(&mut doc, S0, 1, 0, "16");
+    // T's own Rate.
+    set(&mut doc, S1, 0, 0, "7");
+    expect(&mut doc, S1, 0, 1, "14");
+    // A typed formula using a name.
+    set(&mut doc, S0, 4, 0, "=Rate/4+SUM(Sales)");
+    expect(&mut doc, S0, 4, 0, "41");
+    // An unknown name typed by the user is #NAME?.
+    set(&mut doc, S0, 5, 0, "=Nope*2");
+    expect(&mut doc, S0, 5, 0, "#NAME?");
+    // LET names shadow defined names.
+    set(&mut doc, S0, 6, 0, "=LET(Rate,2,Rate*3)");
+    expect(&mut doc, S0, 6, 0, "6");
+
+    let out = dir.path().join("names-saved.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut again = open_ready(&out);
+    assert_eq!(again.defined_names(), &names[..]);
+    // Only the formula using an unknown name keeps its cached value.
+    let msgs = again.formulas_not_recalculated();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(
+        msgs[0].contains("S: 1 formula uses undefined or circular names"),
+        "{msgs:?}"
+    );
+    assert_eq!(text(&again, S0, 5, 0), "#NAME?");
+    assert_eq!(text(&again, S0, 0, 0), "300");
+    assert_eq!(text(&again, S0, 4, 0), "41");
+    set(&mut again, S0, 0, 2, "1");
+    expect(&mut again, S0, 0, 0, "3");
+    expect(&mut again, S0, 4, 0, "16.25");
+}
+
+#[test]
+fn defined_names_follow_inserted_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("names-rows.xlsx");
+    let names = [vg_core::DefinedName {
+        name: "Rate".into(),
+        refers_to: "S!$C$2".into(),
+        scope: None,
+        hidden: false,
+    }];
+    write_named(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![Some(C::F("B1*Rate", Some(30.0))), Some(C::Num(3.0))],
+                vec![None, None, Some(C::Num(10.0))],
+            ],
+        )],
+        &names,
+    );
+    let mut doc = open_ready(&path);
+    // A row inserted above the name's cell: the name moves to C3 with it.
+    doc.insert_rows(S0, 1, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(doc.defined_names()[0].refers_to, "S!$C$3");
+    assert_eq!(text(&doc, S0, 0, 0), "30");
+    set(&mut doc, S0, 2, 2, "2");
+    expect(&mut doc, S0, 0, 0, "6");
+    // Undo the edit and the insert: the name points at C2 again, which still holds 10.
+    assert!(doc.undo());
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.defined_names()[0].refers_to, "S!$C$2");
+    expect(&mut doc, S0, 0, 0, "30");
+    set(&mut doc, S0, 1, 2, "4");
+    expect(&mut doc, S0, 0, 0, "12");
+}
+
+#[test]
+fn relative_name_survives_inserting_a_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rel.xlsx");
+    // Left: "the cell to the left of the cell using the name" (stored relative to A1).
+    let names = [vg_core::DefinedName {
+        name: "Left".into(),
+        refers_to: "S!XFD1".into(),
+        scope: None,
+        hidden: false,
+    }];
+    write_named(
+        &path,
+        vec![(
+            "S",
+            vec![vec![Some(C::Num(3.0)), Some(C::F("Left*2", Some(6.0)))]],
+        )],
+        &names,
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 0, "4");
+    expect(&mut doc, S0, 0, 1, "8");
+    // Insert a column far to the right: nothing the formula reads moves.
+    doc.insert_cols(S0, 10, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(doc.defined_names()[0].refers_to, "S!XFD1");
+    set(&mut doc, S0, 0, 0, "5");
+    expect(&mut doc, S0, 0, 1, "10");
+}
+
+#[test]
+fn xlfn_placeholder_name_keeps_unimplemented_function_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xlfn.xlsx");
+    // Excel writes such a hidden name for every future function the workbook uses.
+    let names = [vg_core::DefinedName {
+        name: "_xlfn.PERCENTOF".into(),
+        refers_to: "#NAME?".into(),
+        scope: None,
+        hidden: true,
+    }];
+    write_named(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::F("_xlfn.PERCENTOF(B1,B1:B2)", Some(0.25))),
+                    Some(C::Num(1.0)),
+                ],
+                vec![None, Some(C::Num(3.0))],
+            ],
+        )],
+        &names,
+    );
+    let mut doc = open_ready(&path);
+    let msgs = doc.formulas_not_recalculated();
+    assert!(
+        msgs.iter().any(|m| m.contains("unsupported functions")),
+        "{msgs:?}"
+    );
+    set(&mut doc, S0, 0, 1, "2");
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 0, 0), "0.25");
 }

@@ -135,6 +135,7 @@ pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
                             scope: attr(e, b"localSheetId")
                                 .and_then(|v| v.parse::<u32>().ok())
                                 .map(SheetId),
+                            hidden: truthy(attr(e, b"hidden")),
                         };
                         if empty {
                             s.names.push(dn);

@@ -4,18 +4,21 @@
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
-use vg_core::{Cancel, CellProvider, CellRange, CellRef, ErrorKind, Registry, SheetId, Value};
+use vg_core::{
+    Cancel, CellProvider, CellRange, CellRef, DefinedName, ErrorKind, Registry, SheetId, Value,
+};
 
 mod adjust;
 mod engine;
 mod eval;
 mod lambda;
 mod lexer;
+mod names;
 mod parse;
 mod scalar_params;
 mod shift;
 
-pub use adjust::{adjust_refs, RefEdit};
+pub use adjust::{adjust_name_refs, adjust_refs, RefEdit};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
 
 /// Intersection of two ranges.
@@ -74,7 +77,8 @@ pub enum Unsupported {
     /// The text does not parse (structured table references `Table1[Col]`, external workbook
     /// references `[1]Sheet!A1`, ...).
     Syntax,
-    /// A workbook defined name (only LET/LAMBDA names are supported).
+    /// A name that is neither a LET/LAMBDA name nor a workbook defined name of the engine
+    /// ([`Engine::set_names`]), or a defined name that refers to itself.
     DefinedName,
     /// A function that is neither built in nor a special form (add-in, cube, web, pivot and
     /// other unimplemented functions).
@@ -89,7 +93,7 @@ impl Unsupported {
     pub fn describe(self) -> &'static str {
         match self {
             Unsupported::Syntax => "structured, external or other unsupported references",
-            Unsupported::DefinedName => "defined names",
+            Unsupported::DefinedName => "undefined or circular names",
             Unsupported::Function => "unsupported functions",
             Unsupported::Reference => "3D or unresolvable sheet references",
         }
@@ -97,13 +101,13 @@ impl Unsupported {
 }
 
 /// One coordinate of a reference with its `$` marker. `idx` is 0-based.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Axis {
     pub idx: u64,
     pub abs: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RefKind {
     Cell {
         row: Axis,
@@ -401,8 +405,34 @@ impl Engine {
     /// What in the formula `src` (file dialect, without '=') this engine cannot calculate, if
     /// anything: it would show `#NAME?`/`#REF!` where Excel computes a value. Formulas stored
     /// in a file with such a construct are best left showing the value the file cached.
+    /// Defined names are looked up as for a formula on the first sheet; see
+    /// [`Engine::unsupported_on`].
     pub fn unsupported(&self, p: &dyn CellProvider, src: &str) -> Option<Unsupported> {
-        self.inner.unsupported(p, src)
+        self.inner.unsupported_on(p, SheetId(0), src)
+    }
+    /// [`Engine::unsupported`] for a formula on sheet `s` (sheet-scoped defined names of `s`
+    /// are visible to it). A defined name is supported when its definition is, transitively;
+    /// a name defined through itself is [`Unsupported::DefinedName`].
+    pub fn unsupported_on(
+        &self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        src: &str,
+    ) -> Option<Unsupported> {
+        self.inner.unsupported_on(p, s, src)
+    }
+    /// Replaces the workbook defined names formulas can use (`Rate`, `SUM(Sales)`,
+    /// `Double(3)`). Names are case-insensitive; a sheet-scoped name shadows a
+    /// workbook-scoped one for formulas on its sheet, and LET/LAMBDA names shadow both. A
+    /// definition is evaluated where the name is used: references without a sheet are on the
+    /// name's sheet (sheet-scoped) or the formula's sheet (workbook-scoped), relative
+    /// references are offsets from A1 resolved against the formula's cell (wrapping around
+    /// the grid, as Excel stores them). An unknown name, a definition that does not parse and a
+    /// name defined through itself evaluate to `#NAME?`.
+    ///
+    /// When the names change, every formula that mentions a name is recalculated.
+    pub fn set_names(&mut self, names: &[DefinedName]) {
+        self.inner.set_names(names)
     }
     /// Input cells of `range` changed: dirty their dependents (like [`Engine::mark_changed`]
     /// for every cell of the range, in one step).

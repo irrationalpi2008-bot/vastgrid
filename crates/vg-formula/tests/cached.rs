@@ -452,5 +452,5 @@ fn unsupported_constructs_are_reported() {
     for (src, want) in cases {
         assert_eq!(e.unsupported(&p, src), *want, "{src}");
     }
-    assert_eq!(U::DefinedName.describe(), "defined names");
+    assert_eq!(U::DefinedName.describe(), "undefined or circular names");
 }
