@@ -2351,6 +2351,87 @@ fn calculated_column_follows_a_moved_table() {
     );
 }
 
+/// The stored calculated-column text stays right when the first data row is deleted or
+/// inserted at, or rows are inserted above or deleted inside the table.
+#[test]
+fn calculated_column_text_survives_edits_at_the_first_data_row() {
+    // (action, expected saved calculatedColumnFormula)
+    type Edit = fn(&mut Document);
+    let cases: [(&str, Edit, &str); 4] = [
+        (
+            "insert 2 rows above",
+            |d| d.insert_rows(S0, 0, 2).unwrap(),
+            "A4*B4",
+        ),
+        (
+            "delete 2nd data row",
+            |d| d.delete_rows(S0, 2, 1).unwrap(),
+            "A2*B2",
+        ),
+        (
+            "insert at first data row",
+            |d| d.insert_rows(S0, 1, 1).unwrap(),
+            "A2*B2",
+        ),
+        (
+            "delete first data row",
+            |d| d.delete_rows(S0, 1, 1).unwrap(),
+            "A2*B2",
+        ),
+    ];
+    for (what, edit, want) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.xlsx");
+        let t = lt(
+            (0, 0, 3, 2),
+            &[("Qty", None), ("Price", None), ("Total", Some("A2*B2"))],
+            0,
+        );
+        write_book(
+            &path,
+            vec![(
+                "S",
+                vec![
+                    vec![None],
+                    vec![
+                        Some(C::Num(1.0)),
+                        Some(C::Num(10.0)),
+                        Some(C::F("A2*B2", Some(10.0))),
+                    ],
+                    vec![
+                        Some(C::Num(2.0)),
+                        Some(C::Num(20.0)),
+                        Some(C::F("A3*B3", Some(40.0))),
+                    ],
+                    vec![
+                        Some(C::Num(3.0)),
+                        Some(C::Num(10.0)),
+                        Some(C::F("A4*B4", Some(30.0))),
+                    ],
+                ],
+            )],
+            &[],
+            std::slice::from_ref(&t),
+        );
+        let mut doc = open_ready(&path);
+        edit(&mut doc);
+        settle(&mut doc);
+        assert_eq!(
+            doc.tables()[0].columns[2].formula.as_deref(),
+            Some(want),
+            "{what}"
+        );
+        let out = dir.path().join("o.xlsx");
+        save_xlsx(&mut doc, &out);
+        let again = open_ready(&out);
+        assert_eq!(
+            again.tables()[0].columns[2].formula.as_deref(),
+            Some(want),
+            "{what}: saved"
+        );
+    }
+}
+
 /// Typing right of a table adds a column: named after the header text, or `ColumnN` when
 /// typed in a data row (the header cell then shows the name).
 #[test]
