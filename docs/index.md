@@ -71,8 +71,8 @@ fallback fonts for CJK and emoji.
 
 Still open:
 - External-workbook references.
-- Keeping more of an XLSX on save: table filter state and formatting, data validation, merged
-  cells, hyperlinks, threaded comments; typing below a table extending it.
+- Keeping more of an XLSX on save: table column formatting, data validation, merged
+  cells, hyperlinks, threaded comments; extending a table by paste or fill.
 - Splitting XLSX saves above 1,048,576 rows (today: save as CSV).
 - Native macOS menu bar; better screen-reader support; colour emoji.
 - Pivot tables and charts.

@@ -362,6 +362,7 @@ fn comments_and_an_excel_table_share_the_sheet_relationships() {
             })
             .collect(),
         auto_filter: true,
+        filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
     };

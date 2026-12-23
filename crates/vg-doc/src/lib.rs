@@ -27,6 +27,7 @@ use vg_core::{
 };
 use vg_numfmt::Entry;
 
+mod autoexpand;
 mod backend;
 mod calc;
 mod clipboard;
@@ -497,6 +498,15 @@ impl Document {
         if let Some(book) = &self.keep {
             v.extend(book.dropped_on_save());
         }
+        for t in &self.tables {
+            for l in &t.filter.lost {
+                let name = self
+                    .meta
+                    .get(t.sheet.0 as usize)
+                    .map_or("", |m| m.name.as_str());
+                v.push(format!("{l} of table '{}' on {name}", t.name));
+            }
+        }
         // The reader assumes comments and conditional formats are carried over. They are tied
         // to cell addresses, so what `save_job` drops is listed here.
         if let Some(book) = &self.xlsx {
@@ -641,6 +651,9 @@ impl Document {
     }
 
     /// `input` follows Excel entry rules (vg_numfmt::parse_entry): '=' starts a formula.
+    ///
+    /// Typing a value right below a table, or right of it, grows the table as Excel does
+    /// (see the `autoexpand` module); the growth is part of the same undo step.
     pub fn set_cell(
         &mut self,
         sheet: SheetId,
@@ -649,6 +662,13 @@ impl Document {
         input: &str,
     ) -> Result<(), DocError> {
         let sh = self.sheet(sheet)?;
+        let r = sh
+            .state
+            .read()
+            .map_err(|_| poisoned())?
+            .logical_row(view_row);
+        let growth = self.table_growth(sheet, r, col, input);
+        let mut pre = Vec::new();
         let (data, r, in_block) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let r = st.logical_row(view_row);
@@ -675,6 +695,15 @@ impl Document {
             appended: (data.overlay.appended, appended),
         };
         self.apply(&cmd, true);
+        pre.push(cmd);
+        if let Some(g) = &growth {
+            pre.extend(self.grow_table(sheet, g, (r, col))?);
+        }
+        let cmd = if pre.len() == 1 {
+            pre.remove(0)
+        } else {
+            Command::Group(pre)
+        };
         self.record(cmd);
         Ok(())
     }

@@ -132,6 +132,7 @@ fn table(name: &str, sheet: SheetId, range: &str, cols: &[&str], totals: bool) -
             })
             .collect(),
         auto_filter: true,
+        filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
     }

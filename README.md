@@ -111,7 +111,9 @@ What works today on `main`:
   from XLSX, evaluated, adjusted by row/column inserts and deletes, and saved again.
 - Excel tables and structured references (`Sales[Amount]`, `[@Qty]`, `Sales[[#Totals],[Qty]]`)
   are read from and written to XLSX table parts; references follow inserted and deleted rows and
-  columns of the table.
+  columns of the table. Typing a value in the empty cell directly below a table (or directly right
+  of it) grows it by a row (or column), as Excel's AutoCorrect does; a calculated column fills the
+  new row. Filter and sort state of the table's AutoFilter is kept.
 - `HYPERLINK` shows its friendly name (or the link text); the cell is not clickable.
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
@@ -124,8 +126,9 @@ it uses), defined names and Excel tables, except that comments and conditional f
 on a sheet where rows or columns were inserted or deleted (their addresses moved) and that
 threaded comments, extended conditional-format rules (x14 data-bar/icon-set extras) and notes that
 hold form controls are not kept. A table keeps its name, range, columns, formulas, totals row,
-filter buttons and style, but not its filter and sort state or its column formatting, and typing
-directly below a table does not extend it. Charts, drawings, images, pivot tables, macros, embedded
+filter buttons, filter and sort state and style, but not its column formatting (filter settings
+of a deleted column are dropped, and the save warning says so). Pasting or filling next to a table
+does not extend it. Charts, drawings, images, pivot tables, macros, embedded
 objects, data validation, merged cells, hyperlinks, slicers and the like are dropped, and a
 warning lists each of them (per sheet where it applies) in the save confirmation before the file
 is written. Files written by vastgrid have not yet been opened in a real Excel. Saving also fails
