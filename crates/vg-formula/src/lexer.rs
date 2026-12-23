@@ -209,10 +209,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                 }
             } else if b.get(i) == Some(&b'!') {
                 i += 1;
-                match file_prefix(w) {
-                    Some(book) => Tok::ExtSheet { book, sheet: None },
-                    None => Tok::Sheet(w.to_string()),
-                }
+                Tok::Sheet(w.to_string())
             } else if let Some((w2, end)) = sheet_range_end(src, w, i) {
                 // `Sheet1:Sheet3!`: a 3D prefix of two names that need no quotes.
                 let t = Tok::Sheets(w.to_string(), w2.to_string());
@@ -285,15 +282,14 @@ pub(crate) fn has_spoofing_chars(s: &str) -> bool {
     })
 }
 
-const BOOK_EXTENSIONS: [&str; 5] = [".xlsx", ".xlsm", ".xlsb", ".xls", ".csv"];
-
-/// `Book2.xlsx` / `C:\dir\Book2.xlsx` (no sheet, the prefix of a name in that workbook).
+/// `C:\dir\Book2.xlsx` (the quoted prefix of a name in that workbook). A path has a directory
+/// separator, which no sheet name can hold (Excel forbids `\` and `/`), so it is never a
+/// sheet of this workbook, whatever its extension: a sheet named `data.xlsx` stays a sheet.
 fn file_prefix(path: &str) -> Option<crate::ExtBook> {
-    let lower = path.to_ascii_lowercase();
-    if !BOOK_EXTENSIONS.iter().any(|e| lower.ends_with(e)) || has_spoofing_chars(path) {
+    if has_spoofing_chars(path) {
         return None;
     }
-    let cut = path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let cut = path.rfind(['/', '\\'])? + 1;
     let name = &path[cut..];
     (!name.is_empty()).then(|| crate::ExtBook::File {
         dir: path[..cut].to_string(),

@@ -917,9 +917,10 @@ pub(crate) fn ext_prefix_text(book: &crate::ExtBook, sheet: Option<&str>) -> Str
         crate::ExtBook::File { dir, name } => (dir.as_str(), name.clone(), !needs_quote(name)),
     };
     let sh = sheet.unwrap_or("");
-    // A name in a workbook given by file: `'C:\dir\Book2.xlsx'!Rate`.
-    if let (None, crate::ExtBook::File { dir, name }) = (sheet, book) {
-        return format!("'{}'!", format!("{dir}{name}").replace('\'', "''"));
+    // A name in a workbook given by file with a folder: `'C:\dir\Book2.xlsx'!Rate` (the
+    // separator keeps it from reading as a sheet of this workbook).
+    if sheet.is_none() && !dir.is_empty() {
+        return format!("'{}'!", format!("{dir}{inner}").replace('\'', "''"));
     }
     let quote = !dir.is_empty() || !plain || (sheet.is_some() && needs_quote(sh));
     if sheet.is_none() && dir.is_empty() {

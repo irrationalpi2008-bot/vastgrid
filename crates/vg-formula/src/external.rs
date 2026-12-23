@@ -28,6 +28,9 @@ struct SheetCache {
     /// Arrays already built for a range (formulas read the same range again and again);
     /// dropped with the cache. Bounded by [`MAX_MEMO_CELLS`].
     memo: Mutex<(FxHashMap<RefKind, Value>, u64)>,
+    /// Last cached row of each column, last cached column of each row (whole-axis reads).
+    col_last: FxHashMap<u32, Row>,
+    row_last: FxHashMap<Row, u32>,
 }
 
 struct BookCache {
@@ -55,9 +58,15 @@ impl ExternalReg {
                             name: s.name.to_lowercase(),
                             cells: FxHashMap::default(),
                             memo: Mutex::default(),
+                            col_last: FxHashMap::default(),
+                            row_last: FxHashMap::default(),
                         };
                         for (r, col, v) in &s.cells {
                             c.cells.insert((*r, *col), v.clone());
+                            let cl = c.col_last.entry(*col).or_insert(*r);
+                            *cl = (*cl).max(*r);
+                            let rl = c.row_last.entry(*r).or_insert(*col);
+                            *rl = (*rl).max(*col);
                         }
                         c
                     })
@@ -125,14 +134,19 @@ impl SheetCache {
     /// The cells of `kind`: a single cell as a value, anything larger as an array. Whole
     /// columns and rows reach as far as the cached cells in them do.
     fn read(&self, kind: &RefKind) -> Value {
+        if let RefKind::Cell { row, col } = kind {
+            return u32::try_from(col.idx)
+                .ok()
+                .and_then(|c| self.cells.get(&(row.idx, c)))
+                .cloned()
+                .unwrap_or(Value::Empty);
+        }
+        // Arrays already built are reused: the memo comes before any work.
+        if let Some(v) = self.memo.lock().ok().and_then(|m| m.0.get(kind).cloned()) {
+            return v;
+        }
         let (r0, c0, r1, c1) = match kind {
-            RefKind::Cell { row, col } => {
-                return u32::try_from(col.idx)
-                    .ok()
-                    .and_then(|c| self.cells.get(&(row.idx, c)))
-                    .cloned()
-                    .unwrap_or(Value::Empty)
-            }
+            RefKind::Cell { .. } => return Value::Empty,
             RefKind::Range { r0, c0, r1, c1 } => (
                 r0.idx.min(r1.idx),
                 c0.idx.min(c1.idx),
@@ -141,25 +155,36 @@ impl SheetCache {
             ),
             RefKind::Cols { c0, c1 } => {
                 let (c0, c1) = (c0.idx.min(c1.idx), c0.idx.max(c1.idx));
-                let last = self
-                    .cells
-                    .keys()
-                    .filter(|(_, c)| (c0..=c1).contains(&u64::from(*c)))
-                    .map(|(r, _)| *r)
-                    .max()
-                    .unwrap_or(0);
-                (0, c0, last, c1)
+                let in_range = |c: &u32| (c0..=c1).contains(&u64::from(*c));
+                let last = if c1 - c0 < self.col_last.len() as u64 {
+                    (c0..=c1)
+                        .filter_map(|c| u32::try_from(c).ok().and_then(|c| self.col_last.get(&c)))
+                        .max()
+                        .copied()
+                } else {
+                    self.col_last
+                        .iter()
+                        .filter(|(c, _)| in_range(c))
+                        .map(|(_, r)| *r)
+                        .max()
+                };
+                (0, c0, last.unwrap_or(0), c1)
             }
             RefKind::Rows { r0, r1 } => {
                 let (r0, r1) = (r0.idx.min(r1.idx), r0.idx.max(r1.idx));
-                let last = self
-                    .cells
-                    .keys()
-                    .filter(|(r, _)| (r0..=r1).contains(r))
-                    .map(|(_, c)| u64::from(*c))
-                    .max()
-                    .unwrap_or(0);
-                (r0, 0, r1, last)
+                let last = if r1 - r0 < self.row_last.len() as u64 {
+                    (r0..=r1)
+                        .filter_map(|r| self.row_last.get(&r))
+                        .max()
+                        .copied()
+                } else {
+                    self.row_last
+                        .iter()
+                        .filter(|(r, _)| (r0..=r1).contains(r))
+                        .map(|(_, c)| *c)
+                        .max()
+                };
+                (r0, 0, r1, u64::from(last.unwrap_or(0)))
             }
         };
         let (rows, cols) = (r1 - r0 + 1, c1 - c0 + 1);
@@ -167,11 +192,6 @@ impl SheetCache {
         if area > MAX_RANGE_CELLS {
             return Value::Error(ErrorKind::Ref);
         }
-        let memo = self.memo.lock().ok();
-        if let Some(v) = memo.as_ref().and_then(|m| m.0.get(kind)) {
-            return v.clone();
-        }
-        drop(memo);
         let mut data = vec![Value::Empty; area as usize];
         if area <= self.cells.len() as u64 {
             for r in r0..=r1 {

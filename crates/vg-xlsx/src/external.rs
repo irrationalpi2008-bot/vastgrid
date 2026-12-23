@@ -267,7 +267,7 @@ pub(crate) fn parse_link(xml: &[u8], target: String) -> ExternalBook {
 /// Cells are written sorted, in the schema's `sheetData` / `row` / `cell` form; a link that is
 /// not rewritten keeps the bytes it was read from.
 pub fn write_link(book: &ExternalBook) -> KeptExternalLink {
-    use crate::util::{push_col_name, push_number, push_xml_attr, push_xml_text};
+    use crate::util::{ooxml_escape, push_col_name, push_number, push_xml_attr, push_xml_text};
     let mut x: Vec<u8> = Vec::with_capacity(1024);
     x.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><externalBook r:id=\"rId1\"><sheetNames>");
     // `<sheetNames>` needs at least one name.
@@ -278,7 +278,7 @@ pub fn write_link(book: &ExternalBook) -> KeptExternalLink {
     };
     for n in &names {
         x.extend_from_slice(b"<sheetName val=\"");
-        push_xml_attr(&mut x, n);
+        push_xml_attr(&mut x, &ooxml_escape(n));
         x.extend_from_slice(b"\"/>");
     }
     x.extend_from_slice(b"</sheetNames>");
@@ -286,9 +286,9 @@ pub fn write_link(book: &ExternalBook) -> KeptExternalLink {
         x.extend_from_slice(b"<definedNames>");
         for n in &book.names {
             x.extend_from_slice(b"<definedName name=\"");
-            push_xml_attr(&mut x, &n.name);
+            push_xml_attr(&mut x, &ooxml_escape(&n.name));
             x.extend_from_slice(b"\" refersTo=\"");
-            push_xml_attr(&mut x, &format!("={}", n.refers_to));
+            push_xml_attr(&mut x, &ooxml_escape(&format!("={}", n.refers_to)));
             x.push(b'"');
             if let Some(s) = n.sheet {
                 x.extend_from_slice(format!(" sheetId=\"{s}\"").as_bytes());
@@ -305,6 +305,8 @@ pub fn write_link(book: &ExternalBook) -> KeptExternalLink {
             }
             let mut cells: Vec<&(u64, u32, Value)> = sh.cells.iter().collect();
             cells.sort_by_key(|c| (c.0, c.1));
+            // One element per address, whatever the cache holds.
+            cells.dedup_by_key(|c| (c.0, c.1));
             x.extend_from_slice(format!("<sheetData sheetId=\"{i}\">").as_bytes());
             let mut row = None;
             for (r, c, v) in cells {
@@ -328,7 +330,7 @@ pub fn write_link(book: &ExternalBook) -> KeptExternalLink {
                     }
                     Value::Text(t) => {
                         x.extend_from_slice(b" t=\"str\"><v>");
-                        push_xml_text(&mut x, t);
+                        push_xml_text(&mut x, &ooxml_escape(t));
                     }
                     Value::Bool(b) => {
                         x.extend_from_slice(if *b {
@@ -357,7 +359,14 @@ pub fn write_link(book: &ExternalBook) -> KeptExternalLink {
     x.extend_from_slice(b"</externalBook></externalLink>");
     let mut r: Vec<u8> = Vec::with_capacity(512);
     r.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"");
-    push_xml_attr(&mut r, &book.target);
+    // A target with control characters is not a path anyone can have meant: the characters
+    // would make the part invalid XML.
+    let target: String = book
+        .target
+        .chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect();
+    push_xml_attr(&mut r, &target);
     r.extend_from_slice(b"\" TargetMode=\"External\"/></Relationships>");
     KeptExternalLink {
         part: Arc::from(x),
@@ -383,6 +392,67 @@ fn cell_value(t: &str, raw: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_links_are_valid_xml_whatever_the_cache_holds() {
+        let b = ExternalBook {
+            target: "file:///C:\\d\u{1}\\B.xlsx".into(),
+            sheets: vec![ExternalSheet {
+                name: "S\u{2}heet".into(),
+                cells: vec![
+                    (0, 0, Value::Text("a\u{1}b\u{1F}c_x0041_d".into())),
+                    (0, 0, Value::Number(5.0)),
+                    (1, 1, Value::Text("<&>\"".into())),
+                ],
+            }],
+            names: vec![ExternalName {
+                name: "N\u{3}".into(),
+                sheet: None,
+                refers_to: "Sheet1!$A$1\u{4}".into(),
+            }],
+        };
+        let k = write_link(&b);
+        for bytes in [&k.part[..], &k.rels.as_ref().unwrap()[..]] {
+            assert!(
+                !bytes
+                    .iter()
+                    .any(|&c| c < 0x20 && !matches!(c, b'\n' | b'\t' | b'\r')),
+                "raw control character in the XML"
+            );
+            let mut x = quick_xml::Reader::from_reader(bytes);
+            let mut buf = Vec::new();
+            loop {
+                match x.read_event_into(&mut buf) {
+                    Ok(Event::Eof) => break,
+                    Err(e) => panic!("not well-formed: {e}"),
+                    _ => {}
+                }
+                buf.clear();
+            }
+        }
+        // One element per address, and the text comes back as it was.
+        let part = String::from_utf8(k.part.to_vec()).unwrap();
+        assert_eq!(part.matches("r=\"A1\"").count(), 1, "{part}");
+        let again = parse_link(&k.part, String::new());
+        let cells = &again.sheets[0].cells;
+        assert!(
+            cells.contains(&(1, 1, Value::Text("<&>\"".into()))),
+            "{cells:?}"
+        );
+        let text = format!("a\u{1}b\u{1F}c_x0041_d");
+        let first = ExternalBook {
+            sheets: vec![ExternalSheet {
+                name: "S".into(),
+                cells: vec![(0, 0, Value::Text(text.as_str().into()))],
+            }],
+            ..ExternalBook::default()
+        };
+        let back = parse_link(&write_link(&first).part, String::new());
+        assert_eq!(
+            back.sheets[0].cells,
+            vec![(0, 0, Value::Text(text.as_str().into()))]
+        );
+    }
 
     #[test]
     fn written_links_read_back() {

@@ -305,7 +305,7 @@ fn display_and_typed_names() {
     );
     assert_eq!(
         display_external("SUM('[2]My Sheet'!A1, [2]!Rate)+Sheet1!A1", &books),
-        "SUM('[Other.xlsx]My Sheet'!A1, 'Other.xlsx'!Rate)+Sheet1!A1"
+        "SUM('[Other.xlsx]My Sheet'!A1, [Other.xlsx]!Rate)+Sheet1!A1"
     );
     // A link the workbook does not have is left as it is.
     assert_eq!(display_external("[9]Sheet1!A1", &books), "[9]Sheet1!A1");
@@ -440,7 +440,7 @@ fn workbook_names_may_point_into_a_link() {
 fn names_in_a_linked_file_display_the_way_excel_does_and_read_back() {
     let books = [book("file:///C:\\data\\Book2.xlsx"), book("Other.xlsx")];
     let shown = display_external("[1]!Rate*2+[2]!Rate", &books);
-    assert_eq!(shown, "'C:\\data\\Book2.xlsx'!Rate*2+'Other.xlsx'!Rate");
+    assert_eq!(shown, "'C:\\data\\Book2.xlsx'!Rate*2+[Other.xlsx]!Rate");
     // The shown text parses, prints as it came, and resolves back to the stored form.
     assert_eq!(rt(&shown), shown);
     assert_eq!(
@@ -599,4 +599,62 @@ fn reference_questions_use_the_address_not_the_cache() {
         Value::Error(ErrorKind::Ref)
     );
     assert_eq!(eval(&mut e, &p, "A9", "[1]!Rate"), n(10.0));
+}
+
+#[test]
+fn local_sheets_named_like_files_stay_local_sheets() {
+    let ctx = ParseCtx {
+        sheet: S,
+        sheet_names: vec![
+            "data.xlsx".into(),
+            "Jan.csv".into(),
+            "Mar.csv".into(),
+            "a.xls".into(),
+        ],
+    };
+    for f in [
+        "'data.xlsx'!A1",
+        "data.xlsx!A1",
+        "'Jan.csv:Mar.csv'!A1",
+        "Jan.csv:Mar.csv!A1:B2",
+        "SUM('data.xlsx'!A1:B2)+a.xls!C3",
+    ] {
+        let e = parse(f, &ctx).unwrap_or_else(|e| panic!("{f}: {e}"));
+        assert!(!format!("{e:?}").contains("External"), "{f}: {e:?}");
+    }
+    // A path with a folder is a file, however the name ends.
+    assert!(matches!(
+        parse("'C:\\d\\Book2.xlsx'!Rate", &ctx).unwrap(),
+        Expr::External(_)
+    ));
+    // The name of a relative link is shown with brackets, which no sheet name can contain.
+    let books = [book("Other.xlsx")];
+    let shown = display_external("[1]!Rate", &books);
+    assert_eq!(shown, "[Other.xlsx]!Rate");
+    assert_eq!(resolve_external_books(&shown, &books).unwrap(), "[1]!Rate");
+}
+
+#[test]
+fn whole_axis_reads_of_a_big_cache_do_not_rescan_it_per_evaluation() {
+    let p = Prov::default();
+    let mut b = book("Book2.xlsx");
+    b.sheets[0].cells = (0..250_000u64)
+        .flat_map(|r| [(r, 0u32, n(1.0)), (r, 1u32, n(2.0))])
+        .collect();
+    let mut e = eng(&[b]);
+    let start = std::time::Instant::now();
+    for i in 0..100 {
+        let a1 = format!("C{}", i + 1);
+        e.set_formula(S, at(&a1), "ROWS([1]Sheet1!A:B)+COUNT([1]Sheet1!A:B)")
+            .unwrap();
+    }
+    recalc(&mut e, &p);
+    assert_eq!(e.value(S, at("C1")), Some(n(1_048_576.0 + 500_000.0)));
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+    // Rows too.
+    assert_eq!(eval(&mut e, &p, "D1", "SUM([1]Sheet1!1:3)"), n(9.0));
 }
