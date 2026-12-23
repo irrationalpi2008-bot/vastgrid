@@ -429,8 +429,7 @@ impl Viewport {
             self.y_off = 0.0;
         } else if m.row_h > 0.0 && !m.extras.is_empty() {
             let data_h = self.data_h(m) as f64;
-            let bottom =
-                m.top_of(row + 1) - m.top_of(self.first_row) - self.y_off as f64;
+            let bottom = m.top_of(row + 1) - m.top_of(self.first_row) - self.y_off as f64;
             if bottom > data_h {
                 let (r, off) = m.row_at((m.top_of(row + 1) - data_h).max(0.0));
                 self.first_row = r;
@@ -745,12 +744,105 @@ mod tests {
     fn metrics() -> GridMetrics {
         GridMetrics {
             row_h: 20.0,
+            extras: Default::default(),
             header_h: 20.0,
             gutter_w: 50.0,
             col_w: Vec::new(),
             default_col_w: 100.0,
             frozen_cols: 0,
         }
+    }
+
+    /// Rows 2 and 5 are 20 and 40 px taller than the 20 px default.
+    fn tall() -> GridMetrics {
+        GridMetrics {
+            extras: Arc::new(RowExtras::new(vec![(5, 40.0), (2, 20.0)])),
+            ..metrics()
+        }
+    }
+
+    #[test]
+    fn row_extras_prefix_sums() {
+        let e = RowExtras::new(vec![(5, 40.0), (2, 20.0), (9, 0.0), (2, 25.0)]);
+        assert_eq!(
+            e.len(),
+            2,
+            "zero extras are dropped, a repeated row keeps the last"
+        );
+        assert_eq!((e.of(2), e.of(5), e.of(3)), (25.0, 40.0, 0.0));
+        assert_eq!((e.before(0), e.before(3), e.before(6)), (0.0, 25.0, 65.0));
+    }
+
+    #[test]
+    fn tall_rows_positions_and_lookup() {
+        let m = tall();
+        assert_eq!(m.row_height(2), 40.0);
+        assert_eq!(m.top_of(3), 3.0 * 20.0 + 20.0);
+        assert_eq!(m.top_of(6), 6.0 * 20.0 + 60.0);
+        // Row at pixel offset: the boundaries and the inside of a tall row.
+        assert_eq!(m.row_at(0.0), (0, 0.0));
+        assert_eq!(m.row_at(39.0), (1, 19.0));
+        assert_eq!(m.row_at(40.0), (2, 0.0));
+        assert_eq!(m.row_at(79.0), (2, 39.0));
+        assert_eq!(m.row_at(80.0), (3, 0.0));
+        assert_eq!(m.row_at(m.top_of(6) + 3.0), (6, 3.0));
+        for r in 0..30u64 {
+            let (row, off) = m.row_at(m.top_of(r) + 0.5);
+            assert_eq!((row, off), (r, 0.5), "row {r}");
+        }
+        let mut v = vp();
+        assert_eq!(v.row_top(&m, 3), m.header_h + 80.0);
+        assert_eq!(v.hit_test(&m, 60.0, m.header_h + 70.0), Some((2, 0)));
+        assert_eq!(v.hit_test(&m, 60.0, m.header_h + 81.0), Some((3, 0)));
+        v.first_row = 2;
+        v.y_off = 10.0;
+        assert_eq!(v.row_top(&m, 3), m.header_h + 30.0);
+        assert_eq!(
+            v.hit_zone(&m, shape(100, 3), 10.0, m.header_h + 31.0),
+            Hit::RowHeader(3)
+        );
+    }
+
+    #[test]
+    fn tall_rows_scroll_and_fit() {
+        let m = tall();
+        let mut v = vp();
+        // Rows 0..=? fill 400 px of data: 20+20+40+20+20+60+... : fewer rows than uniform.
+        let vis = v.visible_rows(&m, shape(100, 3));
+        let uniform = v.visible_rows(&metrics(), shape(100, 3));
+        assert!(vis.end < uniform.end, "{vis:?} vs {uniform:?}");
+        let covered = m.top_of(vis.end) - m.top_of(vis.start);
+        assert!(covered >= 400.0 && m.top_of(vis.end - 1) < 400.0);
+        // Scrolling by pixels moves exactly that many pixels, through the tall rows.
+        v.scroll_by(0.0, 50.0, &m, shape(100, 3));
+        assert_eq!((v.first_row, v.y_off), (2, 10.0));
+        v.scroll_by(0.0, -10.0, &m, shape(100, 3));
+        assert_eq!((v.first_row, v.y_off), (2, 0.0));
+        v.scroll_by(0.0, -1.0, &m, shape(100, 3));
+        assert_eq!((v.first_row, v.y_off), (1, 19.0));
+        // The last row's bottom edge touches the bottom at the maximum position.
+        let sh = shape(100, 3);
+        let (mr, mo) = v.max_row_pos(&m, sh);
+        let mut end = Viewport {
+            first_row: mr,
+            y_off: mo,
+            ..vp()
+        };
+        end.clamp(&m, sh);
+        assert_eq!((end.first_row, end.y_off), (mr, mo));
+        let visible = m.top_of(100) - m.top_of(mr) - mo as f64;
+        assert!((visible - 400.0).abs() < 0.01, "{visible}");
+        // ensure_visible brings a row below the window into view, bottom edge aligned.
+        let mut v = vp();
+        v.ensure_visible(&m, sh, 20, 0);
+        let bottom = m.top_of(21) - m.top_of(v.first_row) - v.y_off as f64;
+        assert!((bottom - 400.0).abs() < 0.01, "{bottom}");
+        // The scrollbar covers the taller content.
+        let a = Viewport::default();
+        let g1 = vp().v_scrollbar(&metrics(), sh, 400.0, 10.0);
+        let g2 = vp().v_scrollbar(&m, sh, 400.0, 10.0);
+        assert!(g2.thumb_len < g1.thumb_len);
+        let _ = a;
     }
 
     fn vp() -> Viewport {

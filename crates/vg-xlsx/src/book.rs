@@ -620,7 +620,8 @@ fn build_styles(
             default_font.size.unwrap_or(DEFAULT_FONT_HALF_PTS),
         )
     });
-    let default_font = default_font.filter(|(n, h)| &**n != "Calibri" || *h != DEFAULT_FONT_HALF_PTS);
+    let default_font =
+        default_font.filter(|(n, h)| &**n != "Calibri" || *h != DEFAULT_FONT_HALF_PTS);
     let sheet = StyleSheet {
         custom_numfmts: numfmts,
         xfs,

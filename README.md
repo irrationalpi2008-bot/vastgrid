@@ -123,10 +123,12 @@ What works today on `main`:
   it is undoable, read from and written to XLSX (fonts, fills, borders, alignment, `<mergeCells>`,
   column and row styles) and drawn by the grid. Formatting whole columns or rows is one entry
   however long the sheet is (a million-row column costs the same as a cell); a CSV keeps values
-  only, and saving a formatted sheet as CSV asks first and says formatting is lost. Merged cells
+  only, and saving a formatted sheet as CSV asks first and says formatting is lost. Copy, cut, paste (not Paste Special Values/Formulas), the fill handle and `Ctrl+D`/`Ctrl+R` carry
+  formats; Paste Special **Formats** pastes only them. Rows grow to fit wrapped text and larger
+  fonts in the cells shown. Merged cells
   are not shown while a sort or filter is active. Limits: the bundled font has no bold face, so
   bold is drawn by overstriking; font names other than monospace families draw in the app font;
-  rows keep a fixed height (larger fonts and wrapped text clip to the cell); theme and indexed
+  row heights are not saved to files; merged cells are not copied by paste; theme and indexed
   colours of files you open are not mapped and diagonal borders are dropped.
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.

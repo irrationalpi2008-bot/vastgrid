@@ -116,7 +116,7 @@ pub enum PasteKind {
     Values,
     /// Formulas and constants; formats untouched.
     Formulas,
-    /// Number formats only; contents untouched.
+    /// Formats only (number format, fonts, colours, borders, alignment); contents untouched.
     Formats,
 }
 
@@ -1813,9 +1813,7 @@ pub mod doc {
                 .map_err(|e| e.to_string())
         }
         fn is_merged(&self, range: CellRange) -> bool {
-            self.doc.merges(self.sheet).iter().any(|m| {
-                m.r0 <= range.r1 && range.r0 <= m.r1 && m.c0 <= range.c1 && range.c0 <= m.c1
-            })
+            self.doc.is_merged(self.sheet, range)
         }
         fn paint_format(&mut self, ranges: &[CellRange], fmt: &CellFormat) -> Result<(), String> {
             self.doc

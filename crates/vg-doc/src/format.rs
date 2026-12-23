@@ -172,7 +172,11 @@ pub fn apply_style_change(l: &mut StyleLayer, ch: &StyleChange, forward: bool) {
         };
     }
     let pick_e = |a: &Option<LineStyle>, b: &Option<LineStyle>| {
-        if forward { b.clone() } else { a.clone() }
+        if forward {
+            b.clone()
+        } else {
+            a.clone()
+        }
     };
     for (c, old, new) in &ch.cols {
         match pick_e(old, new) {
@@ -344,7 +348,8 @@ impl Document {
                 // Cells the user formatted individually change too.
                 for (&(r, c), &s) in &layer.cells {
                     if (c0..=c1).contains(&c) {
-                        ch.cells.push(((r, c), Some(s), remap.get(s as usize).copied()));
+                        ch.cells
+                            .push(((r, c), Some(s), remap.get(s as usize).copied()));
                     }
                 }
             }
@@ -365,7 +370,8 @@ impl Document {
                 }
                 for (&(r, c), &s) in &layer.cells {
                     if (r0..=r1).contains(&r) {
-                        ch.cells.push(((r, c), Some(s), remap.get(s as usize).copied()));
+                        ch.cells
+                            .push(((r, c), Some(s), remap.get(s as usize).copied()));
                     }
                 }
             }
@@ -507,7 +513,12 @@ impl Document {
     /// Whether any sheet has formatting a CSV file cannot hold: formats or merges in use
     /// (not ones an undo took back), column number formats, or a source that came with formats.
     pub fn has_formatting(&self) -> bool {
-        if self.shared.src_xfs.load(std::sync::atomic::Ordering::Relaxed) > 1 {
+        if self
+            .shared
+            .src_xfs
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 1
+        {
             return true;
         }
         self.shared.sheet_list().iter().any(|s| {
@@ -681,7 +692,10 @@ impl Document {
     /// Whether `range` (view coordinates) touches a merged cell.
     pub fn is_merged(&self, sheet: SheetId, range: CellRange) -> bool {
         self.merge_set(sheet)
-            .query(range.r0..range.r1.saturating_add(1), range.c0..range.c1.saturating_add(1))
+            .query(
+                range.r0..range.r1.saturating_add(1),
+                range.c0..range.c1.saturating_add(1),
+            )
             .next()
             .is_some()
     }
@@ -830,7 +844,10 @@ impl Document {
             }
         }
         style_ch.push(StyleChange {
-            merges: Some((data.overlay.style.merges.clone(), Some(Arc::new(MergeSet::new(new))))),
+            merges: Some((
+                data.overlay.style.merges.clone(),
+                Some(Arc::new(MergeSet::new(new))),
+            )),
             ..StyleChange::default()
         });
         for ch in style_ch {
@@ -866,7 +883,10 @@ impl Document {
         let cmd = Command::Style {
             sheet,
             change: StyleChange {
-                merges: Some((data.overlay.style.merges.clone(), Some(Arc::new(MergeSet::new(new))))),
+                merges: Some((
+                    data.overlay.style.merges.clone(),
+                    Some(Arc::new(MergeSet::new(new))),
+                )),
                 ..StyleChange::default()
             },
         };

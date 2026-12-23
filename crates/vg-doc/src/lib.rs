@@ -1028,10 +1028,15 @@ impl Document {
             .check_format(code)
             .map_err(DocError::Parse)?;
         let code: Arc<str> = code.into();
-        let (data, whole, rows) = {
+        let (data, whole, rows, range) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let len = st.view_len();
-            let whole = range.r0 == 0 && range.r1.saturating_add(1) >= len && st.view.is_none();
+            let mut range = range;
+            if range.c1 >= MAX_SHEET_COL {
+                // Whole rows: the columns that exist.
+                range.c1 = st.data.cols().saturating_sub(1).max(range.c0);
+            }
+            let whole = range.r0 == 0 && range.r1 >= MAX_SHEET_ROW;
             let rows: Vec<Row> = if whole {
                 Vec::new()
             } else {
@@ -1043,7 +1048,7 @@ impl Document {
                 }
                 (range.r0..=r1).map(|r| st.logical_row(r)).collect()
             };
-            (st.data.clone(), whole, rows)
+            (st.data.clone(), whole, rows, range)
         };
         let cmd = if whole {
             let cols = (range.c0..=range.c1)
@@ -1814,9 +1819,10 @@ impl Document {
         if let Ok(mut s) = self.shared.styles.write() {
             *s = opened.styles.clone();
         }
-        self.shared
-            .src_xfs
-            .store(opened.styles.xfs.len(), std::sync::atomic::Ordering::Relaxed);
+        self.shared.src_xfs.store(
+            opened.styles.xfs.len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let Ok(mut s) = self.shared.sys.write() {
             *s = opened.props.date_system;
         }

@@ -480,7 +480,8 @@ impl Document {
             }
         }
         let style_change = self.style_assign(&data, &style_items);
-        if changes.is_empty() && appended == data.overlay.appended && style_change.cells.is_empty() {
+        if changes.is_empty() && appended == data.overlay.appended && style_change.cells.is_empty()
+        {
             return Ok(());
         }
         {

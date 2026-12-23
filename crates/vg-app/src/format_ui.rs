@@ -824,7 +824,11 @@ impl FormatDialog {
         let x = &mut self.cur.xf;
         egui::Grid::new("fmt-font").num_columns(2).show(ui, |ui| {
             ui.label("Font");
-            if ui.text_edit_singleline(&mut self.font_name).changed() {
+            // Excel's limit for a font name is 31 characters.
+            if ui
+                .add(egui::TextEdit::singleline(&mut self.font_name).char_limit(31))
+                .changed()
+            {
                 x.font_name = (!self.font_name.trim().is_empty())
                     .then(|| self.font_name.trim().to_string().into());
             }

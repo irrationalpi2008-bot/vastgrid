@@ -9,7 +9,7 @@ use crate::fmt::{group_digits, short_number};
 use crate::format_ui::{
     toggle_patch, DialogOutcome, DialogTab, FormatAction, FormatDialog, FormatUi, NumFmtKind,
 };
-use crate::grid_view::{selected_ranges, GridAction, GridView, Palette, MAC};
+use crate::grid_view::{selected_ranges, GridAction, GridView, Palette, Whole, MAC};
 use crate::host::{
     same_clipboard, unsupported, DemoHost, DocumentHost, EditOp, HostEvent, PasteKind, SaveKind,
     HTML_CLIPBOARD_LIMIT,
@@ -2160,9 +2160,34 @@ impl VastgridApp {
         }
     }
 
+    /// The selected ranges for a formatting command: a header or Select All selection means
+    /// whole columns / rows (one entry per column or row), a plain range stays a range.
+    fn format_ranges(&self) -> Vec<CellRange> {
+        let ranges = selected_ranges(&self.grid.sel);
+        match self.grid.whole_axis() {
+            Some(Whole::Cols | Whole::All) => ranges
+                .into_iter()
+                .map(|r| CellRange {
+                    r0: 0,
+                    r1: vg_doc::MAX_SHEET_ROW,
+                    ..r
+                })
+                .collect(),
+            Some(Whole::Rows) => ranges
+                .into_iter()
+                .map(|r| CellRange {
+                    c0: 0,
+                    c1: vg_doc::MAX_SHEET_COL,
+                    ..r
+                })
+                .collect(),
+            None => ranges,
+        }
+    }
+
     /// Applies toolbar / dialog actions to the selection.
     fn run_format(&mut self, actions: Vec<FormatAction>, ctx: &Context) {
-        let ranges = selected_ranges(&self.grid.sel);
+        let ranges = self.format_ranges();
         let primary = self.grid.sel.range();
         let Some(host) = &mut self.host else {
             return;
@@ -2210,7 +2235,7 @@ impl VastgridApp {
         }
         // Format painter: the next selection (once the mouse is released) gets the format.
         if let Some(f) = self.format.painter.clone() {
-            let now = selected_ranges(&self.grid.sel);
+            let now = self.format_ranges();
             let down = ctx.input(|i| i.pointer.any_down());
             if now != self.painter_from && !down {
                 self.format.painter = None;

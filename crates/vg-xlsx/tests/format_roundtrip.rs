@@ -864,5 +864,8 @@ fn default_font_is_kept_and_long_names_are_clamped() {
     assert!(xml.contains("<name val=\"Arial\"/>"), "{xml}");
     assert!(xml.contains("<sz val=\"10\"/>"), "{xml}");
     assert!(!xml.contains(long), "{xml}");
-    assert!(xml.contains(&format!("<name val=\"{}\"/>", &long[..31])), "{xml}");
+    assert!(
+        xml.contains(&format!("<name val=\"{}\"/>", &long[..31])),
+        "{xml}"
+    );
 }

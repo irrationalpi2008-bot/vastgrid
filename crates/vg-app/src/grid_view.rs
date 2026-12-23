@@ -11,6 +11,7 @@ use egui::{
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 use vg_core::{
     BorderStyle, Borders, CellFlags, CellRange, CellRef, CellWindow, CellXf, Col, DisplayCell,
@@ -35,6 +36,8 @@ const HANDLE_OVERHANG: f32 = 4.0;
 pub const SCROLLBAR_W: f32 = 14.0;
 const MIN_THUMB: f32 = 28.0;
 const CELL_PAD: f32 = 5.0;
+/// Tallest an auto-fit row grows beyond the default height, in px.
+const MAX_FIT_EXTRA: f32 = 400.0;
 const RESIZE_GRIP: f32 = 4.0;
 const MENU_BTN_W: f32 = 18.0;
 /// Rows scrolled per mouse-wheel notch (Excel's default).
@@ -467,6 +470,47 @@ fn push_borders(mesh: &mut Mesh, rc: Rect, b: &Borders, auto: Color32, clip: Rec
     }
 }
 
+/// Lays out a formatted cell's text for a cell `width` px wide: the galley, whether it wraps
+/// and the indent in px. `None` when there is nothing to draw. Shared by painting and by the
+/// row auto-fit so both see the same text height.
+#[allow(clippy::too_many_arguments)]
+fn rich_layout(
+    galleys: &mut GalleyCache,
+    ui: &Ui,
+    width: f32,
+    text: &str,
+    flags: CellFlags,
+    xf: Option<&CellXf>,
+    base: &FontId,
+    align: u8,
+) -> Option<(Arc<Galley>, bool, f32)> {
+    let size_pt = xf.map_or(11.0, CellXf::size_pt);
+    let mut font = FontId::new(base.size * size_pt / 11.0, base.family.clone());
+    if let Some(n) = xf.and_then(|x| x.font_name.as_deref()) {
+        let n = n.to_ascii_lowercase();
+        if ["mono", "courier", "consolas", "menlo", "code"]
+            .iter()
+            .any(|k| n.contains(k))
+        {
+            font.family = egui::FontFamily::Monospace;
+        }
+    }
+    let wrap = xf.is_some_and(|x| x.wrap);
+    let indent = xf.map_or(0.0, |x| x.indent as f32 * 9.0);
+    let avail = (width - 2.0 * CELL_PAD - indent).max(1.0);
+    let text = if wrap {
+        text
+    } else {
+        text.split('\n').next().unwrap_or_default()
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let italic = flags.contains(CellFlags::ITALIC);
+    let g = galleys.get_rich(ui, text, &font, italic, wrap.then_some((avail, align)));
+    Some((g, wrap, indent))
+}
+
 /// Draws the text of a cell with its format: font size and family, bold (drawn twice,
 /// the bundled fonts have no bold face), italic, wrapping, vertical alignment, indent,
 /// underline and strikethrough. `align`: 0 left, 1 centre, 2 right. `painter` is clipped to
@@ -485,30 +529,11 @@ fn paint_rich_text(
     align: u8,
     snap: &dyn Fn(f32) -> f32,
 ) {
-    let size_pt = xf.map_or(11.0, CellXf::size_pt);
-    let mut font = FontId::new(base.size * size_pt / 11.0, base.family.clone());
-    if let Some(n) = xf.and_then(|x| x.font_name.as_deref()) {
-        let n = n.to_ascii_lowercase();
-        if ["mono", "courier", "consolas", "menlo", "code"]
-            .iter()
-            .any(|k| n.contains(k))
-        {
-            font.family = egui::FontFamily::Monospace;
-        }
-    }
-    let wrap = xf.is_some_and(|x| x.wrap);
-    let indent = xf.map_or(0.0, |x| x.indent as f32 * 9.0);
-    let avail = (rect.width() - 2.0 * CELL_PAD - indent).max(1.0);
-    let text = if wrap {
-        text
-    } else {
-        text.split('\n').next().unwrap_or_default()
-    };
-    if text.is_empty() {
+    let Some((g, wrap, indent)) =
+        rich_layout(galleys, ui, rect.width(), text, flags, xf, base, align)
+    else {
         return;
-    }
-    let italic = flags.contains(CellFlags::ITALIC);
-    let g = galleys.get_rich(ui, text, &font, italic, wrap.then_some((avail, align)));
+    };
     let (w, h) = (g.size().x, g.size().y);
     let x = if wrap {
         rect.min.x + CELL_PAD + if align == 2 { 0.0 } else { indent }
@@ -566,6 +591,15 @@ impl IntoIterator for PaneRects {
     }
 }
 
+/// What a header-style selection covers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Whole {
+    Cols,
+    Rows,
+    /// Select All: every column.
+    All,
+}
+
 /// A column as laid out this frame.
 #[derive(Copy, Clone, Debug)]
 struct ColSeg {
@@ -606,6 +640,11 @@ pub struct GridView {
     pub cells_drawn: usize,
     /// Merged ranges in the last painted window (view coordinates).
     pub merges: Vec<CellRange>,
+    /// The selection was made with a column or row header, Ctrl+Space, Shift+Space or Select
+    /// All (and has not changed since): it means whole columns / rows, not just the data.
+    whole: Option<(Whole, Selection)>,
+    /// Auto-fit extra heights of rows (row -> px over the default), see `fit_rows`.
+    fit: std::collections::BTreeMap<u64, f32>,
     /// Screen rect of the grid (header and gutter included, scrollbars excluded) last frame.
     pub grid_rect: Rect,
     /// Generation returned by the last `ViewportService::request`.
@@ -640,6 +679,7 @@ impl GridView {
             vp: Viewport::default(),
             metrics: GridMetrics {
                 row_h: 22.0,
+                extras: Default::default(),
                 header_h: 26.0,
                 gutter_w: 64.0,
                 col_w: Vec::new(),
@@ -666,6 +706,8 @@ impl GridView {
             header_font: FontId::proportional(12.5),
             cells_drawn: 0,
             merges: Vec::new(),
+            whole: None,
+            fit: Default::default(),
             grid_rect: Rect::NOTHING,
             last_gen: 0,
             autofit_pending: None,
@@ -936,7 +978,10 @@ impl GridView {
         let win = svc.latest();
 
         self.layout_cols(grid_rect, shape);
-        self.paint(ui, grid_rect, &win, svc, shape, rows, pal);
+        self.paint(ui, grid_rect, &win, svc, shape, rows.clone(), pal);
+        if self.fit_rows(ui, &win, rows) {
+            ui.ctx().request_repaint();
+        }
         self.paint_corner_and_bars(ui, rect, grid_rect, pal);
         self.show_editor(ui, grid_rect, shape, actions);
         self.show_header_menu(ui, actions);
@@ -1019,7 +1064,7 @@ impl GridView {
         }
         let m = &self.metrics;
         let x = grid_rect.min.x + self.vp.col_left(m, b.col) + m.col_width(b.col);
-        let y = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_h;
+        let y = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_height(b.row);
         let data_min = grid_rect.min + vec2(m.gutter_w, m.header_h);
         let frozen_right = data_min.x + m.frozen_width();
         let hidden_under_frozen = b.col >= m.frozen_cols && x <= frozen_right;
@@ -1162,13 +1207,18 @@ impl GridView {
                     self.sel.anchor.col = c0;
                     self.sel.active.col = c;
                     self.drag = Drag::Cols;
+                    self.mark_whole(Whole::Cols);
                 }
                 Hit::RowHeader(r) => {
                     let r0 = if extend { self.sel.anchor.row } else { r };
                     self.sel.select_rows(r0, r, shape);
                     self.drag = Drag::Rows;
+                    self.mark_whole(Whole::Rows);
                 }
-                Hit::Corner => self.sel.select_all(shape),
+                Hit::Corner => {
+                    self.sel.select_all(shape);
+                    self.mark_whole(Whole::All);
+                }
                 Hit::Outside => {}
             }
         } else if down {
@@ -1223,12 +1273,14 @@ impl GridView {
                             Drag::Rows => {
                                 let r0 = self.sel.anchor.row;
                                 self.sel.select_rows(r0, r, shape);
+                                self.mark_whole(Whole::Rows);
                             }
                             _ => {
                                 let c0 = self.sel.anchor.col;
                                 self.sel.select_cols(c0.min(c), c0.max(c), shape);
                                 self.sel.anchor.col = c0;
                                 self.sel.active.col = c;
+                                self.mark_whole(Whole::Cols);
                             }
                         }
                     }
@@ -1511,14 +1563,17 @@ impl GridView {
             Command::SelectColumns => {
                 self.cancel_jump = true;
                 self.sel.select_entire_cols(shape);
+                self.mark_whole(Whole::Cols);
             }
             Command::SelectRows => {
                 self.cancel_jump = true;
                 self.sel.select_entire_rows(shape);
+                self.mark_whole(Whole::Rows);
             }
             Command::SelectAll => {
                 self.cancel_jump = true;
                 self.sel.select_all(shape);
+                self.mark_whole(Whole::All);
             }
             Command::Advance { drow, dcol } => {
                 self.cancel_jump = true;
@@ -1541,6 +1596,88 @@ impl GridView {
             Command::InsertTime => self.begin_edit(clock::time_text(clock::now()), true),
             other => actions.push(GridAction::Command(other)),
         }
+    }
+
+    /// Row auto-fit: rows holding a larger font or wrapped text grow to show it, for rows the
+    /// window shows (a row's height is the tallest such cell it holds, measured with the
+    /// painter's own layout; rows scrolled away keep their last height). Cheap when nothing is
+    /// formatted: a window without rich formats only drops stale heights. Returns whether any
+    /// row height changed (the next frame lays out with the new heights).
+    fn fit_rows(&mut self, ui: &Ui, win: &CellWindow, rows: Range<u64>) -> bool {
+        let rh = self.metrics.row_h;
+        let rich = win.xfs.len() > 1;
+        if !rich && self.fit.is_empty() {
+            return false;
+        }
+        let font = self.font.clone();
+        let mut changed = false;
+        for r in rows {
+            let mut need = 0.0f32;
+            if rich {
+                for i in 0..self.segs.len() {
+                    let seg = self.segs[i];
+                    let Some((text, cell)) = win.get(r, seg.col) else {
+                        continue;
+                    };
+                    let Some(xf) = win.xf(cell) else { continue };
+                    if !(xf.wrap || xf.font_size != 0) || text.is_empty() {
+                        continue;
+                    }
+                    if win.merge_at(r, seg.col).is_some() {
+                        continue;
+                    }
+                    let align = align_of(cell.flags);
+                    if let Some((g, _, _)) = rich_layout(
+                        &mut self.galleys,
+                        ui,
+                        seg.width,
+                        text,
+                        cell.flags,
+                        Some(xf),
+                        &font,
+                        align,
+                    ) {
+                        need = need.max(g.size().y + 4.0);
+                    }
+                }
+            }
+            let extra = (need - rh).clamp(0.0, MAX_FIT_EXTRA).ceil();
+            let cur = self.fit.get(&r).copied().unwrap_or(0.0);
+            if extra != cur {
+                changed = true;
+                if extra > 0.0 {
+                    self.fit.insert(r, extra);
+                } else {
+                    self.fit.remove(&r);
+                }
+            }
+        }
+        if changed {
+            self.metrics.extras = Arc::new(vg_grid::RowExtras::new(
+                self.fit.iter().map(|(r, e)| (*r, *e)).collect(),
+            ));
+        }
+        changed
+    }
+
+    /// Forgets measured row heights (another document or sheet).
+    pub fn reset_row_fit(&mut self) {
+        if !self.fit.is_empty() {
+            self.fit.clear();
+            self.metrics.extras = Arc::default();
+        }
+    }
+
+    fn mark_whole(&mut self, w: Whole) {
+        self.whole = Some((w, self.sel.clone()));
+    }
+
+    /// Whether the current selection is a header / Select All selection (see `whole`).
+    pub fn whole_axis(&self) -> Option<Whole> {
+        self.whole
+            .as_ref()
+            .filter(|(_, s)| *s == self.sel)
+            .map(|(w, _)| *w)
     }
 
     /// Before a step down or right out of a merged cell: start from its far edge, so the step
@@ -1760,7 +1897,8 @@ impl GridView {
         let bottom_edge = if rows.is_empty() {
             data_rect.min.y
         } else {
-            (grid_rect.min.y + self.vp.row_top(m, rows.end - 1) + m.row_h).min(grid_rect.max.y)
+            (grid_rect.min.y + self.vp.row_top(m, rows.end - 1) + m.row_height(rows.end - 1))
+                .min(grid_rect.max.y)
         };
 
         // 1. Background, cell fills, gridlines, merged cells, selection fill and borders: one
@@ -1786,7 +1924,8 @@ impl GridView {
                         continue;
                     }
                     let top = grid_rect.min.y + self.vp.row_top(m, r);
-                    let full = Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_h));
+                    let full =
+                        Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_height(r)));
                     let clip = seg.clip.intersect(data_rect);
                     if let Some(fill) = cell.fill {
                         let rc = full.intersect(clip);
@@ -1801,7 +1940,7 @@ impl GridView {
             }
         }
         for r in rows.clone() {
-            let y = snap(grid_rect.min.y + self.vp.row_top(m, r) + m.row_h) - px;
+            let y = snap(grid_rect.min.y + self.vp.row_top(m, r) + m.row_height(r)) - px;
             if y >= data_rect.min.y && y <= grid_rect.max.y {
                 mesh.add_colored_rect(
                     Rect::from_min_max(pos2(data_rect.min.x, y), pos2(right_edge, y + px)),
@@ -1877,7 +2016,8 @@ impl GridView {
             let cp = painter.with_clip_rect(clip);
             for r in rows.clone() {
                 let top = grid_rect.min.y + self.vp.row_top(m, r);
-                let cell_rect = Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_h));
+                let cell_rect =
+                    Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_height(r)));
                 match win.get(r, seg.col) {
                     Some((text, cell)) => {
                         if covered(r, seg.col) {
@@ -2140,7 +2280,8 @@ impl GridView {
         let gp = painter.with_clip_rect(gutter);
         for r in rows.clone() {
             let top = grid_rect.min.y + self.vp.row_top(m, r);
-            let rc = Rect::from_min_size(pos2(gutter.min.x, top), vec2(m.gutter_w, m.row_h));
+            let rc =
+                Rect::from_min_size(pos2(gutter.min.x, top), vec2(m.gutter_w, m.row_height(r)));
             let touched = self.sel.touches_row(r);
             if touched {
                 gp.rect_filled(rc, 0.0, pal.header_sel_bg);
@@ -2217,7 +2358,7 @@ impl GridView {
             Cursor::new(a.row.max(b.row), a.col.max(b.col)),
         );
         let top = grid_rect.min.y + self.vp.row_top(m, a.row);
-        let bottom = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_h;
+        let bottom = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_height(b.row);
         let top = top.max(data_rect.min.y - 4.0);
         let bottom = bottom.min(data_rect.max.y + 4.0);
         let mut out = PaneRects::default();
@@ -2307,7 +2448,7 @@ impl GridView {
         let w = m.col_width(ed.col).max(120.0);
         // Rows keep their height; a multi-line value grows the editor downwards.
         let lines = ed.text.split('\n').count().max(1);
-        let h = m.row_h + (lines - 1) as f32 * line_h;
+        let h = m.row_height(ed.row) + (lines - 1) as f32 * line_h;
         let rect = Rect::from_min_size(pos2(left, top), vec2(w, h)).expand(1.0);
         let data_rect =
             Rect::from_min_max(grid_rect.min + vec2(m.gutter_w, m.header_h), grid_rect.max);

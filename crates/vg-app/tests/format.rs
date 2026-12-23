@@ -287,3 +287,56 @@ fn csv_save_warns_that_formatting_is_lost() {
         "{d:?}"
     );
 }
+
+#[test]
+fn a_range_covering_all_the_data_is_not_a_whole_column() {
+    let (_d, p) = csv();
+    let mut ui = open(&p);
+    let shape = ui.h.state().service().unwrap().model().shape();
+    ui.range(0, 0, shape.rows - 1, 1);
+    ui.press(Command::Format(FormatCmd::Bold), Key::B);
+    assert!(ui.fmt(3, 1).xf.bold);
+    assert!(
+        !ui.fmt(shape.rows + 50, 1).xf.bold,
+        "below the data is untouched"
+    );
+    assert!(!ui.fmt(3, 3).xf.bold, "so are the other columns");
+}
+
+#[test]
+fn rows_grow_for_wrapped_text_and_big_fonts_and_shrink_back() {
+    let (_d, p) = csv();
+    let mut ui = open(&p);
+    ui.cell(2, 2);
+    let long = "a long sentence that needs several lines in a narrow column to be shown";
+    ui.h.input_mut().events.push(egui::Event::Text(long.into()));
+    ui.h.run_steps(3);
+    ui.key(Key::Enter);
+    ui.cell(2, 2);
+    let rh = ui.h.state().grid.metrics.row_h;
+    assert_eq!(ui.h.state().grid.metrics.row_height(2), rh);
+    ui.h.get_by_label("Wrap").click();
+    ui.h.run_steps(6);
+    let m = &ui.h.state().grid.metrics;
+    assert!(
+        m.row_height(2) > rh * 1.8,
+        "wrapped row is taller: {}",
+        m.row_height(2)
+    );
+    assert_eq!(m.row_height(1), rh, "other rows keep the default height");
+    assert_eq!(m.row_height(3), rh);
+    // The rows below moved down by the extra height.
+    let y2 = ui.h.state().grid.vp.row_top(m, 3) - ui.h.state().grid.vp.row_top(m, 2);
+    assert!((y2 - m.row_height(2)).abs() < 0.01);
+    // Un-wrapping (undo) restores the height.
+    ui.h.press_key_modifiers(Modifiers::COMMAND, Key::Z);
+    ui.h.run_steps(6);
+    assert_eq!(ui.h.state().grid.metrics.row_height(2), rh);
+}
+
+impl Ui {
+    fn key(&mut self, key: Key) {
+        self.h.press_key(key);
+        self.h.run_steps(4);
+    }
+}

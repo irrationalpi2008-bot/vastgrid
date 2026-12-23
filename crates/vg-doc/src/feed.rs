@@ -356,7 +356,10 @@ impl SaveFeed<'_> {
             rows = rows.max(r + 1);
             cols = cols.max(c + 1);
         }
-        (rows.min(vg_formula::MAX_ROW + 1), cols.min(vg_formula::MAX_COL as Col + 1))
+        (
+            rows.min(vg_formula::MAX_ROW + 1),
+            cols.min(vg_formula::MAX_COL as Col + 1),
+        )
     }
 }
 

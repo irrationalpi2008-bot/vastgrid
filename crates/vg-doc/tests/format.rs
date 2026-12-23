@@ -188,7 +188,11 @@ fn formatting_the_data_extent_writes_cells_not_whole_rows() {
     save(&mut doc, &out, SaveFormat::Xlsx);
     let d2 = reopen(&out);
     assert_eq!(d2.cell_xf(S0, 0, 2).fill, Some([255, 0, 0]));
-    assert_eq!(d2.cell_xf(S0, 0, 5).fill, None, "not out to column F, let alone XFD");
+    assert_eq!(
+        d2.cell_xf(S0, 0, 5).fill,
+        None,
+        "not out to column F, let alone XFD"
+    );
 }
 
 #[test]
@@ -231,5 +235,8 @@ fn a_whole_column_italic_keeps_the_formats_of_styled_cells_through_a_save() {
         Some("yyyy-mm-dd"),
         "the date format stays"
     );
-    assert!(d3.cell_xf(S0, 100, 0).italic, "empty cells follow the column");
+    assert!(
+        d3.cell_xf(S0, 100, 0).italic,
+        "empty cells follow the column"
+    );
 }

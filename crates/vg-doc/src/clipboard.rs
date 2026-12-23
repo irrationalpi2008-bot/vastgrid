@@ -41,14 +41,16 @@ const LAST_COL: u64 = vg_formula::MAX_COL;
 /// What a paste writes.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PasteMode {
-    /// Everything: formulas (references adjusted), constants and number formats.
+    /// Everything: formulas (references adjusted), constants and formats (number formats,
+    /// fonts, colours, borders, alignment; merged cells are not copied).
     #[default]
     All,
     /// Paste special "Values": computed values as constants; formats untouched.
     Values,
     /// Paste special "Formulas": formulas and constants; formats untouched.
     Formulas,
-    /// Paste special "Formats": number formats only; contents untouched.
+    /// Paste special "Formats": formats only (number formats, fonts, colours, borders,
+    /// alignment); contents untouched.
     Formats,
 }
 
