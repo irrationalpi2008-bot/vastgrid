@@ -187,6 +187,7 @@ impl Styles {
             sheet: Arc::new(StyleSheet {
                 custom_numfmts: Vec::new(),
                 xfs: vec![CellXf::default()],
+                default_font: None,
             }),
             xf_map: vec![0],
             is_date: vec![false],
@@ -613,9 +614,17 @@ fn build_styles(
         };
         xf_map.push(id);
     }
+    let default_font = default_font.name.as_deref().map(|n| {
+        (
+            Arc::<str>::from(n),
+            default_font.size.unwrap_or(DEFAULT_FONT_HALF_PTS),
+        )
+    });
+    let default_font = default_font.filter(|(n, h)| &**n != "Calibri" || *h != DEFAULT_FONT_HALF_PTS);
     let sheet = StyleSheet {
         custom_numfmts: numfmts,
         xfs,
+        default_font,
     };
     let is_date = sheet
         .xfs

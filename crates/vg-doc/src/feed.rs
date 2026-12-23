@@ -342,16 +342,34 @@ impl SaveFeed<'_> {
     }
 }
 
+impl SaveFeed<'_> {
+    /// Rows and columns the user's cell formats and number formats reach (past the data they
+    /// are written as empty cells; whole-column and whole-row formats are not cells).
+    fn styled_extent(&self) -> (u64, Col) {
+        if !matches!(self.order, Order::All) {
+            return (0, 0);
+        }
+        let o = &self.data.overlay;
+        let keys = o.style.cells.keys().chain(o.fmt.keys());
+        let (mut rows, mut cols) = (0u64, 0 as Col);
+        for &(r, c) in keys {
+            rows = rows.max(r + 1);
+            cols = cols.max(c + 1);
+        }
+        (rows.min(vg_formula::MAX_ROW + 1), cols.min(vg_formula::MAX_COL as Col + 1))
+    }
+}
+
 impl SheetFeed for SaveFeed<'_> {
     fn name(&self) -> &str {
         &self.name
     }
     fn cols(&self) -> Col {
-        self.data.cols()
+        self.data.cols().max(self.styled_extent().1)
     }
     fn rows(&self) -> u64 {
         match &self.order {
-            Order::All => self.data.rows(),
+            Order::All => self.data.rows().max(self.styled_extent().0),
             Order::View(m) => m.len(),
         }
     }
@@ -367,7 +385,7 @@ impl SheetFeed for SaveFeed<'_> {
     }
     fn merges(&self) -> Vec<vg_core::CellRange> {
         match self.order {
-            Order::All => (*self.data.merges()).clone(),
+            Order::All => self.data.merges().to_vec(),
             // An exported view has its rows in another order: merges no longer apply.
             Order::View(_) => Vec::new(),
         }
@@ -384,8 +402,8 @@ impl SheetFeed for SaveFeed<'_> {
                 }
             }
         }
-        for (&c, &(s, _)) in &self.data.overlay.style.cols {
-            by_col.insert(c, s);
+        for (&c, l) in &self.data.overlay.style.cols {
+            by_col.insert(c, l.id);
         }
         let mut runs: Vec<(Col, Col, StyleId)> = Vec::new();
         for (c, s) in by_col {
@@ -409,8 +427,8 @@ impl SheetFeed for SaveFeed<'_> {
                 by_row.insert(r, s);
             }
         }
-        for (&r, &(s, _)) in &self.data.overlay.style.rows {
-            by_row.insert(r, s);
+        for (&r, l) in &self.data.overlay.style.rows {
+            by_row.insert(r, l.id);
         }
         by_row.into_iter().filter(|r| r.1 != 0).collect()
     }
@@ -446,6 +464,17 @@ impl SheetFeed for SaveFeed<'_> {
                 k += len;
             }
             i = end;
+        }
+        // Formatted cells below the data: empty cells that carry their formats.
+        let data_rows = self.data.rows();
+        if matches!(self.order, Order::All) && n > data_rows {
+            let empty = vec![Raw::Empty; self.cols() as usize];
+            for r in data_rows..n {
+                if r % 4096 == 0 && cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                self.emit_row(r, r, &empty, defaults.as_ref(), f);
+            }
         }
         Ok(())
     }

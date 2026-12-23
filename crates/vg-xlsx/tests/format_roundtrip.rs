@@ -120,6 +120,7 @@ fn sheet_of(xfs: &[CellXf]) -> StyleSheet {
     StyleSheet {
         custom_numfmts: Vec::new(),
         xfs: v,
+        default_font: None,
     }
 }
 
@@ -329,6 +330,7 @@ fn custom_number_formats_survive_with_other_attributes() {
                 ..Default::default()
             },
         ],
+        default_font: None,
     };
     let mut f = FmtFeed::new("S", 2, 1);
     f.styles = vec![(0, 0, 1), (1, 0, 2)];
@@ -835,4 +837,32 @@ fn reader_to_writer_roundtrip_through_table_feed() {
     assert_eq!(want.len(), 1);
     assert_eq!(rows, want);
     assert!(!b2.dropped_on_save().iter().any(|d| d.contains("merged")));
+}
+
+/// The file's own default font survives a save, and font names are clamped to Excel's limit
+/// of 31 characters.
+#[test]
+fn default_font_is_kept_and_long_names_are_clamped() {
+    let long = "A very long font family name that Excel would refuse";
+    let st = StyleSheet {
+        custom_numfmts: Vec::new(),
+        xfs: vec![
+            CellXf::default(),
+            CellXf {
+                font_name: Some(long.into()),
+                bold: true,
+                ..CellXf::default()
+            },
+        ],
+        default_font: Some(("Arial".into(), 20)),
+    };
+    let mut f = FmtFeed::new("S", 1, 1);
+    f.styles = vec![(0, 0, 1)];
+    let feeds: [&dyn SheetFeed; 1] = [&f];
+    let (_d, p) = write(&feeds, &st);
+    let xml = part(&std::fs::read(&p).unwrap(), "xl/styles.xml");
+    assert!(xml.contains("<name val=\"Arial\"/>"), "{xml}");
+    assert!(xml.contains("<sz val=\"10\"/>"), "{xml}");
+    assert!(!xml.contains(long), "{xml}");
+    assert!(xml.contains(&format!("<name val=\"{}\"/>", &long[..31])), "{xml}");
 }

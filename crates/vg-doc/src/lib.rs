@@ -55,7 +55,7 @@ pub use fill::*;
 pub use find::*;
 pub use format::{
     border_style_name, merge_containing, BorderOp, MergeKind, StyleChange, StylePatch,
-    MAX_STYLE_CELLS,
+    MAX_SHEET_COL, MAX_SHEET_ROW, MAX_STYLE_CELLS,
 };
 pub use structure::*;
 
@@ -406,6 +406,7 @@ impl Document {
                 calc_epoch: std::sync::atomic::AtomicU64::new(0),
                 table_text: RwLock::new(Arc::new(shared::TableText::new(&opened.tables))),
                 xf_index: Mutex::default(),
+                src_xfs: std::sync::atomic::AtomicUsize::new(opened.styles.xfs.len()),
             }
         });
         let n = opened.sheets.len();
@@ -920,6 +921,7 @@ impl Document {
         let backend = self.shared.backend.clone();
         let mut cmds = Vec::new();
         let mut changes = Vec::new();
+        let mut style_items: rustc_hash::FxHashMap<Key, vg_core::StyleId> = Default::default();
         for (c, formula, input) in tops {
             if let (Some(f), true) = (&formula, as_block(&formula)) {
                 let anchor = backend.shift_formula(f, 1, 0).map_err(DocError::Parse)?;
@@ -955,7 +957,9 @@ impl Document {
             } else {
                 rows.clone()
             };
+            let top_style = vg_core::TableSource::style(&*data, top, c);
             for &r in &rows_here {
+                style_items.insert((r, c), top_style);
                 let text = match &formula {
                     Some(f) => format!(
                         "={}",
@@ -1001,6 +1005,10 @@ impl Document {
                     appended: (data.overlay.appended, appended),
                 },
             );
+        }
+        let change = self.style_assign(&data, &style_items);
+        if !change.cells.is_empty() {
+            cmds.push(Command::Style { sheet, change });
         }
         let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
@@ -1806,6 +1814,9 @@ impl Document {
         if let Ok(mut s) = self.shared.styles.write() {
             *s = opened.styles.clone();
         }
+        self.shared
+            .src_xfs
+            .store(opened.styles.xfs.len(), std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut s) = self.shared.sys.write() {
             *s = opened.props.date_system;
         }
@@ -2287,8 +2298,8 @@ fn save_job(
                     out_styles.add_over(s, code, backend);
                 }
             }
-            if let Some(&(s, _)) = st.data.overlay.style.cols.get(c) {
-                out_styles.add_over(s, code, backend);
+            if let Some(l) = st.data.overlay.style.cols.get(c) {
+                out_styles.add_over(l.id, code, backend);
             }
         }
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));

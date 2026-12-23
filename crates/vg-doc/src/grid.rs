@@ -313,12 +313,8 @@ impl Sheet {
         cols: &Range<Col>,
         out: &mut CellWindow,
     ) {
-        for m in data.merges().iter() {
-            let hit =
-                m.r0 < rows.end && m.r1 >= rows.start && m.c0 < cols.end && m.c1 >= cols.start;
-            if !hit {
-                continue;
-            }
+        let set = data.merges();
+        for m in set.query(rows.clone(), cols.clone()) {
             let mut one = CellWindow::new(m.r0..m.r0 + 1, m.c0..m.c0 + 1);
             self.fetch_window(m.r0..m.r0 + 1, m.c0..m.c0 + 1, &mut one, false);
             let Some((text, cell)) = one.get(m.r0, m.c0) else {

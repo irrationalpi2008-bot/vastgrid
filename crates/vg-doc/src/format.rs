@@ -8,7 +8,7 @@
 //! grid and the XLSX writer read them like source formats.
 //!
 //! Number formats are separate (`Document::set_numfmt`, `Overlay::fmt`).
-use crate::overlay::{Key, LogicalTable, StyleLayer};
+use crate::overlay::{Key, LineStyle, LogicalTable, MergeSet, StyleLayer};
 use crate::undo::{Change, Command};
 use crate::{poisoned, DocError, Document, MAX_CELL_OP};
 use rustc_hash::FxHashMap;
@@ -19,9 +19,6 @@ use vg_core::{
 
 /// Most cells a range format touches one by one (whole columns and rows never do).
 pub const MAX_STYLE_CELLS: u64 = 1_000_000;
-/// A whole-column or whole-row format also formats the existing cells of a sheet this small,
-/// cell by cell (so cells with a format of their own change with it, as in Excel).
-const SMALL_SHEET_CELLS: u64 = 100_000;
 
 /// A partial format: the attributes to change, `None` = leave as it is.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -137,10 +134,15 @@ pub enum MergeKind {
     MergeCenter,
 }
 
-type StyleEntry = (StyleId, u64);
 type CellStyleChange = (Key, Option<StyleId>, Option<StyleId>);
-type LineStyleChange<K> = (K, Option<StyleEntry>, Option<StyleEntry>);
-type MergeChange = (Option<Arc<Vec<CellRange>>>, Option<Arc<Vec<CellRange>>>);
+type LineStyleChange<K> = (K, Option<LineStyle>, Option<LineStyle>);
+type MergeChange = (Option<Arc<MergeSet>>, Option<Arc<MergeSet>>);
+
+/// The last row and column of a sheet: a range reaching them is a whole column / whole row
+/// (the app passes them for header selections and Select All; a selection that merely covers
+/// all the data is a plain range).
+pub const MAX_SHEET_ROW: u64 = 1_048_575;
+pub const MAX_SHEET_COL: Col = 16_383;
 
 /// One undoable change of the style layer: what each entry held before and after.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -169,22 +171,18 @@ pub fn apply_style_change(l: &mut StyleLayer, ch: &StyleChange, forward: bool) {
             None => l.cells.remove(k),
         };
     }
-    let pick_e = |a: &Option<StyleEntry>, b: &Option<StyleEntry>| if forward { *b } else { *a };
+    let pick_e = |a: &Option<LineStyle>, b: &Option<LineStyle>| {
+        if forward { b.clone() } else { a.clone() }
+    };
     for (c, old, new) in &ch.cols {
         match pick_e(old, new) {
-            Some(e) => {
-                l.seq = l.seq.max(e.1);
-                l.cols.insert(*c, e)
-            }
+            Some(e) => l.cols.insert(*c, e),
             None => l.cols.remove(c),
         };
     }
     for (r, old, new) in &ch.rows {
         match pick_e(old, new) {
-            Some(e) => {
-                l.seq = l.seq.max(e.1);
-                l.rows.insert(*r, e)
-            }
+            Some(e) => l.rows.insert(*r, e),
             None => l.rows.remove(r),
         };
     }
@@ -255,12 +253,12 @@ impl Document {
     }
 
     fn target_of(&self, ctx: &Ctx, range: CellRange) -> Result<Target, DocError> {
-        let whole_cols = range.r0 == 0 && range.r1.saturating_add(1) >= ctx.len && !ctx.has_view;
-        if whole_cols {
+        // Only a range that reaches the end of the sheet is a whole column / row; one that
+        // just covers all the data (A1:C3 of a 3 x 3 sheet) is a plain range.
+        if range.r0 == 0 && range.r1 >= MAX_SHEET_ROW {
             return Ok(Target::Cols(range.c0, range.c1));
         }
-        let whole_rows = range.c0 == 0 && range.c1.saturating_add(1) >= ctx.cols && !ctx.has_view;
-        if whole_rows && ctx.cols > 0 {
+        if range.c0 == 0 && range.c1 >= MAX_SHEET_COL && !ctx.has_view {
             return Ok(Target::Rows(range.r0, range.r1));
         }
         if cells_of(range) > MAX_STYLE_CELLS || ctx.rows_of.is_empty() {
@@ -309,7 +307,12 @@ impl Document {
         };
         let layer = ctx.data.overlay.style.clone();
         let mut ch = StyleChange::default();
-        let mut seq = layer.seq;
+        // How every format in the style sheet changes: shared by all the lines of one
+        // operation (source cells under a whole-column or row format change only by it).
+        let mut remap = || -> Arc<Vec<StyleId>> {
+            let n = shared.style_sheet().xfs.len().max(1);
+            Arc::new((0..n as StyleId).map(&mut apply).collect())
+        };
         match target {
             Target::Cells(rows, c0, c1) => {
                 for &r in &rows {
@@ -324,59 +327,45 @@ impl Document {
                 }
             }
             Target::Cols(c0, c1) => {
-                let small = ctx.len.saturating_mul((c1 - c0) as u64 + 1) <= SMALL_SHEET_CELLS
-                    && !ctx.has_view;
+                let remap = remap();
                 for c in c0..=c1 {
-                    seq += 1;
-                    let base = layer.cols.get(&c).map_or(0, |e| e.0);
-                    let new = apply(base);
-                    ch.cols
-                        .push((c, layer.cols.get(&c).copied(), Some((new, seq))));
+                    let old = layer.cols.get(&c).cloned();
+                    let base = old
+                        .as_ref()
+                        .map_or_else(|| ctx.src_defaults.col(c), |l| l.id);
+                    let mut chain = old.as_ref().map_or_else(Vec::new, |l| (*l.chain).clone());
+                    chain.push(remap.clone());
+                    let new = LineStyle {
+                        id: remap.get(base as usize).copied().unwrap_or(base),
+                        chain: Arc::new(chain),
+                    };
+                    ch.cols.push((c, old, Some(new)));
                 }
-                if small {
-                    for r in 0..ctx.len {
-                        for c in c0..=c1 {
-                            let cur = Self::eff_style(&ctx, r, c);
-                            let new = apply(cur);
-                            let old = layer.cells.get(&(r, c)).copied();
-                            if old.is_some() || new != cur {
-                                ch.cells.push(((r, c), old, Some(new)));
-                            }
-                        }
-                    }
-                } else {
-                    for (&(r, c), &s) in &layer.cells {
-                        if (c0..=c1).contains(&c) {
-                            ch.cells.push(((r, c), Some(s), Some(apply(s))));
-                        }
+                // Cells the user formatted individually change too.
+                for (&(r, c), &s) in &layer.cells {
+                    if (c0..=c1).contains(&c) {
+                        ch.cells.push(((r, c), Some(s), remap.get(s as usize).copied()));
                     }
                 }
             }
             Target::Rows(r0, r1) => {
-                let small = (r1 - r0 + 1).saturating_mul(ctx.cols as u64) <= SMALL_SHEET_CELLS;
+                let remap = remap();
                 for r in r0..=r1 {
-                    seq += 1;
-                    let base = layer.rows.get(&r).map_or(0, |e| e.0);
-                    let new = apply(base);
-                    ch.rows
-                        .push((r, layer.rows.get(&r).copied(), Some((new, seq))));
+                    let old = layer.rows.get(&r).cloned();
+                    let base = old
+                        .as_ref()
+                        .map_or_else(|| ctx.src_defaults.row(r), |l| l.id);
+                    let mut chain = old.as_ref().map_or_else(Vec::new, |l| (*l.chain).clone());
+                    chain.push(remap.clone());
+                    let new = LineStyle {
+                        id: remap.get(base as usize).copied().unwrap_or(base),
+                        chain: Arc::new(chain),
+                    };
+                    ch.rows.push((r, old, Some(new)));
                 }
-                if small {
-                    for r in r0..=r1 {
-                        for c in 0..ctx.cols {
-                            let cur = Self::eff_style(&ctx, r, c);
-                            let new = apply(cur);
-                            let old = layer.cells.get(&(r, c)).copied();
-                            if old.is_some() || new != cur {
-                                ch.cells.push(((r, c), old, Some(new)));
-                            }
-                        }
-                    }
-                } else {
-                    for (&(r, c), &s) in &layer.cells {
-                        if (r0..=r1).contains(&r) {
-                            ch.cells.push(((r, c), Some(s), Some(apply(s))));
-                        }
+                for (&(r, c), &s) in &layer.cells {
+                    if (r0..=r1).contains(&r) {
+                        ch.cells.push(((r, c), Some(s), remap.get(s as usize).copied()));
                     }
                 }
             }
@@ -405,6 +394,54 @@ impl Document {
         };
         self.apply(&cmd, true);
         self.record(cmd);
+    }
+
+    /// The change that gives each logical cell of `items` the format with style id `id`:
+    /// entries are written only where the effective format would otherwise differ (or an
+    /// entry exists to replace). Used by paste, cut and fill, which copy formats cell by cell.
+    pub(crate) fn style_assign(
+        &self,
+        data: &LogicalTable,
+        items: &FxHashMap<Key, StyleId>,
+    ) -> StyleChange {
+        let defaults = crate::overlay::SrcDefaults::new(&*data.src);
+        let src_rows = data.src_rows();
+        let layer = &data.overlay.style;
+        let mut ch = StyleChange::default();
+        for (&(r, c), &new) in items {
+            let old = layer.cells.get(&(r, c)).copied();
+            let cur = data.style_with(src_rows, r, c, Some(&defaults));
+            let changes = match old {
+                Some(o) => o != new,
+                None => cur != new,
+            };
+            if changes {
+                ch.cells.push(((r, c), old, Some(new)));
+            }
+        }
+        ch.cells.sort_by_key(|c| c.0);
+        ch
+    }
+
+    /// Like [`Self::style_assign`] for formats given as values (`None` = the default format).
+    pub(crate) fn style_assign_xf(
+        &self,
+        data: &LogicalTable,
+        items: &FxHashMap<Key, Option<Arc<CellXf>>>,
+    ) -> StyleChange {
+        let mut ids: FxHashMap<Key, StyleId> = FxHashMap::default();
+        let mut memo: FxHashMap<*const CellXf, StyleId> = FxHashMap::default();
+        let default = self.shared.intern_xf(CellXf::default());
+        for (k, xf) in items {
+            let id = match xf {
+                None => default,
+                Some(x) => *memo
+                    .entry(Arc::as_ptr(x))
+                    .or_insert_with(|| self.shared.intern_xf((**x).clone())),
+            };
+            ids.insert(*k, id);
+        }
+        self.style_assign(data, &ids)
     }
 
     /// Applies `patch` to every cell of `range` (view coordinates). One undo step. A range
@@ -467,17 +504,23 @@ impl Document {
         Ok(())
     }
 
-    /// Whether any sheet has formatting a CSV file cannot hold: formats or merges the user
-    /// applied, a source that came with formats, column number formats.
+    /// Whether any sheet has formatting a CSV file cannot hold: formats or merges in use
+    /// (not ones an undo took back), column number formats, or a source that came with formats.
     pub fn has_formatting(&self) -> bool {
-        let styled = self.shared.style_sheet().xfs.len() > 1;
-        styled
-            || self.shared.sheet_list().iter().any(|s| {
-                s.state.read().is_ok_and(|st| {
-                    let o = &st.data.overlay;
-                    !o.style.is_empty() || !o.col_fmt.is_empty() || !st.data.src.merges().is_empty()
-                })
+        if self.shared.src_xfs.load(std::sync::atomic::Ordering::Relaxed) > 1 {
+            return true;
+        }
+        self.shared.sheet_list().iter().any(|s| {
+            s.state.read().is_ok_and(|st| {
+                let o = &st.data.overlay;
+                let l = &o.style;
+                !o.col_fmt.is_empty()
+                    || l.cells.values().any(|&id| id != 0)
+                    || !l.cols.is_empty()
+                    || !l.rows.is_empty()
+                    || !st.data.merges().is_empty()
             })
+        })
     }
 
     /// Whether `code` is a valid number-format code (the Custom box of the format dialog).
@@ -516,7 +559,20 @@ impl Document {
             bottom: b,
             ..StylePatch::default()
         };
-        let (r0, r1, c0, c1) = (range.r0, range.r1, range.c0, range.c1);
+        let (r0, c0, fr1, fc1) = (range.r0, range.c0, range.r1, range.c1);
+        let (mut r1, mut c1) = (fr1, fc1);
+        // The outline of a whole column / row: its far edge is the last used row / column
+        // (not row 1,048,576).
+        if (r1 >= MAX_SHEET_ROW || c1 >= MAX_SHEET_COL) && op == BorderOp::Outline {
+            let sh = self.sheet(sheet)?;
+            let st = sh.state.read().map_err(|_| poisoned())?;
+            if r1 >= MAX_SHEET_ROW && matches!(op, BorderOp::Outline) {
+                r1 = st.view_len().saturating_sub(1).max(r0);
+            }
+            if c1 >= MAX_SHEET_COL && matches!(op, BorderOp::Outline) {
+                c1 = st.data.cols().saturating_sub(1).max(c0);
+            }
+        }
         let sub = |a: Row, b: Row, c: Col, d: Col| CellRange {
             r0: a,
             r1: b,
@@ -536,10 +592,11 @@ impl Document {
             BorderOp::Outline | BorderOp::Inner => {
                 let outline = op == BorderOp::Outline;
                 if outline {
-                    pieces.push((sub(r0, r1, c0, c0), line(Some(border), None, None, None)));
-                    pieces.push((sub(r0, r1, c1, c1), line(None, Some(border), None, None)));
-                    pieces.push((sub(r0, r0, c0, c1), line(None, None, Some(border), None)));
-                    pieces.push((sub(r1, r1, c0, c1), line(None, None, None, Some(border))));
+                    // (The far edge of a whole column / row is its last used row / column.)
+                    pieces.push((sub(r0, fr1, c0, c0), line(Some(border), None, None, None)));
+                    pieces.push((sub(r0, fr1, c1, c1), line(None, Some(border), None, None)));
+                    pieces.push((sub(r0, r0, c0, fc1), line(None, None, Some(border), None)));
+                    pieces.push((sub(r1, r1, c0, fc1), line(None, None, None, Some(border))));
                 } else {
                     // Lines between cells: the right edge of every column but the last, the
                     // bottom edge of every row but the last.
@@ -605,7 +662,28 @@ impl Document {
         if st.view.is_some() {
             return Vec::new();
         }
-        (*st.data.merges()).clone()
+        st.data.merges().to_vec()
+    }
+
+    /// The merged ranges of a sheet as an indexed, shared set (cheap to call every frame);
+    /// empty while a sort or filter is active.
+    pub fn merge_set(&self, sheet: SheetId) -> Arc<MergeSet> {
+        let Some(sh) = self.shared.sheet(sheet) else {
+            return Arc::default();
+        };
+        let out = match sh.state.read() {
+            Ok(st) if st.view.is_none() => st.data.merges(),
+            _ => Arc::default(),
+        };
+        out
+    }
+
+    /// Whether `range` (view coordinates) touches a merged cell.
+    pub fn is_merged(&self, sheet: SheetId, range: CellRange) -> bool {
+        self.merge_set(sheet)
+            .query(range.r0..range.r1.saturating_add(1), range.c0..range.c1.saturating_add(1))
+            .next()
+            .is_some()
     }
 
     /// Merges the cells of `range` (view coordinates): only the top-left value is kept (the
@@ -634,6 +712,16 @@ impl Document {
         if cells_of(range) < 2 {
             return Err(DocError::Unsupported(
                 "select at least two cells to merge".into(),
+            ));
+        }
+        // Excel refuses to merge cells of a table.
+        if self
+            .tables
+            .iter()
+            .any(|t| t.sheet == sheet && overlaps(t.range, range))
+        {
+            return Err(DocError::Unsupported(
+                "cells inside or overlapping an Excel table cannot be merged".into(),
             ));
         }
         if cells_of(range) > MAX_CELL_OP {
@@ -665,6 +753,7 @@ impl Document {
         };
         let old = data.merges();
         let mut new: Vec<CellRange> = old
+            .as_slice()
             .iter()
             .filter(|m| !overlaps(**m, range))
             .copied()
@@ -741,7 +830,7 @@ impl Document {
             }
         }
         style_ch.push(StyleChange {
-            merges: Some((data.overlay.style.merges.clone(), Some(Arc::new(new)))),
+            merges: Some((data.overlay.style.merges.clone(), Some(Arc::new(MergeSet::new(new))))),
             ..StyleChange::default()
         });
         for ch in style_ch {
@@ -766,6 +855,7 @@ impl Document {
         }
         let old = data.merges();
         let new: Vec<CellRange> = old
+            .as_slice()
             .iter()
             .filter(|m| !overlaps(**m, range))
             .copied()
@@ -776,7 +866,7 @@ impl Document {
         let cmd = Command::Style {
             sheet,
             change: StyleChange {
-                merges: Some((data.overlay.style.merges.clone(), Some(Arc::new(new)))),
+                merges: Some((data.overlay.style.merges.clone(), Some(Arc::new(MergeSet::new(new))))),
                 ..StyleChange::default()
             },
         };

@@ -289,26 +289,101 @@ pub struct Overlay {
     pub style: Arc<StyleLayer>,
 }
 
+/// The merged ranges of a sheet (disjoint, two cells at least), sorted by top-left cell, with
+/// the height of the tallest one so that "which merges touch these rows" is a binary search
+/// instead of a scan of every merge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeSet {
+    list: Vec<CellRange>,
+    max_h: u64,
+}
+
+impl MergeSet {
+    pub fn new(mut list: Vec<CellRange>) -> MergeSet {
+        list.sort_by_key(|m| (m.r0, m.c0));
+        let max_h = list.iter().map(|m| m.r1 - m.r0 + 1).max().unwrap_or(0);
+        MergeSet { list, max_h }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Every merged range, sorted by top-left cell.
+    pub fn as_slice(&self) -> &[CellRange] {
+        &self.list
+    }
+
+    pub fn to_vec(&self) -> Vec<CellRange> {
+        self.list.clone()
+    }
+
+    /// The merges that intersect the cell block `rows` x `cols`.
+    pub fn query(&self, rows: Range<u64>, cols: Range<Col>) -> impl Iterator<Item = &CellRange> {
+        // Candidates start at a row in [rows.start - (max_h - 1), rows.end).
+        let lo = rows.start.saturating_sub(self.max_h.saturating_sub(1));
+        let a = self.list.partition_point(|m| m.r0 < lo);
+        let b = self.list.partition_point(|m| m.r0 < rows.end);
+        self.list[a..b.max(a)].iter().filter(move |m| {
+            m.r1 >= rows.start && m.c0 < cols.end && m.c1 >= cols.start && m.r0 < rows.end
+        })
+    }
+
+    /// The merge containing the cell, if any.
+    pub fn at(&self, row: Row, col: Col) -> Option<CellRange> {
+        self.query(row..row + 1, col..col + 1).next().copied()
+    }
+}
+
+/// A whole-column or whole-row format: the format of its empty cells and how it changes the
+/// formats of cells that have one of their own in the source file (one remap table per
+/// operation applied, indexed by style id, shared by every column or row of the operation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineStyle {
+    /// The format of the line's cells that the source has no format for.
+    pub id: StyleId,
+    /// Remaps of source style ids, oldest first: a source cell's format passes through each.
+    pub chain: Arc<Vec<Arc<Vec<StyleId>>>>,
+}
+
+impl LineStyle {
+    /// A source cell's format `s` under this line format.
+    pub fn apply(&self, mut s: StyleId) -> StyleId {
+        for r in self.chain.iter() {
+            if let Some(&n) = r.get(s as usize) {
+                s = n;
+            }
+        }
+        s
+    }
+}
+
 /// What the user changed about formatting, keyed by LOGICAL coordinates. Style ids index the
 /// document's shared style sheet (`DocShared::intern_xf`), so the grid, the clipboard and the
 /// XLSX writer read them exactly like source styles.
 ///
 /// Whole-column and whole-row formats are single entries, never one per cell, so formatting a
-/// column of a million-row sheet costs the same as formatting a cell. A cell's own entry beats
-/// the row and column entries; of those the one applied last wins (`seq`).
+/// column of a million-row sheet costs the same as formatting a cell, and they change only the
+/// attribute that was set on the cells that have a format of their own (`LineStyle::chain`).
+/// A cell's own entry beats the row and column entries; of those the row's wins (it is what a
+/// file says for a cell that has no format of its own).
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct StyleLayer {
     /// Cells with a format of their own (full format, id 0 = explicitly default).
     pub cells: FxHashMap<Key, StyleId>,
-    /// Whole-column formats and the order they were applied in.
-    pub cols: FxHashMap<Col, (StyleId, u64)>,
-    /// Whole-row formats and the order they were applied in.
-    pub rows: FxHashMap<Row, (StyleId, u64)>,
-    /// Merged ranges (disjoint, two cells at least). `None` = the source's own, unchanged
-    /// (no structural edit and no merge command yet, so source and logical coordinates agree).
-    pub merges: Option<Arc<Vec<CellRange>>>,
-    /// Applied-order counter for `cols` / `rows`.
-    pub seq: u64,
+    /// Whole-column formats.
+    pub cols: FxHashMap<Col, LineStyle>,
+    /// Whole-row formats.
+    pub rows: FxHashMap<Row, LineStyle>,
+    /// Merged ranges. `None` = the source's own, unchanged (no structural edit and no merge
+    /// command yet, so source and logical coordinates agree).
+    pub merges: Option<Arc<MergeSet>>,
+    /// The source's merges, indexed once its load is complete.
+    pub src_merges: std::sync::OnceLock<Arc<MergeSet>>,
 }
 
 impl StyleLayer {
@@ -320,18 +395,9 @@ impl StyleLayer {
             && self.merges.is_none()
     }
 
-    /// The format the layer gives a cell, if any: its own, else the newest of its row's and
-    /// column's.
-    pub fn get(&self, r: Row, c: Col) -> Option<StyleId> {
-        if let Some(&s) = self.cells.get(&(r, c)) {
-            return Some(s);
-        }
-        match (self.rows.get(&r), self.cols.get(&c)) {
-            (Some(&(a, sa)), Some(&(b, sb))) => Some(if sa >= sb { a } else { b }),
-            (Some(&(a, _)), None) => Some(a),
-            (None, Some(&(b, _))) => Some(b),
-            (None, None) => None,
-        }
+    /// The whole-row or whole-column format of a cell: its row's, else its column's.
+    pub fn line(&self, r: Row, c: Col) -> Option<&LineStyle> {
+        self.rows.get(&r).or_else(|| self.cols.get(&c))
     }
 }
 
@@ -354,6 +420,22 @@ impl SrcDefaults {
 
     pub fn is_empty(&self) -> bool {
         self.cols.is_empty() && self.rows.is_empty()
+    }
+
+    /// Default format of whole column `col`.
+    pub fn col(&self, col: Col) -> StyleId {
+        let k = self.cols.partition_point(|c| c.1 < col);
+        match self.cols.get(k) {
+            Some(&(lo, _, s)) if lo <= col => s,
+            _ => 0,
+        }
+    }
+
+    /// Default format of whole row `row`.
+    pub fn row(&self, row: Row) -> StyleId {
+        self.rows
+            .binary_search_by_key(&row, |r| r.0)
+            .map_or(0, |i| self.rows[i].1)
     }
 
     /// Default format of source cell (`row`, `col`): its row's, else its column's, else 0.
@@ -876,7 +958,8 @@ impl LogicalTable {
     }
 
     /// [`Self::style_in`] that also falls back to the source's whole-column and whole-row
-    /// default formats `defaults` for cells whose own source format is the default one.
+    /// default formats `defaults` for cells the source does not have (an empty cell without a
+    /// format of its own).
     pub fn style_with(
         &self,
         src_rows: u64,
@@ -884,32 +967,54 @@ impl LogicalTable {
         col: Col,
         defaults: Option<&SrcDefaults>,
     ) -> StyleId {
-        if let Some(s) = self.overlay.style.get(row, col) {
+        let layer = &self.overlay.style;
+        if let Some(&s) = layer.cells.get(&(row, col)) {
             return s;
         }
-        if row >= src_rows {
-            // Below the data only the source's column and row defaults can apply.
+        let line = layer.line(row, col);
+        // The source's format of the cell. The file's row and column defaults count for
+        // cells the file does not have, not for one that holds something.
+        let src = if row >= src_rows {
             let past = self.overlay.rows_map.is_none();
-            return match (defaults, self.src_col(col)) {
+            match (defaults, self.src_col(col)) {
                 (Some(d), Some(sc)) if past => d.get(row, sc),
                 _ => 0,
-            };
-        }
-        match self.src_cell_in(src_rows, row, col) {
-            Some((sr, sc)) => match self.src.style(sr, sc) {
-                0 => defaults.map_or(0, |d| d.get(sr, sc)),
-                s => s,
-            },
-            None => 0,
+            }
+        } else {
+            match self.src_cell_in(src_rows, row, col) {
+                Some((sr, sc)) => match self.src.style(sr, sc) {
+                    0 => match defaults {
+                        Some(d)
+                            if self.edit(row, col).is_none()
+                                && self.src_value(row, col) == Value::Empty =>
+                        {
+                            d.get(sr, sc)
+                        }
+                        _ => 0,
+                    },
+                    s => s,
+                },
+                None => 0,
+            }
+        };
+        match line {
+            None => src,
+            Some(l) if src == 0 => l.id,
+            Some(l) => l.apply(src),
         }
     }
 
     /// The merged ranges, in logical coordinates: the user's, or the source's while no merge
     /// or structural edit has happened.
-    pub fn merges(&self) -> Arc<Vec<CellRange>> {
-        match &self.overlay.style.merges {
+    pub fn merges(&self) -> Arc<MergeSet> {
+        let layer = &self.overlay.style;
+        match &layer.merges {
             Some(m) => m.clone(),
-            None => Arc::new(self.src.merges()),
+            None if self.src.info().done => layer
+                .src_merges
+                .get_or_init(|| Arc::new(MergeSet::new(self.src.merges())))
+                .clone(),
+            None => Arc::new(MergeSet::new(self.src.merges())),
         }
     }
 
@@ -1266,7 +1371,7 @@ impl TableSource for LogicalTable {
         self.style_in(self.src_rows(), row, col)
     }
     fn merges(&self) -> Vec<CellRange> {
-        (*LogicalTable::merges(self)).clone()
+        LogicalTable::merges(self).to_vec()
     }
     fn byte_search(
         &self,

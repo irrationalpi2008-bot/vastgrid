@@ -974,7 +974,7 @@ fn shift_style(l: &StyleLayer, data: &LogicalTable, ax: AxisEdit) -> StyleLayer 
     // Merges still read from the source (its coordinates are the logical ones until now).
     let merges = match &l.merges {
         Some(m) => m.clone(),
-        None => Arc::new(data.src.merges()),
+        None => data.merges(),
     };
     rekey(&mut n.cells, ax);
     if ax.rows {
@@ -985,8 +985,15 @@ fn shift_style(l: &StyleLayer, data: &LogicalTable, ax: AxisEdit) -> StyleLayer 
     } else {
         rekey_cols(&mut n.cols, ax);
     }
-    let moved: Vec<CellRange> = merges.iter().filter_map(|m| shift_range(*m, ax)).collect();
-    n.merges = Some(Arc::new(moved));
+    // No merges before and none after: the layer keeps reading the (empty) source's.
+    if l.merges.is_some() || !merges.is_empty() {
+        let moved: Vec<CellRange> = merges
+            .as_slice()
+            .iter()
+            .filter_map(|m| shift_range(*m, ax))
+            .collect();
+        n.merges = Some(Arc::new(crate::overlay::MergeSet::new(moved)));
+    }
     n
 }
 

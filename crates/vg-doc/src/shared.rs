@@ -201,6 +201,9 @@ pub struct DocShared {
     pub table_text: RwLock<Arc<TableText>>,
     /// Index of `styles` by format, for [`DocShared::intern_xf`].
     pub xf_index: Mutex<XfIndex>,
+    /// How many formats the opened file's style sheet had (more than one: the file has
+    /// formatting).
+    pub src_xfs: std::sync::atomic::AtomicUsize,
 }
 
 /// Format -> style id of the shared style sheet, built incrementally (the first `indexed`

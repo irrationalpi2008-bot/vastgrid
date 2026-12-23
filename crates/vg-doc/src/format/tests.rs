@@ -5,6 +5,7 @@ use crate::testkit::mock_from_table;
 use std::sync::Arc;
 use std::time::Instant;
 use vg_core::{CellFlags, CellWindow, MemTable, NoopNotifier, Value};
+use crate::overlay::MergeSet;
 
 const S0: SheetId = SheetId(0);
 
@@ -128,10 +129,10 @@ fn whole_column_is_one_entry_on_a_huge_sheet() {
 #[test]
 fn whole_row_is_one_entry_and_a_cell_beats_its_row() {
     let mut d = doc(1000, 3);
-    d.set_style(S0, rng(4, 0, 4, 2), &bold()).unwrap();
+    d.set_style(S0, rng(4, 0, 4, MAX_SHEET_COL), &bold()).unwrap();
     let l = layer(&d);
     assert_eq!(l.rows.len(), 1);
-    assert!(l.cells.len() <= 3, "small sheet: existing cells too");
+    assert!(l.cells.is_empty());
     for c in 0..3 {
         assert!(d.cell_xf(S0, 4, c).bold);
     }
@@ -157,7 +158,7 @@ fn newest_of_row_and_column_wins() {
     };
     d.set_style(S0, rng(0, 1, u64::MAX / 2, 1), &fill([1, 1, 1]))
         .unwrap();
-    d.set_style(S0, rng(7, 0, 7, 2), &fill([2, 2, 2])).unwrap();
+    d.set_style(S0, rng(7, 0, 7, MAX_SHEET_COL), &fill([2, 2, 2])).unwrap();
     // Whole rows of a big sheet: (7, 1) is where they cross.
     assert_eq!(d.cell_xf(S0, 7, 1).fill, Some([2, 2, 2]));
     assert_eq!(d.cell_xf(S0, 8, 1).fill, Some([1, 1, 1]));
@@ -421,4 +422,330 @@ fn value_edits_do_not_touch_formats() {
     assert!(d.cell_xf(S0, 1, 1).bold);
     assert_eq!(win(&d, 1..2, 1..2).get(1, 1).unwrap().0, "hello");
     let _ = Value::Empty;
+}
+
+fn styled_doc() -> Document {
+    let mut d = doc(8, 4);
+    d.set_style(
+        S0,
+        rng(0, 0, 0, 0),
+        &StylePatch {
+            bold: Some(true),
+            fill: Some(Some([9, 8, 7])),
+            font_size: Some(30),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    d
+}
+
+#[test]
+fn paste_carries_formats_and_values_only_does_not() {
+    use crate::PasteMode;
+    let mut d = styled_doc();
+    let clip = d.copy(S0, rng(0, 0, 0, 0)).unwrap();
+    d.paste(S0, rng(3, 1, 3, 1), &clip, PasteMode::All).unwrap();
+    let x = d.cell_xf(S0, 3, 1);
+    assert!(x.bold && x.fill == Some([9, 8, 7]) && x.font_size == 30, "{x:?}");
+    d.paste(S0, rng(4, 1, 4, 1), &clip, PasteMode::Values).unwrap();
+    assert_eq!(d.cell_xf(S0, 4, 1), CellXf::default());
+    d.paste(S0, rng(5, 1, 5, 1), &clip, PasteMode::Formats).unwrap();
+    assert!(d.cell_xf(S0, 5, 1).bold);
+    // Formats paste over existing ones, a default format clears them, one undo step.
+    let plain = d.copy(S0, rng(1, 1, 1, 1)).unwrap();
+    d.paste(S0, rng(3, 1, 3, 1), &plain, PasteMode::All).unwrap();
+    assert_eq!(d.cell_xf(S0, 3, 1), CellXf::default());
+    assert!(d.undo());
+    assert!(d.cell_xf(S0, 3, 1).bold);
+    // Tiling.
+    let mut d = styled_doc();
+    let clip = d.copy(S0, rng(0, 0, 0, 0)).unwrap();
+    d.paste(S0, rng(2, 0, 4, 1), &clip, PasteMode::All).unwrap();
+    assert!(d.cell_xf(S0, 4, 1).bold && d.cell_xf(S0, 2, 0).bold);
+    assert!(!d.cell_xf(S0, 5, 0).bold);
+}
+
+#[test]
+fn cut_moves_formats() {
+    let mut d = styled_doc();
+    let clip = d.cut(S0, rng(0, 0, 0, 0)).unwrap();
+    d.paste(S0, rng(5, 2, 5, 2), &clip, crate::PasteMode::All).unwrap();
+    assert!(d.cell_xf(S0, 5, 2).bold);
+    assert_eq!(d.cell_xf(S0, 0, 0), CellXf::default(), "the source loses its format");
+    assert!(d.undo());
+    assert!(d.cell_xf(S0, 0, 0).bold);
+    assert_eq!(d.cell_xf(S0, 5, 2), CellXf::default());
+}
+
+#[test]
+fn fill_copies_formats() {
+    let mut d = styled_doc();
+    d.fill_series(S0, rng(0, 0, 0, 0), rng(0, 0, 3, 0), crate::FillMode::Auto)
+        .unwrap();
+    for r in 1..=3 {
+        let x = d.cell_xf(S0, r, 0);
+        assert!(x.bold && x.fill == Some([9, 8, 7]), "row {r}");
+    }
+    assert!(!d.cell_xf(S0, 4, 0).bold);
+    assert!(d.undo());
+    assert!(!d.cell_xf(S0, 2, 0).bold && d.cell_xf(S0, 0, 0).bold);
+    // Ctrl+D (fill down) copies them too.
+    d.fill_down(S0, rng(0, 0, 2, 0)).unwrap();
+    assert!(d.cell_xf(S0, 2, 0).bold);
+}
+
+#[test]
+fn a_selection_covering_all_the_data_is_not_a_whole_row() {
+    // Filling A1:C1 of a 3 x 3 sheet must not format row 1 out to the last column.
+    let mut d = doc(3, 3);
+    d.set_style(S0, rng(0, 0, 0, 2), &bold()).unwrap();
+    let l = layer(&d);
+    assert!(l.rows.is_empty() && l.cols.is_empty(), "no line entries");
+    assert_eq!(l.cells.len(), 3);
+    assert!(!d.cell_xf(S0, 0, 3).bold, "column D is untouched");
+    // Likewise a column of all the rows.
+    d.set_style(S0, rng(0, 1, 2, 1), &bold()).unwrap();
+    assert!(layer(&d).cols.is_empty());
+    assert!(!d.cell_xf(S0, 3, 1).bold, "below the data is untouched");
+    // Genuine whole-axis ranges are lines.
+    d.set_style(S0, rng(0, 2, MAX_SHEET_ROW, 2), &bold()).unwrap();
+    assert_eq!(layer(&d).cols.len(), 1);
+    assert!(d.cell_xf(S0, 500, 2).bold);
+}
+
+/// A source whose first column carries format `style` (like a styled XLSX column).
+struct StyledSrc {
+    inner: MemTable,
+    style: vg_core::StyleId,
+}
+
+impl vg_core::TableSource for StyledSrc {
+    fn info(&self) -> vg_core::TableInfo {
+        self.inner.info()
+    }
+    fn header(&self, c: Col) -> std::borrow::Cow<'_, str> {
+        self.inner.header(c)
+    }
+    fn read(
+        &self,
+        rows: std::ops::Range<u64>,
+        cols: std::ops::Range<Col>,
+        f: &mut dyn FnMut(u64, &[vg_core::Raw<'_>]),
+    ) -> vg_core::Result<()> {
+        self.inner.read(rows, cols, f)
+    }
+    fn scan_col(
+        &self,
+        col: Col,
+        rows: std::ops::Range<u64>,
+        cancel: &vg_core::Cancel,
+        f: &mut dyn FnMut(u64, &vg_core::Raw<'_>),
+    ) -> vg_core::Result<()> {
+        self.inner.scan_col(col, rows, cancel, f)
+    }
+    fn style(&self, _r: u64, c: Col) -> vg_core::StyleId {
+        if c == 0 {
+            self.style
+        } else {
+            0
+        }
+    }
+}
+
+#[test]
+fn a_column_format_changes_only_the_attribute_set_on_styled_source_cells() {
+    // Column A of a big sheet holds yellow dates in the file; italicise the whole column.
+    let rows = 150_000;
+    let src = StyledSrc {
+        inner: MemTable::synthetic(rows, 2),
+        style: 0,
+    };
+    let mut d = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
+    let yellow_date = d.shared.intern_xf(CellXf {
+        numfmt_id: 14,
+        fill: Some([255, 255, 0]),
+        ..CellXf::default()
+    });
+    // Rebuild the document over a source that uses that id.
+    let src = StyledSrc {
+        inner: MemTable::synthetic(rows, 2),
+        style: yellow_date,
+    };
+    let shared_styles = d.shared.style_sheet();
+    let mut d2 = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
+    assert_eq!(d2.shared.intern_xf(shared_styles.xf(yellow_date)), yellow_date);
+    let it = StylePatch {
+        italic: Some(true),
+        ..StylePatch::default()
+    };
+    let t = Instant::now();
+    d2.set_style(S0, rng(0, 0, MAX_SHEET_ROW, 0), &it).unwrap();
+    assert!(t.elapsed().as_millis() < 500, "independent of the sheet size");
+    let l = layer(&d2);
+    assert!(l.cells.is_empty() && l.cols.len() == 1);
+    for r in [0u64, 5, 149_999] {
+        let x = d2.cell_xf(S0, r, 0);
+        assert!(x.italic, "row {r}");
+        assert_eq!(x.fill, Some([255, 255, 0]), "the fill stays at row {r}");
+        assert_eq!(x.numfmt_id, 14, "the date format stays at row {r}");
+    }
+    // Empty cells below the data get the attribute only.
+    let x = d2.cell_xf(S0, 200_000, 0);
+    assert!(x.italic && x.fill.is_none());
+    // A second operation composes with the first.
+    d2.set_style(S0, rng(0, 0, MAX_SHEET_ROW, 0), &bold()).unwrap();
+    let x = d2.cell_xf(S0, 7, 0);
+    assert!(x.italic && x.bold && x.fill == Some([255, 255, 0]));
+    assert!(d2.undo() && d2.undo());
+    let x = d2.cell_xf(S0, 7, 0);
+    assert!(!x.italic && x.fill == Some([255, 255, 0]));
+}
+
+#[test]
+fn csv_prompt_only_for_formatting_in_use() {
+    let mut d = doc(5, 3);
+    assert!(!d.has_formatting());
+    d.set_style(S0, rng(0, 0, 0, 0), &bold()).unwrap();
+    assert!(d.has_formatting());
+    assert!(d.undo());
+    assert!(!d.has_formatting(), "an undone format is not formatting");
+    // A structural edit of an unformatted sheet creates no merge list.
+    d.insert_rows(S0, 1, 1).unwrap();
+    assert!(layer(&d).merges.is_none());
+    assert!(!d.has_formatting());
+}
+
+#[test]
+fn merge_is_refused_inside_an_excel_table() {
+    let mut d = doc(6, 4);
+    d.tables.push(vg_core::ListObject {
+        name: "T".into(),
+        sheet: S0,
+        range: rng(1, 1, 4, 2),
+        header_rows: 1,
+        totals_rows: 0,
+        columns: Vec::new(),
+        auto_filter: false,
+        style: None,
+        removed_columns: Vec::new(),
+    });
+    let e = d.merge(S0, rng(2, 1, 3, 1), MergeKind::Merge).unwrap_err();
+    assert!(e.to_string().contains("table"), "{e}");
+    assert!(d.merge(S0, rng(0, 3, 1, 3), MergeKind::Merge).is_ok());
+}
+
+#[test]
+fn many_merges_are_found_without_scanning_them_all() {
+    let n = 300_000u64;
+    let list: Vec<CellRange> = (0..n).map(|i| rng(i * 2, 0, i * 2 + 1, 1)).collect();
+    let set = MergeSet::new(list);
+    let t = Instant::now();
+    let mut hits = 0;
+    for k in 0..10_000u64 {
+        hits += set.query(k * 50..k * 50 + 40, 0..4).count();
+    }
+    assert!(hits > 0);
+    assert!(
+        t.elapsed().as_millis() < 200,
+        "10k queries took {:?}",
+        t.elapsed()
+    );
+    assert_eq!(set.at(11, 1), Some(rng(10, 0, 11, 1)));
+    assert_eq!(set.at(11, 2), None);
+    // Fetching a window of a sheet with many merges only looks at the visible ones.
+    let mut d = doc(20, 4);
+    d.shared.sheet(S0).unwrap().state.write().unwrap().update_overlay(|o| {
+        Arc::make_mut(&mut o.style).merges = Some(Arc::new(set.clone()));
+    });
+    let t = Instant::now();
+    for _ in 0..200 {
+        let w = win(&d, 0..20, 0..4);
+        assert_eq!(w.merges.len(), 10);
+    }
+    assert!(t.elapsed().as_millis() < 500, "{:?}", t.elapsed());
+    assert!(d.is_merged(S0, rng(3, 0, 3, 0)));
+    assert!(!d.is_merged(S0, rng(3, 3, 3, 3)));
+}
+
+/// A source with a column default format (XLSX `<cols style>`): cells that hold something
+/// have no format of their own, so the default does not apply to them.
+struct ColDefault {
+    inner: MemTable,
+    style: vg_core::StyleId,
+}
+
+impl vg_core::TableSource for ColDefault {
+    fn info(&self) -> vg_core::TableInfo {
+        self.inner.info()
+    }
+    fn header(&self, c: Col) -> std::borrow::Cow<'_, str> {
+        self.inner.header(c)
+    }
+    fn read(
+        &self,
+        rows: std::ops::Range<u64>,
+        cols: std::ops::Range<Col>,
+        f: &mut dyn FnMut(u64, &[vg_core::Raw<'_>]),
+    ) -> vg_core::Result<()> {
+        self.inner.read(rows, cols, f)
+    }
+    fn scan_col(
+        &self,
+        col: Col,
+        rows: std::ops::Range<u64>,
+        cancel: &vg_core::Cancel,
+        f: &mut dyn FnMut(u64, &vg_core::Raw<'_>),
+    ) -> vg_core::Result<()> {
+        self.inner.scan_col(col, rows, cancel, f)
+    }
+    fn col_styles(&self) -> Vec<(Col, Col, vg_core::StyleId)> {
+        vec![(1, 1, self.style)]
+    }
+}
+
+#[test]
+fn file_column_defaults_apply_to_empty_cells_only() {
+    let mut rows = vec![vec![Value::Number(1.0), Value::Number(2.0)]; 3];
+    rows[1][1] = Value::Empty;
+    let src = ColDefault {
+        inner: MemTable::from_rows(None, rows),
+        style: 0,
+    };
+    let mut d = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
+    let id = d.shared.intern_xf(CellXf {
+        fill: Some([1, 2, 3]),
+        ..CellXf::default()
+    });
+    let src = ColDefault {
+        inner: MemTable::from_rows(
+            None,
+            vec![
+                vec![Value::Number(1.0), Value::Number(2.0)],
+                vec![Value::Number(1.0), Value::Empty],
+                vec![Value::Number(1.0), Value::Number(2.0)],
+            ],
+        ),
+        style: id,
+    };
+    let d2 = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
+    assert_eq!(d2.shared.intern_xf(d.shared.xf(id)), id);
+    assert_eq!(d2.cell_xf(S0, 1, 1).fill, Some([1, 2, 3]), "empty cell: the default");
+    assert_eq!(d2.cell_xf(S0, 0, 1).fill, None, "a cell with a value is not styled by it");
+    assert_eq!(d2.cell_xf(S0, 50, 1).fill, Some([1, 2, 3]), "below the data");
+    let _ = &mut d;
+}
+
+#[test]
+fn a_row_format_wins_over_a_column_format_where_they_meet() {
+    // Excel's rule for a cell with no format of its own: the row's.
+    let mut d = doc(30, 3);
+    let fill = |c| StylePatch {
+        fill: Some(Some(c)),
+        ..StylePatch::default()
+    };
+    d.set_style(S0, rng(7, 0, 7, MAX_SHEET_COL), &fill([2, 2, 2])).unwrap();
+    d.set_style(S0, rng(0, 1, MAX_SHEET_ROW, 1), &fill([1, 1, 1])).unwrap();
+    assert_eq!(d.cell_xf(S0, 7, 1).fill, Some([2, 2, 2]), "row 8 wins at B8");
+    assert_eq!(d.cell_xf(S0, 8, 1).fill, Some([1, 1, 1]));
 }

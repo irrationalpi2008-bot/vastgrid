@@ -143,3 +143,93 @@ fn csv_save_ignores_formats() {
     assert!(s.contains('1'), "{s:?}");
     assert!(!s.contains("<"), "{s:?}");
 }
+
+#[test]
+fn a_formatted_empty_cell_below_the_data_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::new_empty(noop());
+    for r in 0..3 {
+        doc.set_cell(S0, r, 0, &format!("{r}")).unwrap();
+    }
+    doc.set_style(
+        S0,
+        rng(6, 1, 6, 1),
+        &StylePatch {
+            fill: Some(Some([10, 20, 30])),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    let out = dir.path().join("below.xlsx");
+    save(&mut doc, &out, SaveFormat::Xlsx);
+    let d2 = reopen(&out);
+    assert_eq!(d2.cell_xf(S0, 6, 1).fill, Some([10, 20, 30]));
+    assert_eq!(d2.cell_xf(S0, 5, 1).fill, None);
+}
+
+#[test]
+fn formatting_the_data_extent_writes_cells_not_whole_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::new_empty(noop());
+    for c in 0..3 {
+        doc.set_cell(S0, 0, c, "x").unwrap();
+    }
+    // A1:C1 is all the data of a one-row sheet, still just three cells.
+    doc.set_style(
+        S0,
+        rng(0, 0, 0, 2),
+        &StylePatch {
+            fill: Some(Some([255, 0, 0])),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    let out = dir.path().join("row.xlsx");
+    save(&mut doc, &out, SaveFormat::Xlsx);
+    let d2 = reopen(&out);
+    assert_eq!(d2.cell_xf(S0, 0, 2).fill, Some([255, 0, 0]));
+    assert_eq!(d2.cell_xf(S0, 0, 5).fill, None, "not out to column F, let alone XFD");
+}
+
+#[test]
+fn a_whole_column_italic_keeps_the_formats_of_styled_cells_through_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::new_empty(noop());
+    for r in 0..5 {
+        doc.set_cell(S0, r, 0, "45000").unwrap();
+    }
+    doc.set_style(
+        S0,
+        rng(0, 0, 4, 0),
+        &StylePatch {
+            fill: Some(Some([255, 255, 0])),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    doc.set_numfmt(S0, rng(0, 0, 4, 0), "yyyy-mm-dd").unwrap();
+    let first = dir.path().join("a.xlsx");
+    save(&mut doc, &first, SaveFormat::Xlsx);
+    let mut d2 = reopen(&first);
+    d2.set_style(
+        S0,
+        rng(0, 0, vg_doc::MAX_SHEET_ROW, 0),
+        &StylePatch {
+            italic: Some(true),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    let second = dir.path().join("b.xlsx");
+    save(&mut d2, &second, SaveFormat::Xlsx);
+    let d3 = reopen(&second);
+    let x = d3.cell_xf(S0, 2, 0);
+    assert!(x.italic);
+    assert_eq!(x.fill, Some([255, 255, 0]), "the fill stays");
+    assert_eq!(
+        d3.cell_numfmt(S0, 2, 0).as_deref(),
+        Some("yyyy-mm-dd"),
+        "the date format stays"
+    );
+    assert!(d3.cell_xf(S0, 100, 0).italic, "empty cells follow the column");
+}

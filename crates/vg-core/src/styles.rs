@@ -117,6 +117,9 @@ pub struct StyleSheet {
     pub custom_numfmts: Vec<(u32, Arc<str>)>,
     /// Index = StyleId; index 0 is the default style.
     pub xfs: Vec<CellXf>,
+    /// The file's default font (font 0) when it is not Calibri 11: family and size in
+    /// half-points. What `CellXf::font_name == None` / `font_size == 0` mean when saving.
+    pub default_font: Option<(Arc<str>, u16)>,
 }
 
 impl StyleSheet {

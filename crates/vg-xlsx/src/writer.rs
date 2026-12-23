@@ -218,6 +218,11 @@ type XfKey = (u32, u32, u32, u32, HAlign, VAlign, bool, u8);
 /// The font every workbook starts with (font 0): what `CellXf`'s default size and name mean.
 const DEFAULT_FONT_NAME: &str = "Calibri";
 
+/// Excel limits font names to 31 characters (longer ones make the file need repair).
+fn clamp_font_name(n: &str) -> Arc<str> {
+    Arc::from(n.chars().take(31).collect::<String>())
+}
+
 struct StyleOut {
     numfmts: Vec<(u32, String)>,
     fonts: Vec<FontKey>,
@@ -243,13 +248,17 @@ impl StyleOut {
             });
             id_map.insert(*id, out);
         }
-        let default_name: Arc<str> = Arc::from(DEFAULT_FONT_NAME);
+        // The file's own default font (say Arial 10) stays font 0.
+        let (default_name, default_half): (Arc<str>, u16) = match &st.default_font {
+            Some((n, h)) => (clamp_font_name(n), *h),
+            None => (Arc::from(DEFAULT_FONT_NAME), DEFAULT_FONT_HALF_PTS),
+        };
         let font0: FontKey = (
             false,
             false,
             Underline::None,
             false,
-            DEFAULT_FONT_HALF_PTS,
+            default_half,
             None,
             default_name.clone(),
         );
@@ -283,12 +292,15 @@ impl StyleOut {
                 xf.underline,
                 xf.strike,
                 if xf.font_size == 0 {
-                    DEFAULT_FONT_HALF_PTS
+                    default_half
                 } else {
                     xf.font_size
                 },
                 xf.font_color,
-                xf.font_name.clone().unwrap_or_else(|| default_name.clone()),
+                xf.font_name
+                    .as_deref()
+                    .map(clamp_font_name)
+                    .unwrap_or_else(|| default_name.clone()),
             );
             let font = *font_index.entry(fk.clone()).or_insert_with(|| {
                 s.fonts.push(fk);

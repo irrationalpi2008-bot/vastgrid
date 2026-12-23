@@ -59,6 +59,10 @@ pub struct ClipCell {
     value: Value,
     display: String,
     numfmt: Option<Arc<str>>,
+    /// The cell's format (fonts, colours, borders, alignment; without the number format, which
+    /// is `numfmt`). `None` for cells that did not come from a document, and for the default
+    /// format of one that did (see `src`).
+    xf: Option<Arc<vg_core::CellXf>>,
     /// A1 formula (without '=') as written at `src`.
     formula: Option<String>,
     /// Relative R1C1 formula (with '=') from external data; preferred over `formula`.
@@ -340,6 +344,7 @@ impl Clipboard {
                     },
                     display: f.to_string(),
                     numfmt: None,
+                    xf: None,
                     formula: None,
                     r1c1: None,
                     src: None,
@@ -396,6 +401,7 @@ impl Clipboard {
                     value,
                     display: c.text.clone(),
                     numfmt: c.fmt.as_deref().map(Arc::from),
+                    xf: None,
                     src: a1.as_ref().map(|_| at),
                     formula: a1,
                     r1c1: c.formula.clone(),
@@ -536,6 +542,10 @@ impl Document {
         let styles = self.shared.style_sheet();
         let sys = self.shared.date_system();
         let mut cells = Vec::with_capacity(n as usize);
+        let defaults = crate::overlay::SrcDefaults::new(&*data.src);
+        let src_rows = data.src_rows();
+        let mut xf_cache: FxHashMap<vg_core::StyleId, Option<Arc<vg_core::CellXf>>> =
+            FxHashMap::default();
         {
             let tables = self.shared.table_text_of(sheet);
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
@@ -631,11 +641,21 @@ impl Document {
                             v => plain_text(v).into(),
                         },
                     };
+                    let sid = data.style_with(src_rows, r, c, Some(&defaults));
+                    let xf = xf_cache
+                        .entry(sid)
+                        .or_insert_with(|| {
+                            let mut x = styles.xf(sid);
+                            x.numfmt_id = 0;
+                            (x != vg_core::CellXf::default()).then(|| Arc::new(x))
+                        })
+                        .clone();
                     cells.push(ClipCell {
                         input,
                         value,
                         display: shown,
                         numfmt: code,
+                        xf,
                         formula,
                         r1c1: None,
                         src: Some(at),
@@ -740,6 +760,9 @@ impl Document {
             }
         }
         let mut changes = Vec::with_capacity(n as usize);
+        // Formats come with "All" and "Formats" (not with Values or Formulas), for cells that
+        // were copied from a document.
+        let mut xfs: FxHashMap<Key, Option<Arc<vg_core::CellXf>>> = FxHashMap::default();
         {
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
             for (i, &r) in rows.iter().enumerate() {
@@ -747,6 +770,9 @@ impl Document {
                     let cell = &clip.cells[((i as u64 % cr) * cc + j % cc) as usize];
                     let c = dest.c0 + j as Col;
                     let key = (r, c);
+                    if matches!(mode, PasteMode::All | PasteMode::Formats) && cell.src.is_some() {
+                        xfs.insert(key, cell.xf.clone());
+                    }
                     let old = data.edit(r, c).cloned();
                     let old_fmt = data.overlay.fmt.get(&key).cloned();
                     let fmt_all = || {
@@ -832,6 +858,10 @@ impl Document {
             changes,
             appended: (data.overlay.appended, appended),
         });
+        let change = self.style_assign_xf(&data, &xfs);
+        if !change.cells.is_empty() {
+            cmds.push(Command::Style { sheet, change });
+        }
         let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
         self.record(cmd);
@@ -909,11 +939,15 @@ impl Document {
             |r: Row, c: Col| r < data.src_rows() && data.src_value(r, c) != Value::Empty;
         let mut targets: FxHashMap<Key, (Option<CellEdit>, Option<Arc<str>>)> =
             FxHashMap::default();
+        // Formats move with the cells: the source cells the destination does not cover lose
+        // theirs.
+        let mut xfs: FxHashMap<Key, Option<Arc<vg_core::CellXf>>> = FxHashMap::default();
         // Source cells the destination does not cover are cleared (formats too).
         for r in from.r0..=from.r1 {
             for c in from.c0..=from.c1 {
                 if !dest.contains(CellRef { row: r, col: c }) {
                     targets.insert((r, c), (src_nonempty(r, c).then(CellEdit::cleared), None));
+                    xfs.insert((r, c), None);
                 }
             }
         }
@@ -924,6 +958,7 @@ impl Document {
                     continue;
                 };
                 let (r, c) = (dest.r0 + i, dest.c0 + j);
+                xfs.insert((r, c), cell.xf.clone());
                 if cell.spill == SpillPart::WithAnchor {
                     // Re-created by the moved anchor's spill.
                     continue;
@@ -1015,6 +1050,10 @@ impl Document {
                 appended: (data.overlay.appended, appended),
             },
         );
+        let change = self.style_assign_xf(&data, &xfs);
+        if !change.cells.is_empty() {
+            cmds.push(Command::Style { sheet, change });
+        }
         let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
         self.record(cmd);
