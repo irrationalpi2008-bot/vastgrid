@@ -336,3 +336,37 @@ fn xlsx_save_reports_what_the_writer_changed() {
     );
     assert!(doc.take_save_warnings().is_empty(), "read once");
 }
+
+#[test]
+fn a_row_format_does_not_pick_up_a_single_formatted_columns_format() {
+    use vg_doc::{MAX_SHEET_COL, MAX_SHEET_ROW};
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::new_empty(noop());
+    let tsv: String = (0..5).map(|r| format!("{r}\t{r}\n")).collect();
+    doc.paste_tsv(S0, (0, 0), &tsv).unwrap();
+    let p = |bold: bool, italic: bool| StylePatch {
+        bold: bold.then_some(true),
+        italic: italic.then_some(true),
+        ..StylePatch::default()
+    };
+    doc.set_style(S0, rng(0, 0, MAX_SHEET_ROW, 0), &p(true, false))
+        .unwrap();
+    doc.set_style(S0, rng(199, 0, 199, MAX_SHEET_COL), &p(false, true))
+        .unwrap();
+    doc.set_style(S0, rng(1, 0, 1, MAX_SHEET_COL), &p(false, true))
+        .unwrap();
+    let out = dir.path().join("one_col.xlsx");
+    save(&mut doc, &out, SaveFormat::Xlsx);
+    let d2 = reopen(&out);
+    // Column A bold, rows 2 and 200 italic: where they meet, both; elsewhere in the row, italic.
+    for (r, c) in [(199u64, 0u32), (1, 0)] {
+        let x = d2.cell_xf(S0, r, c);
+        assert!(x.bold && x.italic, "({r},{c}) {x:?}");
+    }
+    for (r, c) in [(199u64, 1u32), (199, 50), (1, 5), (1, 40)] {
+        let x = d2.cell_xf(S0, r, c);
+        assert!(x.italic && !x.bold, "({r},{c}) {x:?}");
+    }
+    let x = d2.cell_xf(S0, 300, 0);
+    assert!(x.bold && !x.italic);
+}

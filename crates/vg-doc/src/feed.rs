@@ -351,11 +351,16 @@ impl SaveFeed<'_> {
 }
 
 impl SaveFeed<'_> {
-    /// The column format every formatted column has (Select All): when all of them share the
-    /// same operations, a row's `<row s>` can include them and no cell is needed where a row
-    /// and a column meet.
+    /// The column format of a sheet-wide column format (Select All): when every column, A to
+    /// XFD, has the same operations, a row's `<row s>` can include them (a reader applies it to
+    /// every empty cell of the row) and no cell is needed where a row and a column meet. With
+    /// fewer columns formatted, folding would format the row's other cells too.
     fn common_col(&self) -> Option<&crate::overlay::LineStyle> {
-        let mut it = self.data.overlay.style.cols.values();
+        let cols = &self.data.overlay.style.cols;
+        if cols.len() != vg_formula::MAX_COL as usize + 1 {
+            return None;
+        }
+        let mut it = cols.values();
         let first = it.next()?;
         it.all(|l| l.ops == first.ops).then_some(first)
     }

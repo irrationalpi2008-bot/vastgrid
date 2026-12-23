@@ -2189,7 +2189,7 @@ impl VastgridApp {
     fn format_ranges(&self) -> Vec<CellRange> {
         let ranges = selected_ranges(&self.grid.sel);
         match self.grid.whole_axis() {
-            Some(Whole::Cols | Whole::All) => ranges
+            Some(Whole::Cols) => ranges
                 .into_iter()
                 .map(|r| CellRange {
                     r0: 0,
@@ -2197,6 +2197,13 @@ impl VastgridApp {
                     ..r
                 })
                 .collect(),
+            // Select All: every column of every row (so a saved row format can hold it).
+            Some(Whole::All) => vec![CellRange {
+                r0: 0,
+                r1: vg_doc::MAX_SHEET_ROW,
+                c0: 0,
+                c1: vg_doc::MAX_SHEET_COL,
+            }],
             Some(Whole::Rows) => ranges
                 .into_iter()
                 .map(|r| CellRange {
