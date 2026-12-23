@@ -432,7 +432,7 @@ fn unsupported_follows_name_definitions() {
         ("B1*Undefined", Some(U::DefinedName)),
         ("Web", Some(U::Function)),
         ("ViaWeb", Some(U::Function)),
-        ("Ext+1", Some(U::Syntax)),
+        ("Ext+1", Some(U::Reference)),
         ("Gone+1", Some(U::Reference)),
         ("Broken+1", None),
         ("Loc", Some(U::DefinedName)),

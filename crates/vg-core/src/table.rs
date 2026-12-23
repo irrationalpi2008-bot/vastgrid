@@ -4,7 +4,7 @@ use crate::error::Result;
 use crate::job::{Cancel, Progress};
 use crate::query::SearchQuery;
 use crate::styles::{StyleId, StyleSheet};
-use crate::value::Raw;
+use crate::value::{Raw, Value};
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
@@ -164,6 +164,68 @@ pub struct DefinedName {
     pub scope: Option<SheetId>,
     /// Hidden from the user interface (`hidden="1"`).
     pub hidden: bool,
+}
+
+/// One sheet of an [`ExternalBook`]: the cells of the referenced workbook as cached in the
+/// file (`<sheetData>` of an `externalLink` part).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExternalSheet {
+    pub name: String,
+    /// Cached cells, 0-based (row, col, value); no particular order.
+    pub cells: Vec<(Row, Col, Value)>,
+}
+
+/// A defined name of an [`ExternalBook`] (`<definedName>` of an `externalLink` part).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExternalName {
+    pub name: String,
+    /// Index into [`ExternalBook::sheets`] for a sheet-scoped name (`sheetId`).
+    pub sheet: Option<usize>,
+    /// `refersTo`, as stored (`Sheet1!$A$1`), without a leading '='.
+    pub refers_to: String,
+}
+
+/// A workbook that formulas of this one refer to (`[1]Sheet1!A1`): where it lives and the
+/// copy of the cells the file cached. Formulas calculate from this cache; the target is
+/// never opened implicitly. The 1-based position in `WorkbookSource::external_books` is the
+/// `n` of `[n]` in stored formulas.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExternalBook {
+    /// The target as stored in the link's relationship (`file:///C:\\data\\Book2.xlsx`, a
+    /// relative path, a URL). Untrusted text: only ever displayed, never opened by itself.
+    pub target: String,
+    pub sheets: Vec<ExternalSheet>,
+    pub names: Vec<ExternalName>,
+}
+
+impl ExternalBook {
+    /// The target without a `file:///` prefix.
+    fn path(&self) -> &str {
+        let t = self.target.as_str();
+        // `file:///C:\x\B.xlsx` (Windows) and `file:///home/x/B.xlsx` (the URI path keeps its
+        // leading '/').
+        let t = match t.strip_prefix("file://") {
+            Some(r) => match r.strip_prefix('/') {
+                Some(d) if d.as_bytes().get(1) == Some(&b':') => d,
+                _ => r,
+            },
+            None => t,
+        };
+        t.trim_end_matches(['/', '\\'])
+    }
+
+    /// The file name of the target (`Book2.xlsx`).
+    pub fn file_name(&self) -> &str {
+        let t = self.path();
+        t.rsplit(['/', '\\']).next().unwrap_or(t)
+    }
+
+    /// The directory part of the target including the trailing separator (`C:\data\`), as
+    /// shown by Excel in `'C:\data\[Book2.xlsx]Sheet1'!A1`; empty for a relative target.
+    pub fn dir(&self) -> &str {
+        let t = self.path();
+        &t[..t.len() - self.file_name().len()]
+    }
 }
 
 /// One column of an Excel table ([`ListObject`]).
@@ -412,6 +474,11 @@ pub trait WorkbookSource: Send + Sync {
     fn defined_names(&self) -> Vec<DefinedName>;
     /// The workbook's Excel tables (none for sources without them).
     fn tables(&self) -> Vec<ListObject> {
+        Vec::new()
+    }
+    /// Workbooks the formulas refer to (`[1]Sheet1!A1`), in file order. Empty for sources
+    /// without external links.
+    fn external_books(&self) -> Vec<ExternalBook> {
         Vec::new()
     }
     /// Human-readable list of features present in the file that v1 will drop on save
