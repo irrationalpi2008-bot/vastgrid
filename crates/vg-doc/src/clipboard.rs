@@ -648,7 +648,11 @@ impl Document {
                                 }),
                                 true,
                             ),
-                            None => (data.formula(r, c).map(|f| f.into_owned()), false),
+                            None => (
+                                data.formula_shown(r, c, sheet, &self.shared.range_names())
+                                    .map(|f| f.into_owned()),
+                                false,
+                            ),
                         },
                     };
                     // Copied as the formula bar shows it: renamed table columns by their

@@ -2,6 +2,9 @@
 //! the stored formulas with the engine, UI-thread edit latency while it runs, and the first
 //! recalculation after an edit. Run manually in release mode:
 //! `VG_PERF_ROWS=500000 cargo test --release -p vg-doc --test open_formulas_perf -- --ignored --nocapture`
+//!
+//! Two workloads: plain cell arithmetic, and range-heavy legacy formulas (implicit
+//! intersection made explicit when they are registered, `vg_formula::implicit_intersection`).
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,6 +68,24 @@ fn text(doc: &Document, row: u64, col: Col) -> String {
 #[test]
 #[ignore = "timing harness; run manually in release mode"]
 fn open_formula_heavy_xlsx_timing() {
+    timing("cell arithmetic", &|n| format!("A{n}*2"), "21");
+}
+
+#[test]
+#[ignore = "timing harness; run manually in release mode"]
+fn open_range_formula_heavy_xlsx_timing() {
+    // Legacy formulas over ranges: `@` is inserted for every one of them (H and G are empty,
+    // so B is 0 and C1 = A1).
+    timing(
+        "range-heavy legacy",
+        &|_| "SUM(H1:H3*2)+IF(H1>0,INDEX(G1:G3,MATCH(2,H1:H3,0)),0)".into(),
+        "7",
+    );
+}
+
+/// Opens a workbook of `VG_PERF_ROWS` rows (default 200,000) whose column B holds
+/// `b(row)` and C `=B{n}+A{n}`; after the load, A1 is set to 7 and C1 must show `c1`.
+fn timing(label: &str, b: &dyn Fn(u64) -> String, c1: &str) {
     let rows: u64 = std::env::var("VG_PERF_ROWS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -73,9 +94,7 @@ fn open_formula_heavy_xlsx_timing() {
     let path = dir.path().join("formulas.xlsx");
     let feed = Feed {
         rows,
-        texts: (1..=rows)
-            .map(|n| (format!("A{n}*2"), format!("B{n}+A{n}")))
-            .collect(),
+        texts: (1..=rows).map(|n| (b(n), format!("B{n}+A{n}"))).collect(),
     };
     let t = Instant::now();
     vg_xlsx::write_workbook(
@@ -134,7 +153,7 @@ fn open_formula_heavy_xlsx_timing() {
     assert_eq!(text(&doc, 0, 2), "0");
     let t = Instant::now();
     doc.set_cell(S0, 0, 0, "7").unwrap();
-    while doc.is_recalculating() || text(&doc, 0, 2) != "21" {
+    while doc.is_recalculating() || text(&doc, 0, 2) != c1 {
         doc.poll();
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -171,7 +190,7 @@ fn open_formula_heavy_xlsx_timing() {
         worst_poll.as_secs_f64() * 1e3
     );
     eprintln!(
-        "rows {rows}: open {:.1} ms, loaded {:.1} ms (RSS +{:.0} MB), registration of {} \
+        "{label}, rows {rows}: open {:.1} ms, loaded {:.1} ms (RSS +{:.0} MB), registration of {} \
          formulas {:.2} s after load (RSS +{:.0} MB, {:.0} B/formula), worst UI edit during \
          registration {:.1} ms over {edits} edits, edit->dependent recalculated {:.1} ms",
         t_open.as_secs_f64() * 1e3,
