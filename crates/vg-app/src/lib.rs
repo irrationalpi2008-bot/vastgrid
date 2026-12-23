@@ -50,6 +50,7 @@ pub mod col_widths;
 pub mod filter;
 pub mod find_replace;
 pub mod fmt;
+pub mod format_ui;
 pub mod fonts;
 pub mod grid_view;
 pub mod host;

@@ -14,8 +14,11 @@ use crate::host::{
 use crate::insert_delete::{
     direct_op, InsDelDialog, InsDelKind, InsDelOp, InsDelOutcome, CONFIRM_LIMIT,
 };
-use crate::keymap::{grid_command, shortcut_label, Command};
+use crate::keymap::{FormatCmd, grid_command, shortcut_label, Command};
 use crate::notifier::EguiNotifier;
+use crate::format_ui::{
+    toggle_patch, DialogOutcome, DialogTab, FormatAction, FormatDialog, FormatUi, NumFmtKind,
+};
 use crate::paste_special::{PasteSpecialDialog, PasteSpecialOutcome};
 use crate::save_guard::{open_warning, save_action, SaveAction};
 use crate::settings::{Settings, ThemeChoice};
@@ -237,6 +240,10 @@ pub struct VastgridApp {
     cut: Option<Cut>,
     /// The Paste Special dialog.
     paste_special: Option<PasteSpecialDialog>,
+    /// Formatting toolbar state, the Format Cells dialog and the format painter.
+    format: FormatUi,
+    /// The selection the format painter was armed on.
+    painter_from: Vec<CellRange>,
     /// What the next paste event pastes (set by the Paste Special dialog, which then asks the
     /// system for the clipboard).
     paste_kind: Option<(PasteKind, Instant)>,
@@ -306,6 +313,8 @@ impl VastgridApp {
             formula_buf: String::new(),
             cut: None,
             paste_special: None,
+            format: FormatUi::default(),
+            painter_from: Vec::new(),
             paste_kind: None,
             paste_request: false,
             refocus_grid: false,
@@ -320,6 +329,11 @@ impl VastgridApp {
             confirm_close: false,
             allow_close: false,
         }
+    }
+
+    /// Whether the Format Cells dialog is open (tests).
+    pub fn format_dialog_open(&self) -> bool {
+        self.format.dialog.is_some()
     }
 
     /// The open document, if any.
@@ -589,6 +603,7 @@ impl VastgridApp {
             || self.sort.is_some()
             || self.insdel.is_some()
             || self.paste_special.is_some()
+            || self.format.dialog.is_some()
             || self.save_prompt.is_some()
             || self.confirm_close
             || self.confirm_open.is_some()
@@ -644,6 +659,7 @@ impl VastgridApp {
             .as_ref()
             .is_some_and(|h| h.supports(EditOp::FillSeries) && !h.view_active());
         if self.host.is_some() {
+            self.format_bar(ctx);
             self.formula_bar(ctx);
             if self.find.panel.open {
                 self.find_panel(ctx);
@@ -671,6 +687,7 @@ impl VastgridApp {
         self.dialogs(ctx);
         self.confirm_open_dialog(ctx);
         self.paste_special_dialog(ctx);
+        self.format_dialog(ctx);
         self.save_prompt_dialog(ctx);
         self.show_toasts(ctx);
         self.apply_actions(ctx);
@@ -1040,6 +1057,7 @@ impl VastgridApp {
                 // Esc: the marquee of a pending cut goes away (a later paste copies), as does
                 // a pending Ctrl+Arrow jump. The selection stays.
                 self.cut = None;
+                self.format.painter = None;
                 self.cancel_jump();
             }
             Command::PasteSpecial => {
@@ -1055,6 +1073,7 @@ impl VastgridApp {
                     self.toast(unsupported(EditOp::PasteSpecial), true);
                 }
             }
+            Command::Format(f) => self.format_command(f, ctx),
             Command::Undo => self.undo(),
             Command::Redo => self.redo(),
             Command::FillDown => self.fill(true),
@@ -1609,6 +1628,32 @@ impl VastgridApp {
                         self.run_command(cmd, ctx);
                     }
                 });
+                ui.menu_button("Format", |ui| {
+                    let can = self.can_format();
+                    let mut run = None;
+                    for (f, text) in [
+                        (FormatCmd::FormatCells, "Format Cells…"),
+                        (FormatCmd::Bold, "Bold"),
+                        (FormatCmd::Italic, "Italic"),
+                        (FormatCmd::Underline, "Underline"),
+                        (FormatCmd::Strikethrough, "Strikethrough"),
+                        (FormatCmd::General, "General"),
+                        (FormatCmd::Number, "Number"),
+                        (FormatCmd::Currency, "Currency"),
+                        (FormatCmd::Percent, "Percentage"),
+                        (FormatCmd::Scientific, "Scientific"),
+                        (FormatCmd::Date, "Date"),
+                        (FormatCmd::Time, "Time"),
+                    ] {
+                        if item(ui, can, text, label(Command::Format(f))) {
+                            run = Some(Command::Format(f));
+                        }
+                    }
+                    if let Some(cmd) = run {
+                        ui.close_menu();
+                        self.run_command(cmd, ctx);
+                    }
+                });
                 ui.menu_button("Data", |ui| {
                     if item(ui, has_doc, "Sort…", "") {
                         ui.close_menu();
@@ -2070,6 +2115,153 @@ impl VastgridApp {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text));
             });
+    }
+
+    /// Whether the open document can be formatted.
+    fn can_format(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.supports_formatting())
+    }
+
+    /// The format of the active cell.
+    fn active_format(&self) -> crate::host::CellFormat {
+        let a = self.grid.sel.active_cell();
+        self.host
+            .as_ref()
+            .map(|h| h.cell_format(a.row, a.col))
+            .unwrap_or_default()
+    }
+
+    /// A formatting shortcut (Ctrl+B ..., Ctrl+1, Ctrl+Shift+$ ...).
+    fn format_command(&mut self, cmd: FormatCmd, ctx: &Context) {
+        if !self.can_format() {
+            self.toast("Formatting is not available for this document", true);
+            return;
+        }
+        let shape = self.shape();
+        self.grid.commit_edit(0, 0, shape, &mut self.actions);
+        let active = self.active_format();
+        match cmd {
+            FormatCmd::FormatCells => {
+                let merged = {
+                    let r = self.grid.sel.range();
+                    self.host.as_ref().is_some_and(|h| h.is_merged(r))
+                };
+                self.format.dialog = Some(FormatDialog::new(active, merged, DialogTab::Number));
+            }
+            c => {
+                if let Some(p) = toggle_patch(c, &active) {
+                    self.run_format(vec![FormatAction::Patch(p)], ctx);
+                } else if let Some((k, d)) = NumFmtKind::of_shortcut(c) {
+                    if let Some(code) = k.code(d) {
+                        self.run_format(vec![FormatAction::Number(code)], ctx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies toolbar / dialog actions to the selection.
+    fn run_format(&mut self, actions: Vec<FormatAction>, ctx: &Context) {
+        let ranges = selected_ranges(&self.grid.sel);
+        let primary = self.grid.sel.range();
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        for a in actions {
+            let r = match a {
+                FormatAction::Patch(p) => host.format_cells(&ranges, &p),
+                FormatAction::Borders(op, b) => host.format_borders(&ranges, op, b),
+                FormatAction::Number(code) => host.format_number(&ranges, &code),
+                FormatAction::Merge(kind) => host.merge_cells(primary, kind),
+                FormatAction::Unmerge => host.unmerge_cells(primary),
+                FormatAction::ClearFormats => host.clear_formats(&ranges),
+                FormatAction::Painter => {
+                    if self.format.painter.take().is_none() {
+                        let a = self.grid.sel.active_cell();
+                        self.format.painter = Some(host.cell_format(a.row, a.col));
+                        self.painter_from = ranges.clone();
+                    }
+                    Ok(())
+                }
+                FormatAction::OpenDialog => {
+                    let merged = host.is_merged(primary);
+                    let a = self.grid.sel.active_cell();
+                    self.format.dialog = Some(FormatDialog::new(
+                        host.cell_format(a.row, a.col),
+                        merged,
+                        DialogTab::Number,
+                    ));
+                    Ok(())
+                }
+            };
+            if let Err(e) = r {
+                self.toast(e, true);
+                break;
+            }
+        }
+        self.refocus_grid = true;
+        ctx.request_repaint();
+    }
+
+    /// The formatting toolbar (under the menu bar).
+    fn format_bar(&mut self, ctx: &Context) {
+        if !self.can_format() {
+            return;
+        }
+        // Format painter: the next selection (once the mouse is released) gets the format.
+        if let Some(f) = self.format.painter.clone() {
+            let now = selected_ranges(&self.grid.sel);
+            let down = ctx.input(|i| i.pointer.any_down());
+            if now != self.painter_from && !down {
+                self.format.painter = None;
+                if let Some(h) = &mut self.host {
+                    if let Err(e) = h.paint_format(&now, &f) {
+                        self.toast(e, true);
+                    }
+                }
+            }
+        }
+        let fmt = self.active_format();
+        let merged = {
+            let r = self.grid.sel.range();
+            self.host.as_ref().is_some_and(|h| h.is_merged(r))
+        };
+        let host = self.host.as_ref();
+        let check = |code: &str| host.map_or(Ok(()), |h| h.check_number_format(code));
+        let mut acts = Vec::new();
+        egui::TopBottomPanel::top("format").show(ctx, |ui| {
+            ui.add_space(2.0);
+            acts = self.format.bar(ui, &fmt, merged, &check);
+            ui.add_space(2.0);
+        });
+        if !acts.is_empty() {
+            self.run_format(acts, ctx);
+        }
+    }
+
+    fn format_dialog(&mut self, ctx: &Context) {
+        let Some(d) = &mut self.format.dialog else {
+            return;
+        };
+        let host = self.host.as_ref();
+        let check = |code: &str| host.map_or(Ok(()), |h| h.check_number_format(code));
+        let mut out = DialogOutcome::None;
+        egui::Modal::new(egui::Id::new("format-cells")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading("Format Cells");
+            out = d.ui(ui, &check);
+        });
+        match out {
+            DialogOutcome::None => {}
+            DialogOutcome::Cancel => {
+                self.format.dialog = None;
+                self.refocus_grid = true;
+            }
+            DialogOutcome::Apply(acts) => {
+                self.format.dialog = None;
+                self.run_format(acts, ctx);
+            }
+        }
     }
 
     fn paste_special_dialog(&mut self, ctx: &Context) {

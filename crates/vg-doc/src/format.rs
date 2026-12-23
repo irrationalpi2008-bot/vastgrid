@@ -414,19 +414,82 @@ impl Document {
         range: CellRange,
         patch: &StylePatch,
     ) -> Result<(), DocError> {
+        self.set_style_ranges(sheet, &[range], patch)
+    }
+
+    /// [`Self::set_style`] for several ranges (a multi-range selection): one undo step.
+    pub fn set_style_ranges(
+        &mut self,
+        sheet: SheetId,
+        ranges: &[CellRange],
+        patch: &StylePatch,
+    ) -> Result<(), DocError> {
         let p = patch.clone();
-        let ch = self.style_change(sheet, range, &[], &move |xf| p.apply(xf))?;
-        self.commit_style(sheet, vec![ch]);
-        Ok(())
+        self.map_ranges(sheet, ranges, &move |xf| p.apply(xf))
     }
 
     /// Gives every cell of `range` the format `xf` as a whole (format painter, clear formats).
     /// One undo step.
     pub fn set_xf(&mut self, sheet: SheetId, range: CellRange, xf: &CellXf) -> Result<(), DocError> {
+        self.set_xf_ranges(sheet, &[range], xf)
+    }
+
+    /// [`Self::set_xf`] for several ranges: one undo step.
+    pub fn set_xf_ranges(
+        &mut self,
+        sheet: SheetId,
+        ranges: &[CellRange],
+        xf: &CellXf,
+    ) -> Result<(), DocError> {
         let xf = xf.clone();
-        let ch = self.style_change(sheet, range, &[], &move |_| xf.clone())?;
-        self.commit_style(sheet, vec![ch]);
+        self.map_ranges(sheet, ranges, &move |_| xf.clone())
+    }
+
+    fn map_ranges(
+        &mut self,
+        sheet: SheetId,
+        ranges: &[CellRange],
+        f: &dyn Fn(&CellXf) -> CellXf,
+    ) -> Result<(), DocError> {
+        let mut changes: Vec<StyleChange> = Vec::new();
+        for &range in ranges {
+            let ch = self.style_change(sheet, range, &changes, f)?;
+            changes.push(ch);
+        }
+        self.commit_style(sheet, changes);
         Ok(())
+    }
+
+    /// Whether any sheet has formatting a CSV file cannot hold: formats or merges the user
+    /// applied, a source that came with formats, column number formats.
+    pub fn has_formatting(&self) -> bool {
+        let styled = self.shared.style_sheet().xfs.len() > 1;
+        styled
+            || self.shared.sheet_list().iter().any(|s| {
+                s.state.read().is_ok_and(|st| {
+                    let o = &st.data.overlay;
+                    !o.style.is_empty() || !o.col_fmt.is_empty() || !st.data.src.merges().is_empty()
+                })
+            })
+    }
+
+    /// Whether `code` is a valid number-format code (the Custom box of the format dialog).
+    pub fn check_numfmt(&self, code: &str) -> Result<(), String> {
+        self.shared.backend.check_format(code)
+    }
+
+    /// The number-format code in effect at a view cell (the user's, else the file's), if not
+    /// General.
+    pub fn cell_numfmt(&self, sheet: SheetId, view_row: u64, col: Col) -> Option<Arc<str>> {
+        let sh = self.shared.sheet(sheet)?;
+        let st = sh.state.read().ok()?;
+        let r = st.logical_row(view_row);
+        if let Some(c) = st.data.fmt_override(r, col) {
+            return Some(c.clone());
+        }
+        let d = crate::overlay::SrcDefaults::new(&*st.data.src);
+        let id = st.data.style_with(st.data.src_rows(), r, col, Some(&d));
+        crate::grid::style_code(&self.shared.style_sheet(), &*self.shared.backend, id)
     }
 
     /// Draws or removes borders. `border` is the line to draw (ignored by `BorderOp::None`).

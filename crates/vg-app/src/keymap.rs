@@ -62,6 +62,37 @@ pub enum Command {
     Open,
     /// Ctrl+S.
     Save,
+    /// Cell formatting: Ctrl+B / I / U / 5, Ctrl+1, Ctrl+Shift+$ % # @ ! ~ ^.
+    Format(FormatCmd),
+}
+
+/// A formatting shortcut.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FormatCmd {
+    /// Ctrl+B.
+    Bold,
+    /// Ctrl+I.
+    Italic,
+    /// Ctrl+U.
+    Underline,
+    /// Ctrl+5.
+    Strikethrough,
+    /// Ctrl+1: the Format Cells dialog.
+    FormatCells,
+    /// Ctrl+Shift+~: General.
+    General,
+    /// Ctrl+Shift+!: Number, two decimals with thousands separator.
+    Number,
+    /// Ctrl+Shift+$: Currency.
+    Currency,
+    /// Ctrl+Shift+%: Percentage, no decimals.
+    Percent,
+    /// Ctrl+Shift+^: Scientific.
+    Scientific,
+    /// Ctrl+Shift+#: Date.
+    Date,
+    /// Ctrl+Shift+@: Time.
+    Time,
 }
 
 /// A shortcut inside the cell editor / formula bar.
@@ -227,6 +258,20 @@ pub fn grid_command(key: Key, mods: Modifiers, mac: bool) -> Option<Command> {
         Key::L if cmd_shift => ToggleFilter,
         Key::O if cmd => Open,
         Key::S if cmd => Save,
+        Key::B if cmd => Format(FormatCmd::Bold),
+        Key::I if cmd => Format(FormatCmd::Italic),
+        Key::U if cmd && !(mac && c.mac_ctrl) => Format(FormatCmd::Underline),
+        Key::Num5 if cmd => Format(FormatCmd::Strikethrough),
+        Key::Num1 if cmd => Format(FormatCmd::FormatCells),
+        // Ctrl+Shift+<symbol>: the symbol is Shift+digit on a US keyboard. egui reports the
+        // digit key (with Shift) or, on some platforms, the symbol's own key.
+        Key::Backtick if cmd_shift => Format(FormatCmd::General),
+        Key::Num1 | Key::Exclamationmark if cmd_shift => Format(FormatCmd::Number),
+        Key::Num2 if cmd_shift => Format(FormatCmd::Time),
+        Key::Num3 if cmd_shift => Format(FormatCmd::Date),
+        Key::Num4 if cmd_shift => Format(FormatCmd::Currency),
+        Key::Num5 if cmd_shift => Format(FormatCmd::Percent),
+        Key::Num6 if cmd_shift => Format(FormatCmd::Scientific),
         // Excel: Ctrl+Alt+V; Excel for Mac: Control+Cmd+V.
         Key::V if !mac && c.cmd && c.alt && !c.shift => PasteSpecial,
         Key::V if mac && c.cmd && c.mac_ctrl && !c.alt && !c.shift => PasteSpecial,
@@ -319,6 +364,20 @@ pub fn shortcut_label(cmd: Command, mac: bool) -> Option<&'static str> {
         PasteSpecial => ("Ctrl+Alt+V", "Ctrl+Cmd+V"),
         Open => ("Ctrl+O", "Cmd+O"),
         Save => ("Ctrl+S", "Cmd+S"),
+        Format(f) => match f {
+            FormatCmd::Bold => ("Ctrl+B", "Cmd+B"),
+            FormatCmd::Italic => ("Ctrl+I", "Cmd+I"),
+            FormatCmd::Underline => ("Ctrl+U", "Cmd+U"),
+            FormatCmd::Strikethrough => ("Ctrl+5", "Cmd+5"),
+            FormatCmd::FormatCells => ("Ctrl+1", "Cmd+1"),
+            FormatCmd::General => ("Ctrl+Shift+~", "Cmd+Shift+~"),
+            FormatCmd::Number => ("Ctrl+Shift+!", "Cmd+Shift+!"),
+            FormatCmd::Currency => ("Ctrl+Shift+$", "Cmd+Shift+$"),
+            FormatCmd::Percent => ("Ctrl+Shift+%", "Cmd+Shift+%"),
+            FormatCmd::Scientific => ("Ctrl+Shift+^", "Cmd+Shift+^"),
+            FormatCmd::Date => ("Ctrl+Shift+#", "Cmd+Shift+#"),
+            FormatCmd::Time => ("Ctrl+Shift+@", "Cmd+Shift+@"),
+        },
     };
     Some(if mac { mac_label } else { win })
 }
