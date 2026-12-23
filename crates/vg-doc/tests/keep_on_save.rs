@@ -157,8 +157,13 @@ fn comments_and_conditional_formats_survive_an_edit_and_save() {
     assert!(kept(&out2).has_comments(0));
 }
 
+fn comment_refs(k: &vg_xlsx::KeptParts, sheet: usize) -> String {
+    let c = k.sheets[sheet].comments.as_ref().expect("comments");
+    String::from_utf8_lossy(&c.comments).into_owned()
+}
+
 #[test]
-fn structural_edits_drop_that_sheets_comments_and_formats_and_say_so() {
+fn structural_edits_move_that_sheets_comments_and_formats() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.xlsx");
     write_source(&src);
@@ -167,28 +172,45 @@ fn structural_edits_drop_that_sheets_comments_and_formats_and_say_so() {
     wait_loaded(&doc, 0);
     wait_loaded(&doc, 1);
     doc.insert_rows(SheetId(0), 0, 1).unwrap();
-    let mut d = doc.dropped_on_save();
-    d.sort();
-    assert_eq!(
-        d,
-        [
-            "comments on A (rows or columns were inserted or deleted)",
-            "conditional formatting on A (rows or columns were inserted or deleted)",
-        ],
-        "only the edited sheet"
+    assert!(
+        doc.dropped_on_save().is_empty(),
+        "they follow the edit: {:?}",
+        doc.dropped_on_save()
     );
     let out = dir.path().join("out.xlsx");
     save(&mut doc, &out);
     let k = kept(&out);
-    assert!(
-        !k.has_comments(0) && !k.has_cond_formats(0),
-        "sheet A lost them"
-    );
-    assert!(
-        k.has_comments(1) && k.has_cond_formats(1),
-        "sheet B kept them"
-    );
+    assert!(k.has_comments(0) && k.has_cond_formats(0));
+    assert!(comment_refs(&k, 0).contains(r#"ref="A2""#));
+    let cf = String::from_utf8_lossy(k.sheets[0].cond_formats.as_ref().unwrap()).into_owned();
+    assert!(cf.contains(r#"sqref="A2:A4""#), "{cf}");
+    // Sheet B did not move.
+    assert!(comment_refs(&k, 1).contains(r#"ref="A1""#));
+    let cf = String::from_utf8_lossy(k.sheets[1].cond_formats.as_ref().unwrap()).into_owned();
+    assert!(cf.contains(r#"sqref="A1:A3""#), "{cf}");
     assert!(k.dxfs.len() == 1);
+}
+
+#[test]
+fn deleting_the_commented_row_drops_the_comment_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.xlsx");
+    write_source(&src);
+    let mut doc = Document::open(&src, noop()).unwrap();
+    wait_loaded(&doc, 0);
+    wait_loaded(&doc, 1);
+    doc.delete_rows(SheetId(0), 0, 1).unwrap();
+    let d = doc.dropped_on_save();
+    assert_eq!(
+        d,
+        ["comments on A (their cells were deleted, or rows or columns moved where they could not be followed)"],
+        "the format shrinks to A1:A2 and stays"
+    );
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    let k = kept(&out);
+    assert!(!k.has_comments(0), "sheet A lost its only comment");
+    assert!(k.has_cond_formats(0) && k.has_comments(1) && k.has_cond_formats(1));
 }
 
 #[test]
@@ -252,7 +274,7 @@ fn undoing_a_structural_edit_gives_the_comments_and_formats_back() {
     let mut doc = Document::open(&src, noop()).unwrap();
     wait_loaded(&doc, 0);
     wait_loaded(&doc, 1);
-    doc.insert_rows(SheetId(0), 0, 1).unwrap();
+    doc.delete_rows(SheetId(0), 0, 1).unwrap();
     assert!(!doc.dropped_on_save().is_empty());
     doc.undo();
     assert!(
@@ -262,6 +284,11 @@ fn undoing_a_structural_edit_gives_the_comments_and_formats_back() {
     );
     doc.redo();
     assert!(!doc.dropped_on_save().is_empty());
+    doc.undo();
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    let k = kept(&out);
+    assert!(comment_refs(&k, 0).contains(r#"ref="A1""#));
 }
 
 #[test]
@@ -296,10 +323,13 @@ fn counter_partial_undo_below_data() {
     let mut doc = Document::open(&src, noop()).unwrap();
     wait_loaded(&doc, 0);
     wait_loaded(&doc, 1);
+    // The first edit deletes the commented row; the others are far below the data.
+    doc.delete_rows(SheetId(0), 0, 1).unwrap();
     doc.insert_rows(SheetId(0), 10, 1).unwrap();
     doc.delete_rows(SheetId(0), 20, 2).unwrap();
     doc.insert_cols(SheetId(0), 30, 1).unwrap();
     assert!(!doc.dropped_on_save().is_empty());
+    doc.undo();
     doc.undo();
     doc.undo();
     assert!(!doc.dropped_on_save().is_empty(), "one edit still applied");
@@ -312,9 +342,10 @@ fn counter_partial_undo_below_data() {
     doc.redo();
     assert!(!doc.dropped_on_save().is_empty());
     doc.undo();
-    // Save after all undone: comments and formats survive.
+    // Save after all undone: comments and formats are where they were.
     let out = dir.path().join("out.xlsx");
     save(&mut doc, &out);
     let k = kept(&out);
     assert!(k.has_comments(0) && k.has_cond_formats(0));
+    assert!(comment_refs(&k, 0).contains(r#"ref="A1""#));
 }

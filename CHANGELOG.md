@@ -8,6 +8,14 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- Comments and conditional formatting of an opened XLSX are kept when rows or columns were inserted
+  or deleted: comments (and their VML note shapes) move with their cells, conditional-format areas
+  follow and the formulas of their rules are rewritten (re-anchored when the area's top-left cell
+  was deleted). Comments of deleted cells, rules that lose their areas, that refer to another
+  sheet or that read a deleted cell are dropped and listed in the save warning.
+- Threaded comments (`xl/threadedComments`, `xl/persons`, their relationships and content types)
+  round-trip through XLSX saves; on edited sheets their refs and their legacy-note fallbacks move
+  together.
 - Data validation and hyperlinks of an opened XLSX are kept when it is saved (external link targets
   as relationships). After rows or columns are inserted or deleted their ranges follow the edit and
   deleted parts go; a validation whose formula refers to cells is dropped then, and listed in the
