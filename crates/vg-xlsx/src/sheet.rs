@@ -77,6 +77,7 @@ struct Layout {
     merges: Vec<CellRange>,
     col_styles: Vec<(Col, Col, StyleId)>,
     row_styles: Vec<(Row, StyleId)>,
+    col_widths: Vec<(Col, Col, f32)>,
 }
 
 /// Most merged ranges kept per sheet (the rest is dropped with a warning).
@@ -383,6 +384,11 @@ impl TableSource for XlsxSheet {
     /// Whole-column default styles; complete only after the sheet finished loading.
     fn col_styles(&self) -> Vec<(Col, Col, StyleId)> {
         self.layout.lock().col_styles.clone()
+    }
+
+    /// Column widths the file sets; complete only after the sheet finished loading.
+    fn col_widths(&self) -> Vec<(Col, Col, f32)> {
+        self.layout.lock().col_widths.clone()
     }
 
     /// Whole-row default styles; complete only after the sheet finished loading.
@@ -764,6 +770,7 @@ struct Parser<'a> {
     merges_over: bool,
     bad_merge_refs: usize,
     col_runs: Vec<(Col, Col, StyleId)>,
+    col_widths: Vec<(Col, Col, f32)>,
     row_styles: Vec<(Row, StyleId)>,
     /// Depth of `extLst` elements around the current position.
     ext_depth: u32,
@@ -896,6 +903,7 @@ impl<'a> Parser<'a> {
             merges_over: false,
             bad_merge_refs: 0,
             col_runs: Vec::new(),
+            col_widths: Vec::new(),
             row_styles: Vec::new(),
             ext_depth: 0,
             cf_cap: None,
@@ -1233,6 +1241,7 @@ impl<'a> Parser<'a> {
             merges,
             col_styles: clean_col_runs(std::mem::take(&mut self.col_runs)),
             row_styles: rows,
+            col_widths: std::mem::take(&mut self.col_widths),
         };
         self.book.warnings.lock().extend(w);
         *self.sheet.features.lock() = std::mem::take(&mut self.features);
@@ -1300,10 +1309,18 @@ impl<'a> Parser<'a> {
             }
             b"col" => {
                 let (mut min, mut max, mut style) = (None, None, 0);
+                let (mut width, mut custom) = (None::<f32>, false);
                 for a in e.attributes().with_checks(false).flatten() {
                     match a.key.local_name().as_ref() {
                         b"min" => min = attr_u32(&a.value),
                         b"max" => max = attr_u32(&a.value),
+                        b"width" => {
+                            width = std::str::from_utf8(&a.value)
+                                .ok()
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|w| w.is_finite() && *w > 0.0 && *w < 1000.0)
+                        }
+                        b"customWidth" => custom = matches!(a.value.as_ref(), b"1" | b"true"),
                         b"style" => style = attr_u32(&a.value).unwrap_or(0),
                         b"hidden" if matches!(a.value.as_ref(), b"1" | b"true") => {
                             self.feature("hidden columns")
@@ -1312,6 +1329,16 @@ impl<'a> Parser<'a> {
                             self.feature("row/column grouping")
                         }
                         _ => {}
+                    }
+                }
+                if let (Some(min), Some(max), Some(w), true) = (min, max, width, custom) {
+                    if min >= 1
+                        && min <= max
+                        && min - 1 < MAX_COLS_XLSX
+                        && self.col_widths.len() < MAX_COLS_XLSX as usize
+                    {
+                        self.col_widths
+                            .push((min - 1, (max - 1).min(MAX_COLS_XLSX - 1), w));
                     }
                 }
                 if let (Some(min), Some(max)) = (min, max) {

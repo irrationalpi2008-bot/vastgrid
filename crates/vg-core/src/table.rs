@@ -143,6 +143,11 @@ pub trait TableSource: Send + Sync {
     fn row_styles(&self) -> Vec<(Row, StyleId)> {
         Vec::new()
     }
+    /// Widths the file sets for columns, as `(first, last, width in characters)` runs (XLSX
+    /// `<col width customWidth>`); complete once the source finished loading.
+    fn col_widths(&self) -> Vec<(Col, Col, f32)> {
+        Vec::new()
+    }
     /// Raw-byte accelerated search (CSV memmem over the mmap). None = unsupported, caller scans.
     fn byte_search(
         &self,

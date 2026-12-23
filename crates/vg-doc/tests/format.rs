@@ -370,3 +370,137 @@ fn a_row_format_does_not_pick_up_a_single_formatted_columns_format() {
     let x = d2.cell_xf(S0, 300, 0);
     assert!(x.bold && !x.italic);
 }
+
+#[test]
+fn rows_the_file_styled_take_later_column_and_select_all_formats() {
+    use vg_doc::{MAX_SHEET_COL, MAX_SHEET_ROW};
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str| {
+        let mut doc = Document::new_empty(noop());
+        let tsv: String = (0..8).map(|r| format!("{r}\t{r}\n")).collect();
+        doc.paste_tsv(S0, (0, 0), &tsv).unwrap();
+        // Row 5 yellow, written as a row format (the file will carry `<row s customFormat>`).
+        doc.set_style(
+            S0,
+            rng(4, 0, 4, MAX_SHEET_COL),
+            &StylePatch {
+                fill: Some(Some([255, 255, 0])),
+                ..StylePatch::default()
+            },
+        )
+        .unwrap();
+        let p = dir.path().join(name);
+        save(&mut doc, &p, SaveFormat::Xlsx);
+        p
+    };
+    let bold = StylePatch {
+        bold: Some(true),
+        ..StylePatch::default()
+    };
+    // Select All bold over the file's yellow row.
+    let first = make("a.xlsx");
+    let mut d = reopen(&first);
+    d.set_style(S0, rng(0, 0, MAX_SHEET_ROW, MAX_SHEET_COL), &bold)
+        .unwrap();
+    let out = dir.path().join("a2.xlsx");
+    save(&mut d, &out, SaveFormat::Xlsx);
+    let d2 = reopen(&out);
+    for c in [4u32, 50, MAX_SHEET_COL] {
+        let x = d2.cell_xf(S0, 4, c);
+        assert!(
+            x.bold && x.fill == Some([255, 255, 0]),
+            "E5-ish col {c}: {x:?}"
+        );
+    }
+    // Bold column K over the file's yellow row: K5 keeps the fill and gains bold.
+    let second = make("b.xlsx");
+    let mut d = reopen(&second);
+    d.set_style(S0, rng(0, 10, MAX_SHEET_ROW, 10), &bold)
+        .unwrap();
+    let out = dir.path().join("b2.xlsx");
+    save(&mut d, &out, SaveFormat::Xlsx);
+    let d2 = reopen(&out);
+    let x = d2.cell_xf(S0, 4, 10);
+    assert!(x.bold && x.fill == Some([255, 255, 0]), "K5: {x:?}");
+    let x = d2.cell_xf(S0, 4, 11);
+    assert!(!x.bold && x.fill == Some([255, 255, 0]), "L5: {x:?}");
+    assert!(d2.cell_xf(S0, 9, 10).bold);
+}
+
+#[test]
+fn column_widths_of_the_file_survive_an_edit_and_save() {
+    use vg_core::{Cancel, CoreError, OutCell, Raw, Row, SheetFeed, WorkbookSource};
+    struct W;
+    impl SheetFeed for W {
+        fn name(&self) -> &str {
+            "S"
+        }
+        fn cols(&self) -> u32 {
+            3
+        }
+        fn rows(&self) -> u64 {
+            2
+        }
+        fn col_width(&self, c: u32) -> Option<f32> {
+            (c == 1).then_some(13.0)
+        }
+        fn for_each_row(
+            &self,
+            _: &Cancel,
+            f: &mut dyn FnMut(Row, &[OutCell<'_>]),
+        ) -> Result<(), CoreError> {
+            for r in 0..2 {
+                let cells: Vec<OutCell<'_>> = (0..3)
+                    .map(|c| OutCell::new(Raw::Number((r * 3 + c) as f64), None, 0))
+                    .collect();
+                f(r, &cells);
+            }
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("w.xlsx");
+    let st = vg_core::StyleSheet::default();
+    let feeds: [&dyn SheetFeed; 1] = [&W];
+    let book = vg_xlsx::WriteBook {
+        sheets: &feeds,
+        styles: &st,
+        names: &[],
+        tables: &[],
+        keep: None,
+    };
+    vg_xlsx::write_workbook(
+        &first,
+        &book,
+        &vg_xlsx::WriteOptions::default(),
+        &Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+    let widths = |p: &std::path::Path| {
+        let b = vg_xlsx::open_workbook_bytes(
+            std::fs::read(p).unwrap(),
+            &vg_xlsx::ReadOptions::default(),
+            &Cancel::new(),
+            noop(),
+        )
+        .unwrap();
+        b.wait_all().unwrap();
+        b.sheet(0).col_widths()
+    };
+    assert_eq!(widths(&first), vec![(1, 1, 13.0)]);
+    let mut doc = reopen(&first);
+    doc.set_cell(S0, 0, 0, "edited").unwrap();
+    let out = dir.path().join("w2.xlsx");
+    save(&mut doc, &out, SaveFormat::Xlsx);
+    assert_eq!(
+        widths(&out),
+        vec![(1, 1, 13.0)],
+        "the width survives an edit"
+    );
+    // ... and follows its column when columns are inserted before it.
+    doc.insert_cols(S0, 0, 1).unwrap();
+    let out2 = dir.path().join("w3.xlsx");
+    save(&mut doc, &out2, SaveFormat::Xlsx);
+    assert_eq!(widths(&out2), vec![(2, 2, 13.0)]);
+}

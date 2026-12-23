@@ -402,9 +402,19 @@ impl SaveFeed<'_> {
             cols = cols.max(c + 1);
         }
         // A row format and a column format meet in cells (past the data too) that carry both.
-        if !o.style.rows.is_empty() && !o.style.cols.is_empty() {
-            rows = rows.max(o.style.rows.keys().max().map_or(0, |r| r + 1));
-            cols = cols.max(o.style.cols.keys().max().map_or(0, |c| c + 1));
+        if !o.style.cols.is_empty() {
+            // Rows the file styled (and the user's) meet the user's columns in cells that carry
+            // both formats.
+            let mut line_rows = o.style.rows.keys().max().map_or(0, |r| r + 1);
+            if !o.structurally_edited() {
+                if let Some(&(r, _)) = self.data.src.row_styles().last() {
+                    line_rows = line_rows.max(r + 1);
+                }
+            }
+            if line_rows > 0 {
+                rows = rows.max(line_rows);
+                cols = cols.max(o.style.cols.keys().max().map_or(0, |c| c + 1));
+            }
         }
         (
             rows.min(vg_formula::MAX_ROW + 1),
@@ -435,6 +445,20 @@ impl SheetFeed for SaveFeed<'_> {
                 .map(|c| vg_core::TableSource::header(&*self.data, c).into_owned())
                 .collect(),
         )
+    }
+    fn col_width(&self, col: Col) -> Option<f32> {
+        if !matches!(self.order, Order::All) {
+            return None;
+        }
+        // The width the file gave the column (it follows the column through inserts and
+        // deletes).
+        let sc = self.data.src_col(col)?;
+        self.data
+            .src
+            .col_widths()
+            .into_iter()
+            .find(|&(a, b, _)| a <= sc && sc <= b)
+            .map(|r| r.2)
     }
     fn merges(&self) -> Vec<vg_core::CellRange> {
         match self.order {
@@ -493,12 +517,22 @@ impl SheetFeed for SaveFeed<'_> {
                 by_row.insert(r, s);
             }
         }
-        // A row's `s` holds the sheet-wide operations too (a reader applies it to every empty
-        // cell of the row), but not the columns': those are written where they meet the row.
-        let all = self.data.overlay.style.all.as_ref();
-        for (&r, l) in &self.data.overlay.style.rows {
+        // A row's `s` holds the sheet-wide operations and the row's own (a reader applies it to
+        // every empty cell of the row), the source's rows too; not the columns', which are
+        // written where they meet the row.
+        let layer = &self.data.overlay.style;
+        let all = layer.all.as_ref();
+        let rows: Vec<Row> = by_row
+            .keys()
+            .chain(layer.rows.keys())
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for r in rows {
             let base = by_row.get(&r).copied().unwrap_or(0);
-            by_row.insert(r, crate::overlay::apply_lines(Some(l), None, all, base));
+            let id = crate::overlay::apply_lines(layer.rows.get(&r), None, all, base);
+            by_row.insert(r, id);
         }
         by_row.into_iter().filter(|r| r.1 != 0).collect()
     }
