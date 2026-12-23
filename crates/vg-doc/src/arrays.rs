@@ -20,8 +20,9 @@ type SrcRange = ((Row, Col), (Row, Col));
 
 /// The scans of the source arrays made so far, by source (the entry keeps the source alive, so
 /// its address stays unique).
+type Scanned = (Arc<dyn TableSource>, Arc<Vec<SrcRange>>);
 #[derive(Default)]
-pub struct ScanCache(FxHashMap<usize, (Arc<dyn TableSource>, Arc<Vec<SrcRange>>)>);
+pub struct ScanCache(FxHashMap<usize, Scanned>);
 
 impl ScanCache {
     pub(crate) fn clear(&mut self) {
