@@ -2134,7 +2134,14 @@ pub mod doc {
             // waits for the file (both would otherwise block the UI thread).
             if self.save_warn_pending && self.all_loaded() && self.doc.dropped_on_save_ready() {
                 self.save_warn_pending = false;
-                let dropped = self.doc.dropped_on_save();
+                // What the save lost was known to the document it was saved from; the
+                // reopened file no longer has it.
+                let mut dropped = self.doc.dropped_by_last_save();
+                for d in self.doc.dropped_on_save() {
+                    if !dropped.contains(&d) {
+                        dropped.push(d);
+                    }
+                }
                 if !dropped.is_empty() {
                     out.push(HostEvent::Dropped(dropped));
                 }

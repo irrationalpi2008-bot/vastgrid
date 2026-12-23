@@ -334,6 +334,9 @@ pub struct Document {
     /// Excel tables (ranges follow structural edits; see `structure.rs`).
     tables: Vec<ListObject>,
     dropped: Vec<String>,
+    /// What the last XLSX save could not keep, taken from the source it was saved from (the
+    /// reopened copy of the saved file no longer knows).
+    last_save_lost: Arc<Mutex<Vec<String>>>,
     keep: Option<Arc<dyn WorkbookSource>>,
     /// The opened XLSX reader (same object as `keep`), for the parts a save carries over.
     xlsx: Option<Arc<vg_xlsx::XlsxBook>>,
@@ -459,6 +462,7 @@ impl Document {
             names: opened.names,
             tables: opened.tables,
             dropped: opened.dropped,
+            last_save_lost: Arc::default(),
             keep: opened.keep,
             xlsx: {
                 warm_kept(&opened.xlsx);
@@ -531,9 +535,20 @@ impl Document {
         self.xlsx.as_ref().is_none_or(|x| x.kept_ready())
     }
 
+    /// What the last XLSX save did not keep, as `dropped_on_save` listed it from the source the
+    /// file was saved from. Unlike `dropped_on_save`, it is still known after the document
+    /// reopened the saved file (which no longer has the lost features). Empty until a save
+    /// finished.
+    pub fn dropped_by_last_save(&self) -> Vec<String> {
+        self.last_save_lost
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
     /// Features the file has that this version will drop when saving as XLSX (show before save).
     /// Cell comments and conditional formatting are carried over, and listed only for sheets
-    /// whose rows or columns were inserted or deleted.
+    /// whose rows or columns were inserted or deleted. See also [`Self::dropped_by_last_save`].
     ///
     /// For an XLSX source this waits until every sheet has finished loading (sheet-level
     /// features are only known then), so call it when the user saves, not while opening.
@@ -1646,6 +1661,12 @@ impl Document {
         }
         let split = self.xlsx_split;
         let xlsx = self.xlsx.clone();
+        let is_xlsx = matches!(format, SaveFormat::Xlsx);
+        let lost_slot = self.last_save_lost.clone();
+        if let Ok(mut l) = lost_slot.lock() {
+            l.clear();
+        }
+        let pre_dropped = self.dropped.clone();
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
             save_job(
@@ -1665,6 +1686,15 @@ impl Document {
                 allow_row_loss,
                 xlsx.as_deref(),
             )?;
+            if is_xlsx {
+                let mut lost = pre_dropped;
+                if let Some(b) = &xlsx {
+                    lost.extend(WorkbookSource::dropped_on_save(&**b));
+                }
+                if let Ok(mut l) = lost_slot.lock() {
+                    *l = lost;
+                }
+            }
             Ok(SaveDone {
                 target,
                 staged,

@@ -447,3 +447,112 @@ fn identical_rich_items_share_one_shared_string() {
     let sst = part(&out, "xl/sharedStrings.xml");
     assert_eq!(sst.matches("<b/>").count(), 1, "{sst}");
 }
+
+// ---- review follow-ups -----------------------------------------------------------------------
+
+/// 1,000 rich shared strings used by `rows` x 5 cells.
+fn many_rich_cells(path: &std::path::Path, rows: usize) {
+    let sst: String = (0..1000)
+        .map(|i| format!("<si><r><rPr><b/></rPr><t>b{i}</t></r><r><t> x</t></r></si>"))
+        .collect();
+    let mut data = String::new();
+    for r in 1..=rows {
+        data.push_str(&format!("<row r=\"{r}\">"));
+        for c in 0..5 {
+            let col = (b'A' + c as u8) as char;
+            data.push_str(&format!(
+                "<c r=\"{col}{r}\" t=\"s\"><v>{}</v></c>",
+                (r * 5 + c) % 1000
+            ));
+        }
+        data.push_str("</row>");
+    }
+    write_book(path, &[("S", "", &data)], &sst);
+}
+
+#[test]
+fn rich_cells_past_the_cell_cap_are_reported_as_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.xlsx");
+    many_rich_cells(&src, 110_000); // 550,000 cells, over the 500,000 cap
+    let mut doc = Document::open(&src, noop()).unwrap();
+    wait_loaded(&doc, 0);
+    doc.set_cell(SheetId(0), 0, 6, "edit").unwrap();
+    let lost = doc.dropped_on_save();
+    assert!(
+        lost.iter()
+            .any(|d| d.starts_with("rich text formatting in")),
+        "{lost:?}"
+    );
+    // Still reported once the save finished and the document reopened its own output.
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    let start = Instant::now();
+    while !doc.dropped_on_save_ready() && start.elapsed() < Duration::from_secs(60) {
+        doc.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    wait_loaded(&doc, 0);
+    let lost = doc.dropped_by_last_save();
+    assert!(
+        lost.iter()
+            .any(|d| d.starts_with("rich text formatting in")),
+        "after save: {lost:?}"
+    );
+}
+
+#[test]
+fn rich_inline_strings_without_a_shared_strings_part_are_reported_when_over_a_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("inline.xlsx");
+    // One run over the 8 KiB per-run cap, in a book that has no sharedStrings part.
+    let big = "y".repeat(20_000);
+    let data = format!(
+        r#"<row r="1"><c r="A1" t="inlineStr"><is><r><rPr><b/></rPr><t>{big}</t></r></is></c></row>"#
+    );
+    write_book(&src, &[("S", "", &data)], "");
+    let doc = Document::open(&src, noop()).unwrap();
+    wait_loaded(&doc, 0);
+    let lost = doc.dropped_on_save();
+    assert!(
+        lost.iter()
+            .any(|d| d.starts_with("rich text formatting in 1 string")),
+        "{lost:?}"
+    );
+}
+
+#[test]
+fn a_workbook_whose_sheets_are_all_hidden_gets_its_first_sheet_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.xlsx");
+    write_book(
+        &src,
+        &[
+            ("A", "hidden", ONE),
+            ("B", "veryHidden", ONE),
+            ("C", "hidden", ONE),
+        ],
+        "",
+    );
+    let mut doc = Document::open(&src, noop()).unwrap();
+    for i in 0..3 {
+        wait_loaded(&doc, i);
+    }
+    doc.set_cell(SheetId(0), 1, 0, "x").unwrap();
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    let wb = part(&out, "xl/workbook.xml");
+    assert!(
+        wb.contains(r#"name="A" sheetId="1" r:id="rId1""#),
+        "A is visible: {wb}"
+    );
+    assert!(
+        wb.contains(r#"name="B" sheetId="2" state="veryHidden""#),
+        "{wb}"
+    );
+    assert!(
+        wb.contains(r#"name="C" sheetId="3" state="hidden""#),
+        "{wb}"
+    );
+    assert!(wb.contains(r#"activeTab="0""#));
+}

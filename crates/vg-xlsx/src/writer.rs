@@ -1308,11 +1308,20 @@ fn write_inner(
             .get(s.feed)
             .map_or(SheetState::Visible, |f| f.state())
     };
-    let active = w
+    let first_visible = w
         .sheets
         .iter()
-        .position(|s| state_of(s) == SheetState::Visible)
-        .unwrap_or(0);
+        .position(|s| state_of(s) == SheetState::Visible);
+    // Excel needs one visible sheet (it repairs the file otherwise): when every sheet is
+    // hidden, the first is written visible.
+    let active = first_visible.unwrap_or(0);
+    let force_visible = first_visible.is_none() && !w.sheets.is_empty();
+    if force_visible {
+        let name = w.sheets[0].name.clone();
+        w.warn(format!(
+            "every sheet was hidden; '{name}' is saved visible (Excel needs one visible sheet)"
+        ));
+    }
     wb.extend_from_slice(
         format!("<bookViews><workbookView activeTab=\"{active}\"/></bookViews><sheets>").as_bytes(),
     );
@@ -1321,6 +1330,7 @@ fn write_inner(
         push_xml_attr(&mut wb, &s.name);
         wb.extend_from_slice(format!("\" sheetId=\"{}\"", i + 1).as_bytes());
         match state_of(s) {
+            _ if force_visible && i == 0 => {}
             SheetState::Visible => {}
             SheetState::Hidden => wb.extend_from_slice(b" state=\"hidden\""),
             SheetState::VeryHidden => wb.extend_from_slice(b" state=\"veryHidden\""),

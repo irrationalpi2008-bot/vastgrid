@@ -13,9 +13,25 @@ const PREFIX: &str = "_xlpm.";
 /// Formulas longer than this are not scanned (Excel's own limit is 8,192 characters).
 const MAX_LEN: usize = 64 << 10;
 /// Nested LET/LAMBDA calls followed.
-const MAX_DEPTH: usize = 48;
+const MAX_DEPTH: usize = 64;
 /// Names in scope at once.
 const MAX_NAMES: usize = 256;
+
+/// A name in scope; `lambda` when it is bound to a LAMBDA (or is a LAMBDA parameter, which
+/// may hold one), so that `name(…)` calls it.
+#[derive(Clone)]
+struct Bound {
+    name: String,
+    lambda: bool,
+}
+
+/// Whether `upper` (upper case) is a built-in function.
+fn is_builtin(upper: &str) -> bool {
+    static REG: std::sync::OnceLock<vg_core::Registry> = std::sync::OnceLock::new();
+    REG.get_or_init(vg_fn::default_registry)
+        .get(upper)
+        .is_some()
+}
 
 fn is_ident_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$' | b'\\') || c >= 0x80
@@ -243,9 +259,19 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether the argument `lo..hi` is a `LAMBDA(…)` expression.
+    fn is_lambda_value(&self, lo: usize, hi: usize) -> bool {
+        let Some(k) = self.next_sig(lo, hi) else {
+            return false;
+        };
+        self.toks[k].kind == Kind::Ident
+            && fn_name(self.text(k)) == "LAMBDA"
+            && self.next_sig(k + 1, hi).map(|n| self.toks[n].kind) == Some(Kind::Open)
+    }
+
     /// Emits the tokens `lo..hi`, prefixing names in `env`; `params` makes the argument a
     /// parameter list entry (so `[y]` is an optional parameter, not a structured reference).
-    fn emit(&mut self, lo: usize, hi: usize, env: &mut Vec<String>, depth: usize, params: bool) {
+    fn emit(&mut self, lo: usize, hi: usize, env: &mut Vec<Bound>, depth: usize, params: bool) {
         let mut k = lo;
         while k < hi {
             let t = &self.toks[k];
@@ -270,7 +296,15 @@ impl Ctx<'_> {
                     let qualified = (k > lo && self.toks[k - 1].text_is(f, "!"))
                         || self.toks.get(k + 1).is_some_and(|n| n.text_is(f, "!"));
                     let b = bare(word);
-                    let in_scope = !qualified && env.iter().any(|e| e.eq_ignore_ascii_case(b));
+                    // `name(` calls a bound LAMBDA; for a name that is also a built-in function
+                    // and is not bound to a LAMBDA it still is the function.
+                    let in_scope = !qualified
+                        && env.iter().any(|e| {
+                            e.name.eq_ignore_ascii_case(b)
+                                && (next != Some(Kind::Open)
+                                    || e.lambda
+                                    || !is_builtin(&b.to_ascii_uppercase()))
+                        });
                     if in_scope && !starts_with_ci(word, PREFIX) {
                         self.out.push_str(PREFIX);
                     }
@@ -305,7 +339,7 @@ impl Ctx<'_> {
         k: usize,
         open: usize,
         name: &str,
-        env: &mut Vec<String>,
+        env: &mut Vec<Bound>,
         depth: usize,
     ) -> bool {
         let close = self.close[open];
@@ -340,6 +374,7 @@ impl Ctx<'_> {
             .push_str(&self.f[self.toks[k].start..self.toks[open].end]);
         let mark = env.len();
         let mut pending: Option<String> = None;
+        let mut lambda_value = false;
         for (a, &(lo, hi)) in args.iter().enumerate() {
             if a > 0 {
                 self.out.push(',');
@@ -348,18 +383,30 @@ impl Ctx<'_> {
             if is_name {
                 let nm = names.iter().find(|(i, _)| *i == a).map(|(_, s)| s.clone());
                 // The name itself is written with its prefix.
-                let mut local = nm.clone().into_iter().collect::<Vec<_>>();
+                let mut local: Vec<Bound> = nm
+                    .iter()
+                    .map(|n| Bound {
+                        name: n.clone(),
+                        lambda: false,
+                    })
+                    .collect();
                 self.emit(lo, hi, &mut local, depth + 1, lambda);
                 if lambda {
                     // A LAMBDA parameter is visible in the body.
-                    env.extend(nm);
+                    env.extend(nm.map(|name| Bound { name, lambda: true }));
                 } else {
                     pending = nm;
                 }
             } else {
+                if !lambda {
+                    lambda_value = self.is_lambda_value(lo, hi);
+                }
                 self.emit(lo, hi, env, depth + 1, false);
                 // A LET name is visible after its own value, not in it.
-                env.extend(pending.take());
+                env.extend(pending.take().map(|name| Bound {
+                    name,
+                    lambda: lambda_value,
+                }));
             }
         }
         env.truncate(mark);
@@ -468,6 +515,41 @@ mod tests {
         assert_eq!(
             p("LET(a,1,LET(b,a,a+b))"),
             "LET(_xlpm.a,1,LET(_xlpm.b,_xlpm.a,_xlpm.a+_xlpm.b))"
+        );
+    }
+
+    #[test]
+    fn excels_nesting_depth_of_64_is_followed() {
+        let n = 64;
+        let mut f = String::new();
+        for i in 0..n {
+            f.push_str(&format!("LET(v{i},1,"));
+        }
+        f.push_str(&format!("v{}", n - 1));
+        f.push_str(&")".repeat(n));
+        let out = p(&f);
+        assert!(out.contains(&format!("_xlpm.v{}", n - 1)));
+        assert!(!out.contains(&format!(",v{}", n - 1)), "{out}");
+    }
+
+    #[test]
+    fn a_name_equal_to_a_builtin_is_only_a_call_when_bound_to_a_lambda() {
+        // A value named like a function: SUM(...) is still the function.
+        assert_eq!(
+            p("LET(sum,1,SUM(A1)+sum)"),
+            "LET(_xlpm.sum,1,SUM(A1)+_xlpm.sum)"
+        );
+        // Bound to a LAMBDA, `sum(...)` calls it (Excel does).
+        assert_eq!(
+            p("LET(sum,LAMBDA(x,x+1),sum(2))"),
+            "LET(_xlpm.sum,LAMBDA(_xlpm.x,_xlpm.x+1),_xlpm.sum(2))"
+        );
+        // A lambda passed in as a parameter may be called, even under a function's name.
+        assert_eq!(p("LAMBDA(sum,sum(1))"), "LAMBDA(_xlpm.sum,_xlpm.sum(1))");
+        // A name that is not a function is prefixed when called.
+        assert_eq!(
+            p("LET(f,MAKER(1),f(2))"),
+            "LET(_xlpm.f,MAKER(1),_xlpm.f(2))"
         );
     }
 

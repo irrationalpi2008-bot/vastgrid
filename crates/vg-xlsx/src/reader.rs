@@ -729,16 +729,17 @@ impl WorkbookSource for XlsxBook {
         let mut v = self.pkg_features.clone();
         // Not waited for here: this runs on the UI thread once every sheet is loaded, and
         // every worksheet loader ends only after the strings parser did.
+        // Formatted runs are written back for cells that were not edited; what is lost is what
+        // was too large or too many to keep (see `crate::rich`). Inline strings count too, so
+        // this does not depend on a sharedStrings part.
+        let lost = self.shared.sst.rich.dropped();
+        if lost > 0 {
+            v.push(format!(
+                "rich text formatting in {} (too large or too many to keep; saved as plain text)",
+                plural(lost, "string", "strings")
+            ));
+        }
         if self.shared.sst.summary().is_some() {
-            // Formatted runs are written back for cells that were not edited; what is lost is
-            // what was too large or too many to keep (see `crate::rich`).
-            let lost = self.shared.sst.rich.dropped();
-            if lost > 0 {
-                v.push(format!(
-                    "rich text formatting in {} (too large or too many to keep; saved as plain text)",
-                    plural(lost, "string", "strings")
-                ));
-            }
         } else if let Some(e) = self
             .shared
             .sst

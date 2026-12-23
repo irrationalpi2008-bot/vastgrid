@@ -134,6 +134,15 @@ impl RunCollector {
     pub fn feed(&mut self, ev: &quick_xml::events::Event<'_>) {
         use crate::keep::Capture;
         use quick_xml::events::Event;
+        // Formatting seen counts even when the run is then too big to keep, so the loss is
+        // reported.
+        if self.cap.is_some() {
+            if let Event::Start(e) | Event::Empty(e) = ev {
+                if e.local_name().as_ref() == b"rPr" {
+                    self.formatted = true;
+                }
+            }
+        }
         if self.bad {
             return;
         }
