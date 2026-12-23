@@ -272,6 +272,7 @@ fn save(rows: Vec<Vec<Value>>) -> Vec<u8> {
             styles: &st,
             names: &[],
             keep: None,
+            tables: &[],
         },
         &WriteOptions::default(),
         &Cancel::new(),
