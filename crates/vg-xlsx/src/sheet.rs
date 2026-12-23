@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use vg_core::{
-    col_name, ArrayFormula, Cancel, Col, ColType, CoreError, ErrorKind, Progress, Raw, Result, Row,
-    StyleId, TableInfo, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
+    col_name, ArrayFormula, Cancel, CellRange, Col, ColType, CoreError, ErrorKind, Progress, Raw,
+    Result, Row, StyleId, TableInfo, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
 };
 
 /// `open_workbook` returns once this many rows of sheet 0 are readable (or the sheet is done).
@@ -71,6 +71,73 @@ enum LoadState {
     Done(Option<LoadErr>),
 }
 
+/// Sheet-level formatting found while loading: complete only once the sheet finished loading.
+#[derive(Default)]
+struct Layout {
+    merges: Vec<CellRange>,
+    col_styles: Vec<(Col, Col, StyleId)>,
+    row_styles: Vec<(Row, StyleId)>,
+}
+
+/// Most merged ranges kept per sheet (the rest is dropped with a warning).
+const MAX_MERGES: usize = 1_000_000;
+
+/// Drops single-cell and overlapping ranges (the earlier one in `(r0, c0)` order wins) and
+/// returns the rest sorted by `(r0, c0)`. Sweeps the rows with the ranges that still reach the
+/// current row (pairwise disjoint in columns), so it is `O(n log n)` whatever the input.
+pub(crate) fn clean_merges(mut v: Vec<CellRange>) -> (Vec<CellRange>, usize) {
+    use std::cmp::Reverse;
+    use std::collections::{BTreeMap, BinaryHeap};
+    v.sort_unstable_by_key(|m| (m.r0, m.c0, m.r1, m.c1));
+    let mut out = Vec::with_capacity(v.len());
+    let mut active: BTreeMap<Col, Col> = BTreeMap::new();
+    let mut ends: BinaryHeap<Reverse<(Row, Col)>> = BinaryHeap::new();
+    let mut dropped = 0usize;
+    for m in v {
+        if m.r0 == m.r1 && m.c0 == m.c1 {
+            dropped += 1;
+            continue;
+        }
+        while let Some(&Reverse((r1, c0))) = ends.peek() {
+            if r1 >= m.r0 {
+                break;
+            }
+            ends.pop();
+            active.remove(&c0);
+        }
+        let before = active
+            .range(..=m.c0)
+            .next_back()
+            .is_some_and(|(_, &c1)| c1 >= m.c0);
+        let after = active.range(m.c0..=m.c1).next().is_some();
+        if before || after {
+            dropped += 1;
+            continue;
+        }
+        active.insert(m.c0, m.c1);
+        ends.push(Reverse((m.r1, m.c0)));
+        out.push(m);
+    }
+    (out, dropped)
+}
+
+/// Sorts column style runs, clips overlaps (the earlier run wins) and merges equal neighbours.
+pub(crate) fn clean_col_runs(mut v: Vec<(Col, Col, StyleId)>) -> Vec<(Col, Col, StyleId)> {
+    v.sort_by_key(|r| (r.0, r.1));
+    let mut out: Vec<(Col, Col, StyleId)> = Vec::with_capacity(v.len());
+    for (a, b, st) in v {
+        let a = out.last().map_or(a, |l| a.max(l.1.saturating_add(1)));
+        if a > b {
+            continue;
+        }
+        match out.last_mut() {
+            Some(l) if l.2 == st && l.1 + 1 == a => l.1 = b,
+            _ => out.push((a, b, st)),
+        }
+    }
+    out
+}
+
 /// A worksheet of an [`crate::XlsxBook`]. Rows become readable progressively while the
 /// background loader streams the sheet XML; `info().rows_exact` flips to true when it finishes.
 ///
@@ -90,6 +157,8 @@ pub struct XlsxSheet {
     features: Mutex<Vec<&'static str>>,
     /// Conditional formatting and the legacy-drawing relationship id found while loading.
     kept: Mutex<SheetKeep>,
+    /// Merged ranges and whole-column / whole-row styles, stored when the load ends.
+    layout: Mutex<Layout>,
     truncated: OnceLock<BudgetStop>,
 }
 
@@ -107,6 +176,7 @@ impl XlsxSheet {
             cv: Condvar::new(),
             features: Mutex::new(Vec::new()),
             kept: Mutex::new(SheetKeep::default()),
+            layout: Mutex::new(Layout::default()),
             truncated: OnceLock::new(),
         }
     }
@@ -303,6 +373,21 @@ impl TableSource for XlsxSheet {
 
     fn header(&self, col: Col) -> Cow<'_, str> {
         Cow::Owned(col_name(col))
+    }
+
+    /// Merged ranges; complete only after the sheet finished loading (`wait_loaded`).
+    fn merges(&self) -> Vec<CellRange> {
+        self.layout.lock().merges.clone()
+    }
+
+    /// Whole-column default styles; complete only after the sheet finished loading.
+    fn col_styles(&self) -> Vec<(Col, Col, StyleId)> {
+        self.layout.lock().col_styles.clone()
+    }
+
+    /// Whole-row default styles; complete only after the sheet finished loading.
+    fn row_styles(&self) -> Vec<(Row, StyleId)> {
+        self.layout.lock().row_styles.clone()
     }
 
     /// Dominant style of the first 1000 populated cells decides `Date`; otherwise the value types.
@@ -674,6 +759,12 @@ struct Parser<'a> {
     /// Shared-formula dependents whose master was not seen yet (resolved at the end).
     pending_deps: Vec<(u32, u32, u32)>,
     features: Vec<&'static str>,
+    /// `<mergeCell>` ranges as read (cleaned when the sheet ends).
+    merges: Vec<CellRange>,
+    merges_over: bool,
+    bad_merge_refs: usize,
+    col_runs: Vec<(Col, Col, StyleId)>,
+    row_styles: Vec<(Row, StyleId)>,
     /// Depth of `extLst` elements around the current position.
     ext_depth: u32,
     /// Capture of the `<conditionalFormatting>` element being read.
@@ -801,6 +892,11 @@ impl<'a> Parser<'a> {
             skip_row: false,
             pending_deps: Vec::new(),
             features: Vec::new(),
+            merges: Vec::new(),
+            merges_over: false,
+            bad_merge_refs: 0,
+            col_runs: Vec::new(),
+            row_styles: Vec::new(),
             ext_depth: 0,
             cf_cap: None,
             keep: SheetKeep::default(),
@@ -1122,6 +1218,22 @@ impl<'a> Parser<'a> {
             ));
             self.feature("unreadable cells (skipped while loading)");
         }
+        let (merges, bad_merges) = clean_merges(std::mem::take(&mut self.merges));
+        if bad_merges + self.bad_merge_refs > 0 || self.merges_over {
+            w.push(format!(
+                "sheet '{}': {} invalid, overlapping or excess merged ranges were ignored",
+                self.sheet.name,
+                bad_merges + self.bad_merge_refs + self.merges_over as usize
+            ));
+        }
+        let mut rows = std::mem::take(&mut self.row_styles);
+        rows.sort_by_key(|r| r.0);
+        rows.dedup_by_key(|r| r.0);
+        *self.sheet.layout.lock() = Layout {
+            merges,
+            col_styles: clean_col_runs(std::mem::take(&mut self.col_runs)),
+            row_styles: rows,
+        };
         self.book.warnings.lock().extend(w);
         *self.sheet.features.lock() = std::mem::take(&mut self.features);
         let cf = std::mem::take(&mut self.cf_bytes);
@@ -1187,8 +1299,12 @@ impl<'a> Parser<'a> {
                 }
             }
             b"col" => {
+                let (mut min, mut max, mut style) = (None, None, 0);
                 for a in e.attributes().with_checks(false).flatten() {
                     match a.key.local_name().as_ref() {
+                        b"min" => min = attr_u32(&a.value),
+                        b"max" => max = attr_u32(&a.value),
+                        b"style" => style = attr_u32(&a.value).unwrap_or(0),
                         b"hidden" if matches!(a.value.as_ref(), b"1" | b"true") => {
                             self.feature("hidden columns")
                         }
@@ -1197,6 +1313,38 @@ impl<'a> Parser<'a> {
                         }
                         _ => {}
                     }
+                }
+                if let (Some(min), Some(max)) = (min, max) {
+                    let st = self.book.styles.map(style);
+                    let last = MAX_COLS_XLSX - 1;
+                    if st != 0
+                        && min >= 1
+                        && min <= max
+                        && min - 1 <= last
+                        && self.col_runs.len() < MAX_COLS_XLSX as usize
+                    {
+                        self.col_runs.push((min - 1, (max - 1).min(last), st));
+                    }
+                }
+            }
+            b"mergeCell" if self.ext_depth == 0 => {
+                let range = e
+                    .attributes()
+                    .with_checks(false)
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == b"ref")
+                    .and_then(|a| parse_range_ref(&a.value));
+                match range {
+                    Some((r0, c0, r1, c1)) if self.merges.len() < MAX_MERGES => {
+                        self.merges.push(CellRange {
+                            r0: r0.min(r1) as Row,
+                            c0: c0.min(c1),
+                            r1: r0.max(r1) as Row,
+                            c1: c0.max(c1),
+                        });
+                    }
+                    Some(_) => self.merges_over = true,
+                    None => self.bad_merge_refs += 1,
                 }
             }
             b"dimension" => {
@@ -1212,7 +1360,6 @@ impl<'a> Parser<'a> {
                     self.dim_rows = parse_cell_ref(last).map(|(r, _)| r + 1);
                 }
             }
-            b"mergeCells" => self.feature("merged cells"),
             b"extLst" => {
                 if !empty {
                     self.ext_depth += 1;
@@ -1275,9 +1422,12 @@ impl<'a> Parser<'a> {
 
     fn begin_row(&mut self, e: &BytesStart<'_>) -> PResult {
         let mut row = None;
+        let (mut rstyle, mut custom) = (0, false);
         for a in e.attributes().with_checks(false).flatten() {
             match a.key.local_name().as_ref() {
                 b"r" => row = attr_u32(&a.value),
+                b"s" => rstyle = attr_u32(&a.value).unwrap_or(0),
+                b"customFormat" => custom = matches!(a.value.as_ref(), b"1" | b"true"),
                 b"hidden" if matches!(a.value.as_ref(), b"1" | b"true") => {
                     self.feature("hidden rows")
                 }
@@ -1297,6 +1447,12 @@ impl<'a> Parser<'a> {
                 self.cur_row = r;
                 self.next_row = r + 1;
                 self.skip_row = false;
+                if custom && rstyle != 0 && self.row_styles.len() < MAX_ROWS_XLSX as usize {
+                    let st = self.book.styles.map(rstyle);
+                    if st != 0 {
+                        self.row_styles.push((r as Row, st));
+                    }
+                }
             }
             None => self.skip_row = true,
         }
