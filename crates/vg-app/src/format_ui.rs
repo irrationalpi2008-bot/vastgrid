@@ -249,9 +249,13 @@ fn palette(ui: &mut Ui, none_label: &str) -> Option<Option<[u8; 3]>> {
 
 /// A button of the bar that can be "on".
 fn toggle(ui: &mut Ui, text: RichText, on: bool, tip: &str) -> bool {
-    ui.add(egui::Button::new(text).selected(on).min_size(egui::vec2(22.0, 0.0)))
-        .on_hover_text(tip)
-        .clicked()
+    ui.add(
+        egui::Button::new(text)
+            .selected(on)
+            .min_size(egui::vec2(22.0, 0.0)),
+    )
+    .on_hover_text(tip)
+    .clicked()
 }
 
 /// Toolbar state (what the colour buttons apply, the format painter, the dialog).
@@ -345,7 +349,12 @@ impl FormatUi {
                     ..StylePatch::default()
                 }));
             }
-            if toggle(ui, RichText::new("I").italics(), x.italic, "Italic (Ctrl+I)") {
+            if toggle(
+                ui,
+                RichText::new("I").italics(),
+                x.italic,
+                "Italic (Ctrl+I)",
+            ) {
                 out.push(patch(StylePatch {
                     italic: Some(!x.italic),
                     ..StylePatch::default()
@@ -410,11 +419,8 @@ impl FormatUi {
             let fl = self.fill_color;
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), egui::Sense::click());
             if ui.is_rect_visible(rect) {
-                ui.painter().rect_filled(
-                    rect.shrink2(egui::vec2(3.0, 4.0)),
-                    2.0,
-                    color32(fl),
-                );
+                ui.painter()
+                    .rect_filled(rect.shrink2(egui::vec2(3.0, 4.0)), 2.0, color32(fl));
             }
             if resp.on_hover_text("Fill colour").clicked() {
                 out.push(patch(StylePatch {
@@ -509,7 +515,10 @@ impl FormatUi {
             }
             ui.menu_button(if merged { "Merge*" } else { "Merge" }, |ui| {
                 for (label, a) in [
-                    ("Merge & Center", FormatAction::Merge(MergeKind::MergeCenter)),
+                    (
+                        "Merge & Center",
+                        FormatAction::Merge(MergeKind::MergeCenter),
+                    ),
                     ("Merge Cells", FormatAction::Merge(MergeKind::Merge)),
                     ("Merge Across", FormatAction::Merge(MergeKind::Across)),
                     ("Unmerge Cells", FormatAction::Unmerge),
@@ -631,12 +640,7 @@ impl FormatDialog {
             border_op: None,
             border_style: BorderStyle::Thin,
             border_color: None,
-            font_name: fmt
-                .xf
-                .font_name
-                .as_deref()
-                .unwrap_or_default()
-                .to_string(),
+            font_name: fmt.xf.font_name.as_deref().unwrap_or_default().to_string(),
             cur: fmt,
         }
     }
@@ -681,7 +685,12 @@ impl FormatDialog {
         let code = self.code();
         let was = NumFmtKind::detect(self.initial.numfmt.as_deref());
         let now = (self.kind, self.decimals);
-        if code != self.initial.numfmt.clone().unwrap_or_else(|| "General".into())
+        if code
+            != self
+                .initial
+                .numfmt
+                .clone()
+                .unwrap_or_else(|| "General".into())
             && (was != now || self.kind == NumFmtKind::Custom)
         {
             out.push(FormatAction::Number(code));
@@ -703,11 +712,7 @@ impl FormatDialog {
     }
 
     /// Draws the dialog body (inside the app's modal). `check` validates custom codes.
-    pub fn ui(
-        &mut self,
-        ui: &mut Ui,
-        check: &dyn Fn(&str) -> Result<(), String>,
-    ) -> DialogOutcome {
+    pub fn ui(&mut self, ui: &mut Ui, check: &dyn Fn(&str) -> Result<(), String>) -> DialogOutcome {
         ui.horizontal(|ui| {
             for (t, l) in [
                 (DialogTab::Number, "Number"),
@@ -738,7 +743,8 @@ impl FormatDialog {
         ui.horizontal(|ui| {
             let ok = ui.button("OK");
             let cancel = ui.button("Cancel");
-            let typing = ui.memory(|m| m.focused().is_some()) && !ok.has_focus() && !cancel.has_focus();
+            let typing =
+                ui.memory(|m| m.focused().is_some()) && !ok.has_focus() && !cancel.has_focus();
             if ok.clicked() || (enter && !typing) {
                 if self.kind == NumFmtKind::Custom {
                     if let Err(e) = check(&self.custom) {
@@ -950,11 +956,7 @@ mod tests {
         for k in NumFmtKind::ALL {
             for d in [0usize, 2, 5] {
                 let Some(code) = k.code(d) else { continue };
-                assert!(
-                    doc.check_numfmt(&code).is_ok(),
-                    "{} {d}: {code}",
-                    k.label()
-                );
+                assert!(doc.check_numfmt(&code).is_ok(), "{} {d}: {code}", k.label());
             }
         }
     }

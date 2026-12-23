@@ -652,6 +652,64 @@ fn csv_budgets() {
     dir.close();
 }
 
+/// Scrolling a million-row CSV whose first columns are formatted (bold, italic, underline and
+/// strikethrough on whole columns: every visible cell takes the rich text path) stays within
+/// the same frame budget as plain text.
+#[test]
+fn csv_formatted_budgets() {
+    let _serial = serial();
+    let mb = env_u64("VG_BUDGET_FORMAT_MB", 128).max(1);
+    let frames = env_u64("VG_BUDGET_FRAMES", 300) as usize;
+    let dir = ScratchDir::new();
+    let path = dir.path().join("formatted.csv");
+    let gen = csvgen::generate(&path, mb << 20, 0x0bad_5eed).expect("write CSV");
+    println!(
+        "[budget] formatted: {} rows x {} cols ({:.0} MB)",
+        gen.rows,
+        csvgen::COLS,
+        gen.bytes as f64 / (1 << 20) as f64
+    );
+    let (mut b, _s) = start(
+        Args {
+            file: Some(PathBuf::from(&path)),
+            demo: None,
+        },
+        "csv formatted",
+    );
+    let wait = Instant::now();
+    while b.indexing() && wait.elapsed() < Duration::from_secs(60) {
+        b.frame();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    // Whole columns A..D: select them (Ctrl+Space on a range), then format.
+    b.h.state_mut().grid.sel = vg_grid::Selection {
+        anchor: vg_grid::Cursor::new(0, 0),
+        active: vg_grid::Cursor::new(0, 3),
+        extra: Vec::new(),
+        cursor: None,
+    };
+    b.frame();
+    push_key(&mut b, Key::Space, Modifiers::COMMAND);
+    b.frame();
+    for key in [Key::B, Key::I, Key::U, Key::Num5] {
+        push_key(&mut b, key, Modifiers::COMMAND);
+        b.frame();
+    }
+    b.frame();
+    let sh = b.app().host().expect("open").cell_format(1_000, 1);
+    assert!(sh.xf.bold && sh.xf.italic && sh.xf.strike, "{sh:?}");
+    let t = Instant::now();
+    let run = scroll_workload(&mut b, frames, 0x5eed_0004);
+    run.print("csv formatted");
+    run.check("csv formatted scrolling");
+    println!(
+        "[budget] formatted: scroll workload took {:.0} ms",
+        ms(t.elapsed())
+    );
+    drop(b);
+    dir.close();
+}
+
 /// A temporary directory removed on drop (including during a panic) with retries: on Windows
 /// a file stays undeletable while a detached worker still maps it, and a 1 GB CSV must not
 /// be leaked silently nor turn a passing run into a failure.

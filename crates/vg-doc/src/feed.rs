@@ -418,8 +418,8 @@ impl SheetFeed for SaveFeed<'_> {
         let n = self.rows();
         let cols = 0..self.cols();
         let defaults = SrcDefaults::new(&*self.data.src);
-        let defaults = (!defaults.is_empty() && !self.data.overlay.structurally_edited())
-            .then_some(defaults);
+        let defaults =
+            (!defaults.is_empty() && !self.data.overlay.structurally_edited()).then_some(defaults);
         let mut i = 0u64;
         while i < n {
             if cancel.is_cancelled() {

@@ -63,7 +63,10 @@ fn every_attribute_is_set_read_and_undone() {
         assert_eq!(xf.font_name.as_deref(), Some("Arial"));
         assert_eq!(xf.font_color, Some([1, 2, 3]));
         assert_eq!(xf.fill, Some([4, 5, 6]));
-        assert_eq!((xf.halign, xf.valign, xf.indent), (HAlign::Center, VAlign::Top, 2));
+        assert_eq!(
+            (xf.halign, xf.valign, xf.indent),
+            (HAlign::Center, VAlign::Top, 2)
+        );
     }
     assert_eq!(d.cell_xf(S0, 0, 0), CellXf::default());
     assert_eq!(d.cell_xf(S0, 3, 1), CellXf::default());
@@ -90,7 +93,8 @@ fn patches_compose_and_noops_record_nothing() {
     assert!(xf.bold && xf.italic);
     // Setting what is already set (and what is default on an unformatted cell) is no step.
     d.set_style(S0, rng(0, 0, 0, 0), &bold()).unwrap();
-    d.set_style(S0, rng(3, 1, 3, 1), &StylePatch::default()).unwrap();
+    d.set_style(S0, rng(3, 1, 3, 1), &StylePatch::default())
+        .unwrap();
     assert!(d.undo());
     let xf = d.cell_xf(S0, 0, 0);
     assert!(xf.bold && !xf.italic, "one undo = one operation");
@@ -103,7 +107,8 @@ fn patches_compose_and_noops_record_nothing() {
 fn whole_column_is_one_entry_on_a_huge_sheet() {
     let mut d = doc(300_000, 3);
     let t = Instant::now();
-    d.set_style(S0, rng(0, 1, u64::MAX / 2, 1), &bold()).unwrap();
+    d.set_style(S0, rng(0, 1, u64::MAX / 2, 1), &bold())
+        .unwrap();
     assert!(t.elapsed().as_millis() < 500, "took {:?}", t.elapsed());
     let l = layer(&d);
     assert_eq!(l.cols.len(), 1);
@@ -150,7 +155,8 @@ fn newest_of_row_and_column_wins() {
         fill: Some(Some(c)),
         ..StylePatch::default()
     };
-    d.set_style(S0, rng(0, 1, u64::MAX / 2, 1), &fill([1, 1, 1])).unwrap();
+    d.set_style(S0, rng(0, 1, u64::MAX / 2, 1), &fill([1, 1, 1]))
+        .unwrap();
     d.set_style(S0, rng(7, 0, 7, 2), &fill([2, 2, 2])).unwrap();
     // Whole rows of a big sheet: (7, 1) is where they cross.
     assert_eq!(d.cell_xf(S0, 7, 1).fill, Some([2, 2, 2]));
@@ -170,7 +176,8 @@ fn too_large_partial_ranges_are_refused() {
 fn borders_outline_all_inner_none() {
     let mut d = doc(10, 5);
     let thin = Border::new(BorderStyle::Thin, Some([9, 9, 9]));
-    d.set_borders(S0, rng(1, 1, 3, 3), BorderOp::Outline, thin).unwrap();
+    d.set_borders(S0, rng(1, 1, 3, 3), BorderOp::Outline, thin)
+        .unwrap();
     let b = |d: &Document, r, c| d.cell_xf(S0, r, c).borders;
     assert_eq!(b(&d, 1, 1).left, thin);
     assert_eq!(b(&d, 1, 1).top, thin);
@@ -185,13 +192,15 @@ fn borders_outline_all_inner_none() {
     assert!(d.redo());
 
     let thick = Border::new(BorderStyle::Thick, None);
-    d.set_borders(S0, rng(1, 1, 3, 3), BorderOp::Inner, thick).unwrap();
+    d.set_borders(S0, rng(1, 1, 3, 3), BorderOp::Inner, thick)
+        .unwrap();
     assert_eq!(b(&d, 2, 2).right, thick);
     assert_eq!(b(&d, 1, 1).bottom, thick);
     assert_eq!(b(&d, 3, 3).right, thin, "outline kept");
     assert!(b(&d, 3, 3).bottom == thin);
 
-    d.set_borders(S0, rng(1, 1, 3, 3), BorderOp::All, thin).unwrap();
+    d.set_borders(S0, rng(1, 1, 3, 3), BorderOp::All, thin)
+        .unwrap();
     assert_eq!(b(&d, 2, 2).left, thin);
     d.set_borders(S0, rng(0, 0, 9, 4), BorderOp::None, Border::default())
         .unwrap();
@@ -208,7 +217,11 @@ fn outline_of_a_whole_column_is_cheap() {
     d.set_borders(S0, rng(0, 1, u64::MAX / 2, 1), BorderOp::Outline, thin)
         .unwrap();
     let l = layer(&d);
-    assert!(l.cells.len() < 10 && l.cols.len() == 1, "{} cells", l.cells.len());
+    assert!(
+        l.cells.len() < 10 && l.cols.len() == 1,
+        "{} cells",
+        l.cells.len()
+    );
     assert_eq!(d.cell_xf(S0, 123_456, 1).borders.left, thin);
     assert_eq!(d.cell_xf(S0, 123_456, 1).borders.right, thin);
     assert!(d.cell_xf(S0, 123_456, 1).borders.top.is_none());
@@ -235,7 +248,10 @@ fn merge_keeps_top_left_value_and_undoes() {
     assert_eq!(w.merges[0].text, g.edit_text(1, 1).replace('\n', " "));
     assert!(d.undo());
     assert!(d.merges(S0).is_empty());
-    assert_eq!(d.grid(S0).edit_text(2, 2), win(&d, 2..3, 2..3).get(2, 2).unwrap().0);
+    assert_eq!(
+        d.grid(S0).edit_text(2, 2),
+        win(&d, 2..3, 2..3).get(2, 2).unwrap().0
+    );
     assert_ne!(d.grid(S0).edit_text(2, 2), "", "values come back");
     assert!(d.redo());
     assert_eq!(d.merges(S0).len(), 1);
@@ -245,10 +261,13 @@ fn merge_keeps_top_left_value_and_undoes() {
 fn merge_across_unmerge_and_overlaps() {
     let mut d = doc(6, 4);
     d.merge(S0, rng(0, 0, 2, 1), MergeKind::Across).unwrap();
-    assert_eq!(d.merges(S0), vec![rng(0, 0, 0, 1), rng(1, 0, 1, 1), rng(2, 0, 2, 1)]);
+    assert_eq!(
+        d.merges(S0),
+        vec![rng(0, 0, 0, 1), rng(1, 0, 1, 1), rng(2, 0, 2, 1)]
+    );
     // Merging a range that overlaps merges replaces them.
     d.merge(S0, rng(1, 0, 3, 3), MergeKind::Merge).unwrap();
-    assert_eq!(d.merges(S0), vec![rng(0, 0, 0, 1), rng(1, 0, 3, 3), ]);
+    assert_eq!(d.merges(S0), vec![rng(0, 0, 0, 1), rng(1, 0, 3, 3),]);
     d.unmerge(S0, rng(2, 2, 2, 2)).unwrap();
     assert_eq!(d.merges(S0), vec![rng(0, 0, 0, 1)]);
     // Unmerging nothing records nothing.
@@ -264,8 +283,10 @@ fn merge_across_unmerge_and_overlaps() {
 fn merge_and_center_centres_and_keeps_outer_borders() {
     let mut d = doc(4, 4);
     let thin = Border::new(BorderStyle::Thin, None);
-    d.set_borders(S0, rng(0, 0, 1, 2), BorderOp::Outline, thin).unwrap();
-    d.merge(S0, rng(0, 0, 1, 2), MergeKind::MergeCenter).unwrap();
+    d.set_borders(S0, rng(0, 0, 1, 2), BorderOp::Outline, thin)
+        .unwrap();
+    d.merge(S0, rng(0, 0, 1, 2), MergeKind::MergeCenter)
+        .unwrap();
     let xf = d.cell_xf(S0, 0, 0);
     assert_eq!(xf.halign, HAlign::Center);
     assert_eq!(xf.borders.left, thin);
@@ -334,7 +355,8 @@ fn structural_edits_move_formats_and_merges() {
 #[test]
 fn column_edits_move_column_formats_and_merges() {
     let mut d = doc(300_000, 4);
-    d.set_style(S0, rng(0, 2, u64::MAX / 2, 2), &bold()).unwrap();
+    d.set_style(S0, rng(0, 2, u64::MAX / 2, 2), &bold())
+        .unwrap();
     d.merge(S0, rng(1, 1, 1, 2), MergeKind::Merge).unwrap();
     d.insert_cols(S0, 0, 1).unwrap();
     assert!(d.cell_xf(S0, 77, 3).bold);
@@ -382,7 +404,11 @@ fn style_ids_are_shared_between_equal_formats() {
     d.set_style(S0, rng(0, 0, 3, 0), &bold()).unwrap();
     let n = d.shared.style_sheet().xfs.len();
     d.set_style(S0, rng(0, 1, 3, 1), &bold()).unwrap();
-    assert_eq!(d.shared.style_sheet().xfs.len(), n, "same format, same entry");
+    assert_eq!(
+        d.shared.style_sheet().xfs.len(),
+        n,
+        "same format, same entry"
+    );
     let l = layer(&d);
     assert_eq!(l.cells.get(&(0, 0)), l.cells.get(&(0, 1)));
 }
@@ -393,9 +419,6 @@ fn value_edits_do_not_touch_formats() {
     d.set_style(S0, rng(1, 1, 1, 1), &bold()).unwrap();
     d.set_cell(S0, 1, 1, "hello").unwrap();
     assert!(d.cell_xf(S0, 1, 1).bold);
-    assert_eq!(
-        win(&d, 1..2, 1..2).get(1, 1).unwrap().0,
-        "hello"
-    );
+    assert_eq!(win(&d, 1..2, 1..2).get(1, 1).unwrap().0, "hello");
     let _ = Value::Empty;
 }

@@ -522,7 +522,11 @@ mod tests {
             (Key::Num3, CTRL | SHIFT, Some(Format(FormatCmd::Date))),
             (Key::Num2, CTRL | SHIFT, Some(Format(FormatCmd::Time))),
             (Key::Num1, CTRL | SHIFT, Some(Format(FormatCmd::Number))),
-            (Key::Backtick, CTRL | SHIFT, Some(Format(FormatCmd::General))),
+            (
+                Key::Backtick,
+                CTRL | SHIFT,
+                Some(Format(FormatCmd::General)),
+            ),
             (Key::B, CTRL | SHIFT, None),
             (Key::B, CTRL | ALT, None),
             (Key::T, CTRL, None),

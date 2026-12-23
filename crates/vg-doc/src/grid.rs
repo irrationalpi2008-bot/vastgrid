@@ -167,7 +167,12 @@ impl Sheet {
         let (data, logical, blocks, has_view) = {
             let Ok(st) = self.state.read() else { return };
             let logical: Vec<Row> = rows.clone().map(|r| st.logical_row(r)).collect();
-            (st.data.clone(), logical, st.blocks.clone(), st.view.is_some())
+            (
+                st.data.clone(),
+                logical,
+                st.blocks.clone(),
+                st.view.is_some(),
+            )
         };
         let src_rows = data.src_rows();
         let defaults = crate::overlay::SrcDefaults::new(&*data.src);
@@ -309,7 +314,8 @@ impl Sheet {
         out: &mut CellWindow,
     ) {
         for m in data.merges().iter() {
-            let hit = m.r0 < rows.end && m.r1 >= rows.start && m.c0 < cols.end && m.c1 >= cols.start;
+            let hit =
+                m.r0 < rows.end && m.r1 >= rows.start && m.c0 < cols.end && m.c1 >= cols.start;
             if !hit {
                 continue;
             }

@@ -489,15 +489,29 @@ impl Selection {
 mod tests {
     #[test]
     fn selection_snaps_to_merged_cells() {
-        let m = CellRange { r0: 2, c0: 1, r1: 4, c1: 2 };
+        let m = CellRange {
+            r0: 2,
+            c0: 1,
+            r1: 4,
+            c1: 2,
+        };
         let mut s = Selection::cell(3, 2);
         s.fit_merges(&[m]);
-        assert_eq!(s, Selection::cell(2, 1), "a click inside goes to the top-left cell");
+        assert_eq!(
+            s,
+            Selection::cell(2, 1),
+            "a click inside goes to the top-left cell"
+        );
         let mut s = Selection::cell(0, 0);
         s.fit_merges(&[m]);
         assert_eq!(s, Selection::cell(0, 0));
         // A range touching a merge grows to cover it (repeatedly, for chained merges).
-        let m2 = CellRange { r0: 4, c0: 2, r1: 6, c1: 4 };
+        let m2 = CellRange {
+            r0: 4,
+            c0: 2,
+            r1: 6,
+            c1: 4,
+        };
         let mut s = Selection::cell(0, 0);
         s.active = Cursor::new(2, 1);
         s.fit_merges(&[m, m2]);

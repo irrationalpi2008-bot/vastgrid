@@ -54,7 +54,8 @@ fn formats_and_merges_survive_an_xlsx_round_trip() {
     let mut doc = Document::new_empty(noop());
     for r in 0..6 {
         for c in 0..4 {
-            doc.set_cell(S0, r, c, &format!("{}", r * 10 + c as u64)).unwrap();
+            doc.set_cell(S0, r, c, &format!("{}", r * 10 + c as u64))
+                .unwrap();
         }
     }
     let all = StylePatch {
@@ -78,7 +79,8 @@ fn formats_and_merges_survive_an_xlsx_round_trip() {
         Border::new(BorderStyle::Thick, Some([0, 0, 255])),
     )
     .unwrap();
-    doc.merge(S0, rng(4, 0, 5, 1), MergeKind::MergeCenter).unwrap();
+    doc.merge(S0, rng(4, 0, 5, 1), MergeKind::MergeCenter)
+        .unwrap();
     // Whole column: written as a column style, read back for empty cells too.
     doc.set_style(
         S0,
@@ -130,7 +132,14 @@ fn csv_save_ignores_formats() {
     .unwrap();
     doc.merge(S0, rng(0, 0, 0, 1), MergeKind::Merge).unwrap();
     let out = dir.path().join("f.csv");
-    save(&mut doc, &out, SaveFormat::Csv { delimiter: b',', bom: false });
+    save(
+        &mut doc,
+        &out,
+        SaveFormat::Csv {
+            delimiter: b',',
+            bom: false,
+        },
+    );
     let s = std::fs::read_to_string(&out).unwrap();
     assert!(s.contains('1'), "{s:?}");
     assert!(!s.contains("<"), "{s:?}");

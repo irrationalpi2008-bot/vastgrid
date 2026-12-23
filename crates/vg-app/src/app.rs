@@ -6,6 +6,9 @@ use crate::clipboard::{tsv_to_html, EguiClipboard, SystemClipboard};
 use crate::filter::{FilterDialog, FilterOutcome};
 use crate::find_replace::{FindOutcome, FindReplace};
 use crate::fmt::{group_digits, short_number};
+use crate::format_ui::{
+    toggle_patch, DialogOutcome, DialogTab, FormatAction, FormatDialog, FormatUi, NumFmtKind,
+};
 use crate::grid_view::{selected_ranges, GridAction, GridView, Palette, MAC};
 use crate::host::{
     same_clipboard, unsupported, DemoHost, DocumentHost, EditOp, HostEvent, PasteKind, SaveKind,
@@ -14,11 +17,8 @@ use crate::host::{
 use crate::insert_delete::{
     direct_op, InsDelDialog, InsDelKind, InsDelOp, InsDelOutcome, CONFIRM_LIMIT,
 };
-use crate::keymap::{FormatCmd, grid_command, shortcut_label, Command};
+use crate::keymap::{grid_command, shortcut_label, Command, FormatCmd};
 use crate::notifier::EguiNotifier;
-use crate::format_ui::{
-    toggle_patch, DialogOutcome, DialogTab, FormatAction, FormatDialog, FormatUi, NumFmtKind,
-};
 use crate::paste_special::{PasteSpecialDialog, PasteSpecialOutcome};
 use crate::save_guard::{open_warning, save_action, SaveAction};
 use crate::settings::{Settings, ThemeChoice};

@@ -985,10 +985,7 @@ fn shift_style(l: &StyleLayer, data: &LogicalTable, ax: AxisEdit) -> StyleLayer 
     } else {
         rekey_cols(&mut n.cols, ax);
     }
-    let moved: Vec<CellRange> = merges
-        .iter()
-        .filter_map(|m| shift_range(*m, ax))
-        .collect();
+    let moved: Vec<CellRange> = merges.iter().filter_map(|m| shift_range(*m, ax)).collect();
     n.merges = Some(Arc::new(moved));
     n
 }

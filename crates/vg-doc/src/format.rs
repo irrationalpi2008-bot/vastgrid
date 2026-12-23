@@ -10,7 +10,7 @@
 //! Number formats are separate (`Document::set_numfmt`, `Overlay::fmt`).
 use crate::overlay::{Key, LogicalTable, StyleLayer};
 use crate::undo::{Change, Command};
-use crate::{poisoned, Document, DocError, MAX_CELL_OP};
+use crate::{poisoned, DocError, Document, MAX_CELL_OP};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vg_core::{
@@ -397,7 +397,9 @@ impl Document {
             return;
         }
         let cmd = if cmds.len() == 1 {
-            cmds.into_iter().next().unwrap_or(Command::Group(Vec::new()))
+            cmds.into_iter()
+                .next()
+                .unwrap_or(Command::Group(Vec::new()))
         } else {
             Command::Group(cmds)
         };
@@ -430,7 +432,12 @@ impl Document {
 
     /// Gives every cell of `range` the format `xf` as a whole (format painter, clear formats).
     /// One undo step.
-    pub fn set_xf(&mut self, sheet: SheetId, range: CellRange, xf: &CellXf) -> Result<(), DocError> {
+    pub fn set_xf(
+        &mut self,
+        sheet: SheetId,
+        range: CellRange,
+        xf: &CellXf,
+    ) -> Result<(), DocError> {
         self.set_xf_ranges(sheet, &[range], xf)
     }
 
@@ -519,10 +526,9 @@ impl Document {
         // (sub-range, patch) pieces, applied in order as one step.
         let mut pieces: Vec<(CellRange, StylePatch)> = Vec::new();
         match op {
-            BorderOp::None => pieces.push((
-                range,
-                line(Some(none), Some(none), Some(none), Some(none)),
-            )),
+            BorderOp::None => {
+                pieces.push((range, line(Some(none), Some(none), Some(none), Some(none))))
+            }
             BorderOp::All => pieces.push((
                 range,
                 line(Some(border), Some(border), Some(border), Some(border)),
@@ -551,11 +557,15 @@ impl Document {
                     }
                 }
             }
-            BorderOp::Left => pieces.push((sub(r0, r1, c0, c1), line(Some(border), None, None, None))),
+            BorderOp::Left => {
+                pieces.push((sub(r0, r1, c0, c1), line(Some(border), None, None, None)))
+            }
             BorderOp::Right => {
                 pieces.push((sub(r0, r1, c0, c1), line(None, Some(border), None, None)))
             }
-            BorderOp::Top => pieces.push((sub(r0, r1, c0, c1), line(None, None, Some(border), None))),
+            BorderOp::Top => {
+                pieces.push((sub(r0, r1, c0, c1), line(None, None, Some(border), None)))
+            }
             BorderOp::Bottom => {
                 pieces.push((sub(r0, r1, c0, c1), line(None, None, None, Some(border))))
             }
@@ -579,9 +589,7 @@ impl Document {
         };
         let r = st.logical_row(view_row);
         let d = crate::overlay::SrcDefaults::new(&*st.data.src);
-        let id = st
-            .data
-            .style_with(st.data.src_rows(), r, col, Some(&d));
+        let id = st.data.style_with(st.data.src_rows(), r, col, Some(&d));
         self.shared.xf(id)
     }
 
@@ -647,7 +655,11 @@ impl Document {
                     ));
                 }
                 (range.r0..=range.r1)
-                    .map(|r| CellRange { r0: r, r1: r, ..range })
+                    .map(|r| CellRange {
+                        r0: r,
+                        r1: r,
+                        ..range
+                    })
                     .collect()
             }
         };
@@ -667,7 +679,8 @@ impl Document {
                     if (r, c) == (p.r0, p.c0) {
                         continue;
                     }
-                    let src_nonempty = r < data.src_rows() && data.src_value(r, c) != vg_core::Value::Empty;
+                    let src_nonempty =
+                        r < data.src_rows() && data.src_value(r, c) != vg_core::Value::Empty;
                     let old_e = data.edit(r, c).cloned();
                     if old_e.is_none() && !src_nonempty {
                         continue;
@@ -698,12 +711,14 @@ impl Document {
         }
         let mut style_ch = Vec::new();
         for p in &pieces {
-            let corner = |r: Row, c: Col| self.shared.xf(data.style_with(
-                data.src_rows(),
-                r,
-                c,
-                Some(&crate::overlay::SrcDefaults::new(&*data.src)),
-            ));
+            let corner = |r: Row, c: Col| {
+                self.shared.xf(data.style_with(
+                    data.src_rows(),
+                    r,
+                    c,
+                    Some(&crate::overlay::SrcDefaults::new(&*data.src)),
+                ))
+            };
             let (tr, bl) = (corner(p.r0, p.c1), corner(p.r1, p.c0));
             let br = corner(p.r1, p.c1);
             let patch = StylePatch {
@@ -726,10 +741,7 @@ impl Document {
             }
         }
         style_ch.push(StyleChange {
-            merges: Some((
-                data.overlay.style.merges.clone(),
-                Some(Arc::new(new)),
-            )),
+            merges: Some((data.overlay.style.merges.clone(), Some(Arc::new(new)))),
             ..StyleChange::default()
         });
         for ch in style_ch {

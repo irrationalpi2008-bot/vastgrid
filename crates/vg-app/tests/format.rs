@@ -246,8 +246,7 @@ fn custom_number_format_is_validated() {
     let (_d, p) = csv();
     let mut ui = open(&p);
     ui.cell(1, 1);
-    ui.h
-        .get_all_by_role(egui::accesskit::Role::ComboBox)
+    ui.h.get_all_by_role(egui::accesskit::Role::ComboBox)
         .next()
         .unwrap()
         .click();
@@ -264,19 +263,27 @@ fn custom_number_format_is_validated() {
 fn csv_save_warns_that_formatting_is_lost() {
     let (_d, p) = csv();
     let mut ui = open(&p);
-    let plain = ui.h.state().host().unwrap().dropped_before_save(SaveKind::Csv);
-    assert_eq!(plain, Some(Vec::new()), "an unformatted CSV saves without a warning");
+    let plain =
+        ui.h.state()
+            .host()
+            .unwrap()
+            .dropped_before_save(SaveKind::Csv);
+    assert_eq!(
+        plain,
+        Some(Vec::new()),
+        "an unformatted CSV saves without a warning"
+    );
     ui.cell(1, 1);
     ui.press(Command::Format(FormatCmd::Bold), Key::B);
-    let d = ui
-        .h
-        .state()
-        .host()
-        .unwrap()
-        .dropped_before_save(SaveKind::Csv)
-        .unwrap();
+    let d =
+        ui.h.state()
+            .host()
+            .unwrap()
+            .dropped_before_save(SaveKind::Csv)
+            .unwrap();
     assert!(
-        d.iter().any(|e| e.contains("formatting") && e.contains("CSV")),
+        d.iter()
+            .any(|e| e.contains("formatting") && e.contains("CSV")),
         "{d:?}"
     );
 }

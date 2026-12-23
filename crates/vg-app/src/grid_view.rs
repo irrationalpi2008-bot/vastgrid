@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use vg_core::{
-    BorderStyle, Borders, CellFlags, CellRange, CellRef, CellWindow, CellXf, Col, DisplayCell, Shape,
-    Underline, VAlign,
+    BorderStyle, Borders, CellFlags, CellRange, CellRef, CellWindow, CellXf, Col, DisplayCell,
+    Shape, Underline, VAlign,
 };
 use vg_grid::{
     autofit_from_window, fill_target, handle_bounds, handle_hit, toggle_reference, Cursor,
@@ -400,12 +400,7 @@ fn border_px(s: BorderStyle) -> f32 {
 
 /// Adds the borders of the cell rect `rc` to `mesh` (lines sit just inside the edges).
 fn push_borders(mesh: &mut Mesh, rc: Rect, b: &Borders, auto: Color32, clip: Rect) {
-    let edges = [
-        (&b.left, 0u8),
-        (&b.right, 1),
-        (&b.top, 2),
-        (&b.bottom, 3),
-    ];
+    let edges = [(&b.left, 0u8), (&b.right, 1), (&b.top, 2), (&b.bottom, 3)];
     for (e, side) in edges {
         if e.is_none() {
             continue;
@@ -421,15 +416,9 @@ fn push_borders(mesh: &mut Mesh, rc: Rect, b: &Borders, auto: Color32, clip: Rec
         let line = |off: f32, t: f32| -> Rect {
             match side {
                 0 => Rect::from_min_size(pos2(rc.min.x + off, rc.min.y), vec2(t, rc.height())),
-                1 => Rect::from_min_size(
-                    pos2(rc.max.x - off - t, rc.min.y),
-                    vec2(t, rc.height()),
-                ),
+                1 => Rect::from_min_size(pos2(rc.max.x - off - t, rc.min.y), vec2(t, rc.height())),
                 2 => Rect::from_min_size(pos2(rc.min.x, rc.min.y + off), vec2(rc.width(), t)),
-                _ => Rect::from_min_size(
-                    pos2(rc.min.x, rc.max.y - off - t),
-                    vec2(rc.width(), t),
-                ),
+                _ => Rect::from_min_size(pos2(rc.min.x, rc.max.y - off - t), vec2(rc.width(), t)),
             }
         };
         let mut add = |r: Rect| {
