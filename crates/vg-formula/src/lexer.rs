@@ -24,6 +24,9 @@ pub(crate) enum Tok {
         book: crate::ExtBook,
         sheet: Option<String>,
     },
+    /// 3D sheet prefix (`Sheet1:Sheet3!` or `'Jan 2024:Mar 2024'!`): first and last sheet,
+    /// unquoted/unescaped. Sheet names cannot contain ':', so a quoted prefix with one is 3D.
+    Sheets(String, String),
     /// Single punctuation / operator: one of `+ - * / ^ & = < > % : , ; ( ) { } @`
     /// or the two-char operators `<= >= <>` (encoded as `L G N`).
     Op(char),
@@ -128,9 +131,21 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             if s.is_empty() {
                 return Err(err("empty sheet name", start));
             }
-            match split_ext_quoted(&s).map_err(|m| err(m, start))? {
-                Some((book, sheet)) => Tok::ExtSheet { book, sheet },
-                None => Tok::Sheet(s),
+            // A quoted prefix with '[' is an external reference (checked before ':': a
+            // range of sheets in another workbook is not supported); only then does a ':'
+            // make a 3D prefix of this workbook (sheet names cannot hold one).
+            if let Some((book, sheet)) = split_ext_quoted(&s).map_err(|m| err(m, start))? {
+                Tok::ExtSheet { book, sheet }
+            } else {
+                match s.split_once(':') {
+                    Some((a, b)) => {
+                        if a.is_empty() || b.is_empty() || b.contains(':') {
+                            return Err(err("invalid 3D sheet range", start));
+                        }
+                        Tok::Sheets(a.to_string(), b.to_string())
+                    }
+                    None => Tok::Sheet(s),
+                }
             }
         } else if c == '#' {
             let rest = &src[i..];
@@ -161,7 +176,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             // optional LAMBDA parameter `[name]` (told apart by the parser).
             let end = bracket_end(src, i).ok_or_else(|| err("unclosed '['", start))?;
             let body = src[i + 1..end - 1].to_string();
-            if let Some((tok, after)) = ext_prefix(src, &body, end) {
+            if let Some((tok, after)) = ext_prefix(src, &body, end).map_err(|m| err(m, start))? {
                 i = after;
                 tok
             } else {
@@ -198,6 +213,11 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                     Some(book) => Tok::ExtSheet { book, sheet: None },
                     None => Tok::Sheet(w.to_string()),
                 }
+            } else if let Some((w2, end)) = sheet_range_end(src, w, i) {
+                // `Sheet1:Sheet3!`: a 3D prefix of two names that need no quotes.
+                let t = Tok::Sheets(w.to_string(), w2.to_string());
+                i = end;
+                t
             } else {
                 Tok::Word(w.to_string())
             }
@@ -308,30 +328,71 @@ fn split_ext_quoted(s: &str) -> Result<ExtQuoted, &'static str> {
 }
 
 /// An unquoted external prefix after the bracket group `body` that ends at `end`:
-/// `[1]Sheet1!` or `[1]!`. Returns the token and the offset after the `!`.
-fn ext_prefix(src: &str, body: &str, end: usize) -> Option<(Tok, usize)> {
+/// `[1]Sheet1!` or `[1]!`. Returns the token and the offset after the `!`. A range of sheets
+/// of another workbook (`[1]Sheet1:Sheet3!`) is an error: not supported.
+fn ext_prefix(src: &str, body: &str, end: usize) -> Result<Option<(Tok, usize)>, &'static str> {
     if body.is_empty() || body.contains(['[', ']', '\'']) || has_spoofing_chars(body) {
-        return None;
+        return Ok(None);
     }
     let b = src.as_bytes();
     if b.get(end) == Some(&b'!') {
         let book = ext_book("", body);
-        return Some((Tok::ExtSheet { book, sheet: None }, end + 1));
+        return Ok(Some((Tok::ExtSheet { book, sheet: None }, end + 1)));
     }
-    let mut j = end;
+    let word_end = |from: usize| {
+        let mut j = from;
+        while let Some(ch) = src[j..].chars().next() {
+            if is_word_char(ch) && ch != '$' && ch != '?' {
+                j += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        j
+    };
+    let j = word_end(end);
+    if j > end && b.get(j) == Some(&b'!') {
+        let book = ext_book("", body);
+        let sheet = Some(src[end..j].to_string());
+        return Ok(Some((Tok::ExtSheet { book, sheet }, j + 1)));
+    }
+    if j > end && b.get(j) == Some(&b':') {
+        let k = word_end(j + 1);
+        if k > j + 1 && b.get(k) == Some(&b'!') {
+            return Err("3D references into another workbook are not supported");
+        }
+    }
+    Ok(None)
+}
+
+/// For the word `w` that ends at `i`: when `:name!` follows immediately (`Sheet1:Sheet3!`)
+/// and neither name would need quotes (so `A1:Sheet2!B2` stays a range between a cell and a
+/// sheet-qualified cell), the second name and the end of the `!`.
+fn sheet_range_end<'s>(src: &'s str, w: &str, i: usize) -> Option<(&'s str, usize)> {
+    if src.as_bytes().get(i) != Some(&b':') {
+        return None;
+    }
+    let j0 = i + 1;
+    let first = src[j0..].chars().next()?;
+    if !is_word_start(first) {
+        return None;
+    }
+    let mut j = j0;
     while let Some(ch) = src[j..].chars().next() {
-        if is_word_char(ch) && ch != '$' && ch != '?' {
+        if is_word_char(ch) {
             j += ch.len_utf8();
         } else {
             break;
         }
     }
-    if j > end && b.get(j) == Some(&b'!') {
-        let book = ext_book("", body);
-        let sheet = Some(src[end..j].to_string());
-        return Some((Tok::ExtSheet { book, sheet }, j + 1));
+    let w2 = &src[j0..j];
+    if src.as_bytes().get(j) != Some(&b'!')
+        || crate::parse::needs_quote(w)
+        || crate::parse::needs_quote(w2)
+    {
+        return None;
     }
-    None
+    Some((w2, j + 1))
 }
 
 /// End (exclusive) of the bracket group starting with the `[` at `i`, nested groups included;

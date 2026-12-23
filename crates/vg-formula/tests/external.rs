@@ -506,12 +506,48 @@ fn whole_column_reads_of_a_hostile_cache_are_bounded_and_reused() {
 
 #[test]
 fn sheet_ranges_into_another_workbook_are_not_supported() {
+    // Quoted and unquoted, with the book by number or by file: never a 3D reference, never
+    // a sheet literally named "Sheet1:Sheet3" or "[1]A".
     for f in [
         "'[1]Sheet1:Sheet3'!A1",
+        "[1]Sheet1:Sheet3!A1",
+        "[1]Sheet1:Sheet3!A1:B2",
+        "'[1]A:B'!X1",
+        "SUM('[1]Sheet1:Sheet3'!A1:B2)",
         "'C:\\d\\[Book2.xlsx]Sheet1:Sheet3'!A1:B2",
+        "[Book2.xlsx]Sheet1:Sheet3!A1",
     ] {
-        assert!(parse(f, &ctx()).is_err(), "{f}");
+        let e = parse(f, &ctx());
+        assert!(e.is_err(), "{f}: {e:?}");
     }
+    // They are reported as unsupported, so a stored formula keeps its cached value.
+    let p = Prov::default();
+    let e = eng(&[book("Book2.xlsx")]);
+    assert_eq!(
+        e.unsupported(&p, "'[1]Sheet1:Sheet3'!A1"),
+        Some(Unsupported::Syntax)
+    );
+    assert_eq!(
+        e.unsupported(&p, "[1]Sheet1:Sheet3!A1"),
+        Some(Unsupported::Syntax)
+    );
+    // Local 3D references and external references around them are unaffected.
+    for (f, three_d) in [
+        ("Sheet1:Sheet2!A1", true),
+        ("'Sheet1:Sheet2'!A1:B2", true),
+        ("[1]Sheet1!A1", false),
+        ("'[1]My Sheet'!A1:B2", false),
+    ] {
+        match parse(f, &ctx()).unwrap() {
+            Expr::Ref(r) => assert_eq!(r.is_3d(), three_d, "{f}"),
+            Expr::External(_) => assert!(!three_d, "{f}"),
+            other => panic!("{f}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        rt("SUM(Sheet1:Sheet2!A1)+[1]Sheet1!A1"),
+        "SUM(Sheet1:Sheet2!A1)+[1]Sheet1!A1"
+    );
 }
 
 #[test]

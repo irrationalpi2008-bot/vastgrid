@@ -92,6 +92,10 @@ pub(crate) struct Ev<'a> {
     pub aborted: Cell<bool>,
     /// References resolved during evaluation (dynamic dependency discovery).
     pub deps: RefCell<Vec<SheetRange>>,
+    /// The ranges of `deps` read through a 3D reference (one per covered sheet). A structural
+    /// edit does not rewrite a 3D reference, so the engine indexes even their single cells as
+    /// ranges, to find their readers when the cells move.
+    pub cube_deps: RefCell<Vec<SheetRange>>,
     /// A volatile function was called.
     pub volatile: Cell<bool>,
     /// Offset applied to relative references (formula blocks evaluate one template).
@@ -120,7 +124,26 @@ pub(crate) enum R {
     V(Value),
     Ref(SheetRange),
     Union(Vec<SheetRange>),
+    /// A 3D reference: the same range on each sheet of a span, in tab order. Only the
+    /// functions in [`CUBE_FUNCTIONS`] take it (one reference argument per sheet); anywhere
+    /// else it is `#VALUE!`.
+    ///
+    /// Unverified: whether Excel shows `#VALUE!` or `#REF!` for a 3D reference outside those
+    /// functions (`=Sheet1:Sheet3!A1`, `=Sheet1:Sheet3!A1+1`, `=INDEX(Sheet1:Sheet3!A1:B2,1)`)
+    /// has not been checked against Excel; one recollection says `#REF!`. The golden cases
+    /// in `testdata/formula/ref3d.toml` are marked `unverified` accordingly.
+    Cube(Vec<SheetRange>),
 }
+
+/// Functions that accept 3D references (Excel's documented list plus the legacy names of the
+/// same statistics, and Excel 365's VSTACK/HSTACK, which stack the sheets in tab order): each
+/// sheet's range is passed as its own argument, which for these functions means the same as
+/// one argument over every sheet.
+pub(crate) const CUBE_FUNCTIONS: [&str; 24] = [
+    "AVERAGE", "AVERAGEA", "COUNT", "COUNTA", "HSTACK", "MAX", "MAXA", "MIN", "MINA", "PRODUCT",
+    "STDEV", "STDEV.P", "STDEV.S", "STDEVA", "STDEVP", "STDEVPA", "SUM", "VAR", "VAR.P", "VAR.S",
+    "VARA", "VARP", "VARPA", "VSTACK",
+];
 
 fn verr(e: ErrorKind) -> Value {
     Value::Error(e)
@@ -417,6 +440,7 @@ impl<'a> Ev<'a> {
             cancel: None,
             aborted: Cell::new(false),
             deps: RefCell::new(Vec::new()),
+            cube_deps: RefCell::new(Vec::new()),
             volatile: Cell::new(false),
             shift: (0, 0),
             dynamic: false,
@@ -447,7 +471,7 @@ impl<'a> Ev<'a> {
             // A multi-cell result is implicitly intersected with the formula's cell (#VALUE!
             // when they share no row/column), as in Excel's file (non-spilling) semantics.
             R::Ref(sr) => self.intersect_value(&sr),
-            R::Union(_) => verr(ErrorKind::Value),
+            R::Union(_) | R::Cube(_) => verr(ErrorKind::Value),
         };
         match v {
             Value::Empty => Value::Number(0.0),
@@ -462,7 +486,7 @@ impl<'a> Ev<'a> {
         let v = match self.eval(e, false, true) {
             R::V(v) => v,
             R::Ref(sr) => self.ref_array_full(&sr),
-            R::Union(_) => verr(ErrorKind::Value),
+            R::Union(_) | R::Cube(_) => verr(ErrorKind::Value),
         };
         finish_dynamic(v)
     }
@@ -523,38 +547,56 @@ impl<'a> Ev<'a> {
         }))
     }
 
-    pub(crate) fn resolve(&self, r: &RefExpr) -> Result<SheetRange, ErrorKind> {
-        let shifted;
-        let r = if self.wrap {
-            shifted = RefExpr {
-                sheet: r.sheet.clone(),
-                kind: crate::names::wrap_kind(
-                    &r.kind,
-                    CellRef {
-                        row: self.shift.0 as u64,
-                        col: self.shift.1 as u32,
-                    },
-                ),
-            };
-            &shifted
+    /// `r` moved by the evaluator's shift (a defined name's relative references); None when
+    /// it leaves the grid.
+    fn shifted<'r>(&self, r: &'r RefExpr) -> Option<std::borrow::Cow<'r, RefExpr>> {
+        use std::borrow::Cow;
+        if self.wrap {
+            Some(Cow::Owned(r.with_kind(crate::names::wrap_kind(
+                &r.kind,
+                CellRef {
+                    row: self.shift.0 as u64,
+                    col: self.shift.1 as u32,
+                },
+            ))))
         } else if self.shift != (0, 0) {
-            match crate::shift::shift_ref_kind(&r.kind, self.shift.0, self.shift.1) {
-                Some(kind) => {
-                    shifted = RefExpr {
-                        sheet: r.sheet.clone(),
-                        kind,
-                    };
-                    &shifted
-                }
-                None => return Err(ErrorKind::Ref),
-            }
+            crate::shift::shift_ref_kind(&r.kind, self.shift.0, self.shift.1)
+                .map(|kind| Cow::Owned(r.with_kind(kind)))
         } else {
-            r
-        };
-        let sheet = match &r.sheet {
-            None => self.sheet,
-            Some(name) => self.p.sheet_id(name).ok_or(ErrorKind::Ref)?,
-        };
+            Some(Cow::Borrowed(r))
+        }
+    }
+
+    /// The sheets a reference covers, first to last in tab order (one for an ordinary
+    /// reference); `#REF!` when a named sheet does not exist.
+    pub(crate) fn ref_sheets(&self, r: &RefExpr) -> Result<(SheetId, SheetId), ErrorKind> {
+        crate::sheet_span(self.p, self.sheet, r).ok_or(ErrorKind::Ref)
+    }
+
+    pub(crate) fn resolve(&self, r: &RefExpr) -> Result<SheetRange, ErrorKind> {
+        let r = self.shifted(r).ok_or(ErrorKind::Ref)?;
+        let (sheet, _) = self.ref_sheets(&r)?;
+        Ok(self.resolve_on(&r, sheet))
+    }
+
+    /// A 3D reference resolved on every sheet it covers.
+    fn resolve_3d(&self, r: &RefExpr) -> Result<Vec<SheetRange>, ErrorKind> {
+        let r = self.shifted(r).ok_or(ErrorKind::Ref)?;
+        let (lo, hi) = self.ref_sheets(&r)?;
+        let v: Vec<SheetRange> = (lo.0..=hi.0)
+            .map(|s| self.resolve_on(&r, SheetId(s)))
+            .collect();
+        let mut cube = self.cube_deps.borrow_mut();
+        for sr in &v {
+            if cube.len() < 4096 && !cube.contains(sr) {
+                cube.push(*sr);
+            }
+        }
+        Ok(v)
+    }
+
+    /// The range of `r` on `sheet` (registered as a dependency).
+    fn resolve_on(&self, r: &RefExpr, sheet: SheetId) -> SheetRange {
         let range = match &r.kind {
             RefKind::Cell { row, col } => CellRange {
                 r0: row.idx,
@@ -600,7 +642,7 @@ impl<'a> Ev<'a> {
         };
         let sr = SheetRange { sheet, range };
         self.dep(sr);
-        Ok(sr)
+        sr
     }
 
     /// The cell a reference implicitly intersects to: itself when single-cell, else the cell
@@ -691,7 +733,7 @@ impl<'a> Ev<'a> {
                     self.ref_array(&sr)
                 }
             }
-            R::Union(_) => verr(ErrorKind::Value),
+            R::Union(_) | R::Cube(_) => verr(ErrorKind::Value),
         }
     }
 
@@ -713,6 +755,10 @@ impl<'a> Ev<'a> {
             Expr::Err(k) => R::V(verr(*k)),
             Expr::Missing => R::V(Value::Empty),
             Expr::Name(n) => self.name_value(n, sc),
+            Expr::Ref(r) if r.is_3d() => match self.resolve_3d(r) {
+                Ok(v) => R::Cube(v),
+                Err(k) => R::V(verr(k)),
+            },
             Expr::Ref(r) => match self.resolve(r) {
                 Ok(sr) => R::Ref(sr),
                 Err(k) => R::V(verr(k)),
@@ -779,6 +825,7 @@ impl<'a> Ev<'a> {
         match r {
             R::Ref(sr) => Ok(vec![sr]),
             R::Union(v) => Ok(v),
+            R::Cube(_) => Err(ErrorKind::Value),
             R::V(Value::Error(e)) => Err(e),
             R::V(_) => Err(ErrorKind::Value),
         }
@@ -924,7 +971,9 @@ impl<'a> Ev<'a> {
     /// Evaluates the arguments of a registered function. A union keeps its areas as separate
     /// reference arguments only when it is the last argument of a variadic function (so no
     /// positional argument moves); anywhere else it is passed as one combined array argument.
-    fn eval_args(&self, args: &[Expr], variadic: bool) -> Vec<Arg> {
+    /// A 3D reference becomes one reference argument per sheet when `cube` (the function
+    /// takes 3D references, see [`CUBE_FUNCTIONS`]); otherwise the call is `#VALUE!` (Err).
+    fn eval_args(&self, args: &[Expr], variadic: bool, cube: bool) -> Result<Vec<Arg>, ErrorKind> {
         let mut av: Vec<Arg> = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             if let Expr::Missing = a {
@@ -938,9 +987,11 @@ impl<'a> Ev<'a> {
                     av.extend(v.into_iter().map(Arg::Ref));
                 }
                 R::Union(v) => av.push(Arg::Val(self.union_array(&v))),
+                R::Cube(v) if cube => av.extend(v.into_iter().map(Arg::Ref)),
+                R::Cube(_) => return Err(ErrorKind::Value),
             }
         }
-        av
+        Ok(av)
     }
 
     fn external_query(&self, name: &str, x: &crate::ExtRef) -> Value {
@@ -1023,6 +1074,7 @@ impl<'a> Ev<'a> {
                 match self.eval(a0, false, false) {
                     R::Ref(sr) => return self.index_ref(&[sr], &args[1..]),
                     R::Union(v) => return self.index_ref(&v, &args[1..]),
+                    R::Cube(_) => return R::V(verr(ErrorKind::Value)),
                     R::V(v) => first = Some(Arg::Val(v)),
                 }
             }
@@ -1030,6 +1082,7 @@ impl<'a> Ev<'a> {
                 return R::V(match self.eval(a0, false, false) {
                     R::Ref(_) => Value::Number(1.0),
                     R::Union(v) => Value::Number(v.len() as f64),
+                    R::Cube(_) => verr(ErrorKind::Value),
                     R::V(Value::Error(e)) => verr(e),
                     R::V(_) => verr(ErrorKind::Value),
                 });
@@ -1037,13 +1090,14 @@ impl<'a> Ev<'a> {
             _ => {}
         }
         let variadic = spec.max_args == 255;
-        let mut av = match first {
-            Some(a) => {
-                let mut av = vec![a];
-                av.extend(self.eval_args(&args[1..], variadic));
-                av
-            }
-            None => self.eval_args(args, variadic),
+        let cube = CUBE_FUNCTIONS.contains(&name);
+        let rest = match first {
+            Some(_) => &args[1..],
+            None => args,
+        };
+        let mut av = match self.eval_args(rest, variadic, cube) {
+            Ok(v) => first.into_iter().chain(v).collect::<Vec<Arg>>(),
+            Err(k) => return R::V(verr(k)),
         };
         if self.aborted.get() {
             return R::V(verr(ErrorKind::Calc));
@@ -1700,7 +1754,7 @@ pub(crate) fn parse_r1c1(s: &str, at: CellRef) -> Option<Expr> {
         ((None, Some(c0)), Some((None, Some(c1)))) => RefKind::Cols { c0, c1 },
         _ => return None,
     };
-    Some(Expr::Ref(RefExpr { sheet, kind }))
+    Some(Expr::Ref(RefExpr::new(sheet, kind)))
 }
 
 impl EvalCtx for Ev<'_> {

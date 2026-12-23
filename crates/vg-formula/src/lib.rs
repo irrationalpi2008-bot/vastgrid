@@ -68,6 +68,38 @@ pub fn reads_tables(e: &Expr, reads_table: &dyn Fn(&str) -> bool) -> bool {
     false
 }
 
+/// The sheets the reference `r` of a formula on sheet `own` covers, first to last in tab
+/// order (`SheetId` order): one sheet for an ordinary reference, the span between its
+/// endpoints (either way round) for a 3D one. None when a named sheet does not exist.
+pub(crate) fn sheet_span(
+    p: &dyn CellProvider,
+    own: SheetId,
+    r: &RefExpr,
+) -> Option<(SheetId, SheetId)> {
+    sheet_span_of(p, own, &r.sheet, &r.sheet_end)
+}
+
+/// [`sheet_span`] of a reference given by its sheet names.
+///
+/// Relies on `SheetId` order being workbook tab order (true while sheets cannot be inserted,
+/// deleted or moved). Sheet operations must keep that, or change this lookup; see
+/// ARCHITECTURE.md §7 for how Excel adjusts 3D references when sheets change.
+pub(crate) fn sheet_span_of(
+    p: &dyn CellProvider,
+    own: SheetId,
+    sheet: &Option<String>,
+    sheet_end: &Option<String>,
+) -> Option<(SheetId, SheetId)> {
+    match (sheet, sheet_end) {
+        (None, _) => Some((own, own)),
+        (Some(a), None) => p.sheet_id(a).map(|s| (s, s)),
+        (Some(a), Some(b)) => {
+            let (x, y) = (p.sheet_id(a)?, p.sheet_id(b)?);
+            Some((x.min(y), x.max(y)))
+        }
+    }
+}
+
 /// Intersection of two ranges.
 pub(crate) fn util_intersect(a: CellRange, b: CellRange) -> Option<CellRange> {
     let r0 = a.r0.max(b.r0);
@@ -129,8 +161,9 @@ pub enum Unsupported {
     /// A function that is neither built in nor a special form (add-in, cube, web, pivot and
     /// other unimplemented functions).
     Function,
-    /// A 3D reference (`Sheet1:Sheet3!A1`, `Sheet1!A1:Sheet2!B2`), a reference to a sheet
-    /// the workbook does not have, or an external reference to a link it does not have.
+    /// A range between references on different sheets (`Sheet1!A1:Sheet2!B2`), a reference
+    /// (3D endpoints included) to a sheet the workbook does not have, or an external
+    /// reference to a link it does not have.
     Reference,
     /// A structured reference to a table the engine does not know ([`Engine::set_tables`]).
     Table,
@@ -143,7 +176,7 @@ impl Unsupported {
             Unsupported::Syntax => "formulas the engine cannot read",
             Unsupported::DefinedName => "undefined or circular names",
             Unsupported::Function => "unsupported functions",
-            Unsupported::Reference => "3D, external or unresolvable sheet references",
+            Unsupported::Reference => "external or unresolvable sheet references",
             Unsupported::Table => "references to unknown tables",
         }
     }
@@ -182,8 +215,13 @@ pub enum RefKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefExpr {
-    /// None = current sheet; Some("My Sheet") unquoted name.
+    /// None = current sheet; Some("My Sheet") unquoted name. For a 3D reference the first
+    /// sheet as written.
     pub sheet: Option<String>,
+    /// Last sheet of a 3D reference as written (`Sheet1:Sheet3!A1`, `'Jan:Mar'!B2`); the
+    /// reference covers every sheet between `sheet` and this one in workbook tab order (either
+    /// way round). None for an ordinary reference. Only set together with `sheet`.
+    pub sheet_end: Option<String>,
     pub kind: RefKind,
 }
 
@@ -217,6 +255,31 @@ pub struct ExtRef {
     /// Sheet of the other workbook; None only for a workbook-scoped name.
     pub sheet: Option<String>,
     pub target: ExtTarget,
+}
+
+impl RefExpr {
+    /// A reference on one sheet (`sheet` None: the formula's own).
+    pub fn new(sheet: Option<String>, kind: RefKind) -> RefExpr {
+        RefExpr {
+            sheet,
+            sheet_end: None,
+            kind,
+        }
+    }
+
+    /// Whether this is a 3D reference (it spans sheets `sheet` to `sheet_end`).
+    pub fn is_3d(&self) -> bool {
+        self.sheet_end.is_some()
+    }
+
+    /// The same reference (same sheets) with another `kind`.
+    pub fn with_kind(&self, kind: RefKind) -> RefExpr {
+        RefExpr {
+            sheet: self.sheet.clone(),
+            sheet_end: self.sheet_end.clone(),
+            kind,
+        }
+    }
 }
 
 /// Canonical syntax tree. Precedence (high to low): invocation `f(1)(2)`; ':' ' ' ','; unary
@@ -542,8 +605,9 @@ impl Engine {
     }
     /// The contents of `range` moved (rows or columns were inserted or deleted there): dirty
     /// the formulas that read a RANGE intersecting it (whole columns and rows included),
-    /// transitively. Readers of single cells there are not touched: their references follow
-    /// the cells they read.
+    /// transitively, and the formulas that read a cell there through a 3D reference (a
+    /// structural edit of one sheet does not rewrite those). Readers of other single cells
+    /// there are not touched: their references follow the cells they read.
     pub fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
         self.inner.mark_range_readers_changed(s, range)
     }

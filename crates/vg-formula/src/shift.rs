@@ -44,10 +44,7 @@ pub(crate) fn shift_ref_kind(k: &RefKind, dr: i64, dc: i64) -> Option<RefKind> {
 pub(crate) fn shift_expr(e: &Expr, dr: i64, dc: i64) -> Expr {
     match e {
         Expr::Ref(r) => match shift_ref_kind(&r.kind, dr, dc) {
-            Some(kind) => Expr::Ref(RefExpr {
-                sheet: r.sheet.clone(),
-                kind,
-            }),
+            Some(kind) => Expr::Ref(r.with_kind(kind)),
             None => Expr::Err(ErrorKind::Ref),
         },
         // Copying a formula moves the relative parts of a reference into another workbook too.
@@ -107,7 +104,10 @@ pub(crate) fn shift_formula(src: &str, dr: i64, dc: i64) -> Result<String, Parse
     let not_call = |k: usize| k + 1 >= n || toks[k + 1].t != Tok::Op('(');
     while i < n {
         // Candidate start (a sheet prefix is kept verbatim).
-        let start_ref = if matches!(toks[i].t, Tok::Sheet(_) | Tok::ExtSheet { .. }) {
+        let start_ref = if matches!(
+            toks[i].t,
+            Tok::Sheet(_) | Tok::Sheets(..) | Tok::ExtSheet { .. }
+        ) {
             i + 1
         } else {
             i
