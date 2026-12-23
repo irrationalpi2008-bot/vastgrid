@@ -1152,7 +1152,7 @@ mod tests {
         let mut m = Mock::new();
         m.set("B3", vn(1.0)).set("B4", vn(2.0)).set("C4", vn(3.0));
         let a = r("A1:D6");
-        let v = m.call("TRIMRANGE", &[a.clone()]);
+        let v = m.call("TRIMRANGE", std::slice::from_ref(&a));
         assert_eq!(
             v,
             arrv(vec![vec![vn(1.0), Value::Empty], vec![vn(2.0), vn(3.0)]])

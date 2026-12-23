@@ -269,6 +269,8 @@ const FINANCE: &[&str] = &[
     "MDURATION",
     "NOMINAL",
     "NPER",
+    "ODDFPRICE",
+    "ODDFYIELD",
     "ODDLPRICE",
     "ODDLYIELD",
     "PDURATION",
