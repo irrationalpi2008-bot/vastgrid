@@ -96,6 +96,25 @@ fn n(x: f64) -> Value {
 }
 
 #[test]
+fn isformula_and_formulatext_see_engine_formulas() {
+    let p = Prov::default();
+    p.set("A1", n(2.0));
+    let mut e = eng();
+    e.set_formula(S, at("B1"), "A1*10").unwrap();
+    e.set_formula(S, at("C1"), "ISFORMULA(B1)").unwrap();
+    e.set_formula(S, at("C2"), "ISFORMULA(A1)").unwrap();
+    e.set_formula(S, at("C3"), "FORMULATEXT(B1)").unwrap();
+    e.set_formula(S, at("C4"), "FORMULATEXT(A1)").unwrap();
+    assert_eq!(e.ensure(&p, S, at("C1")), Value::Bool(true));
+    assert_eq!(e.ensure(&p, S, at("C2")), Value::Bool(false));
+    assert_eq!(e.ensure(&p, S, at("C3")), Value::Text("=A1*10".into()));
+    assert_eq!(
+        e.ensure(&p, S, at("C4")),
+        Value::Error(vg_core::ErrorKind::NA)
+    );
+}
+
+#[test]
 fn simple_and_mark_changed() {
     let p = Prov::default();
     p.set("A1", n(2.0));

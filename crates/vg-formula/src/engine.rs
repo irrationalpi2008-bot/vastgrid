@@ -529,6 +529,17 @@ impl ParHost<'_> {
 }
 
 impl Host for ParHost<'_> {
+    fn formula_text(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Option<String> {
+        if let Some(fc) = self.cells.get(&(s, at)) {
+            return Some(fc.src.to_string());
+        }
+        if self.blocks.iter().any(|(bs, r)| *bs == s && r.contains(at)) {
+            // Block text needs the sequential engine: abort so it retries there.
+            self.fail(ev);
+        }
+        None
+    }
+
     fn cell(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Value {
         if let Some(fc) = self.cells.get(&(s, at)) {
             return match (&fc.value, fc.dirty) {
@@ -776,6 +787,10 @@ impl EHost<'_> {
 }
 
 impl Host for EHost<'_> {
+    fn formula_text(&self, _ev: &Ev<'_>, s: SheetId, at: CellRef) -> Option<String> {
+        self.e.formula_text(s, at)
+    }
+
     fn is_subtotal_cell(&self, s: SheetId, at: CellRef) -> bool {
         self.is_subtotal_cell_impl(s, at.row, at.col)
     }
