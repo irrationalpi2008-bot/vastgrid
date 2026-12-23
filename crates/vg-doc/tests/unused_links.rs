@@ -305,3 +305,56 @@ fn a_link_a_formula_that_does_not_parse_names_is_never_renumbered() {
     let rels = raw(&out, "xl/externalLinks/_rels/externalLink2.xml.rels").unwrap();
     assert!(rels.contains("Old.xlsx"), "{rels}");
 }
+
+#[test]
+fn vstack_of_an_external_3d_reference_stacks_every_sheet() {
+    let dir = tmp("vstack");
+    let mut doc = open_ready(&standard(&dir));
+    doc.set_cell(S0, 0, 2, "=VSTACK('[Q1.xlsx]Jan:Mar'!A1)")
+        .unwrap();
+    wait(&mut doc, |_| true);
+    for r in 0..3 {
+        assert_eq!(text(&doc, r, 2), "1", "row {r}");
+    }
+    assert_eq!(text(&doc, 3, 2), "");
+}
+
+#[test]
+fn formulas_of_a_filled_column_keep_their_link() {
+    let dir = tmp("fill");
+    let mut doc = open_ready(&standard(&dir));
+    // Link 3 is read by A2 only; fill it down (a block, not cells) and overwrite the first cell:
+    // the rest of the column still reads it.
+    let range = vg_core::CellRange {
+        r0: 1,
+        c0: 0,
+        r1: 200_000,
+        c1: 0,
+    };
+    doc.fill_down(S0, range).unwrap();
+    doc.set_cell(S0, 1, 0, "1").unwrap();
+    wait(&mut doc, |_| true);
+    let unused = doc.unused_links().unwrap();
+    assert_eq!(unused, vec![2]);
+    let out = dir.join("out.xlsx");
+    save(&mut doc, &out);
+    assert_eq!(link_parts(&out), 3);
+    let sheet = raw(&out, "xl/worksheets/sheet1.xml").unwrap();
+    assert!(
+        sheet.contains("[2]Data!C"),
+        "{}",
+        &sheet[300..900.min(sheet.len())]
+    );
+}
+
+#[test]
+fn a_removed_link_cannot_be_typed_again() {
+    let dir = tmp("typed");
+    let mut doc = open_ready(&standard(&dir));
+    assert_eq!(doc.remove_unused_links().unwrap(), 1);
+    assert!(doc.set_cell(S0, 5, 0, "=[2]Old!A1").is_err());
+    assert!(doc.set_cell(S0, 5, 0, "=[Old.xlsx]Old!A1").is_err());
+    let out = dir.join("out.xlsx");
+    save(&mut doc, &out);
+    assert_eq!(link_parts(&out), 3);
+}

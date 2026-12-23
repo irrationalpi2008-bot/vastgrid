@@ -736,3 +736,38 @@ fn whole_axis_reads_of_a_big_cache_do_not_rescan_it_per_evaluation() {
     // Rows too.
     assert_eq!(eval(&mut e, &p, "D1", "SUM([1]Sheet1!1:3)"), n(9.0));
 }
+
+#[test]
+fn stacking_functions_take_every_sheet_of_an_external_3d_reference() {
+    let p = Prov::default();
+    let mut e = eng(&[book("Book2.xlsx")]);
+    // Sheet1!A1 = 10 and 'My Sheet'!A1 = 7: two rows, as for a local 3D reference.
+    assert_eq!(
+        eval(&mut e, &p, "C1", "ROWS(VSTACK('[1]Sheet1:My Sheet'!A1))"),
+        n(2.0)
+    );
+    assert_eq!(
+        eval(&mut e, &p, "C2", "SUM(VSTACK('[1]Sheet1:My Sheet'!A1))"),
+        n(17.0)
+    );
+    assert_eq!(
+        eval(&mut e, &p, "C3", "COLUMNS(HSTACK('[1]Sheet1:My Sheet'!A1))"),
+        n(2.0)
+    );
+}
+
+#[test]
+fn a_spilling_vstack_of_an_external_3d_reference_stacks_every_sheet() {
+    let p = Prov::default();
+    let mut e = eng(&[book("Book2.xlsx")]);
+    assert_eq!(
+        eval(&mut e, &p, "E1", "VSTACK('[1]Sheet1:My Sheet'!A1)"),
+        n(10.0)
+    );
+    assert_eq!(e.value(S, at("E2")).unwrap(), n(7.0));
+    assert_eq!(
+        eval(&mut e, &p, "G1", "HSTACK('[1]Sheet1:My Sheet'!A1:A2)"),
+        n(10.0)
+    );
+    assert_eq!(e.value(S, at("H1")).unwrap(), n(7.0));
+}

@@ -440,6 +440,17 @@ fn link_use(
     for (sheet, _, text, _) in bracket_formulas(shared) {
         scan(&mut u, sheet, &text);
     }
+    // Filled-down columns keep one formula per block, not one per cell.
+    for sh in shared.sheet_list() {
+        let anchors: Vec<String> = sh
+            .state
+            .read()
+            .map(|st| st.blocks.iter().map(|b| b.anchor.clone()).collect())
+            .unwrap_or_default();
+        for a in anchors.iter().filter(|a| a.contains('[')) {
+            scan(&mut u, sh.id, a);
+        }
+    }
     // Formulas the engine does not take (text it cannot read) stay in the source as written:
     // they cannot be renumbered, so the links they name are pinned.
     let cancel = Cancel::new();
@@ -479,6 +490,18 @@ fn link_use(
 /// but its place in the numbering, until the file is saved.
 fn is_removed(b: &ExternalBook) -> bool {
     b.target.is_empty()
+}
+
+/// The first link number in formula `text` that names a link removed from this session.
+pub(crate) fn removed_link_in(text: &str, books: &[ExternalBook]) -> Option<u32> {
+    if !books.iter().any(is_removed) {
+        return None;
+    }
+    bracketed_numbers(text).into_iter().find(|n| {
+        books
+            .get((*n as usize).wrapping_sub(1))
+            .is_some_and(is_removed)
+    })
 }
 
 /// Links dropped from a saved file: the new number of each link (0-based position = old

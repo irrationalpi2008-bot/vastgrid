@@ -963,6 +963,11 @@ impl Document {
             return Ok(input.into());
         };
         let books = self.shared.externals();
+        if let Some(n) = links::removed_link_in(f, &books) {
+            return Err(DocError::Parse(format!(
+                "this workbook has no link '[{n}]' (it was removed)"
+            )));
+        }
         match vg_formula::resolve_external_books(f, &books) {
             Ok(t) if t == f => Ok(input.into()),
             Ok(t) => Ok(format!("={t}").into()),
