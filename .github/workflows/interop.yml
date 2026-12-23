@@ -1,0 +1,52 @@
+name: interop
+# Opens vastgrid's XLSX output with openpyxl and LibreOffice (scripts/interop). Not a required check.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    paths:
+      - "scripts/interop/**"
+      - "crates/vg-xlsx/**"
+      - "crates/vg-doc/**"
+      - ".github/workflows/interop.yml"
+permissions:
+  contents: read
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+jobs:
+  interop:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install LibreOffice and openpyxl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-calc
+          python3 -m pip install --user openpyxl
+      - name: Validator self-test
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus"
+          cargo run -q -p vg-doc --example interop_corpus -- "$RUNNER_TEMP/corpus" --no-big
+          python3 scripts/interop/selftest.py "$RUNNER_TEMP/corpus"
+      - name: Run the interop harness
+        run: python3 scripts/interop/run.py --corpus "$RUNNER_TEMP/corpus" --no-generate --report "$RUNNER_TEMP/interop-report.md"
+      - name: Report
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/interop-report.md" ] && cat "$RUNNER_TEMP/interop-report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: interop-corpus
+          path: |
+            ${{ runner.temp }}/corpus
+            ${{ runner.temp }}/interop-report.md

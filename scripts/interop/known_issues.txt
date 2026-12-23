@@ -1,0 +1,3 @@
+# Findings the harness reports but that are not vastgrid bugs (or are accepted for now).
+# One substring per line, matched against "<file> [<validator>] <message>". Lines starting with '#' are comments.
+# Keep this file short and justify every entry in the PR / README.

@@ -1252,6 +1252,7 @@ impl Scanner {
                     input: format!("={f}").into(),
                     value: Value::Empty,
                     formula: true,
+                    array: None,
                 };
                 return PreEdit::Edit(e, None);
             }
@@ -1264,6 +1265,7 @@ impl Scanner {
             input: input.into(),
             value,
             formula: false,
+            array: None,
         };
         PreEdit::Edit(e, auto)
     }
