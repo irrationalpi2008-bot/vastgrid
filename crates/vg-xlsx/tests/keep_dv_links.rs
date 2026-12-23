@@ -154,7 +154,7 @@ fn round_trip_keeps_validations_and_hyperlinks_in_schema_order() {
     assert_eq!(k2.sheets[0].validations, s.validations);
     assert_eq!(k2.sheets[0].hyperlinks, s.hyperlinks);
     // And writing that again changes nothing: the model is stable.
-    assert_eq!(rewrite(&again, Some(&k2)), out);
+    assert_same_parts(&rewrite(&again, Some(&k2)), &out);
 }
 
 #[test]

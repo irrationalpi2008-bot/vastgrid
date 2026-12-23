@@ -322,6 +322,45 @@ pub fn part(zip_bytes: &[u8], name: &str) -> String {
     s
 }
 
+/// Every part of a zip as `(name, content)` in archive order, with the wall-clock
+/// `dcterms:created`/`dcterms:modified` stamps of `docProps/core.xml` blanked: the writer stamps
+/// the save time (one-second resolution), so two saves can differ there when they straddle a
+/// second boundary, and the raw zip bytes with them.
+pub fn parts_sans_timestamps(zip_bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut z = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+    let mut out = Vec::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut d = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut d).unwrap();
+        if f.name() == "docProps/core.xml" {
+            let mut s = String::from_utf8(d).unwrap();
+            for tag in ["dcterms:created", "dcterms:modified"] {
+                let open = format!("<{tag} ");
+                if let Some(i) = s.find(&open) {
+                    let from = i + s[i..].find('>').unwrap() + 1;
+                    let to = from + s[from..].find('<').unwrap();
+                    s.replace_range(from..to, "");
+                }
+            }
+            d = s.into_bytes();
+        }
+        out.push((f.name().to_string(), d));
+    }
+    out
+}
+
+/// Asserts two saved packages hold the same parts, in the same order, with the same content
+/// (ignoring the save-time stamps; see [`parts_sans_timestamps`]).
+pub fn assert_same_parts(a: &[u8], b: &[u8]) {
+    let (a, b) = (parts_sans_timestamps(a), parts_sans_timestamps(b));
+    let names = |v: &[(String, Vec<u8>)]| v.iter().map(|p| p.0.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&a), names(&b), "part names/order differ");
+    for (x, y) in a.iter().zip(&b) {
+        assert!(x.1 == y.1, "part {} differs", x.0);
+    }
+}
+
 /// Rewrites `xl/_rels/workbook.xml.rels` of a `Book` package to add the sheetMetadata rel.
 pub fn add_metadata_rel(bytes: Vec<u8>) -> Vec<u8> {
     use std::io::Read;
