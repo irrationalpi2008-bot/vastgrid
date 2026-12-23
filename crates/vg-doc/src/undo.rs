@@ -272,10 +272,13 @@ pub fn set_cells(
         // formula, or a source formula it registered.
         let tracks = calc.f.tracks_source();
         // Targets that only change the number format leave the content (and so the engine)
-        // alone: table growth and format fills touch millions of such cells.
+        // alone: table growth and format fills touch millions of such cells. A formula is
+        // always entered again (a volatile one must recalculate when retyped as it was).
         let same: Vec<bool> = targets
             .iter()
-            .map(|(k, e, _)| st.data.edit(k.0, k.1) == e.as_ref())
+            .map(|(k, e, _)| {
+                st.data.edit(k.0, k.1) == e.as_ref() && !e.as_ref().is_some_and(|e| e.formula)
+            })
             .collect();
         let prev: Vec<bool> = targets
             .iter()

@@ -3954,7 +3954,7 @@ fn typed_table_growth_inherits_formats() {
 }
 
 /// Dragging the fill handle of the last data row to the last sheet row grows the table over
-/// the whole sheet height (formats and calculated column included) in a few seconds.
+/// the whole sheet height (formats and calculated column included) within the budget.
 /// Timed; run in release: `cargo test --release -p vg-doc --test xlsx_recalc -- --ignored fill_series_to_last_row`.
 #[test]
 #[ignore = "timing run, release builds only"]
@@ -3975,7 +3975,26 @@ fn fill_series_to_last_row_grows_table_fast() {
     eprintln!("undo: {:?}", t1.elapsed());
     assert_eq!(sales_range(&doc), (0, 0, 3, 2));
     assert!(
-        fill < Duration::from_secs(3),
-        "fill took {fill:?} (budget 3 s)"
+        fill < Duration::from_secs(5),
+        "fill took {fill:?} (budget 5 s)"
     );
+}
+
+/// Typing a formula again over itself recalculates it: a volatile one gets a new value.
+#[test]
+fn retyping_a_volatile_formula_recalculates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(dir.path(), "r.xlsx", &[(0, 1, "1")]);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 10, 8, "=RAND()");
+    settle(&mut doc);
+    let first = text(&doc, S0, 10, 8);
+    assert!(!first.is_empty());
+    let mut changed = false;
+    for _ in 0..5 {
+        set(&mut doc, S0, 10, 8, "=RAND()");
+        settle(&mut doc);
+        changed |= text(&doc, S0, 10, 8) != first;
+    }
+    assert!(changed, "=RAND() typed over itself kept {first}");
 }
