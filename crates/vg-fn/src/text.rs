@@ -431,12 +431,24 @@ fn thai_number(n: u64) -> String {
 fn bahttext(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     lift(c, a, 1, &|v| {
         let go = || -> R<Value> {
-            let x = to_num(&v[0])?;
-            if x.abs() >= 1e15 {
+            if matches!(v[0], Value::Bool(_)) {
                 return Err(ErrorKind::Value);
             }
-            let total = (x.abs() * 100.0).round() as u64;
-            let (baht, satang) = (total / 100, total % 100);
+            let x = to_num(&v[0])?;
+            // Excel holds 15 significant digits: round to them first, then round to whole
+            // satang like ROUND (decimal, half away from zero) and split baht / satang.
+            let y: f64 = format!("{:.14e}", x.abs()).parse().unwrap_or(f64::INFINITY);
+            if y >= 1e15 {
+                return Err(ErrorKind::Value);
+            }
+            let y = crate::math::round_digits(y, 2, crate::math::RoundMode::HalfAway);
+            let mut baht = y.trunc() as u64;
+            let mut satang = ((y - y.trunc()) * 100.0).round() as u64;
+            if satang >= 100 {
+                baht += 1;
+                satang -= 100;
+            }
+            let total = baht * 100 + satang;
             let mut out = String::new();
             if x < 0.0 && total > 0 {
                 out.push_str("ลบ");
@@ -1934,7 +1946,27 @@ mod tests {
         assert_eq!(bt(0.01), "หนึ่งสตางค์");
         assert_eq!(bt(0.21), "ยี่สิบเอ็ดสตางค์");
         assert_eq!(bt(-5.0), "ลบห้าบาทถ้วน");
+        // Half satang rounds like ROUND (ROUND(1.005,2) = 1.01), not on the binary product.
+        assert_eq!(bt(1.005), "หนึ่งบาทหนึ่งสตางค์");
         assert_eq!(bt(2.005), "สองบาทหนึ่งสตางค์");
+        assert_eq!(bt(0.995), "หนึ่งบาทถ้วน");
+        assert_eq!(bt(-1.005), "ลบหนึ่งบาทหนึ่งสตางค์");
+        assert_eq!(bt(0.004), "ศูนย์บาทถ้วน");
+        // 15 significant digits: no spurious satang on large amounts.
+        assert_eq!(
+            bt(999_999_999_999_999.0),
+            format!(
+                "เก้าร้อยเก้าสิบเก้าล้าน{g}ล้าน{g}บาทถ้วน",
+                g = "เก้าแสนเก้าหมื่นเก้าพันเก้าร้อยเก้าสิบเก้า"
+            )
+        );
+        assert_eq!(bt(123_456_789_012_345.67), bt(123_456_789_012_346.0));
+        assert!(bt(123_456_789_012_345.67).ends_with("บาทถ้วน"));
+        assert_eq!(bt(99_999_999_999_999.99), bt(1e14));
+        assert_eq!(
+            m.call("BAHTTEXT", &[b(true)]),
+            Value::Error(vg_core::ErrorKind::Value)
+        );
         assert_eq!(bt(1_000_000.0), "หนึ่งล้านบาทถ้วน");
         assert_eq!(bt(1_000_001.0), "หนึ่งล้านเอ็ดบาทถ้วน");
         assert_eq!(bt(2_500_000.0), "สองล้านห้าแสนบาทถ้วน");
