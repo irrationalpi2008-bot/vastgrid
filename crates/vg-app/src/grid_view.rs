@@ -80,6 +80,11 @@ pub enum GridAction {
         target: CellRange,
         copy: bool,
     },
+    /// The fill handle was double-clicked: fill `source` down to the end of the adjacent data
+    /// (the app searches for it off the UI thread).
+    FillDown {
+        source: CellRange,
+    },
 }
 
 /// A fill-handle drag in progress.
@@ -828,10 +833,16 @@ impl GridView {
         }
 
         if double && inside {
-            // A double click on the fill handle would fill down to the end of the adjacent
-            // data; that needs a scan of the neighbouring column, which is not done here (it
-            // could mean walking millions of rows), so it only ends the drag the click began.
             self.fill_drag = None;
+            if on_handle {
+                // Fill down to the end of the adjacent data. The scan could mean walking
+                // millions of rows, so the app runs it off the UI thread.
+                self.drag = Drag::None;
+                actions.push(GridAction::FillDown {
+                    source: self.sel.range(),
+                });
+                return;
+            }
             if let Some(c) = edge_col {
                 self.autofit(svc, c);
                 self.drag = Drag::None;

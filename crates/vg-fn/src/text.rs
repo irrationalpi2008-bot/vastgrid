@@ -59,6 +59,7 @@ pub fn register(r: &mut Registry) {
     r.register(spec("FIXED", 1, 3, fixed));
     r.register(spec("DOLLAR", 1, 2, dollar));
     r.register(spec("EXACT", 2, 2, exact));
+    r.register(spec("HYPERLINK", 1, 2, hyperlink));
     r.register(spec("CHAR", 1, 1, char_fn));
     r.register(spec("CODE", 1, 1, code));
     r.register(x("UNICHAR", 1, 1, unichar, "_xlfn.UNICHAR"));
@@ -581,6 +582,25 @@ fn exact(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     lift(c, a, 0b11, &|v| match (tx(v, 0), tx(v, 1)) {
         (Ok(x), Ok(y)) => Value::Bool(x == y),
         (Err(e), _) | (_, Err(e)) => Value::Error(e),
+    })
+}
+
+/// HYPERLINK(link_location, [friendly_name]): the cell shows `friendly_name` when given, else
+/// the link text. Only the value is modelled; nothing is opened. An error in either argument is
+/// the result; an empty `friendly_name` reference shows 0.
+fn hyperlink(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    lift(c, a, 0b11, &|v| {
+        if let Value::Error(e) = &v[0] {
+            return Value::Error(*e);
+        }
+        match v.get(1) {
+            None => match &v[0] {
+                Value::Empty => text(String::new()),
+                other => other.clone(),
+            },
+            Some(Value::Empty) => crate::util::num(0.0),
+            Some(other) => other.clone(),
+        }
     })
 }
 
@@ -1882,6 +1902,19 @@ mod tests {
         ));
         assert_eq!(m.call("EXACT", &[t("word"), t("Word")]), Value::Bool(false));
         assert_eq!(m.call("EXACT", &[t("1"), n(1.0)]), Value::Bool(true));
+    }
+
+    #[test]
+    fn hyperlink_returns_the_friendly_name_or_the_link() {
+        let m = Mock::new();
+        assert_eq!(s(m.call("HYPERLINK", &[t("http://x/")])), "http://x/");
+        assert_eq!(s(m.call("HYPERLINK", &[t("http://x/"), t("go")])), "go");
+        assert_eq!(m.call("HYPERLINK", &[t("http://x/"), n(5.0)]), vn(5.0));
+        assert_eq!(m.call("HYPERLINK", &[e(NA), t("go")]), ve(NA));
+        assert_eq!(m.call("HYPERLINK", &[t("u"), e(NA)]), ve(NA));
+        assert_eq!(m.call("HYPERLINK", &[t("u"), r("Z9")]), vn(0.0));
+        let v = m.call("HYPERLINK", &[t("u"), arr(vec![vec![vt("a"), vt("b")]])]);
+        assert!(matches!(v, Value::Array(_)), "{v:?}");
     }
 
     #[test]
