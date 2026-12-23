@@ -259,6 +259,7 @@ impl<'a> Ev<'a> {
         );
         sub.cancel = self.cancel;
         sub.dynamic = self.dynamic;
+        sub.explicit_ii = self.explicit_ii;
         sub.names = self.names;
         sub.tables = self.tables;
         sub.externals = self.externals;

@@ -290,3 +290,118 @@ fn dynamic_functions_spill_and_chain() {
     assert_eq!(e.spill_range(S, at("D1")), Some(rng("D1", "D4")));
     assert_eq!(e.value(S, at("E1")), Some(n(300.0)));
 }
+
+/// A1:C3 = (1,10,100),(2,20,200),(3,30,300); D1:D3 = 1,2,9.
+fn lift_book() -> Prov {
+    let p = Prov::default();
+    for (r, base) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+        p.set(&format!("A{}", r + 1), n(base));
+        p.set(&format!("B{}", r + 1), n(base * 10.0));
+        p.set(&format!("C{}", r + 1), n(base * 100.0));
+    }
+    p.set("D1", n(1.0));
+    p.set("D2", n(2.0));
+    p.set("D3", n(9.0));
+    p
+}
+
+/// Value of `formula` entered at F1 of [`lift_book`], dynamic (spilling) or legacy.
+fn lift_eval(formula: &str, dynamic: bool) -> Value {
+    let p = lift_book();
+    let mut e = Engine::new(Arc::new(vg_fn::default_registry()), CalcOptions::default());
+    e.set_dynamic_arrays(dynamic);
+    e.set_formula(S, at("F1"), formula).unwrap();
+    recalc(&mut e, &p);
+    e.value(S, at("F1")).unwrap()
+}
+
+fn assert_lift(formula: &str, want: f64) {
+    assert_eq!(lift_eval(formula, true), n(want), "{formula}");
+}
+
+/// Scalar parameters given a multi-cell reference in a spilling formula are lifted element-wise
+/// (Excel 365): criteria of the *IF(S) family, lookup values and indexes, RANK's number and the
+/// k of PERCENTILE / QUARTILE / LARGE / SMALL.
+#[test]
+fn scalar_params_lift_references_in_spilling_formulas() {
+    assert_lift("SUM(COUNTIF(A1:A3,D1:D3))", 2.0);
+    assert_lift("SUM(COUNTIFS(A1:A3,D1:D3))", 2.0);
+    assert_lift("SUM(COUNTIFS(A1:A3,D1:D3,B1:B3,\">0\"))", 2.0);
+    assert_lift("SUM(SUMIF(A1:A3,D1:D3,B1:B3))", 30.0);
+    assert_lift("SUM(SUMIFS(B1:B3,A1:A3,D1:D3))", 30.0);
+    assert_lift("SUM(MAXIFS(B1:B3,A1:A3,D1:D3))", 30.0);
+    assert_lift("SUM(MINIFS(B1:B3,A1:A3,D1:D3))", 30.0);
+    // AVERAGEIF(S) of no match is #DIV/0!, so only look at the matching rows.
+    assert_lift("SUM(AVERAGEIFS(B1:B3,A1:A3,D1:D2))", 30.0);
+    assert_lift("SUM(AVERAGEIF(A1:A3,D1:D2,B1:B3))", 30.0);
+    assert_lift("SUM(VLOOKUP(D1:D2,A1:C3,3,0))", 300.0);
+    assert_lift("SUM(MATCH(D1:D2,A1:A3,0))", 3.0);
+    assert_lift("SUM(XLOOKUP(D1:D2,A1:A3,B1:B3))", 30.0);
+    assert_lift("SUM(RANK.EQ(A1:A3,A1:A3))", 6.0);
+    assert_lift("SUM(RANK(A1:A3,A1:A3,1))", 6.0);
+    assert_lift("SUM(RANK.AVG(A1:A3,A1:A3))", 6.0);
+    assert_lift("SUM(LARGE(B1:B3,D1:D2))", 50.0);
+    assert_lift("SUM(SMALL(B1:B3,D1:D2))", 30.0);
+    assert_lift("SUM(PERCENTILE(A1:A3,{0,1}))", 4.0);
+    assert_lift("SUM(PERCENTILE.INC(A1:A3,A1:A2/4))", 3.5);
+    assert_lift("SUM(QUARTILE.INC(A1:A3,D1:D2))", 3.5);
+    assert_lift("SUM(PERCENTRANK.INC(A1:A3,A1:A3))", 1.5);
+    // The spilled result has one element per criterion.
+    let mut e = dyn_eng();
+    e.set_formula(S, at("F1"), "COUNTIF(A1:A3,D1:D3)").unwrap();
+    let p = lift_book();
+    recalc(&mut e, &p);
+    assert_eq!(e.spill_range(S, at("F1")), Some(rng("F1", "F3")));
+    assert_eq!(e.value(S, at("F3")), Some(n(0.0)));
+}
+
+/// Inline arrays are lifted in those parameters in legacy formulas too.
+#[test]
+fn scalar_params_lift_inline_arrays() {
+    for dynamic in [true, false] {
+        let cases: [(&str, f64); 10] = [
+            ("SUM(COUNTIF(A1:A3,{1,2,9}))", 2.0),
+            ("SUM(COUNTIFS(A1:A3,{1;2;9}))", 2.0),
+            ("SUM(SUMIF(A1:A3,{1,2,9},B1:B3))", 30.0),
+            ("SUM(SUMIFS(B1:B3,A1:A3,{1,2,9}))", 30.0),
+            ("SUM(MAXIFS(B1:B3,A1:A3,{1,2,9}))", 30.0),
+            ("SUM(VLOOKUP(1,A1:C3,{2,3},0))", 110.0),
+            ("SUM(HLOOKUP(1,A1:C3,{1,3},0))", 4.0),
+            ("SUM(VLOOKUP({1,3},A1:C3,{2,3},0))", 310.0),
+            ("SUM(RANK.EQ({1,3},A1:A3))", 4.0),
+            ("SUM(LARGE(A1:A3,{1,2}))", 5.0),
+        ];
+        for (f, want) in cases {
+            assert_eq!(lift_eval(f, dynamic), n(want), "{f} dynamic={dynamic}");
+        }
+    }
+}
+
+/// Scalar arguments keep their semantics, and a legacy formula still intersects a multi-cell
+/// reference passed to a scalar parameter instead of lifting it.
+#[test]
+fn scalar_params_scalar_regressions() {
+    for dynamic in [true, false] {
+        let cases: [(&str, Value); 12] = [
+            ("COUNTIF(A1:A3,\">1\")", n(2.0)),
+            ("COUNTIFS(A1:A3,\">1\",B1:B3,\"<30\")", n(1.0)),
+            ("SUMIF(A1:A3,2,C1:C3)", n(200.0)),
+            ("SUMIFS(C1:C3,A1:A3,\">=2\")", n(500.0)),
+            ("AVERAGEIF(A1:A3,\">1\",B1:B3)", n(25.0)),
+            ("MINIFS(B1:B3,A1:A3,\">1\")", n(20.0)),
+            ("VLOOKUP(2,A1:C3,3,0)", n(200.0)),
+            ("HLOOKUP(1,A1:C3,3,0)", n(3.0)),
+            ("MATCH(3,A1:A3,0)", n(3.0)),
+            ("RANK.EQ(2,A1:A3)", n(2.0)),
+            ("PERCENTILE(A1:A3,0.5)", n(2.0)),
+            ("AVERAGEIF(A1:A3,9)", Value::Error(ErrorKind::Div0)),
+        ];
+        for (f, want) in cases {
+            assert_eq!(lift_eval(f, dynamic), want, "{f} dynamic={dynamic}");
+        }
+    }
+    // Legacy: F1 intersects D1:D3 at D1 (row 1) => one criterion, 1.
+    assert_eq!(lift_eval("SUM(COUNTIF(A1:A3,D1:D3))", false), n(1.0));
+    // ... and RANK.EQ ranks A1 (= 1) among 1,2,3 descending.
+    assert_eq!(lift_eval("SUM(RANK.EQ(A1:A3,A1:A3))", false), n(3.0));
+}

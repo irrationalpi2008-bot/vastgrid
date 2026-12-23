@@ -23,7 +23,7 @@
 //! (`OFFSET`, `INDIRECT`, `INDEX`, `IF`, `CHOOSE`, `XLOOKUP`, ...) are multi-valued when they can
 //! return a range or one of their value arguments is multi-valued; unknown functions and
 //! LAMBDA calls always are.
-use crate::scalar_params::scalar_params;
+use crate::scalar_params::{array_param, scalar_params};
 use crate::{BinOp, Expr, ExtTarget, RefKind, TableArea};
 
 /// Functions whose result is an array whatever their arguments.
@@ -58,7 +58,8 @@ const ARRAY_FUNCS: &[&str] = &[
 ];
 
 /// Functions that return one value whatever their arguments, apart from the per-element
-/// parameters listed in [`CRITERIA`]: aggregates, statistics and lookups.
+/// parameters listed in [`crate::scalar_params::array_params`]: aggregates, statistics and
+/// lookups.
 const SCALAR_RESULT: &[&str] = &[
     "AND",
     "AVEDEV",
@@ -155,53 +156,19 @@ const SCALAR_RESULT: &[&str] = &[
     "XOR",
 ];
 
-/// Parameters of [`SCALAR_RESULT`] functions that are evaluated per element: a multi-valued
-/// argument there makes the result an array (`VLOOKUP(A1:A3,...)`, `COUNTIF(r,B1:B3)`).
-const CRITERIA: &[(&str, &[usize])] = &[
-    ("VLOOKUP", &[0, 2]),
-    ("HLOOKUP", &[0, 2]),
-    ("MATCH", &[0]),
-    ("XMATCH", &[0]),
-    ("COUNTIF", &[1]),
-    ("SUMIF", &[1]),
-    ("AVERAGEIF", &[1]),
-    ("LARGE", &[1]),
-    ("SMALL", &[1]),
-    ("PERCENTILE", &[1]),
-    ("PERCENTILE.INC", &[1]),
-    ("PERCENTILE.EXC", &[1]),
-    ("PERCENTRANK", &[1]),
-    ("PERCENTRANK.INC", &[1]),
-    ("PERCENTRANK.EXC", &[1]),
-    ("QUARTILE", &[1]),
-    ("QUARTILE.INC", &[1]),
-    ("QUARTILE.EXC", &[1]),
-    ("RANK", &[0]),
-    ("RANK.EQ", &[0]),
-    ("RANK.AVG", &[0]),
-];
-
 /// Functions that pass one of their arguments through (or pick between them): multi-valued
 /// when any argument is.
 const PASS_THROUGH: &[&str] = &[
     "IF", "IFS", "CHOOSE", "SWITCH", "IFERROR", "IFNA", "LET", "ROW", "COLUMN", "N", "T",
 ];
 
+/// Whether argument `i` of `name` is evaluated per element: a parameter the function lifts
+/// ([`scalar_params`]) or one whose multi-cell reference the evaluator passes as an array in a
+/// spilling formula ([`array_param`]: lookup values, `*IF(S)` criteria, `RANK`'s number, ...).
+/// A multi-valued argument there makes the result an array (`VLOOKUP(A1:A3,...)`,
+/// `COUNTIF(r,B1:B3)`).
 fn lifted(name: &str, i: usize) -> bool {
-    if (i < 64 && scalar_params(name) & (1 << i) != 0)
-        || CRITERIA
-            .iter()
-            .any(|(n, idx)| *n == name && idx.contains(&i))
-    {
-        return true;
-    }
-    // `*IFS(range, criterion, ...)`: the criteria. COUNTIFS has no sum range, so they are the
-    // odd arguments; SUMIFS & co. have one first, so they are the even ones from the third.
-    match name {
-        "COUNTIFS" => i % 2 == 1,
-        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => i >= 2 && i % 2 == 0,
-        _ => false,
-    }
+    (i < 64 && scalar_params(name) & (1 << i) != 0) || array_param(name, i)
 }
 
 /// A multi-valued argument that is computed rather than a plain range (for the `*IFS`
@@ -384,7 +351,13 @@ fn may_return_range(e: &Expr) -> bool {
             args.first().is_some_and(multi)
                 && match args.len() {
                     0 | 1 => true,
-                    2 => args.first().is_some_and(two_dimensional) || whole(args.get(1)),
+                    // A computed array is indexed as values: one index picks one value.
+                    2 => {
+                        args.first().is_some_and(|a| {
+                            matches!(a, Expr::Ref(_) | Expr::Name(_) | Expr::Table(_))
+                                && two_dimensional(a)
+                        }) || whole(args.get(1))
+                    }
                     _ => whole(args.get(1)) || whole(args.get(2)),
                 }
         }

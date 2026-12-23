@@ -283,3 +283,42 @@ fn explicit_at_on_arrays_and_ranges() {
 fn text(s: &str) -> Value {
     Value::Text(s.into())
 }
+
+/// Legacy Excel evaluates array-typed parameters (SUMPRODUCT's, INDEX's array, LOOKUP's
+/// vectors) as arrays without Ctrl+Shift+Enter: no `@` is inserted inside them, and the
+/// scalar parameters of the functions within are lifted over the arrays.
+#[test]
+fn array_parameters_evaluate_in_array_context() {
+    // A1:C3 = (1,10,100),(2,20,200),(3,30,300); D1:D3 = 1, 2, 9.
+    let p = Prov::default();
+    for r in 1..=3 {
+        let x = r as f64;
+        p.set(&format!("A{r}"), n(x));
+        p.set(&format!("B{r}"), n(x * 10.0));
+        p.set(&format!("C{r}"), n(x * 100.0));
+    }
+    for (r, v) in [(1, 1.0), (2, 2.0), (3, 9.0)] {
+        p.set(&format!("D{r}"), n(v));
+    }
+    for (src, want) in [
+        ("SUMPRODUCT(1/COUNTIF(A1:A3,A1:A3))", 3.0),
+        ("SUMPRODUCT(COUNTIF(A1:A3,D1:D3))", 2.0),
+        ("SUMPRODUCT(VLOOKUP(D1:D2,A1:C3,2,0))", 30.0),
+        ("INDEX(COUNTIF(A1:A3,D1:D3),2)", 1.0),
+    ] {
+        let shown = vg_formula::print_with_at(&vg_formula::implicit_intersection(
+            &vg_formula::parse(
+                src,
+                &vg_formula::ParseCtx {
+                    sheet: S,
+                    sheet_names: Vec::new(),
+                },
+            )
+            .unwrap(),
+        ));
+        assert_eq!(shown, src, "no @ inside array parameters");
+        let (old, new) = both(&p, "J100", src);
+        assert_eq!(old, n(want), "{src} (legacy)");
+        assert_eq!(new, n(want), "{src} (dynamic)");
+    }
+}

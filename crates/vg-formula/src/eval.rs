@@ -116,6 +116,11 @@ pub(crate) struct Ev<'a> {
     /// Dynamic-array (Excel 365) semantics: the formula's root is evaluated in array context and
     /// a multi-cell result is returned whole (to be spilled) instead of implicitly intersected.
     pub dynamic: bool,
+    /// The formula's implicit intersection is explicit (`SINGLE`, inserted for a legacy formula
+    /// by [`crate::implicit_intersection`]): arguments are lifted in array context as in a
+    /// dynamic-array formula (`SUMPRODUCT(COUNTIF(A1:A3,D1:D3))`), only its result is not
+    /// spilled.
+    pub explicit_ii: bool,
     /// LET / LAMBDA parameter bindings in scope (innermost last); see `lambda.rs`.
     pub(crate) scope: RefCell<Vec<crate::lambda::Binding>>,
     /// Workbook defined names visible to the formula (None: no names, `#NAME?`).
@@ -462,6 +467,7 @@ impl<'a> Ev<'a> {
             volatile: Cell::new(false),
             shift: (0, 0),
             dynamic: false,
+            explicit_ii: false,
             scope: RefCell::new(Vec::new()),
             names: None,
             tables: None,
@@ -1155,13 +1161,22 @@ impl<'a> Ev<'a> {
         if self.aborted.get() {
             return R::V(verr(ErrorKind::Calc));
         }
-        if self.dynamic && !sc && LOOKUPS.contains(&name) {
-            // Array context of a spilling formula: a multi-cell lookup value is lifted (one
-            // result per cell) instead of implicitly intersected, so pass it as an array.
-            if let Some(Arg::Ref(sr)) = av.first() {
-                if sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1 {
-                    let sr = *sr;
-                    av[0] = Arg::Val(self.ref_array_full(&sr));
+        if (self.dynamic || self.explicit_ii) && !sc {
+            // Array context of a spilling formula: a multi-cell reference in a parameter that
+            // lifts arrays (lookup value, *IF(S) criteria, RANK number, LARGE k, ...) is lifted
+            // (one result per cell) instead of read as a range or intersected, so pass it as an
+            // array.
+            if crate::scalar_params::array_params(name) != 0 {
+                for (i, a) in av.iter_mut().enumerate() {
+                    if !crate::scalar_params::array_param(name, i) {
+                        continue;
+                    }
+                    if let Arg::Ref(sr) = a {
+                        if sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1 {
+                            let sr = *sr;
+                            *a = Arg::Val(self.ref_array_full(&sr));
+                        }
+                    }
                 }
             }
         }
@@ -1650,9 +1665,6 @@ impl EvalCtx for SkipSubtotals<'_, '_> {
         self.ev.cancelled()
     }
 }
-
-/// Lookup functions whose first argument (the lookup value) lifts over arrays.
-const LOOKUPS: [&str; 6] = ["VLOOKUP", "HLOOKUP", "LOOKUP", "MATCH", "XLOOKUP", "XMATCH"];
 
 /// Strips the `_xlfn.` / `_xlws.` file prefixes kept on names the parser does not know, so a
 /// function registered later still evaluates.
@@ -2143,5 +2155,42 @@ mod tests {
             "scalar_params out of date:\n{}",
             bad.join("\n")
         );
+    }
+
+    /// Every parameter listed by `array_params` must lift an inline array in vg-fn (the
+    /// evaluator only converts references there to arrays; vg-fn does the lifting).
+    #[test]
+    fn array_params_match_vg_fn() {
+        let reg = vg_fn::default_registry();
+        let arr = Arg::Val(Value::Array(std::sync::Arc::new(vg_core::ArrayVal {
+            rows: 2,
+            cols: 1,
+            data: vec![Value::Number(1.0), Value::Number(1.0)],
+        })));
+        let mut bad = Vec::new();
+        let mut seen = 0;
+        for s in reg.iter() {
+            let mask = crate::scalar_params::array_params(s.name);
+            if mask == 0 {
+                continue;
+            }
+            seen += 1;
+            let n = s.max_args.min(8).max(s.min_args) as usize;
+            for i in 0..n {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                let mut a = vec![Arg::Val(Value::Number(1.0)); n];
+                a[i] = arr.clone();
+                if !matches!((s.imp)(&CallCtx { ctx: &Ones }, &a), Value::Array(_)) {
+                    bad.push(format!("{} arg {i} of {n}", s.name));
+                }
+            }
+        }
+        assert_eq!(
+            seen, 25,
+            "every array_params entry names a registered function"
+        );
+        assert!(bad.is_empty(), "not lifted by vg-fn:\n{}", bad.join("\n"));
     }
 }

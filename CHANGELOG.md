@@ -21,6 +21,11 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   The formula bar shows the intersection with `@` (`=SUM(@H1:H3*2)`), copy and fill keep it, and
   saving writes the formula back unchanged (without `@` or `cm`). Typed formulas keep dynamic-array
   semantics; a typed `@` is saved as `_xlfn.SINGLE`.
+- Functions now lift a single-value parameter that receives an array, as Excel 365 does:
+  `SUM(COUNTIF(A1:A3,D1:D3))`, `SUMIFS`/`MAXIFS`/`MINIFS`/`AVERAGEIF(S)`/`SUMIF`/`COUNTIFS`
+  criteria, the `VLOOKUP`/`HLOOKUP` index (`VLOOKUP(1,A1:C3,{2,3},0)`), `RANK`/`RANK.EQ`/
+  `RANK.AVG` numbers, and a cell range as the k of `LARGE`/`SMALL`/`PERCENTILE`/`QUARTILE` in
+  spilling formulas.
 
 ## [0.1.0]
 

@@ -19,7 +19,8 @@
 use crate::stat;
 use crate::try_v;
 use crate::util::{
-    fold_numbers, lift, num, num_r, opt_num, scalar, spec, text, to_int, to_num, to_text, Area, R,
+    fold_numbers, lift, lift_arrays, num, num_r, opt_num, scalar, spec, text, to_int, to_num,
+    to_text, Area, R,
 };
 use std::sync::Arc;
 use vg_core::{Arg, ArrayVal, CallCtx, ErrorKind, FnFlags, FnSpec, Registry, Value};
@@ -306,11 +307,13 @@ fn f_product(c: &CallCtx<'_>, a: &[Arg]) -> Value {
 }
 
 fn f_sumif(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    num(try_v!(stat::sumif(c, a)))
+    lift_arrays(c, a, stat::IF_CRIT, &|c, a| num(try_v!(stat::sumif(c, a))))
 }
 
 fn f_sumifs(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    num(try_v!(stat::sumifs(c, a)))
+    lift_arrays(c, a, stat::IFS_CRIT, &|c, a| {
+        num(try_v!(stat::sumifs(c, a)))
+    })
 }
 
 /// SUMPRODUCT: equal dimensions required (#VALUE!), non-numbers count as 0, errors propagate.

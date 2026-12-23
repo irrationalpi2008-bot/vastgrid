@@ -2439,6 +2439,9 @@ impl EngineImpl {
             cycle: Cell::new(None),
             depth: Cell::new(0),
         };
+        // A cell's formula (unlike a block's template) has gone through `define_expr`: a
+        // legacy one has its implicit intersection explicit.
+        let explicit_ii = self.cells.contains_key(&k);
         let (expr, shift, dynamic) = if let Some(fc) = self.cells.get(&k) {
             (fc.expr.clone(), (0, 0), fc.dynamic || fc.fixed.is_some())
         } else if let Some((_, b)) = self.block_at(k.0, k.1) {
@@ -2456,6 +2459,7 @@ impl EngineImpl {
         let mut ev = self.make_ev(p, &host, k.0, k.1);
         ev.shift = shift;
         ev.dynamic = dynamic;
+        ev.explicit_ii = explicit_ii;
         ev.cancel = Some(cancel);
         let v = ev.eval_formula(&expr);
         let deps = Deps {
