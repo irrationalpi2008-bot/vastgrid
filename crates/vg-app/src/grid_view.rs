@@ -11,8 +11,12 @@ use egui::{
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
-use vg_core::{CellFlags, CellRange, CellRef, CellWindow, Col, Shape};
+use vg_core::{
+    BorderStyle, Borders, CellFlags, CellRange, CellRef, CellWindow, CellXf, Col, DisplayCell,
+    Shape, Underline, VAlign,
+};
 use vg_grid::{
     autofit_from_window, fill_target, handle_bounds, handle_hit, toggle_reference, Cursor,
     GridMetrics, Hit, NavKey, ScrollbarGeom, Selection, Viewport, ViewportService,
@@ -32,6 +36,10 @@ const HANDLE_OVERHANG: f32 = 4.0;
 pub const SCROLLBAR_W: f32 = 14.0;
 const MIN_THUMB: f32 = 28.0;
 const CELL_PAD: f32 = 5.0;
+/// Tallest an auto-fit row grows beyond the default height, in px.
+const MAX_FIT_EXTRA: f32 = 400.0;
+/// Most auto-fit row heights kept (the rows nearest the viewport).
+const MAX_FIT_ROWS: usize = 20_000;
 const RESIZE_GRIP: f32 = 4.0;
 const MENU_BTN_W: f32 = 18.0;
 /// Rows scrolled per mouse-wheel notch (Excel's default).
@@ -288,6 +296,60 @@ impl GalleyCache {
         g
     }
 
+    /// A galley with the options of a formatted cell: italic, a wrap width, and the alignment
+    /// of the wrapped rows (`0` left, `1` centre, `2` right).
+    fn get_rich(
+        &mut self,
+        ui: &Ui,
+        text: &str,
+        font: &FontId,
+        italic: bool,
+        wrap: Option<(f32, u8)>,
+    ) -> Arc<Galley> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        font.size.to_bits().hash(&mut h);
+        (font.family == egui::FontFamily::Monospace).hash(&mut h);
+        italic.hash(&mut h);
+        wrap.map(|(w, a)| (w.to_bits(), a)).hash(&mut h);
+        1u8.hash(&mut h);
+        let key = h.finish();
+        if let Some(g) = self.cur.get(&key) {
+            if g.text() == text {
+                return g.clone();
+            }
+        }
+        if let Some(g) = self.old.remove(&key) {
+            if g.text() == text {
+                self.cur.insert(key, g.clone());
+                return g;
+            }
+        }
+        let mut job = egui::text::LayoutJob::single_section(
+            text.to_owned(),
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: Color32::PLACEHOLDER,
+                italics: italic,
+                ..Default::default()
+            },
+        );
+        match wrap {
+            Some((w, a)) => {
+                job.wrap.max_width = w;
+                job.halign = match a {
+                    0 => egui::Align::LEFT,
+                    1 => egui::Align::Center,
+                    _ => egui::Align::RIGHT,
+                };
+            }
+            None => job.wrap.max_width = f32::INFINITY,
+        }
+        let g = ui.fonts(|f| f.layout_job(job));
+        self.cur.insert(key, g.clone());
+        g
+    }
+
     fn end_frame(&mut self) {
         std::mem::swap(&mut self.cur, &mut self.old);
         self.cur.clear();
@@ -296,6 +358,226 @@ impl GalleyCache {
     fn clear(&mut self) {
         self.cur.clear();
         self.old.clear();
+    }
+}
+
+/// 0 left, 1 centre, 2 right: from the cell's alignment flags (General aligns numbers right,
+/// errors and booleans in the centre, text left).
+fn align_of(f: CellFlags) -> u8 {
+    if f.contains(CellFlags::LEFT) {
+        0
+    } else if f.contains(CellFlags::RIGHT) {
+        2
+    } else if f.contains(CellFlags::CENTER) || f.contains(CellFlags::ERROR) {
+        1
+    } else if f.contains(CellFlags::NUMBER) {
+        2
+    } else {
+        0
+    }
+}
+
+fn text_color(f: CellFlags, cell: &DisplayCell, pal: &Palette) -> Color32 {
+    if f.contains(CellFlags::ERROR) {
+        pal.error
+    } else if let Some(c) = cell.color {
+        pal.cell_color(c)
+    } else if f.contains(CellFlags::PENDING) {
+        pal.weak
+    } else {
+        pal.text
+    }
+}
+
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Thickness in pixels of a border line.
+fn border_px(s: BorderStyle) -> f32 {
+    match s {
+        BorderStyle::None => 0.0,
+        BorderStyle::Medium => 2.0,
+        BorderStyle::Thick | BorderStyle::Double => 3.0,
+        _ => 1.0,
+    }
+}
+
+/// Adds the borders of the cell rect `rc` to `mesh` (lines sit just inside the edges).
+fn push_borders(mesh: &mut Mesh, rc: Rect, b: &Borders, auto: Color32, clip: Rect) {
+    let edges = [(&b.left, 0u8), (&b.right, 1), (&b.top, 2), (&b.bottom, 3)];
+    for (e, side) in edges {
+        if e.is_none() {
+            continue;
+        }
+        let w = border_px(e.style);
+        let color = e.color.map_or(auto, rgb);
+        let color = if e.style == BorderStyle::Hair {
+            color.gamma_multiply(0.6)
+        } else {
+            color
+        };
+        // The line as a rect along the edge, `t` thick.
+        let line = |off: f32, t: f32| -> Rect {
+            match side {
+                0 => Rect::from_min_size(pos2(rc.min.x + off, rc.min.y), vec2(t, rc.height())),
+                1 => Rect::from_min_size(pos2(rc.max.x - off - t, rc.min.y), vec2(t, rc.height())),
+                2 => Rect::from_min_size(pos2(rc.min.x, rc.min.y + off), vec2(rc.width(), t)),
+                _ => Rect::from_min_size(pos2(rc.min.x, rc.max.y - off - t), vec2(rc.width(), t)),
+            }
+        };
+        let mut add = |r: Rect| {
+            let r = r.intersect(clip);
+            if r.is_positive() {
+                mesh.add_colored_rect(r, color);
+            }
+        };
+        match e.style {
+            BorderStyle::Double => {
+                add(line(0.0, 1.0));
+                add(line(2.0, 1.0));
+            }
+            BorderStyle::Dashed | BorderStyle::Dotted => {
+                let (on, off) = if e.style == BorderStyle::Dashed {
+                    (4.0_f32, 2.0_f32)
+                } else {
+                    (1.0_f32, 1.0_f32)
+                };
+                let full = line(0.0, w);
+                let (len, horizontal) = if side < 2 {
+                    (full.height(), false)
+                } else {
+                    (full.width(), true)
+                };
+                let mut at = 0.0;
+                while at < len {
+                    let n = on.min(len - at);
+                    let seg = if horizontal {
+                        Rect::from_min_size(
+                            pos2(full.min.x + at, full.min.y),
+                            vec2(n, full.height()),
+                        )
+                    } else {
+                        Rect::from_min_size(
+                            pos2(full.min.x, full.min.y + at),
+                            vec2(full.width(), n),
+                        )
+                    };
+                    add(seg);
+                    at += on + off;
+                }
+            }
+            _ => add(line(0.0, w)),
+        }
+    }
+}
+
+/// Lays out a formatted cell's text for a cell `width` px wide: the galley, whether it wraps
+/// and the indent in px. `None` when there is nothing to draw. Shared by painting and by the
+/// row auto-fit so both see the same text height.
+#[allow(clippy::too_many_arguments)]
+fn rich_layout(
+    galleys: &mut GalleyCache,
+    ui: &Ui,
+    width: f32,
+    text: &str,
+    flags: CellFlags,
+    xf: Option<&CellXf>,
+    base: &FontId,
+    align: u8,
+) -> Option<(Arc<Galley>, bool, f32)> {
+    let size_pt = xf.map_or(11.0, CellXf::size_pt);
+    let mut font = FontId::new(base.size * size_pt / 11.0, base.family.clone());
+    if let Some(n) = xf.and_then(|x| x.font_name.as_deref()) {
+        let n = n.to_ascii_lowercase();
+        if ["mono", "courier", "consolas", "menlo", "code"]
+            .iter()
+            .any(|k| n.contains(k))
+        {
+            font.family = egui::FontFamily::Monospace;
+        }
+    }
+    let wrap = xf.is_some_and(|x| x.wrap);
+    let indent = xf.map_or(0.0, |x| x.indent as f32 * 9.0);
+    let avail = (width - 2.0 * CELL_PAD - indent).max(1.0);
+    let text = if wrap {
+        text
+    } else {
+        text.split('\n').next().unwrap_or_default()
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let italic = flags.contains(CellFlags::ITALIC);
+    let g = galleys.get_rich(ui, text, &font, italic, wrap.then_some((avail, align)));
+    Some((g, wrap, indent))
+}
+
+/// Draws the text of a cell with its format: font size and family, bold (drawn twice,
+/// the bundled fonts have no bold face), italic, wrapping, vertical alignment, indent,
+/// underline and strikethrough. `align`: 0 left, 1 centre, 2 right. `painter` is clipped to
+/// the cell.
+#[allow(clippy::too_many_arguments)]
+fn paint_rich_text(
+    galleys: &mut GalleyCache,
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    flags: CellFlags,
+    xf: Option<&CellXf>,
+    base: &FontId,
+    color: Color32,
+    align: u8,
+    snap: &dyn Fn(f32) -> f32,
+) {
+    let Some((g, wrap, indent)) =
+        rich_layout(galleys, ui, rect.width(), text, flags, xf, base, align)
+    else {
+        return;
+    };
+    let (w, h) = (g.size().x, g.size().y);
+    let x = if wrap {
+        rect.min.x + CELL_PAD + if align == 2 { 0.0 } else { indent }
+    } else {
+        match align {
+            0 => rect.min.x + CELL_PAD + indent,
+            1 => rect.center().x - w / 2.0,
+            _ => rect.max.x - CELL_PAD - w,
+        }
+    };
+    let valign = xf.map_or(VAlign::Bottom, |x| x.valign);
+    let y = match valign {
+        VAlign::Top => rect.min.y + 2.0,
+        VAlign::Center => rect.center().y - h / 2.0,
+        VAlign::Bottom if wrap => rect.max.y - 2.0 - h,
+        VAlign::Bottom => rect.center().y - h / 2.0,
+    };
+    let pos = pos2(snap(x), snap(y));
+    painter.galley(pos, g.clone(), color);
+    if flags.contains(CellFlags::BOLD) {
+        painter.galley(pos + vec2(0.7, 0.0), g.clone(), color);
+    }
+    let underline = xf.map_or(Underline::None, |x| x.underline);
+    let strike = xf.is_some_and(|x| x.strike);
+    if underline != Underline::None || strike {
+        let stroke = Stroke::new(1.0_f32, color);
+        for row in &g.rows {
+            let rr = row.rect.translate(pos.to_vec2());
+            if rr.width() <= 0.0 {
+                continue;
+            }
+            if underline != Underline::None {
+                let y = (rr.max.y - 1.5).round() + 0.5;
+                painter.hline(rr.x_range(), y, stroke);
+                if underline == Underline::Double {
+                    painter.hline(rr.x_range(), y + 2.0, stroke);
+                }
+            }
+            if strike {
+                painter.hline(rr.x_range(), (rr.center().y + 1.0).round() + 0.5, stroke);
+            }
+        }
     }
 }
 
@@ -309,6 +591,15 @@ impl IntoIterator for PaneRects {
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter().flatten()
     }
+}
+
+/// What a header-style selection covers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Whole {
+    Cols,
+    Rows,
+    /// Select All: every column.
+    All,
 }
 
 /// A column as laid out this frame.
@@ -349,6 +640,15 @@ pub struct GridView {
     header_font: FontId,
     /// Paint statistics of the last frame (cells drawn), for perf tests.
     pub cells_drawn: usize,
+    /// Merged ranges in the last painted window (view coordinates).
+    pub merges: Vec<CellRange>,
+    /// The selection was made with a column or row header, Ctrl+Space, Shift+Space or Select
+    /// All (and has not changed since): it means whole columns / rows, not just the data.
+    whole: Option<(Whole, Selection)>,
+    /// Auto-fit extra heights of rows (row -> px over the default), see `fit_rows`.
+    fit: std::collections::BTreeMap<u64, f32>,
+    /// The model epoch the measurements in `fit` belong to.
+    fit_epoch: u64,
     /// Screen rect of the grid (header and gutter included, scrollbars excluded) last frame.
     pub grid_rect: Rect,
     /// Generation returned by the last `ViewportService::request`.
@@ -383,6 +683,7 @@ impl GridView {
             vp: Viewport::default(),
             metrics: GridMetrics {
                 row_h: 22.0,
+                extras: Default::default(),
                 header_h: 26.0,
                 gutter_w: 64.0,
                 col_w: Vec::new(),
@@ -408,6 +709,10 @@ impl GridView {
             font: FontId::proportional(13.0),
             header_font: FontId::proportional(12.5),
             cells_drawn: 0,
+            merges: Vec::new(),
+            whole: None,
+            fit: Default::default(),
+            fit_epoch: 0,
             grid_rect: Rect::NOTHING,
             last_gen: 0,
             autofit_pending: None,
@@ -678,7 +983,10 @@ impl GridView {
         let win = svc.latest();
 
         self.layout_cols(grid_rect, shape);
-        self.paint(ui, grid_rect, &win, svc, shape, rows, pal);
+        self.paint(ui, grid_rect, &win, svc, shape, rows.clone(), pal);
+        if self.fit_rows(ui, &win, rows, win.epoch) {
+            ui.ctx().request_repaint();
+        }
         self.paint_corner_and_bars(ui, rect, grid_rect, pal);
         self.show_editor(ui, grid_rect, shape, actions);
         self.show_header_menu(ui, actions);
@@ -761,7 +1069,7 @@ impl GridView {
         }
         let m = &self.metrics;
         let x = grid_rect.min.x + self.vp.col_left(m, b.col) + m.col_width(b.col);
-        let y = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_h;
+        let y = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_height(b.row);
         let data_min = grid_rect.min + vec2(m.gutter_w, m.header_h);
         let frozen_right = data_min.x + m.frozen_width();
         let hidden_under_frozen = b.col >= m.frozen_cols && x <= frozen_right;
@@ -904,13 +1212,18 @@ impl GridView {
                     self.sel.anchor.col = c0;
                     self.sel.active.col = c;
                     self.drag = Drag::Cols;
+                    self.mark_whole(Whole::Cols);
                 }
                 Hit::RowHeader(r) => {
                     let r0 = if extend { self.sel.anchor.row } else { r };
                     self.sel.select_rows(r0, r, shape);
                     self.drag = Drag::Rows;
+                    self.mark_whole(Whole::Rows);
                 }
-                Hit::Corner => self.sel.select_all(shape),
+                Hit::Corner => {
+                    self.sel.select_all(shape);
+                    self.mark_whole(Whole::All);
+                }
                 Hit::Outside => {}
             }
         } else if down {
@@ -965,12 +1278,14 @@ impl GridView {
                             Drag::Rows => {
                                 let r0 = self.sel.anchor.row;
                                 self.sel.select_rows(r0, r, shape);
+                                self.mark_whole(Whole::Rows);
                             }
                             _ => {
                                 let c0 = self.sel.anchor.col;
                                 self.sel.select_cols(c0.min(c), c0.max(c), shape);
                                 self.sel.anchor.col = c0;
                                 self.sel.active.col = c;
+                                self.mark_whole(Whole::Cols);
                             }
                         }
                     }
@@ -1239,6 +1554,9 @@ impl GridView {
             } => actions.push(GridAction::Jump { key: k, extend }),
             Command::Nav { key: k, extend } => {
                 self.cancel_jump = true;
+                if !extend {
+                    self.leave_merge(k == NavKey::Down, k == NavKey::Right);
+                }
                 self.sel.handle_key(k, extend, shape, page, &|c, _| c);
                 if matches!(k, NavKey::PageUp | NavKey::PageDown) {
                     let dy = page as f32 * self.metrics.row_h;
@@ -1250,17 +1568,23 @@ impl GridView {
             Command::SelectColumns => {
                 self.cancel_jump = true;
                 self.sel.select_entire_cols(shape);
+                self.mark_whole(Whole::Cols);
             }
             Command::SelectRows => {
                 self.cancel_jump = true;
                 self.sel.select_entire_rows(shape);
+                self.mark_whole(Whole::Rows);
             }
             Command::SelectAll => {
                 self.cancel_jump = true;
                 self.sel.select_all(shape);
+                self.mark_whole(Whole::All);
             }
             Command::Advance { drow, dcol } => {
                 self.cancel_jump = true;
+                if self.sel.is_single() {
+                    self.leave_merge(drow > 0, dcol > 0);
+                }
                 self.sel.advance(drow as i64, dcol as i64, shape);
                 self.reveal_active(shape);
             }
@@ -1277,6 +1601,114 @@ impl GridView {
             Command::InsertTime => self.begin_edit(clock::time_text(clock::now()), true),
             other => actions.push(GridAction::Command(other)),
         }
+    }
+
+    /// Row auto-fit: rows holding a larger font or wrapped text grow to show it. A row's height
+    /// is the tallest such cell the window has shown in it, measured with the painter's own
+    /// layout; it only grows while the data stays as it is (scrolling sideways cannot shrink
+    /// a row), and every measurement is dropped when the model's epoch changes (an edit, a
+    /// format, an insert or delete, a sort or filter: the rows are keyed by view row). At most
+    /// `MAX_FIT_ROWS` rows are kept, those nearest the viewport. Returns whether any row
+    /// height changed (the next frame lays out with the new heights).
+    fn fit_rows(&mut self, ui: &Ui, win: &CellWindow, rows: Range<u64>, epoch: u64) -> bool {
+        let mut changed = false;
+        // After a change of the data the visible rows are measured afresh (they can shrink)
+        // and the rest is forgotten; until then a row only grows.
+        let fresh = epoch != self.fit_epoch;
+        let before = fresh.then(|| self.fit.clone());
+        if fresh {
+            self.fit_epoch = epoch;
+            self.fit.clear();
+        }
+        let rh = self.metrics.row_h;
+        if win.xfs.len() > 1 {
+            let font = self.font.clone();
+            for r in rows {
+                let mut need = 0.0f32;
+                for i in 0..self.segs.len() {
+                    let seg = self.segs[i];
+                    let Some((text, cell)) = win.get(r, seg.col) else {
+                        continue;
+                    };
+                    let Some(xf) = win.xf(cell) else { continue };
+                    if !(xf.wrap || xf.font_size != 0) || text.is_empty() {
+                        continue;
+                    }
+                    if win.merge_at(r, seg.col).is_some() {
+                        continue;
+                    }
+                    let align = align_of(cell.flags);
+                    if let Some((g, _, _)) = rich_layout(
+                        &mut self.galleys,
+                        ui,
+                        seg.width,
+                        text,
+                        cell.flags,
+                        Some(xf),
+                        &font,
+                        align,
+                    ) {
+                        need = need.max(g.size().y + 4.0);
+                    }
+                }
+                let extra = (need - rh).clamp(0.0, MAX_FIT_EXTRA).ceil();
+                if extra > self.fit.get(&r).copied().unwrap_or(0.0) {
+                    self.fit.insert(r, extra);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(before) = before {
+            let visible = self.fit.clone();
+            // Rows the old layout had tall and the new measurement does not are changes too.
+            changed |= before != visible;
+        }
+        if self.fit.len() > MAX_FIT_ROWS {
+            // Keep the rows nearest the viewport.
+            let first = self.vp.first_row;
+            let mut by_dist: Vec<u64> = self.fit.keys().copied().collect();
+            by_dist.sort_by_key(|r| r.abs_diff(first));
+            for r in &by_dist[MAX_FIT_ROWS..] {
+                self.fit.remove(r);
+            }
+            changed = true;
+        }
+        if changed {
+            self.metrics.extras = Arc::new(vg_grid::RowExtras::new(
+                self.fit.iter().map(|(r, e)| (*r, *e)).collect(),
+            ));
+        }
+        changed
+    }
+
+    fn mark_whole(&mut self, w: Whole) {
+        self.whole = Some((w, self.sel.clone()));
+    }
+
+    /// Whether the current selection is a header / Select All selection (see `whole`).
+    pub fn whole_axis(&self) -> Option<Whole> {
+        self.whole
+            .as_ref()
+            .filter(|(_, s)| *s == self.sel)
+            .map(|(w, _)| *w)
+    }
+
+    /// Before a step down or right out of a merged cell: start from its far edge, so the step
+    /// lands on the cell after the merge instead of inside it.
+    fn leave_merge(&mut self, down: bool, right: bool) {
+        if !(down || right) {
+            return;
+        }
+        let a = self.sel.active_cell();
+        let Some(m) = self
+            .merges
+            .iter()
+            .find(|m| (m.r0..=m.r1).contains(&a.row) && (m.c0..=m.c1).contains(&a.col))
+        else {
+            return;
+        };
+        let (row, col) = if down { (m.r1, a.col) } else { (a.row, m.c1) };
+        self.sel = Selection::cell(row, col);
     }
 
     fn scrollbars(
@@ -1478,43 +1910,50 @@ impl GridView {
         let bottom_edge = if rows.is_empty() {
             data_rect.min.y
         } else {
-            (grid_rect.min.y + self.vp.row_top(m, rows.end - 1) + m.row_h).min(grid_rect.max.y)
+            (grid_rect.min.y + self.vp.row_top(m, rows.end - 1) + m.row_height(rows.end - 1))
+                .min(grid_rect.max.y)
         };
 
-        // 1. Background, cell fills, selection fill and gridlines: one mesh.
+        // 1. Background, cell fills, gridlines, merged cells, selection fill and borders: one
+        // mesh.
         let mut mesh = Mesh::default();
         mesh.reserve_triangles(2 * (self.segs.len() + (rows.end - rows.start) as usize + 16));
         mesh.reserve_vertices(4 * (self.segs.len() + (rows.end - rows.start) as usize + 16));
         mesh.add_colored_rect(data_rect, pal.bg);
+        let has_merges = !win.merges.is_empty();
+        self.merges.clear();
+        self.merges.extend(win.merges.iter().map(|m| m.range));
+        self.sel.fit_merges(&self.merges);
+        let covered = |r: u64, c: Col| has_merges && win.merge_at(r, c).is_some();
+        // (cell rect, its borders, clip) of cells with borders, drawn after the fills.
+        let mut bordered: Vec<(Rect, Borders, Rect)> = Vec::new();
         for seg in &self.segs {
             for r in rows.clone() {
                 if let Some((_, cell)) = win.get(r, seg.col) {
+                    if cell.fill.is_none() && cell.xf == 0 {
+                        continue;
+                    }
+                    if covered(r, seg.col) {
+                        continue;
+                    }
+                    let top = grid_rect.min.y + self.vp.row_top(m, r);
+                    let full =
+                        Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_height(r)));
+                    let clip = seg.clip.intersect(data_rect);
                     if let Some(fill) = cell.fill {
-                        let top = grid_rect.min.y + self.vp.row_top(m, r);
-                        let rc = Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_h))
-                            .intersect(seg.clip)
-                            .intersect(data_rect);
+                        let rc = full.intersect(clip);
                         mesh.add_colored_rect(rc, Color32::from_rgb(fill[0], fill[1], fill[2]));
+                    }
+                    if let Some(xf) = win.xf(cell) {
+                        if !xf.borders.is_none() {
+                            bordered.push((full, xf.borders, clip));
+                        }
                     }
                 }
             }
         }
-        for (a, b) in self.sel.ranges() {
-            for rc in self.range_rects(grid_rect, data_rect, a, b) {
-                mesh.add_colored_rect(rc, pal.sel_fill);
-            }
-        }
-        // The active cell stays unfilled, as in desktop spreadsheets.
-        let act = self.sel.active_cell();
-        for rc in self.range_rects(grid_rect, data_rect, act, act) {
-            let fill = win
-                .get(act.row, act.col)
-                .and_then(|(_, c)| c.fill)
-                .map_or(pal.bg, |f| Color32::from_rgb(f[0], f[1], f[2]));
-            mesh.add_colored_rect(rc.intersect(data_rect), fill);
-        }
         for r in rows.clone() {
-            let y = snap(grid_rect.min.y + self.vp.row_top(m, r) + m.row_h) - px;
+            let y = snap(grid_rect.min.y + self.vp.row_top(m, r) + m.row_height(r)) - px;
             if y >= data_rect.min.y && y <= grid_rect.max.y {
                 mesh.add_colored_rect(
                     Rect::from_min_max(pos2(data_rect.min.x, y), pos2(right_edge, y + px)),
@@ -1531,6 +1970,51 @@ impl GridView {
                 );
             }
         }
+        // Merged cells cover the gridlines inside them (not the outer right/bottom line).
+        for mg in &win.merges {
+            let (a, b) = (
+                Cursor::new(mg.range.r0, mg.range.c0),
+                Cursor::new(mg.range.r1, mg.range.c1),
+            );
+            let fill = mg.cell.fill.map_or(pal.bg, rgb);
+            for rc in self.range_rects(grid_rect, data_rect, a, b) {
+                let rc = rc.intersect(data_rect);
+                if rc.width() <= px || rc.height() <= px {
+                    continue;
+                }
+                mesh.add_colored_rect(Rect::from_min_max(rc.min, rc.max - vec2(px, px)), fill);
+                if let Some(xf) = win.xf(&mg.cell) {
+                    if !xf.borders.is_none() {
+                        bordered.push((rc, xf.borders, data_rect));
+                    }
+                }
+            }
+        }
+        for (a, b) in self.sel.ranges() {
+            for rc in self.range_rects(grid_rect, data_rect, a, b) {
+                mesh.add_colored_rect(rc, pal.sel_fill);
+            }
+        }
+        // The active cell (all of a merged cell) stays unfilled, as in desktop spreadsheets.
+        let act = self.sel.active_cell();
+        let (act_a, act_b, act_fill) = match win.merge_at(act.row, act.col) {
+            Some(mg) => (
+                Cursor::new(mg.range.r0, mg.range.c0),
+                Cursor::new(mg.range.r1, mg.range.c1),
+                mg.cell.fill,
+            ),
+            None => (
+                act,
+                act,
+                win.get(act.row, act.col).and_then(|(_, c)| c.fill),
+            ),
+        };
+        for rc in self.range_rects(grid_rect, data_rect, act_a, act_b) {
+            mesh.add_colored_rect(rc.intersect(data_rect), act_fill.map_or(pal.bg, rgb));
+        }
+        for (rc, b, clip) in &bordered {
+            push_borders(&mut mesh, *rc, b, pal.text, *clip);
+        }
         painter.add(EShape::mesh(mesh));
 
         // 2. Cell text, clipped per column.
@@ -1545,9 +2029,13 @@ impl GridView {
             let cp = painter.with_clip_rect(clip);
             for r in rows.clone() {
                 let top = grid_rect.min.y + self.vp.row_top(m, r);
-                let cell_rect = Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_h));
+                let cell_rect =
+                    Rect::from_min_size(pos2(seg.left, top), vec2(seg.width, m.row_height(r)));
                 match win.get(r, seg.col) {
                     Some((text, cell)) => {
+                        if covered(r, seg.col) {
+                            continue;
+                        }
                         if cell.flags.contains(CellFlags::EDITED) {
                             // Corner mark as a stack of 1-point rects (shape lists of rects do
                             // not allocate, unlike polygons).
@@ -1564,24 +2052,42 @@ impl GridView {
                                 );
                             }
                         }
+                        let f = cell.flags;
+                        let xf = win.xf(cell);
+                        let rich = xf.is_some()
+                            || f.contains(CellFlags::BOLD)
+                            || f.contains(CellFlags::ITALIC);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let align = align_of(f);
+                        let color = text_color(f, cell, pal);
+                        if rich {
+                            // Formatted cells clip to their own rect (a taller font or wrapped
+                            // text must not spill into the rows around it).
+                            let one = cp.with_clip_rect(cell_rect.intersect(clip));
+                            paint_rich_text(
+                                &mut self.galleys,
+                                ui,
+                                &one,
+                                cell_rect,
+                                text,
+                                f,
+                                xf,
+                                &font,
+                                color,
+                                align,
+                                &snap,
+                            );
+                            drawn += 1;
+                            continue;
+                        }
                         // Rows have a fixed height: a multi-line value shows its first line.
                         let text = text.split('\n').next().unwrap_or_default();
                         if text.is_empty() {
                             continue;
                         }
                         let g = self.galleys.get(ui, text, &font);
-                        let f = cell.flags;
-                        let align = if f.contains(CellFlags::LEFT) {
-                            0
-                        } else if f.contains(CellFlags::RIGHT) {
-                            2
-                        } else if f.contains(CellFlags::CENTER) || f.contains(CellFlags::ERROR) {
-                            1
-                        } else if f.contains(CellFlags::NUMBER) {
-                            2
-                        } else {
-                            0
-                        };
                         let w = g.size().x;
                         let x = match align {
                             0 => cell_rect.min.x + CELL_PAD,
@@ -1589,15 +2095,6 @@ impl GridView {
                             _ => cell_rect.max.x - CELL_PAD - w,
                         };
                         let y = cell_rect.center().y - g.size().y / 2.0;
-                        let color = if f.contains(CellFlags::ERROR) {
-                            pal.error
-                        } else if let Some(c) = cell.color {
-                            pal.cell_color(c)
-                        } else if f.contains(CellFlags::PENDING) {
-                            pal.weak
-                        } else {
-                            pal.text
-                        };
                         cp.galley(pos2(snap(x), snap(y)), g, color);
                         drawn += 1;
                     }
@@ -1612,6 +2109,33 @@ impl GridView {
                         }
                     }
                 }
+            }
+        }
+        // Merged cells: the top-left cell's text over the whole range.
+        for mg in &win.merges {
+            let (a, b) = (
+                Cursor::new(mg.range.r0, mg.range.c0),
+                Cursor::new(mg.range.r1, mg.range.c1),
+            );
+            if mg.text.is_empty() {
+                continue;
+            }
+            for rc in self.range_rects(grid_rect, data_rect, a, b) {
+                let one = painter.with_clip_rect(rc.intersect(data_rect));
+                paint_rich_text(
+                    &mut self.galleys,
+                    ui,
+                    &one,
+                    rc,
+                    &mg.text,
+                    mg.cell.flags,
+                    win.xf(&mg.cell),
+                    &font,
+                    text_color(mg.cell.flags, &mg.cell, pal),
+                    align_of(mg.cell.flags),
+                    &snap,
+                );
+                drawn += 1;
             }
         }
         self.cells_drawn = drawn;
@@ -1769,7 +2293,8 @@ impl GridView {
         let gp = painter.with_clip_rect(gutter);
         for r in rows.clone() {
             let top = grid_rect.min.y + self.vp.row_top(m, r);
-            let rc = Rect::from_min_size(pos2(gutter.min.x, top), vec2(m.gutter_w, m.row_h));
+            let rc =
+                Rect::from_min_size(pos2(gutter.min.x, top), vec2(m.gutter_w, m.row_height(r)));
             let touched = self.sel.touches_row(r);
             if touched {
                 gp.rect_filled(rc, 0.0, pal.header_sel_bg);
@@ -1846,7 +2371,7 @@ impl GridView {
             Cursor::new(a.row.max(b.row), a.col.max(b.col)),
         );
         let top = grid_rect.min.y + self.vp.row_top(m, a.row);
-        let bottom = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_h;
+        let bottom = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_height(b.row);
         let top = top.max(data_rect.min.y - 4.0);
         let bottom = bottom.min(data_rect.max.y + 4.0);
         let mut out = PaneRects::default();
@@ -1936,7 +2461,7 @@ impl GridView {
         let w = m.col_width(ed.col).max(120.0);
         // Rows keep their height; a multi-line value grows the editor downwards.
         let lines = ed.text.split('\n').count().max(1);
-        let h = m.row_h + (lines - 1) as f32 * line_h;
+        let h = m.row_height(ed.row) + (lines - 1) as f32 * line_h;
         let rect = Rect::from_min_size(pos2(left, top), vec2(w, h)).expand(1.0);
         let data_rect =
             Rect::from_min_max(grid_rect.min + vec2(m.gutter_w, m.header_h), grid_rect.max);

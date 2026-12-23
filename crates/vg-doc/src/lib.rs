@@ -40,6 +40,7 @@ mod clipboard;
 mod feed;
 mod fill;
 mod find;
+mod format;
 mod grid;
 mod overlay;
 mod refs;
@@ -59,6 +60,10 @@ use undo::{Change, Command};
 pub use clipboard::*;
 pub use fill::*;
 pub use find::*;
+pub use format::{
+    border_style_name, merge_containing, BorderOp, MergeKind, StyleChange, StylePatch,
+    MAX_SHEET_COL, MAX_SHEET_ROW, MAX_STYLE_CELLS,
+};
 pub use structure::*;
 
 /// Largest number of cells one paste/clear/fill/format operation may touch cell by cell.
@@ -427,6 +432,8 @@ impl Document {
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
                 calc_epoch: std::sync::atomic::AtomicU64::new(0),
                 table_text: RwLock::new(Arc::new(shared::TableText::new(&opened.tables))),
+                xf_index: Mutex::default(),
+                src_xfs: std::sync::atomic::AtomicUsize::new(opened.styles.xfs.len()),
                 link_dirty: RwLock::new(vec![false; externals.len()]),
                 externals: RwLock::new(Arc::new(externals)),
             }
@@ -1022,6 +1029,7 @@ impl Document {
         let backend = self.shared.backend.clone();
         let mut cmds = Vec::new();
         let mut changes = Vec::new();
+        let mut style_items: rustc_hash::FxHashMap<Key, vg_core::StyleId> = Default::default();
         for (c, formula, input) in tops {
             if let (Some(f), true) = (&formula, as_block(&formula)) {
                 let anchor = backend.shift_formula(f, 1, 0).map_err(DocError::Parse)?;
@@ -1057,7 +1065,9 @@ impl Document {
             } else {
                 rows.clone()
             };
+            let top_style = vg_core::TableSource::style(&*data, top, c);
             for &r in &rows_here {
+                style_items.insert((r, c), top_style);
                 let text = match &formula {
                     Some(f) => format!(
                         "={}",
@@ -1104,6 +1114,10 @@ impl Document {
                 },
             );
         }
+        let change = self.style_assign(&data, &style_items);
+        if !change.cells.is_empty() {
+            cmds.push(Command::Style { sheet, change });
+        }
         let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
         self.record(cmd);
@@ -1122,10 +1136,15 @@ impl Document {
             .check_format(code)
             .map_err(DocError::Parse)?;
         let code: Arc<str> = code.into();
-        let (data, whole, rows) = {
+        let (data, whole, rows, range) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let len = st.view_len();
-            let whole = range.r0 == 0 && range.r1.saturating_add(1) >= len && st.view.is_none();
+            let mut range = range;
+            if range.c1 >= MAX_SHEET_COL {
+                // Whole rows: the columns that exist.
+                range.c1 = st.data.cols().saturating_sub(1).max(range.c0);
+            }
+            let whole = range.r0 == 0 && range.r1 >= MAX_SHEET_ROW;
             let rows: Vec<Row> = if whole {
                 Vec::new()
             } else {
@@ -1137,7 +1156,7 @@ impl Document {
                 }
                 (range.r0..=r1).map(|r| st.logical_row(r)).collect()
             };
-            (st.data.clone(), whole, rows)
+            (st.data.clone(), whole, rows, range)
         };
         let cmd = if whole {
             let cols = (range.c0..=range.c1)
@@ -1205,6 +1224,12 @@ impl Document {
     /// recalculating with nothing left pending (compare with a value read earlier).
     pub fn recalc_generation(&self) -> u64 {
         self.recalc.generation()
+    }
+
+    /// What the last XLSX save changed in the data or could not write (a text cut to Excel's
+    /// limit, merges dropped, too many cell formats ...); read once after the save finished.
+    pub fn take_save_warnings(&self) -> Vec<String> {
+        self.shared.backend.take_write_warnings()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1916,6 +1941,10 @@ impl Document {
         if let Ok(mut s) = self.shared.styles.write() {
             *s = opened.styles.clone();
         }
+        self.shared.src_xfs.store(
+            opened.styles.xfs.len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let Ok(mut s) = self.shared.sys.write() {
             *s = opened.props.date_system;
         }
@@ -2316,7 +2345,7 @@ pub(crate) fn parse_tsv(s: &str) -> Vec<Vec<String>> {
 
 #[allow(clippy::too_many_arguments)]
 fn save_job(
-    shared: &DocShared,
+    shared: &Arc<DocShared>,
     ctl: &vg_core::JobCtl,
     out: &Path,
     format: &SaveFormat,
@@ -2375,6 +2404,9 @@ fn save_job(
     let backend = &*shared.backend;
     let styles = shared.style_sheet();
     let mut out_styles = feed::OutStyles::new(&styles);
+    // Formats whole-column and whole-row operations create while the writer streams (they are
+    // resolved lazily) are found through this.
+    out_styles.styles.live = Some(Arc::new(shared::LiveStyles(shared.clone())));
     let sheets = shared.sheet_list();
     let mut parts = Vec::new();
     // Per sheet: rows or columns were inserted/deleted, so addresses of the file moved.
@@ -2392,14 +2424,23 @@ fn save_job(
             (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
             _ => feed::Order::All,
         };
-        for code in st
-            .data
-            .overlay
-            .fmt
-            .values()
-            .chain(st.data.overlay.col_fmt.values())
-        {
+        let src_rows = st.data.src_rows();
+        for (&(r, c), code) in &st.data.overlay.fmt {
+            let base = st.data.style_with(src_rows, r, c, None);
+            out_styles.add_over(base, code, backend);
+        }
+        for (c, code) in &st.data.overlay.col_fmt {
             out_styles.add(code, backend);
+            // Cells of that column the user formatted keep their own format under it.
+            for (&(r, cc), &s) in &st.data.overlay.style.cells {
+                if cc == *c && s != 0 {
+                    let _ = r;
+                    out_styles.add_over(s, code, backend);
+                }
+            }
+            if let Some(l) = st.data.overlay.style.cols.get(c) {
+                out_styles.add_over(l.apply(0), code, backend);
+            }
         }
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));
     }
