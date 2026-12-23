@@ -2238,13 +2238,10 @@ fn typing_below_a_table_grows_it_and_fills_calculated_columns() {
 /// shifted to the new row; one with structured references is used as it is.
 #[test]
 fn calculated_column_fill_shifts_plain_references() {
-    for (calc, want, text_want) in [
-        ("A2*B2", "=A5*B5", "20"),
-        (
-            "Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]",
-            "=Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]",
-            "20",
-        ),
+    let sref = "Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]";
+    for (calc, rows, want, text_want) in [
+        ("A2*B2", ["A2*B2", "A3*B3", "A4*B4"], "=A5*B5", "20"),
+        (sref, [sref; 3], &format!("={sref}")[..], "20"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.xlsx");
@@ -2262,17 +2259,17 @@ fn calculated_column_fill_shifts_plain_references() {
                     vec![
                         Some(C::Num(1.0)),
                         Some(C::Num(10.0)),
-                        Some(C::F(calc, Some(10.0))),
+                        Some(C::F(rows[0], Some(10.0))),
                     ],
                     vec![
                         Some(C::Num(2.0)),
                         Some(C::Num(20.0)),
-                        Some(C::F(calc, Some(40.0))),
+                        Some(C::F(rows[1], Some(40.0))),
                     ],
                     vec![
                         Some(C::Num(3.0)),
                         Some(C::Num(10.0)),
-                        Some(C::F(calc, Some(30.0))),
+                        Some(C::F(rows[2], Some(30.0))),
                     ],
                 ],
             )],
@@ -2285,6 +2282,73 @@ fn calculated_column_fill_shifts_plain_references() {
         expect(&mut doc, S0, 4, 2, text_want);
         assert_eq!(formula_text(&doc, 4, 2), want, "{calc}");
     }
+}
+
+/// After the table moved (rows inserted above, a column left of it), the calculated column
+/// still fills new rows correctly, and the saved `calculatedColumnFormula` follows the move.
+#[test]
+fn calculated_column_follows_a_moved_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let t = lt(
+        (0, 0, 3, 2),
+        &[("Qty", None), ("Price", None), ("Total", Some("A2*B2"))],
+        0,
+    );
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None],
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::Num(10.0)),
+                    Some(C::F("A2*B2", Some(10.0))),
+                ],
+                vec![
+                    Some(C::Num(2.0)),
+                    Some(C::Num(20.0)),
+                    Some(C::F("A3*B3", Some(40.0))),
+                ],
+                vec![
+                    Some(C::Num(3.0)),
+                    Some(C::Num(10.0)),
+                    Some(C::F("A4*B4", Some(30.0))),
+                ],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    doc.insert_rows(S0, 0, 2).unwrap();
+    settle(&mut doc);
+    doc.insert_cols(S0, 0, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(
+        doc.tables()[0].range,
+        vg_core::CellRange {
+            r0: 2,
+            c0: 1,
+            r1: 5,
+            c1: 3
+        }
+    );
+    assert_eq!(doc.tables()[0].columns[2].formula.as_deref(), Some("B4*C4"));
+    // Type into the row below (row 7): the fill is built from the last data row.
+    set(&mut doc, S0, 6, 1, "4");
+    set(&mut doc, S0, 6, 2, "5");
+    expect(&mut doc, S0, 6, 3, "20");
+    assert_eq!(formula_text(&doc, 6, 3), "=B7*C7");
+    let out = dir.path().join("t2.xlsx");
+    save_xlsx(&mut doc, &out);
+    let again = open_ready(&out);
+    assert_eq!(again.tables()[0].range.r1, 6);
+    assert_eq!(
+        again.tables()[0].columns[2].formula.as_deref(),
+        Some("B4*C4")
+    );
 }
 
 /// Typing right of a table adds a column: named after the header text, or `ColumnN` when

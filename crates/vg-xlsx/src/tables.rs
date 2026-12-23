@@ -71,7 +71,10 @@ fn capture_children<R: Read>(
                 .prefix()
                 .map(|p| String::from_utf8_lossy(p.as_ref()).into_owned());
             let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-            if prefix.as_deref() != main || local == "extLst" {
+            // A default namespace redeclared on an element makes it (and its children)
+            // foreign.
+            let redeclares = e.attributes().flatten().any(|a| a.key.as_ref() == b"xmlns");
+            if prefix.as_deref() != main || local == "extLst" || redeclares {
                 return None;
             }
             let mut out = BytesStart::new(local);
@@ -810,6 +813,17 @@ mod tests {
         );
         let (t, lost) = read(&foreign);
         assert!(t.filter.columns.is_empty());
+        assert_eq!(lost.len(), 1);
+    }
+
+    #[test]
+    fn redeclared_default_namespace_is_unsupported() {
+        let xml = FILTERED.replace(
+            "<top10 val=\"3\"/>",
+            "<top10 xmlns=\"urn:foreign\" val=\"3\"/>",
+        );
+        let (t, lost) = read(&xml);
+        assert_eq!(t.filter.columns.len(), 1);
         assert_eq!(lost.len(), 1);
     }
 

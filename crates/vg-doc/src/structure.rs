@@ -202,7 +202,16 @@ impl Document {
                 )));
             }
         }
-        let tables = adjust_tables(&self.tables, sheet, ax)?.map(|new| (self.tables.clone(), new));
+        let tables = {
+            let mut new = adjust_tables(&self.tables, sheet, ax)?;
+            // Calculated-column and totals formulas hold cell references too.
+            let mut moved = new.clone().unwrap_or_else(|| self.tables.clone());
+            adjust_table_refs(&mut moved, &names, sheet, &edit);
+            if new.is_some() || moved != self.tables {
+                new = Some(moved);
+            }
+            new.map(|new| (self.tables.clone(), new))
+        };
         let src_formulas = self.source_formulas(&sheets, &snaps)?;
         let mut budget = MAX_CELL_OP;
         let mut deltas = Vec::new();
@@ -1791,6 +1800,35 @@ pub(crate) fn rewrite_name_columns(
         };
         if let Ok(Some(t)) = vg_formula::adjust_table_columns(body, &pctx, None, cols) {
             d.refers_to = format!("{eq}{t}");
+        }
+    }
+}
+
+/// Rewrites the cell references of the calculated-column and totals-row formulas of `tables`
+/// for the row/column edit `edit` of `target`, as for the formula of a cell on their sheet.
+/// (A formula that cannot be parsed keeps its text.)
+pub(crate) fn adjust_table_refs(
+    tables: &mut [ListObject],
+    sheet_names: &[String],
+    target: SheetId,
+    edit: &RefEdit,
+) {
+    for t in tables.iter_mut() {
+        let ctx = RefCtx {
+            formula_sheet: t.sheet,
+            target_sheet: target,
+            sheet_names,
+        };
+        for c in &mut t.columns {
+            for f in [&mut c.formula, &mut c.totals_formula]
+                .into_iter()
+                .flatten()
+            {
+                let body = f.strip_prefix('=').unwrap_or(f);
+                if let Ok(Some(new)) = adjust_formula(body, &ctx, edit) {
+                    *f = new;
+                }
+            }
         }
     }
 }

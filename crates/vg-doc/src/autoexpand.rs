@@ -20,7 +20,7 @@ use crate::overlay::CellEdit;
 use crate::undo::{Change, Command};
 use crate::{poisoned, DocError, Document};
 use std::sync::Arc;
-use vg_core::{CellRange, CellRef, Col, ListColumn, ListObject, Row, SheetId, Value};
+use vg_core::{CellRange, CellRef, Col, GridModel, ListColumn, ListObject, Row, SheetId, Value};
 
 /// How a table grows for a typed cell.
 pub(crate) enum Growth {
@@ -179,7 +179,8 @@ impl Document {
             out.push(cmd);
         }
         // Cells: the calculated columns of a new row, the header name of a new column.
-        let data = self.shared.sheet(sheet).ok_or_else(poisoned)?.data();
+        let sheet_grid = self.shared.sheet(sheet).ok_or_else(poisoned)?;
+        let data = sheet_grid.data();
         let mut changes = Vec::new();
         let mut put = |key: (Row, Col), edit: CellEdit| {
             changes.push(Change {
@@ -205,13 +206,25 @@ impl Document {
                     continue;
                 }
                 let f = f.strip_prefix('=').unwrap_or(f);
-                // The stored text is written for the first data row: plain references move
-                // with the row (structured ones are position independent).
-                let first = nt.range.r0 + nt.header_rows as u64;
+                // As Excel extends a calculated column: from the formula of the last data
+                // row's cell, moved down by the rows between. The stored text (written for the
+                // first data row) is used only when that cell has no formula.
+                let above = t
+                    .data_rows()
+                    .map(|(_, last)| last)
+                    .filter(|last| *last < at.0)
+                    .and_then(|last| {
+                        let txt = GridModel::edit_text(&*sheet_grid, last, col);
+                        txt.strip_prefix('=').map(|b| (b.to_string(), last))
+                    });
+                let (base, from) = match above {
+                    Some((b, last)) => (b, last),
+                    None => (f.to_string(), nt.range.r0 + nt.header_rows as u64),
+                };
                 let Ok(f) = self
                     .shared
                     .backend
-                    .shift_formula(f, at.0 as i64 - first as i64, 0)
+                    .shift_formula(&base, at.0 as i64 - from as i64, 0)
                 else {
                     continue;
                 };
