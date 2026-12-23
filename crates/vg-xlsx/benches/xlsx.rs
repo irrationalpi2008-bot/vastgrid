@@ -54,6 +54,7 @@ fn write_to(p: &std::path::Path) {
             sheets: &feeds,
             styles: &st,
             names: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &Cancel::new(),

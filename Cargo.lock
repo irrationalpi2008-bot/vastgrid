@@ -3803,6 +3803,7 @@ dependencies = [
  "vg-numfmt",
  "vg-query",
  "vg-xlsx",
+ "zip",
 ]
 
 [[package]]

@@ -233,6 +233,31 @@ impl Budget {
         }
     }
 
+    /// Charges `n` bytes for something optional (parts carried over for the writer): false,
+    /// without exhausting the budget, when it does not fit. Nothing to settle.
+    pub fn try_reserve_optional(&self, n: usize) -> bool {
+        if self.is_exhausted() {
+            return false;
+        }
+        let Some(limit) = self.limit else {
+            self.used.fetch_add(n, Ordering::AcqRel);
+            return true;
+        };
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            if cur.saturating_add(n) > limit {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, cur + n, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
     /// Replaces a reservation of `est` bytes by the real growth `actual`.
     pub fn settle(&self, est: usize, actual: isize) {
         self.charge(actual - est as isize);

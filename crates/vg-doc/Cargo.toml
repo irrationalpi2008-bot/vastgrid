@@ -24,6 +24,7 @@ rustc-hash.workspace = true
 proptest.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
+zip.workspace = true
 
 [[bench]]
 name = "fetch"

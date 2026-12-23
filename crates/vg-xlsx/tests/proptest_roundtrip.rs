@@ -40,7 +40,7 @@ proptest! {
         let p = dir.path().join("p.xlsx");
         let st = StyleSheet::default();
         let feeds: [&dyn SheetFeed; 1] = [&feed];
-        write_workbook(&p, &WriteBook { sheets: &feeds, styles: &st, names: &[] }, &WriteOptions::default(), &Cancel::new(), &|_| {}).unwrap();
+        write_workbook(&p, &WriteBook { sheets: &feeds, styles: &st, names: &[], keep: None}, &WriteOptions::default(), &Cancel::new(), &|_| {}).unwrap();
         let b = open_all(std::fs::read(&p).unwrap());
         let t = b.sheet(0);
         for (r, row) in rows.iter().enumerate() {
