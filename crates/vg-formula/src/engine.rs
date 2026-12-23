@@ -304,6 +304,8 @@ pub struct EngineImpl {
     name_facts: RefCell<FxHashMap<crate::names::FactsKey, Arc<crate::names::NameFacts>>>,
     /// Excel tables (structured references).
     tables: crate::tables::TableReg,
+    /// Cached cells of the linked workbooks ([`Self::set_externals`]).
+    externals: crate::external::ExternalReg,
     /// Nodes whose formula reads a table (a structured reference, a bare table name or a
     /// defined name whose definition does), by what they read: (upper-case table name,
     /// upper-case column name or None for the table as a whole); unqualified references
@@ -674,6 +676,7 @@ impl EHost<'_> {
         let reg: &Registry = &self.e.reg;
         let names = &self.e.names;
         let tables = &self.e.tables;
+        let externals = &self.e.externals;
         let now = self.e.now;
         let expr: &Expr = &b.expr;
         let (sheet, origin) = (b.sheet, b.origin);
@@ -692,6 +695,7 @@ impl EHost<'_> {
                         let mut sub = Ev::new(host.p, host, reg, sheet, at, now, Rand::Fixed(0.0));
                         sub.names = Some(names);
                         sub.tables = Some(tables);
+                        sub.externals = Some(externals);
                         sub.shift = (
                             row as i64 - origin.row as i64,
                             col as i64 - origin.col as i64,
@@ -1118,6 +1122,7 @@ impl EngineImpl {
             name_users: FxHashSet::default(),
             name_facts: RefCell::new(FxHashMap::default()),
             tables: crate::tables::TableReg::default(),
+            externals: crate::external::ExternalReg::default(),
             table_users: FxHashMap::default(),
             table_keys: FxHashMap::default(),
             fixed_now: None,
@@ -1159,6 +1164,7 @@ impl EngineImpl {
         let mut ev = Ev::new(p, host, &self.reg, s, at, self.now, rand);
         ev.names = Some(&self.names);
         ev.tables = Some(&self.tables);
+        ev.externals = Some(&self.externals);
         ev
     }
 
@@ -1396,6 +1402,13 @@ impl EngineImpl {
         if unknown_table {
             return Some(crate::Unsupported::Table);
         }
+        let bad_link = crate::external::external_refs(expr).iter().any(|x| match &x.book {
+            crate::ExtBook::Index(n) => !self.externals.has_book(*n),
+            crate::ExtBook::File { .. } => true,
+        });
+        if bad_link {
+            return Some(crate::Unsupported::Reference);
+        }
         let missing_sheet = crate::shift::precedents(expr)
             .iter()
             .any(|r| r.sheet.as_deref().is_some_and(|n| p.sheet_id(n).is_none()));
@@ -1586,6 +1599,22 @@ impl EngineImpl {
                     self.propagate(sheet, range);
                 }
             }
+        }
+    }
+
+    /// Replaces the cached cells of the linked workbooks external references read; formulas
+    /// with an external reference are recalculated.
+    pub(crate) fn set_externals(&mut self, books: &[vg_core::ExternalBook]) {
+        self.externals = crate::external::ExternalReg::new(books);
+        self.version += 1;
+        let users: Vec<(SheetId, CellRef)> = self
+            .cells
+            .iter()
+            .filter(|(_, fc)| !crate::external::external_refs(&fc.expr).is_empty())
+            .map(|(k, _)| *k)
+            .collect();
+        for k in users {
+            self.dirty_cell(k);
         }
     }
 

@@ -18,6 +18,12 @@ pub(crate) enum Tok {
     },
     /// Sheet prefix (`Sheet1!` or `'My Sheet'!`), unquoted/unescaped name.
     Sheet(String),
+    /// Sheet prefix of an external reference: `[1]Sheet1!`, `'[1]My Sheet'!`, `[1]!`,
+    /// `'C:\dir\[Book2.xlsx]Sheet1'!`. `sheet` is None for `[1]!`.
+    ExtSheet {
+        book: crate::ExtBook,
+        sheet: Option<String>,
+    },
     /// Single punctuation / operator: one of `+ - * / ^ & = < > % : , ; ( ) { } @`
     /// or the two-char operators `<= >= <>` (encoded as `L G N`).
     Op(char),
@@ -122,7 +128,13 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             if s.is_empty() {
                 return Err(err("empty sheet name", start));
             }
-            Tok::Sheet(s)
+            match split_ext_quoted(&s) {
+                Some((book, sheet)) => Tok::ExtSheet {
+                    book,
+                    sheet: Some(sheet),
+                },
+                None => Tok::Sheet(s),
+            }
         } else if c == '#' {
             let rest = &src[i..];
             let mut best: Option<(ErrorKind, usize)> = None;
@@ -152,8 +164,13 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             // optional LAMBDA parameter `[name]` (told apart by the parser).
             let end = bracket_end(src, i).ok_or_else(|| err("unclosed '['", start))?;
             let body = src[i + 1..end - 1].to_string();
-            i = end;
-            Tok::Struct { table: None, body }
+            if let Some((tok, after)) = ext_prefix(src, &body, end) {
+                i = after;
+                tok
+            } else {
+                i = end;
+                Tok::Struct { table: None, body }
+            }
         } else if is_word_start(c) {
             let mut j = i;
             while let Some(ch) = src[j..].chars().next() {
@@ -226,6 +243,59 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
 
 /// End (exclusive) of the bracket group starting with the `[` at `i`, nested groups included;
 /// `'` escapes the character after it (`[Price '[USD']]`). None when it is not closed.
+/// The book of an external reference from the text in its brackets (and the directory
+/// before them): a plain number is the link's position, anything else a file name.
+fn ext_book(dir: &str, body: &str) -> crate::ExtBook {
+    match body.parse::<u32>() {
+        Ok(n) if dir.is_empty() && !body.is_empty() && body.bytes().all(|c| c.is_ascii_digit()) => {
+            crate::ExtBook::Index(n)
+        }
+        _ => crate::ExtBook::File {
+            dir: dir.to_string(),
+            name: body.to_string(),
+        },
+    }
+}
+
+/// `dir[book]sheet` from inside a quoted sheet prefix (Excel never allows `[` or `]` in a
+/// sheet name, so a bracket group means an external reference).
+fn split_ext_quoted(s: &str) -> Option<(crate::ExtBook, String)> {
+    let open = s.find('[')?;
+    let close = open + s[open..].find(']')?;
+    let sheet = &s[close + 1..];
+    if sheet.is_empty() || sheet.contains(['[', ']']) {
+        return None;
+    }
+    Some((ext_book(&s[..open], &s[open + 1..close]), sheet.to_string()))
+}
+
+/// An unquoted external prefix after the bracket group `body` that ends at `end`:
+/// `[1]Sheet1!` or `[1]!`. Returns the token and the offset after the `!`.
+fn ext_prefix(src: &str, body: &str, end: usize) -> Option<(Tok, usize)> {
+    if body.is_empty() || body.contains(['[', ']', '\'']) {
+        return None;
+    }
+    let b = src.as_bytes();
+    if b.get(end) == Some(&b'!') {
+        let book = ext_book("", body);
+        return Some((Tok::ExtSheet { book, sheet: None }, end + 1));
+    }
+    let mut j = end;
+    while let Some(ch) = src[j..].chars().next() {
+        if is_word_char(ch) && ch != '$' && ch != '?' {
+            j += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if j > end && b.get(j) == Some(&b'!') {
+        let book = ext_book("", body);
+        let sheet = Some(src[end..j].to_string());
+        return Some((Tok::ExtSheet { book, sheet }, j + 1));
+    }
+    None
+}
+
 pub(crate) fn bracket_end(src: &str, i: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut it = src[i..].char_indices();

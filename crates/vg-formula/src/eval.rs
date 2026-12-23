@@ -105,6 +105,8 @@ pub(crate) struct Ev<'a> {
     pub(crate) names: Option<&'a crate::names::NameTable>,
     /// Excel tables structured references resolve against (None: none, `#REF!`).
     pub(crate) tables: Option<&'a crate::tables::TableReg>,
+    /// Cached cells of the workbooks external references point into (None: `#REF!`).
+    pub(crate) externals: Option<&'a crate::external::ExternalReg>,
     /// `shift` resolves the relative references of a defined name: offsets from A1 that wrap
     /// around the grid (see `names.rs`) rather than a move that fails off the grid.
     pub(crate) wrap: bool,
@@ -421,6 +423,7 @@ impl<'a> Ev<'a> {
             scope: RefCell::new(Vec::new()),
             names: None,
             tables: None,
+            externals: None,
             wrap: false,
             name_chain: smallvec::SmallVec::new(),
         }
@@ -714,6 +717,10 @@ impl<'a> Ev<'a> {
                 Ok(sr) => R::Ref(sr),
                 Err(k) => R::V(verr(k)),
             },
+            Expr::External(x) => R::V(match self.externals {
+                Some(reg) => reg.resolve(x),
+                None => verr(ErrorKind::Ref),
+            }),
             Expr::Table(t) => self.table_ref(t),
             Expr::Unary(..) | Expr::Percent(..) => {
                 // Iterate over chains of prefix/postfix operators.

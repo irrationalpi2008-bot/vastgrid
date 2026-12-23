@@ -11,6 +11,7 @@ use vg_core::{
 
 mod adjust;
 mod engine;
+mod external;
 mod eval;
 mod lambda;
 mod lexer;
@@ -25,6 +26,7 @@ pub use adjust::{
     adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, ColumnEdit, RefEdit,
 };
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
+pub use external::{display_external, resolve_external_books, ExternalLinks};
 pub use tables::{TableArea, TableRef};
 
 /// Whether `e` has a structured reference (`Sales[Qty]`, `[@Qty]`).
@@ -127,8 +129,8 @@ pub enum Unsupported {
     /// A function that is neither built in nor a special form (add-in, cube, web, pivot and
     /// other unimplemented functions).
     Function,
-    /// A 3D reference (`Sheet1:Sheet3!A1`, `Sheet1!A1:Sheet2!B2`) or a reference to a sheet
-    /// the workbook does not have.
+    /// A 3D reference (`Sheet1:Sheet3!A1`, `Sheet1!A1:Sheet2!B2`), a reference to a sheet
+    /// the workbook does not have, or an external reference to a link it does not have.
     Reference,
     /// A structured reference to a table the engine does not know ([`Engine::set_tables`]).
     Table,
@@ -185,6 +187,38 @@ pub struct RefExpr {
     pub kind: RefKind,
 }
 
+/// Which workbook an external reference points into.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExtBook {
+    /// `[1]`: the 1-based position of the link (`xl/externalLinks/externalLink1.xml`), the
+    /// way files store it.
+    Index(u32),
+    /// `[Book2.xlsx]` or `'C:\path\[Book2.xlsx]Sheet1'!A1`: the way Excel shows it, as
+    /// typed. [`resolve_external_books`] turns it into an [`ExtBook::Index`].
+    File { dir: String, name: String },
+}
+
+/// What an external reference names inside the other workbook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtTarget {
+    /// A cell or range (`Sheet1!A1:B2`).
+    Ref(RefKind),
+    /// A defined name of the other workbook (`[1]!Rate`, `[1]Sheet1!LocalName`).
+    Name(String),
+}
+
+/// An external workbook reference: `[1]Sheet1!A1`, `[1]Sheet1!A1:B2`, `[1]!Name`,
+/// `'[1]My Sheet'!A1`. It reads the values the file cached for that workbook
+/// ([`Engine::set_externals`]); it never depends on a cell of this workbook, and structural
+/// edits leave it alone (it points into another workbook).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtRef {
+    pub book: ExtBook,
+    /// Sheet of the other workbook; None only for a workbook-scoped name.
+    pub sheet: Option<String>,
+    pub target: ExtTarget,
+}
+
 /// Canonical syntax tree. Precedence (high to low): invocation `f(1)(2)`; ':' ' ' ','; unary
 /// minus (binds tighter than ^, so -2^2 = 4); postfix %; ^ (LEFT associative, 2^3^2 = 64); * /;
 /// + -; &; comparisons.
@@ -198,6 +232,8 @@ pub enum Expr {
     Bool(bool),
     Err(ErrorKind),
     Ref(RefExpr),
+    /// A reference into another workbook (see [`ExtRef`]).
+    External(Box<ExtRef>),
     /// A structured reference to an Excel table (`Sales[Amount]`, `[@Qty]`), resolved
     /// against the engine's tables when evaluated; printed exactly as written.
     Table(Box<TableRef>),
@@ -483,6 +519,13 @@ impl Engine {
     /// When the names change, every formula that mentions a name is recalculated.
     pub fn set_names(&mut self, names: &[DefinedName]) {
         self.inner.set_names(names)
+    }
+    /// Replaces the linked workbooks' cached cells that external references (`[1]Sheet1!A1`)
+    /// read: book `n` is the n-th entry. Formulas with an external reference are recalculated;
+    /// one pointing at a book that is not listed is [`Unsupported::Reference`] when stored and
+    /// `#REF!` when evaluated.
+    pub fn set_externals(&mut self, books: &[vg_core::ExternalBook]) {
+        self.inner.set_externals(books)
     }
     /// Replaces the Excel tables structured references (`Sales[Amount]`, `[@Qty]`,
     /// `Sales[#Totals]`) and bare table names (`SUM(Sales)`) refer to. Table and column names
