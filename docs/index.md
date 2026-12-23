@@ -58,16 +58,18 @@ Excel's behaviour is the specification: operator precedence and coercion, error 
 15-significant-digit comparison and display, the 1900 date system with its leap-year quirk,
 ECMA-376 number formats, and about 430 worksheet functions. Cases that have not yet been confirmed against a
 real Excel are marked `unverified` in the test corpus. Dynamic arrays (spill), `LET`/`LAMBDA`,
-defined names, Excel tables with structured references, 3D references (`SUM(Sheet1:Sheet3!A1)`) and
-external-workbook references, 3D ones included (`SUM([Book.xlsx]Jan:Mar!A1)`; calculated from the
-values cached in the file, refreshed on request with Data > Edit Links) are supported. A save drops
-the links no formula or defined name reads any more (Edit Links > Remove Unused does it at once). Not supported: `GETPIVOTDATA`,
+`GROUPBY`/`PIVOTBY` (with `PERCENTOF`), defined names, Excel tables with structured references,
+3D references (`SUM(Sheet1:Sheet3!A1)`) and external-workbook references, 3D ones included
+(`SUM([Book.xlsx]Jan:Mar!A1)`; calculated from the values cached in the file, refreshed on request
+with Data > Edit Links) are supported. A save drops the links no formula or defined name reads any
+more (Edit Links > Remove Unused does it at once). Not supported: `GETPIVOTDATA`,
 `WEBSERVICE`, `IMAGE` and the `CUBE*` functions.
 
 ## Roadmap
 
 Done: find and replace, fill, insert/delete rows and columns with reference updates, dynamic
-arrays and `LET`/`LAMBDA`, defined names, Excel tables and structured references, a warning before
+arrays and `LET`/`LAMBDA`, formula pivots with `GROUPBY` and `PIVOTBY` (totals, subtotals, sorting,
+filtering, `PERCENTOF`), defined names, Excel tables and structured references, a warning before
 an XLSX save drops unsupported content (comments, threaded comments, conditional formatting,
 data validation and hyperlinks are kept and follow inserted or deleted rows and columns), saving a
 sheet of more than 1,048,576 rows as several XLSX worksheets (with a confirmation naming the split,
@@ -81,7 +83,7 @@ Still open:
   sheet); keeping formula references, defined names, comments and conditional formats correct
   across the parts of a split sheet (they are reported and left out today).
 - Native macOS menu bar; better screen-reader support; colour emoji.
-- Pivot tables and charts.
+- Pivot table objects (kept from XLSX, editable) and charts.
 - Code-signed and notarized builds.
 
 ## Benchmarks
