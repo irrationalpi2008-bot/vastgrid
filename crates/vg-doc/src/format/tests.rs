@@ -812,8 +812,10 @@ fn row_and_column_formats_stack_where_they_meet() {
     }
     // The same attribute: the operation made last wins.
     let mut d = doc(30, 3);
-    d.set_style(S0, rng(7, 0, 7, MAX_SHEET_COL), &fill([2, 2, 2])).unwrap();
-    d.set_style(S0, rng(0, 1, MAX_SHEET_ROW, 1), &fill([1, 1, 1])).unwrap();
+    d.set_style(S0, rng(7, 0, 7, MAX_SHEET_COL), &fill([2, 2, 2]))
+        .unwrap();
+    d.set_style(S0, rng(0, 1, MAX_SHEET_ROW, 1), &fill([1, 1, 1]))
+        .unwrap();
     assert_eq!(d.cell_xf(S0, 7, 1).fill, Some([1, 1, 1]));
     assert_eq!(d.cell_xf(S0, 7, 2).fill, Some([2, 2, 2]));
 }
@@ -838,7 +840,8 @@ fn stacked_line_formats_keep_source_cell_formats() {
     };
     let mut d = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
     assert_eq!(d.shared.intern_xf(probe.shared.xf(yellow)), yellow);
-    d.set_style(S0, rng(0, 0, MAX_SHEET_ROW, 0), &bold()).unwrap();
+    d.set_style(S0, rng(0, 0, MAX_SHEET_ROW, 0), &bold())
+        .unwrap();
     d.set_style(
         S0,
         rng(5, 0, 5, MAX_SHEET_COL),
@@ -881,4 +884,40 @@ fn whole_axis_operations_add_only_the_formats_cells_use() {
     let _ = d.cell_xf(S0, 3, 3);
     let after = d.shared.style_sheet().xfs.len();
     assert!(after - before <= 40, "{before} -> {after}");
+}
+
+#[test]
+fn paste_over_part_of_a_merged_cell_is_refused() {
+    use crate::PasteMode;
+    let mut d = doc(8, 4);
+    d.merge(S0, rng(2, 1, 3, 2), MergeKind::Merge).unwrap();
+    let clip = d.copy(S0, rng(0, 0, 0, 0)).unwrap();
+    // A paste that covers the whole merge is fine; one that cuts it is refused.
+    assert!(d.paste(S0, rng(2, 1, 2, 1), &clip, PasteMode::All).is_err());
+    assert!(d.paste(S0, rng(3, 2, 3, 2), &clip, PasteMode::All).is_err());
+    assert!(d.paste(S0, rng(5, 1, 5, 1), &clip, PasteMode::All).is_ok());
+    let big = d.copy(S0, rng(0, 0, 1, 1)).unwrap();
+    assert!(d.paste(S0, rng(1, 1, 1, 1), &big, PasteMode::All).is_err());
+    let around = d.copy(S0, rng(0, 0, 4, 3)).unwrap();
+    assert!(d
+        .paste(S0, rng(1, 0, 1, 0), &around, PasteMode::All)
+        .is_ok());
+    let whole = d.copy(S0, rng(2, 1, 3, 2)).unwrap();
+    assert!(d.paste(S0, rng(5, 0, 5, 0), &whole, PasteMode::All).is_ok());
+}
+
+#[test]
+fn one_tall_merge_does_not_slow_every_lookup() {
+    let n = 300_000u64;
+    let mut list: Vec<CellRange> = (0..n).map(|i| rng(i * 2 + 10, 0, i * 2 + 11, 1)).collect();
+    list.push(rng(0, 3, 5_000_000, 3));
+    let set = MergeSet::new(list);
+    let t = Instant::now();
+    let mut hits = 0;
+    for k in 0..10_000u64 {
+        hits += set.query(k * 50 + 100..k * 50 + 140, 0..5).count();
+    }
+    assert!(hits > 10_000);
+    assert!(t.elapsed().as_millis() < 300, "{:?}", t.elapsed());
+    assert_eq!(set.at(4_000_000, 3), Some(rng(0, 3, 5_000_000, 3)));
 }

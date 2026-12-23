@@ -505,7 +505,6 @@ impl StyleLayer {
             && self.rows.is_empty()
             && self.merges.is_none()
     }
-
 }
 
 /// Source default formats of whole columns and rows (XLSX `<cols style>`, `<row s>`), in

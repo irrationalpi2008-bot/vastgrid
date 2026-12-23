@@ -64,6 +64,8 @@ pub struct CellWindow {
     pub xfs: Vec<crate::styles::CellXf>,
     /// Merged ranges that intersect the window (empty for a sorted or filtered view).
     pub merges: Vec<MergedDisplay>,
+    /// The model epoch this window was fetched at (set by the viewport service).
+    pub epoch: u64,
 }
 
 impl CellWindow {
@@ -75,6 +77,7 @@ impl CellWindow {
             cells: Vec::new(),
             xfs: vec![crate::styles::CellXf::default()],
             merges: Vec::new(),
+            epoch: 0,
         }
     }
     pub fn clear(&mut self) {

@@ -256,10 +256,14 @@ fn stacked_row_and_column_formats_survive_a_save() {
         italic: italic.then_some(true),
         ..StylePatch::default()
     };
-    doc.set_style(S0, rng(0, 1, MAX_SHEET_ROW, 1), &p(true, false)).unwrap();
-    doc.set_style(S0, rng(0, 8, MAX_SHEET_ROW, 8), &p(true, false)).unwrap();
-    doc.set_style(S0, rng(1, 0, 1, MAX_SHEET_COL), &p(false, true)).unwrap();
-    doc.set_style(S0, rng(4, 0, 4, MAX_SHEET_COL), &p(false, true)).unwrap();
+    doc.set_style(S0, rng(0, 1, MAX_SHEET_ROW, 1), &p(true, false))
+        .unwrap();
+    doc.set_style(S0, rng(0, 8, MAX_SHEET_ROW, 8), &p(true, false))
+        .unwrap();
+    doc.set_style(S0, rng(1, 0, 1, MAX_SHEET_COL), &p(false, true))
+        .unwrap();
+    doc.set_style(S0, rng(4, 0, 4, MAX_SHEET_COL), &p(false, true))
+        .unwrap();
     let out = dir.path().join("stack.xlsx");
     save(&mut doc, &out, SaveFormat::Xlsx);
     let d2 = reopen(&out);

@@ -38,6 +38,8 @@ const MIN_THUMB: f32 = 28.0;
 const CELL_PAD: f32 = 5.0;
 /// Tallest an auto-fit row grows beyond the default height, in px.
 const MAX_FIT_EXTRA: f32 = 400.0;
+/// Most auto-fit row heights kept (the rows nearest the viewport).
+const MAX_FIT_ROWS: usize = 20_000;
 const RESIZE_GRIP: f32 = 4.0;
 const MENU_BTN_W: f32 = 18.0;
 /// Rows scrolled per mouse-wheel notch (Excel's default).
@@ -645,6 +647,8 @@ pub struct GridView {
     whole: Option<(Whole, Selection)>,
     /// Auto-fit extra heights of rows (row -> px over the default), see `fit_rows`.
     fit: std::collections::BTreeMap<u64, f32>,
+    /// The model epoch the measurements in `fit` belong to.
+    fit_epoch: u64,
     /// Screen rect of the grid (header and gutter included, scrollbars excluded) last frame.
     pub grid_rect: Rect,
     /// Generation returned by the last `ViewportService::request`.
@@ -708,6 +712,7 @@ impl GridView {
             merges: Vec::new(),
             whole: None,
             fit: Default::default(),
+            fit_epoch: 0,
             grid_rect: Rect::NOTHING,
             last_gen: 0,
             autofit_pending: None,
@@ -979,7 +984,7 @@ impl GridView {
 
         self.layout_cols(grid_rect, shape);
         self.paint(ui, grid_rect, &win, svc, shape, rows.clone(), pal);
-        if self.fit_rows(ui, &win, rows) {
+        if self.fit_rows(ui, &win, rows, win.epoch) {
             ui.ctx().request_repaint();
         }
         self.paint_corner_and_bars(ui, rect, grid_rect, pal);
@@ -1598,22 +1603,28 @@ impl GridView {
         }
     }
 
-    /// Row auto-fit: rows holding a larger font or wrapped text grow to show it, for rows the
-    /// window shows (a row's height is the tallest such cell it holds, measured with the
-    /// painter's own layout; rows scrolled away keep their last height). Cheap when nothing is
-    /// formatted: a window without rich formats only drops stale heights. Returns whether any
-    /// row height changed (the next frame lays out with the new heights).
-    fn fit_rows(&mut self, ui: &Ui, win: &CellWindow, rows: Range<u64>) -> bool {
-        let rh = self.metrics.row_h;
-        let rich = win.xfs.len() > 1;
-        if !rich && self.fit.is_empty() {
-            return false;
-        }
-        let font = self.font.clone();
+    /// Row auto-fit: rows holding a larger font or wrapped text grow to show it. A row's height
+    /// is the tallest such cell the window has shown in it, measured with the painter's own
+    /// layout; it only grows while the data stays as it is (scrolling sideways cannot shrink
+    /// a row), and every measurement is dropped when the model's epoch changes (an edit, a
+    /// format, an insert or delete, a sort or filter: the rows are keyed by view row). At most
+    /// `MAX_FIT_ROWS` rows are kept, those nearest the viewport. Returns whether any row
+    /// height changed (the next frame lays out with the new heights).
+    fn fit_rows(&mut self, ui: &Ui, win: &CellWindow, rows: Range<u64>, epoch: u64) -> bool {
         let mut changed = false;
-        for r in rows {
-            let mut need = 0.0f32;
-            if rich {
+        // After a change of the data the visible rows are measured afresh (they can shrink)
+        // and the rest is forgotten; until then a row only grows.
+        let fresh = epoch != self.fit_epoch;
+        let before = fresh.then(|| self.fit.clone());
+        if fresh {
+            self.fit_epoch = epoch;
+            self.fit.clear();
+        }
+        let rh = self.metrics.row_h;
+        if win.xfs.len() > 1 {
+            let font = self.font.clone();
+            for r in rows {
+                let mut need = 0.0f32;
                 for i in 0..self.segs.len() {
                     let seg = self.segs[i];
                     let Some((text, cell)) = win.get(r, seg.col) else {
@@ -1640,17 +1651,27 @@ impl GridView {
                         need = need.max(g.size().y + 4.0);
                     }
                 }
-            }
-            let extra = (need - rh).clamp(0.0, MAX_FIT_EXTRA).ceil();
-            let cur = self.fit.get(&r).copied().unwrap_or(0.0);
-            if extra != cur {
-                changed = true;
-                if extra > 0.0 {
+                let extra = (need - rh).clamp(0.0, MAX_FIT_EXTRA).ceil();
+                if extra > self.fit.get(&r).copied().unwrap_or(0.0) {
                     self.fit.insert(r, extra);
-                } else {
-                    self.fit.remove(&r);
+                    changed = true;
                 }
             }
+        }
+        if let Some(before) = before {
+            let visible = self.fit.clone();
+            // Rows the old layout had tall and the new measurement does not are changes too.
+            changed |= before != visible;
+        }
+        if self.fit.len() > MAX_FIT_ROWS {
+            // Keep the rows nearest the viewport.
+            let first = self.vp.first_row;
+            let mut by_dist: Vec<u64> = self.fit.keys().copied().collect();
+            by_dist.sort_by_key(|r| r.abs_diff(first));
+            for r in &by_dist[MAX_FIT_ROWS..] {
+                self.fit.remove(r);
+            }
+            changed = true;
         }
         if changed {
             self.metrics.extras = Arc::new(vg_grid::RowExtras::new(
@@ -1658,14 +1679,6 @@ impl GridView {
             ));
         }
         changed
-    }
-
-    /// Forgets measured row heights (another document or sheet).
-    pub fn reset_row_fit(&mut self) {
-        if !self.fit.is_empty() {
-            self.fit.clear();
-            self.metrics.extras = Arc::default();
-        }
     }
 
     fn mark_whole(&mut self, w: Whole) {

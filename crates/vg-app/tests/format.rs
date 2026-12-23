@@ -43,9 +43,11 @@ fn open(path: &Path) -> Ui {
 fn csv() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("f.csv");
-    let mut s = String::from("a,b,c,d\n");
+    let mut s = String::from("a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t\n");
     for i in 0..20 {
-        s.push_str(&format!("{i},{},x{i},{}\n", i * 2, i * 3));
+        s.push_str(&format!("{i},{},x{i},{}", i * 2, i * 3));
+        s.push_str(&",x".repeat(16));
+        s.push('\n');
     }
     std::fs::write(&p, s).unwrap();
     (dir, p)
@@ -348,4 +350,31 @@ impl Ui {
         self.h.press_key(key);
         self.h.run_steps(4);
     }
+}
+
+#[test]
+fn a_tall_row_stays_tall_when_its_wrapped_cell_scrolls_out_sideways() {
+    let (_d, p) = csv();
+    let mut ui = open(&p);
+    let long = "a long sentence that needs several lines in a narrow column to be shown";
+    ui.cell(2, 16);
+    ui.h.input_mut().events.push(egui::Event::Text(long.into()));
+    ui.h.run_steps(3);
+    ui.key(Key::Enter);
+    ui.cell(2, 16);
+    ui.h.get_by_label("Wrap").click();
+    // Bring the cell into view so it is measured.
+    ui.h.state_mut().grid.vp.first_col = 12;
+    let rh = ui.h.state().grid.metrics.row_h;
+    let deadline = Instant::now() + T;
+    while ui.h.state().grid.metrics.row_height(2) <= rh && Instant::now() < deadline {
+        ui.settle();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let tall = ui.h.state().grid.metrics.row_height(2);
+    assert!(tall > rh * 1.8, "{tall}");
+    // Scrolled back to the left, the wrapped cell is out of the window; the row keeps its height.
+    ui.h.state_mut().grid.vp.first_col = 0;
+    ui.settle();
+    assert_eq!(ui.h.state().grid.metrics.row_height(2), tall);
 }

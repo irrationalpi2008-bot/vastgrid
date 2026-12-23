@@ -473,6 +473,22 @@ fn content(doc: &Document, cell: &ClipCell, dest: CellRef, mode: PasteMode) -> C
     }
 }
 
+/// Excel's "you can't do that to a merged cell": a paste may cover merged cells whole, not part
+/// of one.
+fn refuse_partial_merge(data: &LogicalTable, dest: CellRange) -> Result<(), DocError> {
+    let set = data.merges();
+    let partial = set
+        .query(dest.r0..dest.r1 + 1, dest.c0..dest.c1 + 1)
+        .any(|m| !(dest.r0 <= m.r0 && m.r1 <= dest.r1 && dest.c0 <= m.c0 && m.c1 <= dest.c1));
+    if partial {
+        return Err(DocError::Unsupported(
+            "that cannot be done to part of a merged cell (select the whole merged cell, or unmerge it)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// "General" when the destination would otherwise show a column or source-style format.
 fn general_over(doc: &Document, data: &LogicalTable, r: Row, c: Col) -> Option<Arc<str>> {
     let styled = data.overlay.col_fmt.contains_key(&c)
@@ -741,11 +757,14 @@ impl Document {
         }
         let dest = dest_range(target, pr, pc)?;
         let sh = self.sheet(sheet)?;
-        let (data, rows, blocks) = {
+        let (data, rows, blocks, has_view) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let rows: Vec<Row> = (dest.r0..=dest.r1).map(|r| st.logical_row(r)).collect();
-            (st.data.clone(), rows, st.blocks.clone())
+            (st.data.clone(), rows, st.blocks.clone(), st.view.is_some())
         };
+        if !has_view {
+            refuse_partial_merge(&data, dest)?;
+        }
         let mut appended = data.overlay.appended;
         for &r in &rows {
             appended = appended.max(self.appended_for(&data, r)?);
@@ -910,6 +929,7 @@ impl Document {
         if has_view {
             return refuse("cut cells cannot be pasted while the sheet is sorted or filtered");
         }
+        refuse_partial_merge(&data, dest)?;
         let appended = self.appended_for(&data, dest.r1)?;
         let names: Vec<String> = self
             .shared
