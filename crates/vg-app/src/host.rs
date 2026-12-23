@@ -2328,7 +2328,9 @@ pub mod doc {
             assert!(h
                 .dropped_before_save(SaveKind::Xlsx)
                 .is_some_and(|d| d.iter().any(|f| f == "1 chart")));
-            assert_eq!(h.dropped_before_save(SaveKind::Csv), Some(Vec::new()));
+            // A CSV holds values only: no chart warning, but the file's formats are named.
+            let csv = h.dropped_before_save(SaveKind::Csv).unwrap();
+            assert!(csv.iter().all(|e| e.contains("formatting")), "{csv:?}");
         }
 
         #[test]

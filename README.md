@@ -113,6 +113,21 @@ What works today on `main`:
   are read from and written to XLSX table parts; references follow inserted and deleted rows and
   columns of the table.
 - `HYPERLINK` shows its friendly name (or the link text); the cell is not clickable.
+- Cell formatting, end to end: bold, italic, underline (single/double), strikethrough, font name
+  and size, font and fill colour, borders (outline, all, inside, per side; thin to thick, dashed,
+  dotted, double, hair; any colour), horizontal and vertical alignment, indent, wrap text, merged
+  cells (merge, merge & centre, merge across, unmerge) and the number-format categories General,
+  Number, Currency, Accounting, Date, Time, Percentage, Fraction, Scientific, Text and Custom
+  (validated). Use the formatting toolbar, the **Format** menu, the Format Cells dialog (`Ctrl+1`)
+  or the shortcuts below; a format painter copies a cell's format onto the next selection. All of
+  it is undoable, read from and written to XLSX (fonts, fills, borders, alignment, `<mergeCells>`,
+  column and row styles) and drawn by the grid. Formatting whole columns or rows is one entry
+  however long the sheet is (a million-row column costs the same as a cell); a CSV keeps values
+  only, and saving a formatted sheet as CSV asks first and says formatting is lost. Merged cells
+  are not shown while a sort or filter is active. Limits: the bundled font has no bold face, so
+  bold is drawn by overstriking; font names other than monospace families draw in the app font;
+  rows keep a fixed height (larger fonts and wrapped text clip to the cell); theme and indexed
+  colours of files you open are not mapped and diagonal borders are dropped.
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 
@@ -126,7 +141,7 @@ threaded comments, extended conditional-format rules (x14 data-bar/icon-set extr
 hold form controls are not kept. A table keeps its name, range, columns, formulas, totals row,
 filter buttons and style, but not its filter and sort state or its column formatting, and typing
 directly below a table does not extend it. Charts, drawings, images, pivot tables, macros, embedded
-objects, data validation, merged cells, hyperlinks, slicers and the like are dropped, and a
+objects, data validation, hyperlinks, slicers and the like are dropped, and a
 warning lists each of them (per sheet where it applies) in the save confirmation before the file
 is written. Files written by vastgrid have not yet been opened in a real Excel. Saving also fails
 above 1,048,576 rows (save as CSV instead); no native macOS menu bar, partial screen-reader
@@ -224,6 +239,9 @@ handy for trying the grid. Numbers accept `_`, `,` and `k`/`M` suffixes.
 | Cut / Copy / Paste | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
 | Paste Special | `Ctrl+Alt+V` (macOS: `Ctrl+Cmd+V`) |
 | Select all | `Ctrl+A` |
+| Bold / Italic / Underline / Strikethrough | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+5` |
+| Format Cells dialog | `Ctrl+1` |
+| Number formats | `Ctrl+Shift+~` General, `!` Number, `$` Currency, `%` Percentage, `^` Scientific, `#` Date, `@` Time |
 | Move | Arrow keys, `Page Up` / `Page Down`, `Home` / `End` |
 | Jump to the edge of the data | `Ctrl+Arrow`, `Ctrl+Home`, `Ctrl+End` |
 | Extend the selection | `Shift` + any move |
