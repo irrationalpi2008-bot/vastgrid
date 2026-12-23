@@ -1158,10 +1158,9 @@ impl<'a> Ev<'a> {
             // lifts arrays (lookup value, *IF(S) criteria, RANK number, LARGE k, ...) is lifted
             // (one result per cell) instead of read as a range or intersected, so pass it as an
             // array.
-            let mask = crate::scalar_params::array_params(name);
-            if mask != 0 {
-                for (i, a) in av.iter_mut().enumerate().take(64) {
-                    if mask & (1 << i) == 0 {
+            if crate::scalar_params::array_params(name) != 0 {
+                for (i, a) in av.iter_mut().enumerate() {
+                    if !crate::scalar_params::array_param(name, i) {
                         continue;
                     }
                     if let Arg::Ref(sr) = a {

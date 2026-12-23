@@ -429,10 +429,38 @@ const ARRAY_PARAMS: &[(&str, u64)] = &[
 ];
 
 /// Bit mask of the parameters of `name` whose multi-cell references a spilling formula passes
-/// as arrays (0 when it has none).
+/// as arrays (0 when it has none). Only the first 64 arguments; see [`array_param`].
 pub(crate) fn array_params(name: &str) -> u64 {
     ARRAY_PARAMS
         .iter()
         .find(|(n, _)| *n == name)
         .map_or(0, |(_, m)| *m)
+}
+
+/// Whether argument `i` of `name` is listed in [`ARRAY_PARAMS`]. Past the 64 bits of the mask
+/// the pattern of its top two bits repeats, so the alternating criteria of the `*IFS` functions
+/// (up to 255 arguments) are covered; other masks have those bits clear.
+pub(crate) fn array_param(name: &str, i: usize) -> bool {
+    let bit = if i < 64 { i } else { 62 + i % 2 };
+    array_params(name) & (1 << bit) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_param_positions() {
+        assert!(array_param("COUNTIF", 1) && !array_param("COUNTIF", 0));
+        assert!(array_param("VLOOKUP", 0) && array_param("VLOOKUP", 2));
+        assert!(!array_param("VLOOKUP", 1) && !array_param("VLOOKUP", 64));
+        // The *IFS criteria alternate up to the 255-argument limit.
+        for i in [1, 3, 63, 65, 253] {
+            assert!(array_param("COUNTIFS", i), "COUNTIFS {i}");
+            assert!(!array_param("COUNTIFS", i - 1), "COUNTIFS {}", i - 1);
+            assert!(array_param("SUMIFS", i + 1), "SUMIFS {}", i + 1);
+            assert!(!array_param("SUMIFS", i), "SUMIFS {i}");
+        }
+        assert!(!array_param("SUMIFS", 0) && !array_param("SUM", 3));
+    }
 }
