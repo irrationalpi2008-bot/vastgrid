@@ -1,11 +1,16 @@
-//! Parts of an opened workbook that the writer can carry over unchanged: cell comments (the
-//! legacy comments part plus the VML drawing that makes them show) and conditional formatting
-//! (the `<conditionalFormatting>` blocks of a sheet plus the `<dxf>` styles they reference).
+//! Parts of an opened workbook that the writer can carry over: cell comments (the legacy
+//! comments part plus the VML drawing that makes them show), conditional formatting (the
+//! `<conditionalFormatting>` blocks of a sheet plus the `<dxf>` styles they reference), data
+//! validation (`<dataValidations>`) and hyperlinks (`<hyperlinks>` plus their external
+//! relationships).
 //!
 //! The reader collects them ([`crate::XlsxBook::kept_parts`]); a caller hands them back through
-//! [`crate::WriteBook::keep`]. Both are tied to cell addresses and to the workbook's sheet
-//! names, so a caller that inserts or deletes rows/columns, reorders rows or renames sheets
-//! must drop the affected sheets first ([`KeptParts::retain_sheets`], [`KeptParts::without_cond_formats`]).
+//! [`crate::WriteBook::keep`]. All of them are tied to cell addresses, so a caller that inserts
+//! or deletes rows/columns or reorders rows must adjust or drop them for the affected sheets.
+//! Comments and conditional formats are carried over verbatim, so they can only be dropped
+//! ([`KeptParts::retain_sheets`], [`KeptParts::without_cond_formats`]). Validations and
+//! hyperlinks are kept structured, so their ranges can follow the edit
+//! ([`KeptParts::remap_sheet`]).
 use quick_xml::events::{BytesStart, Event};
 use std::sync::Arc;
 
@@ -27,6 +32,189 @@ pub struct KeptSheet {
     /// The sheet's `<conditionalFormatting>` elements, serialised without namespace prefixes
     /// (ready to be placed after `</sheetData>` of a default-namespace worksheet).
     pub cond_formats: Option<Arc<[u8]>>,
+    /// The sheet's data validations, in file order.
+    pub validations: Vec<KeptValidation>,
+    /// The sheet's hyperlinks, in file order.
+    pub hyperlinks: Vec<KeptHyperlink>,
+}
+
+/// A rectangle of cells, 0-based and inclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub r0: u32,
+    pub c0: u32,
+    pub r1: u32,
+    pub c1: u32,
+}
+
+impl Rect {
+    /// `A1` or `A1:B3` text (a single cell without the colon).
+    pub fn to_a1(self) -> String {
+        fn cell(o: &mut Vec<u8>, r: u32, c: u32) {
+            crate::util::push_col_name(o, c);
+            o.extend_from_slice((r + 1).to_string().as_bytes());
+        }
+        let mut o = Vec::new();
+        cell(&mut o, self.r0, self.c0);
+        if (self.r0, self.c0) != (self.r1, self.c1) {
+            o.push(b':');
+            cell(&mut o, self.r1, self.c1);
+        }
+        String::from_utf8(o).unwrap_or_default()
+    }
+}
+
+/// How rows and columns moved: maps a span of indices to the span its surviving members occupy
+/// afterwards. Inserted rows inside a span extend it; deleted ones shrink it.
+pub trait AxisRemap {
+    /// New first and last row of the rows `lo..=hi`, or `None` when all of them were deleted.
+    fn rows(&self, lo: u32, hi: u32) -> Option<(u32, u32)>;
+    /// The same for columns.
+    fn cols(&self, lo: u32, hi: u32) -> Option<(u32, u32)>;
+}
+
+impl Rect {
+    /// The rectangle after the edit; `None` when its rows or its columns are all gone.
+    pub fn remap(self, m: &dyn AxisRemap) -> Option<Rect> {
+        let (r0, r1) = m.rows(self.r0, self.r1)?;
+        let (c0, c1) = m.cols(self.c0, self.c1)?;
+        Some(Rect { r0, c0, r1, c1 })
+    }
+
+    /// The part of the rectangle inside a grid of `rows` x `cols`; `None` when none is.
+    pub fn clamp(self, rows: u32, cols: u32) -> Option<Rect> {
+        if self.r0 >= rows || self.c0 >= cols {
+            return None;
+        }
+        Some(Rect {
+            r1: self.r1.min(rows - 1),
+            c1: self.c1.min(cols - 1),
+            ..self
+        })
+    }
+}
+
+/// One `<dataValidation>` of a sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptValidation {
+    /// Cells it applies to (`sqref`).
+    pub ranges: Vec<Rect>,
+    /// Every attribute but `sqref`, unescaped, in file order (`type`, `operator`, `allowBlank`,
+    /// the prompt and error texts ...).
+    pub attrs: Vec<(String, String)>,
+    /// Content (`<formula1>`, `<formula2>`), serialised without namespace prefixes.
+    pub body: Arc<[u8]>,
+}
+
+impl KeptValidation {
+    /// Whether a formula of the rule mentions a cell, a sheet or a whole row/column: such a
+    /// rule goes stale when rows or columns move (the formulas are not rewritten).
+    pub fn has_references(&self) -> bool {
+        has_references(&self.body)
+    }
+
+    /// Approximate bytes held.
+    pub(crate) fn size(&self) -> usize {
+        self.body.len()
+            + self.ranges.len() * 16
+            + self
+                .attrs
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+            + 64
+    }
+}
+
+/// One `<hyperlink>` of a sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptHyperlink {
+    /// The cell or range it is attached to (`ref`).
+    pub range: Rect,
+    /// External target (URL, path, `mailto:`), from the sheet's relationships. The writer gives
+    /// it a relationship with `TargetMode="External"`; `None` for internal links.
+    pub target: Option<String>,
+    /// Internal location (`Sheet2!A1`, a defined name). Not rewritten by structural edits, as
+    /// Excel does not either.
+    pub location: Option<String>,
+    pub display: Option<String>,
+    pub tooltip: Option<String>,
+}
+
+impl KeptHyperlink {
+    pub(crate) fn size(&self) -> usize {
+        64 + [&self.target, &self.location, &self.display, &self.tooltip]
+            .iter()
+            .map(|o| o.as_ref().map_or(0, |s| s.len()))
+            .sum::<usize>()
+    }
+}
+
+/// Whether the XML content of a validation (`<formula1>..</formula1>`) holds a reference: a
+/// cell (`A1`, `$B$2`), a whole row/column span (`A:A`, `1:3`), a sheet (`!`), an external
+/// workbook (`[`) or a quoted sheet name. Constants, lists (`"a,b"`), names and function calls
+/// are not references.
+pub(crate) fn has_references(xml: &[u8]) -> bool {
+    // Text outside tags, entities decoded, string literals blanked out.
+    let mut text = Vec::with_capacity(xml.len());
+    let mut in_tag = false;
+    for &b in xml {
+        match b {
+            b'<' => {
+                in_tag = true;
+                text.push(b' ');
+            }
+            b'>' => in_tag = false,
+            _ if !in_tag => text.push(b),
+            _ => {}
+        }
+    }
+    let text = String::from_utf8_lossy(&text)
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let mut code = String::with_capacity(text.len());
+    let mut in_str = false;
+    for ch in text.chars() {
+        if ch == '"' {
+            in_str = !in_str;
+            code.push(' ');
+        } else if !in_str {
+            code.push(ch);
+        }
+    }
+    if code.contains(['!', '[', '\'']) {
+        return true;
+    }
+    let b = code.as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$');
+    let mut i = 0;
+    while i < b.len() {
+        if !is_word(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && is_word(b[i]) {
+            i += 1;
+        }
+        let tok = &code[start..i];
+        let called = b.get(i) == Some(&b'(');
+        let colon = (start > 0 && b[start - 1] == b':') || b.get(i) == Some(&b':');
+        let bare = tok.replace('$', "");
+        let letters = bare.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let rest = &bare[letters..];
+        let digits = !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit());
+        let cell = (1..=3).contains(&letters) && digits;
+        let col_span = colon && (1..=3).contains(&letters) && rest.is_empty();
+        let row_span = colon && letters == 0 && digits;
+        if !called && (cell || col_span || row_span || (tok.contains('$') && !bare.is_empty())) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Everything [`crate::XlsxBook::kept_parts`] found, one entry per sheet of the workbook.
@@ -53,8 +241,21 @@ impl KeptParts {
         self.sheets.get(i).is_some_and(|s| s.cond_formats.is_some())
     }
 
-    /// A copy that keeps everything of the sheets for which `keep(index)` is true and nothing
-    /// of the others.
+    /// Whether sheet `i` has data validations to carry over.
+    pub fn has_validations(&self, i: usize) -> bool {
+        self.sheets
+            .get(i)
+            .is_some_and(|s| !s.validations.is_empty())
+    }
+
+    /// Whether sheet `i` has hyperlinks to carry over.
+    pub fn has_hyperlinks(&self, i: usize) -> bool {
+        self.sheets.get(i).is_some_and(|s| !s.hyperlinks.is_empty())
+    }
+
+    /// A copy that keeps the comments and conditional formats of the sheets for which
+    /// `keep(index)` is true and none of the others. Validations and hyperlinks are kept for
+    /// every sheet: they are structured, so [`KeptParts::remap_sheet`] can move them instead.
     pub fn retain_sheets(&self, keep: impl Fn(usize) -> bool) -> KeptParts {
         KeptParts {
             sheets: self
@@ -65,13 +266,65 @@ impl KeptParts {
                     if keep(i) {
                         s.clone()
                     } else {
-                        KeptSheet::default()
+                        KeptSheet {
+                            validations: s.validations.clone(),
+                            hyperlinks: s.hyperlinks.clone(),
+                            ..KeptSheet::default()
+                        }
                     }
                 })
                 .collect(),
             dxfs: self.dxfs.clone(),
             external_links: self.external_links.clone(),
         }
+    }
+
+    /// A copy where the validations and hyperlinks of sheet `i` follow rows and columns that
+    /// were inserted or deleted (`m` says where the cells of the opened file are now). A range
+    /// grows when rows are inserted inside it and shrinks when some of its rows are deleted; one
+    /// whose rows or columns are all deleted is dropped, as Excel does (a validation that loses
+    /// every range goes with them). Ranges are cut at the grid's edge (`rows` x `cols`).
+    pub fn remap_sheet(&self, i: usize, m: &dyn AxisRemap, rows: u32, cols: u32) -> KeptParts {
+        let mut k = self.clone();
+        let Some(s) = k.sheets.get_mut(i) else {
+            return k;
+        };
+        let go = |r: Rect| r.remap(m).and_then(|r| r.clamp(rows, cols));
+        s.validations = std::mem::take(&mut s.validations)
+            .into_iter()
+            .filter_map(|mut v| {
+                v.ranges = v.ranges.iter().filter_map(|r| go(*r)).collect();
+                (!v.ranges.is_empty()).then_some(v)
+            })
+            .collect();
+        s.hyperlinks = std::mem::take(&mut s.hyperlinks)
+            .into_iter()
+            .filter_map(|mut h| {
+                h.range = go(h.range)?;
+                Some(h)
+            })
+            .collect();
+        k
+    }
+
+    /// A copy without the validations whose formulas refer to cells (`=$A$1:$A$5`,
+    /// `=Other!B2`): when rows or columns move those formulas would point at the wrong cells,
+    /// and they are not rewritten. `stale(i)` says whether sheet `i`'s validations may be stale:
+    /// the sheet itself was edited, or a validation on it refers to another sheet while any sheet
+    /// was edited.
+    pub fn without_reference_validations(&self, any_edited: bool, edited: &[bool]) -> KeptParts {
+        let mut k = self.clone();
+        for (i, s) in k.sheets.iter_mut().enumerate() {
+            let own = edited.get(i).copied().unwrap_or(false);
+            s.validations.retain(|v| {
+                if !v.has_references() {
+                    return true;
+                }
+                let cross = v.body.contains(&b'!') || v.body.contains(&b'[');
+                !(own || (cross && any_edited))
+            });
+        }
+        k
     }
 
     /// A copy without any conditional format (their rules may refer to sheet names).
@@ -155,6 +408,96 @@ pub(crate) const CF_STOP: &[&[u8]] = &[
     b"conditionalFormattings",
     b"slicerList",
 ];
+
+/// The same for a `<dataValidation>` element: the siblings of the worksheet, which a capture
+/// that lost its end tag would run into.
+pub(crate) const DV_STOP: &[&[u8]] = &[
+    b"worksheet",
+    b"sheetPr",
+    b"dimension",
+    b"sheetViews",
+    b"sheetFormatPr",
+    b"cols",
+    b"sheetData",
+    b"row",
+    b"c",
+    b"sheetCalcPr",
+    b"sheetProtection",
+    b"autoFilter",
+    b"mergeCells",
+    b"phoneticPr",
+    b"conditionalFormatting",
+    b"dataValidation",
+    b"dataValidations",
+    b"hyperlinks",
+    b"printOptions",
+    b"pageMargins",
+    b"pageSetup",
+    b"headerFooter",
+    b"rowBreaks",
+    b"colBreaks",
+    b"drawing",
+    b"legacyDrawing",
+    b"tableParts",
+    b"protectedRanges",
+    b"scenarios",
+    b"dataConsolidate",
+    b"customSheetViews",
+    b"smartTags",
+    b"cellWatches",
+    b"ignoredErrors",
+    b"oleObjects",
+    b"controls",
+    b"webPublishItems",
+    b"picture",
+    b"sparklineGroups",
+    b"conditionalFormattings",
+    b"slicerList",
+];
+
+/// Most bytes of validations (and of hyperlinks) kept per sheet; more is dropped (and reported).
+pub(crate) const MAX_DV_BYTES: usize = 8 << 20;
+pub(crate) const MAX_LINK_BYTES: usize = 32 << 20;
+
+/// Parses a captured `<dataValidation>` element (see [`RawCapture`]): its `sqref` becomes
+/// ranges, the other attributes and the content are kept as they are. `None` when it has no
+/// usable range.
+pub(crate) fn parse_validation(raw: &[u8]) -> Option<KeptValidation> {
+    let mut r = quick_xml::Reader::from_reader(raw);
+    r.config_mut().check_end_names = false;
+    let ev = r.read_event().ok()?;
+    let (e, empty) = match &ev {
+        Event::Start(e) => (e, false),
+        Event::Empty(e) => (e, true),
+        _ => return None,
+    };
+    let mut ranges = Vec::new();
+    let mut attrs = Vec::new();
+    for a in e.attributes().with_checks(false).flatten() {
+        let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+        let val = a.unescape_value().ok()?.into_owned();
+        if key == "sqref" {
+            ranges = crate::util::parse_sqref(val.as_bytes());
+        } else {
+            attrs.push((key, val));
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    let body: &[u8] = if empty {
+        &[]
+    } else {
+        let from = r.buffer_position() as usize;
+        let to = raw.len().saturating_sub(b"</dataValidation>".len());
+        raw.get(from..to.max(from)).unwrap_or(&[])
+    };
+    Some(KeptValidation {
+        ranges,
+        attrs,
+        body: Arc::from(body),
+    })
+}
 
 /// The same for a `<dxf>` element of styles.xml.
 pub(crate) const DXF_STOP: &[&[u8]] = &[
@@ -401,6 +744,7 @@ mod tests {
         let s = KeptSheet {
             comments: None,
             cond_formats: Some(Arc::from(&b"<c/>"[..])),
+            ..KeptSheet::default()
         };
         let k = KeptParts {
             sheets: vec![s.clone(), s],
@@ -413,11 +757,45 @@ mod tests {
         let x = KeptSheet {
             comments: None,
             cond_formats: Some(Arc::from(&b"<c><f>A!$B$5&gt;0</f></c>"[..])),
+            ..KeptSheet::default()
         };
         let k = KeptParts {
             sheets: vec![x],
             ..KeptParts::default()
         };
         assert!(!k.without_cross_sheet_cond_formats().any_cond_formats());
+    }
+
+    #[test]
+    fn references_are_told_from_constants_and_names() {
+        let f = |t: &str| has_references(format!("<formula1>{t}</formula1>").as_bytes());
+        for yes in [
+            "$A$1:$A$5",
+            "A1",
+            "Sheet2!$A$1",
+            "&apos;My Sheet&apos;!A1",
+            "A:A",
+            "1:3",
+            "[1]Sheet1!A1",
+            "OFFSET(A1,0,0)",
+            "XFD1048576",
+        ] {
+            assert!(f(yes), "{yes}");
+        }
+        for no in [
+            "1",
+            "10.5",
+            "&quot;a,b,c&quot;",
+            "&quot;A1,B2&quot;",
+            "MyList",
+            "my_list.2",
+            "TODAY()",
+            "LOG10(5)",
+            "DATE(2020,1,1)",
+            "ROW()&gt;1",
+            "",
+        ] {
+            assert!(!f(no), "{no}");
+        }
     }
 }

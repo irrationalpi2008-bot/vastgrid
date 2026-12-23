@@ -670,6 +670,8 @@ struct Writer<'a> {
     /// Table parts to write: (sheet part number, relationship number in that sheet, table
     /// id, XML).
     table_parts: Vec<(usize, usize, usize, Vec<u8>)>,
+    /// External hyperlink targets: (sheet part number, relationship number in that sheet, target).
+    link_rels: Vec<(usize, usize, String)>,
     /// Comments and conditional formats to carry over (see `WriteBook::keep`).
     keep: Option<&'a KeptParts>,
     /// Output sheet numbers (1-based) written with legacy comments.
@@ -971,17 +973,22 @@ impl Writer<'_> {
         if let Some(cf) = kept.as_ref().and_then(|k| k.cond_formats.as_ref()) {
             self.buf.extend_from_slice(cf);
         }
+        // The sheet's relationships: rId1/rId2 for kept comments (VML drawing, comments), then
+        // one per external hyperlink and per table part (`write_inner` writes them as one rels
+        // part).
+        let commented = kept.as_ref().is_some_and(|k| k.comments.is_some());
+        let mut next_rid = if commented { 3 } else { 1 };
+        if let Some(k) = kept.as_ref() {
+            self.write_validations(&k.validations);
+            self.write_hyperlinks(&k.hyperlinks, &mut next_rid);
+        }
         self.buf.extend_from_slice(
             b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>",
         );
-        // The sheet's relationships: rId1/rId2 for kept comments (VML drawing, comments), then
-        // one per table part (`write_inner` writes them as one rels part).
-        let mut next_rid = 1;
-        if kept.is_some_and(|k| k.comments.is_some()) {
+        if commented {
             self.buf
                 .extend_from_slice(b"<legacyDrawing r:id=\"rId1\"/>");
             self.commented.push((self.sheets.len(), self.feed_idx));
-            next_rid = 3;
         }
         if self.part_no == 1 && !self.feed_tables.is_empty() {
             // `tableParts` comes after the page setup, drawings and controls.
@@ -1001,6 +1008,88 @@ impl Writer<'_> {
         }
         self.buf.extend_from_slice(b"</worksheet>");
         self.flush()
+    }
+
+    /// Writes the kept `<dataValidations>` (ranges cut to the sheet; a validation without a
+    /// range left is skipped).
+    fn write_validations(&mut self, vals: &[crate::KeptValidation]) {
+        let cap = self.cap().min(MAX_ROWS_XLSX) as u32;
+        let items: Vec<(&crate::KeptValidation, String)> = vals
+            .iter()
+            .filter_map(|v| {
+                let ranges: Vec<String> = v
+                    .ranges
+                    .iter()
+                    .filter_map(|r| r.clamp(cap, MAX_COLS_XLSX))
+                    .map(|r| r.to_a1())
+                    .collect();
+                (!ranges.is_empty()).then(|| (v, ranges.join(" ")))
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.buf
+            .extend_from_slice(format!("<dataValidations count=\"{}\">", items.len()).as_bytes());
+        for (v, sqref) in items {
+            self.buf.extend_from_slice(b"<dataValidation");
+            for (k, val) in &v.attrs {
+                self.buf.push(b' ');
+                self.buf.extend_from_slice(k.as_bytes());
+                self.buf.extend_from_slice(b"=\"");
+                push_xml_attr(&mut self.buf, val);
+                self.buf.push(b'"');
+            }
+            self.buf.extend_from_slice(b" sqref=\"");
+            push_xml_attr(&mut self.buf, &sqref);
+            if v.body.is_empty() {
+                self.buf.extend_from_slice(b"\"/>");
+            } else {
+                self.buf.extend_from_slice(b"\">");
+                self.buf.extend_from_slice(&v.body);
+                self.buf.extend_from_slice(b"</dataValidation>");
+            }
+        }
+        self.buf.extend_from_slice(b"</dataValidations>");
+    }
+
+    /// Writes the kept `<hyperlinks>`; each external target gets a relationship
+    /// (`TargetMode="External"`) numbered from `next_rid`.
+    fn write_hyperlinks(&mut self, links: &[crate::KeptHyperlink], next_rid: &mut usize) {
+        let cap = self.cap().min(MAX_ROWS_XLSX) as u32;
+        let items: Vec<(&crate::KeptHyperlink, crate::Rect)> = links
+            .iter()
+            .filter_map(|l| Some((l, l.range.clamp(cap, MAX_COLS_XLSX)?)))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let part = self.sheets.len();
+        self.buf.extend_from_slice(b"<hyperlinks>");
+        for (l, r) in items {
+            self.buf.extend_from_slice(b"<hyperlink ref=\"");
+            self.buf.extend_from_slice(r.to_a1().as_bytes());
+            self.buf.push(b'"');
+            if let Some(t) = &l.target {
+                self.buf
+                    .extend_from_slice(format!(" r:id=\"rId{}\"", *next_rid).as_bytes());
+                self.link_rels.push((part, *next_rid, t.clone()));
+                *next_rid += 1;
+            }
+            for (name, val) in [
+                ("location", &l.location),
+                ("tooltip", &l.tooltip),
+                ("display", &l.display),
+            ] {
+                if let Some(v) = val {
+                    self.buf.extend_from_slice(format!(" {name}=\"").as_bytes());
+                    push_xml_attr(&mut self.buf, v);
+                    self.buf.push(b'"');
+                }
+            }
+            self.buf.extend_from_slice(b"/>");
+        }
+        self.buf.extend_from_slice(b"</hyperlinks>");
     }
 
     /// Picks the tables of the current feed that can be written (see `WriteBook::tables`).
@@ -1489,6 +1578,7 @@ fn write_inner(
         table_names: FxHashSet::default(),
         defined_names: book.names.iter().map(|n| n.name.to_uppercase()).collect(),
         table_parts: Vec::new(),
+        link_rels: Vec::new(),
         keep: book.keep,
         commented: Vec::new(),
     };
@@ -1724,6 +1814,15 @@ fn write_inner(
                 r,
             )?;
         }
+    }
+    // External hyperlink targets.
+    for (sheet, rid, target) in std::mem::take(&mut w.link_rels) {
+        let mut t = Vec::new();
+        push_xml_attr(&mut t, &target);
+        sheet_rels.entry(sheet).or_default().push_str(&format!(
+            "<Relationship Id=\"rId{rid}\" Type=\"{NS_R}/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
+            String::from_utf8_lossy(&t)
+        ));
     }
     // Table parts and their relationships.
     let parts = std::mem::take(&mut w.table_parts);
