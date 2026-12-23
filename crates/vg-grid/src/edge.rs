@@ -164,9 +164,11 @@ pub fn scan_fill_end(model: &dyn GridModel, from: Cursor, cancel: &Cancel) -> Op
     if from.row.checked_add(1).is_none_or(|n| n >= shape.rows) || from.col >= shape.cols {
         return Some(from);
     }
-    let mut win = CellWindow::default();
-    win.rows = from.row..from.row + 2;
-    win.cols = from.col..from.col + 1;
+    let mut win = CellWindow {
+        rows: from.row..from.row + 2,
+        cols: from.col..from.col + 1,
+        ..CellWindow::default()
+    };
     win.clear();
     model.fetch(win.rows.clone(), win.cols.clone(), &mut win);
     if !is_filled(&win, from.row, from.col) || !is_filled(&win, from.row + 1, from.col) {
