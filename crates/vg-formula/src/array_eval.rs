@@ -158,8 +158,8 @@ const SCALAR_RESULT: &[&str] = &[
 /// Parameters of [`SCALAR_RESULT`] functions that are evaluated per element: a multi-valued
 /// argument there makes the result an array (`VLOOKUP(A1:A3,...)`, `COUNTIF(r,B1:B3)`).
 const CRITERIA: &[(&str, &[usize])] = &[
-    ("VLOOKUP", &[0]),
-    ("HLOOKUP", &[0]),
+    ("VLOOKUP", &[0, 2]),
+    ("HLOOKUP", &[0, 2]),
     ("MATCH", &[0]),
     ("XMATCH", &[0]),
     ("COUNTIF", &[1]),
@@ -168,8 +168,17 @@ const CRITERIA: &[(&str, &[usize])] = &[
     ("LARGE", &[1]),
     ("SMALL", &[1]),
     ("PERCENTILE", &[1]),
+    ("PERCENTILE.INC", &[1]),
+    ("PERCENTILE.EXC", &[1]),
+    ("PERCENTRANK", &[1]),
+    ("PERCENTRANK.INC", &[1]),
+    ("PERCENTRANK.EXC", &[1]),
     ("QUARTILE", &[1]),
+    ("QUARTILE.INC", &[1]),
+    ("QUARTILE.EXC", &[1]),
     ("RANK", &[0]),
+    ("RANK.EQ", &[0]),
+    ("RANK.AVG", &[0]),
 ];
 
 /// Functions that pass one of their arguments through (or pick between them): multi-valued
@@ -179,16 +188,30 @@ const PASS_THROUGH: &[&str] = &[
 ];
 
 fn lifted(name: &str, i: usize) -> bool {
-    (i < 64 && scalar_params(name) & (1 << i) != 0)
+    if (i < 64 && scalar_params(name) & (1 << i) != 0)
         || CRITERIA
             .iter()
             .any(|(n, idx)| *n == name && idx.contains(&i))
+    {
+        return true;
+    }
+    // `*IFS(range, criterion, ...)`: the criteria. COUNTIFS has no sum range, so they are the
+    // odd arguments; SUMIFS & co. have one first, so they are the even ones from the third.
+    match name {
+        "COUNTIFS" => i % 2 == 1,
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => i >= 2 && i % 2 == 0,
+        _ => false,
+    }
 }
 
 /// A multi-valued argument that is computed rather than a plain range (for the `*IFS`
 /// criteria, whose ranges are ranges by design).
 fn computed_multi(e: &Expr) -> bool {
-    multi(e) && !matches!(e, Expr::Ref(_) | Expr::Table(_) | Expr::Name(_))
+    multi(e)
+        && !matches!(
+            e,
+            Expr::Ref(_) | Expr::Table(_) | Expr::Name(_) | Expr::External(_) | Expr::Array(_)
+        )
 }
 
 fn two_dimensional(e: &Expr) -> bool {
@@ -209,16 +232,16 @@ fn call_multi(name: &str, args: &[Expr]) -> bool {
     }
     let any = || args.iter().any(multi);
     match name {
-        // A row or column of the range unless both indices are non-zero numbers.
+        // A row or column of the range, unless the indices pick one cell: both given and
+        // non-zero numbers, or one non-zero number into a one-dimensional range.
         "INDEX" => {
-            args.first().is_some_and(multi)
-                && !args.get(1..).is_some_and(|ix| {
-                    !ix.is_empty()
-                        && ix
-                            .iter()
-                            .take(2)
-                            .all(|a| matches!(a, Expr::Num(n) if *n != 0.0))
-                })
+            let nonzero = |a: Option<&Expr>| matches!(a, Some(Expr::Num(n)) if *n != 0.0);
+            let one_cell = match args.len() {
+                0..=1 => false,
+                2 => nonzero(args.get(1)) && !args.first().is_some_and(two_dimensional),
+                _ => nonzero(args.get(1)) && nonzero(args.get(2)),
+            };
+            args.first().is_some_and(multi) && !one_cell
         }
         "XLOOKUP" => {
             args.first().is_some_and(multi)
@@ -285,7 +308,9 @@ fn inner(e: &Expr) -> bool {
             let elementwise = lifted(name, i)
                 || (i == 0 && matches!(name.as_str(), "IF" | "CHOOSE" | "SWITCH"))
                 || name == "IFS" && i % 2 == 0;
-            (elementwise && multi(a)) || inner(a)
+            // A computed array (ROW(r), TRANSPOSE(r), MMULT(..), FREQUENCY(..)) given to
+            // anything but SUMPRODUCT is evaluated by implicit intersection otherwise.
+            (elementwise && multi(a)) || (computed_multi(a) && name != "SUMPRODUCT") || inner(a)
         }),
         Expr::Array(rows) => rows.iter().flatten().any(inner),
         Expr::Invoke(f, args) => inner(f) || args.iter().any(|a| multi(a) || inner(a)),
@@ -355,6 +380,40 @@ mod tests {
         assert!(needs("VLOOKUP(A1:A3,B1:C3,2,FALSE)"));
         assert!(needs("COUNTIF(A1:A3,B1:B3)"));
         assert!(needs("IF(A1:A3>1,1,0)"));
+    }
+
+    #[test]
+    fn review_false_negatives_need_arrays() {
+        // INDEX with one index into a 2-D range returns a row.
+        assert!(needs("SUM(INDEX(A1:C3,2)*2)"));
+        assert!(needs("SUM(INDEX(A1:C3,2,0)*2)"));
+        assert!(!needs("SUM(INDEX(A1:C1,2)*2)"));
+        assert!(!needs("INDEX(A1:C3,2,2)*2"));
+        // Plain multi-cell criteria ranges of the *IFS functions.
+        assert!(needs("SUM(COUNTIFS(A1:A3,D1:D3))"));
+        assert!(needs("SUMIFS(B1:B3,A1:A3,D1:D3)"));
+        assert!(needs("MAXIFS(B1:B3,A1:A3,D1:D3)"));
+        assert!(!needs("SUMIFS(B1:B3,A1:A3,D1)"));
+        // Computed arrays given to anything but SUMPRODUCT.
+        assert!(needs("SUM(ROW(A1:A3))"));
+        assert!(needs("SUM(TRANSPOSE(A1:A3))"));
+        assert!(needs("SUM(MMULT(A1:B2,C1:D2))"));
+        assert!(needs("SUM(FREQUENCY(A1:A3,B1:B2))"));
+        assert!(!needs("SUMPRODUCT(ROW(A1:A3),A1:A3)"));
+        // Per-element parameters of the ranking / percentile functions.
+        assert!(needs("RANK.EQ(A1:A3,B1:B3)"));
+        assert!(needs("RANK.AVG(A1:A3,B1:B3)"));
+        assert!(needs("PERCENTILE.INC(B1:B3,A1:A3)"));
+        assert!(needs("PERCENTILE.EXC(B1:B3,A1:A3)"));
+        assert!(needs("QUARTILE.INC(B1:B3,A1:A3)"));
+        assert!(needs("QUARTILE.EXC(B1:B3,A1:A3)"));
+        assert!(needs("PERCENTRANK(B1:B3,A1:A3)"));
+        assert!(needs("PERCENTRANK.INC(B1:B3,A1:A3)"));
+        assert!(needs("PERCENTRANK.EXC(B1:B3,A1:A3)"));
+        // A column / row index array.
+        assert!(needs("SUM(VLOOKUP(1,A1:C3,{2,3},0))"));
+        assert!(needs("SUM(HLOOKUP(1,A1:C3,{2,3},0))"));
+        assert!(!needs("VLOOKUP(1,A1:C3,2,0)"));
     }
 
     #[test]
