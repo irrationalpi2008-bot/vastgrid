@@ -62,6 +62,37 @@ pub enum Command {
     Open,
     /// Ctrl+S.
     Save,
+    /// Cell formatting: Ctrl+B / I / U / 5, Ctrl+1, Ctrl+Shift+$ % # @ ! ~ ^.
+    Format(FormatCmd),
+}
+
+/// A formatting shortcut.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FormatCmd {
+    /// Ctrl+B.
+    Bold,
+    /// Ctrl+I.
+    Italic,
+    /// Ctrl+U.
+    Underline,
+    /// Ctrl+5.
+    Strikethrough,
+    /// Ctrl+1: the Format Cells dialog.
+    FormatCells,
+    /// Ctrl+Shift+~: General.
+    General,
+    /// Ctrl+Shift+!: Number, two decimals with thousands separator.
+    Number,
+    /// Ctrl+Shift+$: Currency.
+    Currency,
+    /// Ctrl+Shift+%: Percentage, no decimals.
+    Percent,
+    /// Ctrl+Shift+^: Scientific.
+    Scientific,
+    /// Ctrl+Shift+#: Date.
+    Date,
+    /// Ctrl+Shift+@: Time.
+    Time,
 }
 
 /// A shortcut inside the cell editor / formula bar.
@@ -227,6 +258,26 @@ pub fn grid_command(key: Key, mods: Modifiers, mac: bool) -> Option<Command> {
         Key::L if cmd_shift => ToggleFilter,
         Key::O if cmd => Open,
         Key::S if cmd => Save,
+        Key::B if cmd => Format(FormatCmd::Bold),
+        Key::I if cmd => Format(FormatCmd::Italic),
+        Key::U if cmd && !(mac && c.mac_ctrl) => Format(FormatCmd::Underline),
+        // Strikethrough: Ctrl+5 (Excel for Mac: Cmd+Shift+X, Cmd+Shift+5 is a screenshot).
+        Key::Num5 if !mac && cmd => Format(FormatCmd::Strikethrough),
+        Key::X if mac && cmd_shift => Format(FormatCmd::Strikethrough),
+        Key::Num1 if cmd => Format(FormatCmd::FormatCells),
+        // Number formats: Ctrl+Shift+<symbol> (the symbol is Shift+digit on a US keyboard;
+        // egui reports the digit key, or the symbol's own key on some platforms). Excel for Mac
+        // uses the Control key (Cmd+Shift+3/4/5/6 are system screenshots).
+        k if numfmt_chord(c, mac) => match k {
+            Key::Backtick => Format(FormatCmd::General),
+            Key::Num1 | Key::Exclamationmark => Format(FormatCmd::Number),
+            Key::Num2 => Format(FormatCmd::Time),
+            Key::Num3 => Format(FormatCmd::Date),
+            Key::Num4 => Format(FormatCmd::Currency),
+            Key::Num5 => Format(FormatCmd::Percent),
+            Key::Num6 => Format(FormatCmd::Scientific),
+            _ => return None,
+        },
         // Excel: Ctrl+Alt+V; Excel for Mac: Control+Cmd+V.
         Key::V if !mac && c.cmd && c.alt && !c.shift => PasteSpecial,
         Key::V if mac && c.cmd && c.mac_ctrl && !c.alt && !c.shift => PasteSpecial,
@@ -253,6 +304,11 @@ fn nav_key(key: Key, ctrl: bool) -> Option<NavKey> {
         (Key::PageDown, _) => NavKey::PageDown,
         _ => return None,
     })
+}
+
+/// The modifiers of the number-format shortcuts: Ctrl+Shift, on macOS Control+Shift (not Cmd).
+fn numfmt_chord(c: Chord, mac: bool) -> bool {
+    c.shift && !c.alt && if mac { c.mac_ctrl && !c.cmd } else { c.cmd }
 }
 
 /// Editor command for a pressed key. `typed` is true when the edit began by typing over the
@@ -319,6 +375,20 @@ pub fn shortcut_label(cmd: Command, mac: bool) -> Option<&'static str> {
         PasteSpecial => ("Ctrl+Alt+V", "Ctrl+Cmd+V"),
         Open => ("Ctrl+O", "Cmd+O"),
         Save => ("Ctrl+S", "Cmd+S"),
+        Format(f) => match f {
+            FormatCmd::Bold => ("Ctrl+B", "Cmd+B"),
+            FormatCmd::Italic => ("Ctrl+I", "Cmd+I"),
+            FormatCmd::Underline => ("Ctrl+U", "Cmd+U"),
+            FormatCmd::Strikethrough => ("Ctrl+5", "Cmd+Shift+X"),
+            FormatCmd::FormatCells => ("Ctrl+1", "Cmd+1"),
+            FormatCmd::General => ("Ctrl+Shift+~", "Ctrl+Shift+~"),
+            FormatCmd::Number => ("Ctrl+Shift+!", "Ctrl+Shift+!"),
+            FormatCmd::Currency => ("Ctrl+Shift+$", "Ctrl+Shift+$"),
+            FormatCmd::Percent => ("Ctrl+Shift+%", "Ctrl+Shift+%"),
+            FormatCmd::Scientific => ("Ctrl+Shift+^", "Ctrl+Shift+^"),
+            FormatCmd::Date => ("Ctrl+Shift+#", "Ctrl+Shift+#"),
+            FormatCmd::Time => ("Ctrl+Shift+@", "Ctrl+Shift+@"),
+        },
     };
     Some(if mac { mac_label } else { win })
 }
@@ -453,7 +523,23 @@ mod tests {
             (Key::H, CTRL, Some(Replace)),
             (Key::H, CTRL | SHIFT, None),
             (Key::F, CTRL | SHIFT, None),
-            (Key::U, CTRL, None),
+            (Key::U, CTRL, Some(Format(FormatCmd::Underline))),
+            (Key::B, CTRL, Some(Format(FormatCmd::Bold))),
+            (Key::I, CTRL, Some(Format(FormatCmd::Italic))),
+            (Key::Num5, CTRL, Some(Format(FormatCmd::Strikethrough))),
+            (Key::Num1, CTRL, Some(Format(FormatCmd::FormatCells))),
+            (Key::Num4, CTRL | SHIFT, Some(Format(FormatCmd::Currency))),
+            (Key::Num5, CTRL | SHIFT, Some(Format(FormatCmd::Percent))),
+            (Key::Num3, CTRL | SHIFT, Some(Format(FormatCmd::Date))),
+            (Key::Num2, CTRL | SHIFT, Some(Format(FormatCmd::Time))),
+            (Key::Num1, CTRL | SHIFT, Some(Format(FormatCmd::Number))),
+            (
+                Key::Backtick,
+                CTRL | SHIFT,
+                Some(Format(FormatCmd::General)),
+            ),
+            (Key::B, CTRL | SHIFT, None),
+            (Key::B, CTRL | ALT, None),
             (Key::T, CTRL, None),
             (Key::Semicolon, CTRL, Some(InsertDate)),
             (Key::Semicolon, CTRL | SHIFT, Some(InsertTime)),
@@ -491,7 +577,14 @@ mod tests {
             (Key::H, CTRL, Some(Replace)),
             (Key::F, CMD | SHIFT, Some(ToggleFilter)),
             (Key::U, CTRL, Some(EditCell)),
-            (Key::U, CMD, None),
+            (Key::U, CMD, Some(Format(FormatCmd::Underline))),
+            (Key::B, CMD, Some(Format(FormatCmd::Bold))),
+            (Key::Num1, CMD, Some(Format(FormatCmd::FormatCells))),
+            (Key::Num4, CTRL | SHIFT, Some(Format(FormatCmd::Currency))),
+            (Key::Num4, CMD | SHIFT, None),
+            (Key::Num5, CMD | SHIFT, None),
+            (Key::Num5, CMD, None),
+            (Key::X, CMD | SHIFT, Some(Format(FormatCmd::Strikethrough))),
             (Key::Y, CMD, Some(Redo)),
             (Key::Semicolon, CTRL, Some(InsertDate)),
             (Key::Semicolon, CMD, Some(InsertTime)),

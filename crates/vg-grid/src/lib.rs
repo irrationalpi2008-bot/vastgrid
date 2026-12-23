@@ -31,4 +31,4 @@ pub use tsv::{
     autofit_from_window, autofit_width, parse_tsv, push_tsv_field, selection_to_tsv,
     width_for_chars,
 };
-pub use viewport::{GridMetrics, Hit, ScrollbarGeom, Viewport, MAX_COL_W, MIN_COL_W};
+pub use viewport::{GridMetrics, Hit, RowExtras, ScrollbarGeom, Viewport, MAX_COL_W, MIN_COL_W};

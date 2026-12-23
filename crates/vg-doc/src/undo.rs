@@ -47,6 +47,11 @@ pub enum Command {
         sheet: SheetId,
         cols: Vec<ColFmtChange>,
     },
+    /// Cell/column/row formats and merged ranges (see `crate::format`).
+    Style {
+        sheet: SheetId,
+        change: crate::format::StyleChange,
+    },
     Group(Vec<Command>),
     /// Row/column insert/delete: an invertible delta per touched sheet
     /// (see `crate::structure::StructureChange`).
@@ -222,6 +227,15 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
             doc.invalidate(*sheet);
         }
         Command::Structure(change) => crate::structure::apply_change(doc, change, forward),
+        Command::Style { sheet, change } => {
+            let Some(sh) = doc.sheet(*sheet) else { return };
+            if let Ok(mut st) = sh.state.write() {
+                st.update_overlay(|o| {
+                    crate::format::apply_style_change(Arc::make_mut(&mut o.style), change, forward)
+                });
+            }
+            doc.invalidate(*sheet);
+        }
         Command::ColFmt { sheet, cols } => {
             let Some(sh) = doc.sheet(*sheet) else { return };
             if let Ok(mut st) = sh.state.write() {

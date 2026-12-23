@@ -694,6 +694,7 @@ proptest! {
                 value: v.clone(),
                 display: plain_text(v),
                 numfmt: fmt.map(Arc::from),
+                xf: None,
                 formula,
                 r1c1: None,
                 src: Some(CellRef { row: 5, col: 3 + k as u32 }),

@@ -369,13 +369,14 @@ fn dropped_features_are_reported() {
         "1 external link",
         "query table 'Q' on Data",
         "comments on Data",
-        "merged cells on Data",
         "data validation on Data",
         "hidden rows on Data",
     ] {
         assert!(d.iter().any(|f| f == want), "missing {want:?} in {d:?}");
     }
     assert!(!d.iter().any(|f| f.ends_with("on Clean")), "{d:?}");
+    // Merged cells and conditional formatting are carried over by the writer.
+    assert!(!d.iter().any(|f| f.starts_with("merged cells")), "{d:?}");
     // Conditional formatting is carried over by the writer, so it is not reported as lost.
     assert!(
         !d.iter().any(|f| f.starts_with("conditional formatting")),

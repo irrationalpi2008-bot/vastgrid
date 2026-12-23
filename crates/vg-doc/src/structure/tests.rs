@@ -689,7 +689,7 @@ fn column_formats_pushed_off_the_sheet_are_dropped_and_restored() {
     let whole = |c| CellRange {
         r0: 0,
         c0: c,
-        r1: 5,
+        r1: crate::MAX_SHEET_ROW,
         c1: c,
     };
     doc.set_numfmt(S0, whole(16_383), "0.00").unwrap();

@@ -51,6 +51,7 @@ pub mod filter;
 pub mod find_replace;
 pub mod fmt;
 pub mod fonts;
+pub mod format_ui;
 pub mod grid_view;
 pub mod host;
 pub mod insert_delete;

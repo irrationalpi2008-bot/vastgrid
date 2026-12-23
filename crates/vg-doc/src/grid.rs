@@ -2,6 +2,7 @@
 //! formula cells on demand (viewport pull) and formats values with the cell's number format.
 use crate::backend::Backend;
 use crate::shared::{DocShared, Sheet};
+use rustc_hash::FxHashMap;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -104,6 +105,7 @@ impl Sheet {
         self.doc.upgrade()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_cell(
         out: &mut CellWindow,
         text: &str,
@@ -111,6 +113,7 @@ impl Sheet {
         color: Option<[u8; 3]>,
         styles: &StyleSheet,
         style: StyleId,
+        pal: &mut FxHashMap<StyleId, u32>,
     ) {
         if style != 0 {
             let xf = styles.xf(style);
@@ -126,10 +129,20 @@ impl Sheet {
                 HAlign::Right => flags.insert(CellFlags::RIGHT),
                 HAlign::General => {}
             }
+            let rich = needs_xf(&xf);
+            let idx = if rich {
+                *pal.entry(style).or_insert_with(|| {
+                    out.xfs.push(xf.clone());
+                    (out.xfs.len() - 1) as u32
+                })
+            } else {
+                0
+            };
             out.push(text, flags);
             if let Some(c) = out.cells.last_mut() {
                 c.color = color.or(xf.font_color);
                 c.fill = xf.fill;
+                c.xf = idx;
             }
         } else {
             out.push(text, flags);
@@ -138,6 +151,200 @@ impl Sheet {
             }
         }
     }
+
+    fn fetch_window(
+        &self,
+        rows: Range<u64>,
+        cols: Range<Col>,
+        out: &mut CellWindow,
+        with_merges: bool,
+    ) {
+        out.clear();
+        let Some(doc) = self.shared() else { return };
+        let backend = doc.backend.clone();
+        let styles = doc.style_sheet();
+        let sys = doc.date_system();
+        let (data, logical, blocks, has_view) = {
+            let Ok(st) = self.state.read() else { return };
+            let logical: Vec<Row> = rows.clone().map(|r| st.logical_row(r)).collect();
+            (
+                st.data.clone(),
+                logical,
+                st.blocks.clone(),
+                st.view.is_some(),
+            )
+        };
+        let src_rows = data.src_rows();
+        let defaults = crate::overlay::SrcDefaults::new(&*data.src);
+        let defaults = (!defaults.is_empty()).then_some(defaults);
+        let mut pal: FxHashMap<StyleId, u32> = FxHashMap::default();
+        let ncols = cols.len();
+        let mut pending: Vec<Pending> = Vec::new();
+        let total_rows = data.rows();
+        let mut i = 0;
+        while i < logical.len() {
+            // Maximal run of consecutive logical rows (one read call per run).
+            let mut j = i + 1;
+            while j < logical.len() && logical[j] == logical[j - 1] + 1 {
+                j += 1;
+            }
+            let run = logical[i]..logical[j - 1] + 1;
+            let mut seen = run.start;
+            if run.start < total_rows {
+                let _ = vg_core::TableSource::read(
+                    &*data,
+                    run.clone(),
+                    cols.clone(),
+                    &mut |r, cells| {
+                        blank_rows(out, ncols, r.saturating_sub(seen));
+                        for (k, raw) in cells.iter().enumerate() {
+                            let c = cols.start + k as Col;
+                            let edit = data.edit(r, c);
+                            let block = blocks
+                                .iter()
+                                .rev()
+                                .any(|b| b.range.contains(CellRef { row: r, col: c }));
+                            let is_formula =
+                                edit.is_some_and(|e| e.formula) || (edit.is_none() && block);
+                            let style = data.style_with(src_rows, r, c, defaults.as_ref());
+                            let code = data
+                                .fmt_override(r, c)
+                                .cloned()
+                                .or_else(|| style_code(&styles, &*backend, style));
+                            if is_formula {
+                                pending.push(Pending {
+                                    idx: out.cells.len(),
+                                    at: CellRef { row: r, col: c },
+                                    code,
+                                    cached: edit.map_or(Value::Empty, |e| e.value.clone()),
+                                });
+                                let mut f = CellFlags::FORMULA;
+                                if edit.is_some() {
+                                    f.insert(CellFlags::EDITED);
+                                }
+                                Self::push_cell(out, "", f, None, &styles, style, &mut pal);
+                                continue;
+                            }
+                            let v = match raw {
+                                Raw::Empty => {
+                                    Self::push_cell(
+                                        out,
+                                        "",
+                                        CellFlags::default(),
+                                        None,
+                                        &styles,
+                                        style,
+                                        &mut pal,
+                                    );
+                                    continue;
+                                }
+                                Raw::Text(s) if code.is_none() => {
+                                    let mut f = CellFlags::default();
+                                    if vg_query::parse_num(s).is_some() {
+                                        f.insert(CellFlags::NUMBER);
+                                    }
+                                    if edit.is_some() {
+                                        f.insert(CellFlags::EDITED);
+                                    }
+                                    Self::push_cell(out, s, f, None, &styles, style, &mut pal);
+                                    continue;
+                                }
+                                other => other.to_value(),
+                            };
+                            let (text, mut f, color) = display(&v, code.as_deref(), &*backend, sys);
+                            if edit.is_some() {
+                                f.insert(CellFlags::EDITED);
+                            }
+                            if data.formula(r, c).is_some() {
+                                f.insert(CellFlags::FORMULA);
+                            }
+                            Self::push_cell(out, &text, f, color, &styles, style, &mut pal);
+                        }
+                        seen = r + 1;
+                    },
+                );
+            }
+            blank_rows(out, ncols, run.end.saturating_sub(seen));
+            i = j;
+        }
+        if with_merges && !has_view {
+            self.fetch_merges(&data, &rows, &cols, out);
+        }
+        if pending.is_empty() {
+            return;
+        }
+        // Viewport pull: evaluate visible formula cells unless the engine is busy.
+        let mut values: Vec<(Value, bool)> = Vec::with_capacity(pending.len());
+        match doc.calc.try_lock() {
+            Ok(mut calc) => {
+                let p = doc.provider();
+                for pc in &pending {
+                    values.push((calc.f.ensure(&p, self.id, pc.at), false));
+                }
+            }
+            Err(_) => values.extend(pending.iter().map(|pc| (pc.cached.clone(), true))),
+        }
+        for (pc, (v, stale)) in pending.iter().zip(values) {
+            let (text, f, color) = display(&v, pc.code.as_deref(), &*backend, sys);
+            let start = out.text.len() as u32;
+            out.text.push_str(&text);
+            if let Some(cell) = out.cells.get_mut(pc.idx) {
+                cell.text_start = start;
+                cell.text_len = text.len() as u32;
+                cell.flags.insert(f);
+                if stale {
+                    cell.flags.insert(CellFlags::PENDING);
+                }
+                if color.is_some() {
+                    cell.color = color;
+                }
+            }
+        }
+    }
+}
+
+impl Sheet {
+    /// Fills `out.merges` with the merged ranges that intersect the window and what their
+    /// top-left cells show (the window need not contain that cell).
+    fn fetch_merges(
+        &self,
+        data: &crate::overlay::LogicalTable,
+        rows: &Range<u64>,
+        cols: &Range<Col>,
+        out: &mut CellWindow,
+    ) {
+        let set = data.merges();
+        for m in set.query(rows.clone(), cols.clone()) {
+            let mut one = CellWindow::new(m.r0..m.r0 + 1, m.c0..m.c0 + 1);
+            self.fetch_window(m.r0..m.r0 + 1, m.c0..m.c0 + 1, &mut one, false);
+            let Some((text, cell)) = one.get(m.r0, m.c0) else {
+                continue;
+            };
+            let mut cell = *cell;
+            // The merged cell's format joins the window's palette.
+            if let Some(xf) = one.xf(&cell).cloned() {
+                out.xfs.push(xf);
+                cell.xf = (out.xfs.len() - 1) as u32;
+            }
+            out.merges.push(vg_core::MergedDisplay {
+                range: *m,
+                text: text.to_string(),
+                cell,
+            });
+        }
+    }
+}
+
+/// Whether a format has anything the painter needs beyond the cell's flags, colour and fill.
+fn needs_xf(xf: &vg_core::CellXf) -> bool {
+    xf.underline != vg_core::Underline::None
+        || xf.strike
+        || xf.font_size != 0
+        || xf.font_name.is_some()
+        || !xf.borders.is_none()
+        || xf.valign != vg_core::VAlign::Bottom
+        || xf.wrap
+        || xf.indent != 0
 }
 
 impl GridModel for Sheet {
@@ -175,134 +382,7 @@ impl GridModel for Sheet {
     }
 
     fn fetch(&self, rows: Range<u64>, cols: Range<Col>, out: &mut CellWindow) {
-        out.clear();
-        let Some(doc) = self.shared() else { return };
-        let backend = doc.backend.clone();
-        let styles = doc.style_sheet();
-        let sys = doc.date_system();
-        let (data, logical, blocks) = {
-            let Ok(st) = self.state.read() else { return };
-            let logical: Vec<Row> = rows.clone().map(|r| st.logical_row(r)).collect();
-            (st.data.clone(), logical, st.blocks.clone())
-        };
-        let ncols = cols.len();
-        let mut pending: Vec<Pending> = Vec::new();
-        let total_rows = data.rows();
-        let mut i = 0;
-        while i < logical.len() {
-            // Maximal run of consecutive logical rows (one read call per run).
-            let mut j = i + 1;
-            while j < logical.len() && logical[j] == logical[j - 1] + 1 {
-                j += 1;
-            }
-            let run = logical[i]..logical[j - 1] + 1;
-            let mut seen = run.start;
-            if run.start < total_rows {
-                let _ = vg_core::TableSource::read(
-                    &*data,
-                    run.clone(),
-                    cols.clone(),
-                    &mut |r, cells| {
-                        blank_rows(out, ncols, r.saturating_sub(seen));
-                        for (k, raw) in cells.iter().enumerate() {
-                            let c = cols.start + k as Col;
-                            let edit = data.edit(r, c);
-                            let block = blocks
-                                .iter()
-                                .rev()
-                                .any(|b| b.range.contains(CellRef { row: r, col: c }));
-                            let is_formula =
-                                edit.is_some_and(|e| e.formula) || (edit.is_none() && block);
-                            let style = data.style(r, c);
-                            let code = data
-                                .fmt_override(r, c)
-                                .cloned()
-                                .or_else(|| style_code(&styles, &*backend, style));
-                            if is_formula {
-                                pending.push(Pending {
-                                    idx: out.cells.len(),
-                                    at: CellRef { row: r, col: c },
-                                    code,
-                                    cached: edit.map_or(Value::Empty, |e| e.value.clone()),
-                                });
-                                let mut f = CellFlags::FORMULA;
-                                if edit.is_some() {
-                                    f.insert(CellFlags::EDITED);
-                                }
-                                Self::push_cell(out, "", f, None, &styles, style);
-                                continue;
-                            }
-                            let v = match raw {
-                                Raw::Empty => {
-                                    Self::push_cell(
-                                        out,
-                                        "",
-                                        CellFlags::default(),
-                                        None,
-                                        &styles,
-                                        style,
-                                    );
-                                    continue;
-                                }
-                                Raw::Text(s) if code.is_none() => {
-                                    let mut f = CellFlags::default();
-                                    if vg_query::parse_num(s).is_some() {
-                                        f.insert(CellFlags::NUMBER);
-                                    }
-                                    if edit.is_some() {
-                                        f.insert(CellFlags::EDITED);
-                                    }
-                                    Self::push_cell(out, s, f, None, &styles, style);
-                                    continue;
-                                }
-                                other => other.to_value(),
-                            };
-                            let (text, mut f, color) = display(&v, code.as_deref(), &*backend, sys);
-                            if edit.is_some() {
-                                f.insert(CellFlags::EDITED);
-                            }
-                            if data.formula(r, c).is_some() {
-                                f.insert(CellFlags::FORMULA);
-                            }
-                            Self::push_cell(out, &text, f, color, &styles, style);
-                        }
-                        seen = r + 1;
-                    },
-                );
-            }
-            blank_rows(out, ncols, run.end.saturating_sub(seen));
-            i = j;
-        }
-        if pending.is_empty() {
-            return;
-        }
-        // Viewport pull: evaluate visible formula cells unless the engine is busy.
-        let mut values: Vec<(Value, bool)> = Vec::with_capacity(pending.len());
-        match doc.calc.try_lock() {
-            Ok(mut calc) => {
-                let p = doc.provider();
-                for pc in &pending {
-                    values.push((calc.f.ensure(&p, self.id, pc.at), false));
-                }
-            }
-            Err(_) => values.extend(pending.iter().map(|pc| (pc.cached.clone(), true))),
-        }
-        for (pc, (v, stale)) in pending.iter().zip(values) {
-            let (text, f, color) = display(&v, pc.code.as_deref(), &*backend, sys);
-            let start = out.text.len() as u32;
-            out.text.push_str(&text);
-            if let Some(cell) = out.cells.get_mut(pc.idx) {
-                cell.text_start = start;
-                cell.text_len = text.len() as u32;
-                cell.flags.insert(f);
-                if stale {
-                    cell.flags.insert(CellFlags::PENDING);
-                }
-                if color.is_some() {
-                    cell.color = color;
-                }
-            }
-        }
+        self.fetch_window(rows, cols, out, true);
     }
 
     fn edit_text(&self, row: u64, col: Col) -> String {
