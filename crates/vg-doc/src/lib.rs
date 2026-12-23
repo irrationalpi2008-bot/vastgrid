@@ -2437,9 +2437,8 @@ fn save_job(
         moved.push(edited);
         remaps.push(edited.then(|| {
             keep_remap::SheetRemap::new(
-                st.data.overlay.rows_map.as_deref(),
+                st.data.overlay.file_rows.as_deref(),
                 st.data.overlay.cols_map.as_deref(),
-                st.data.src.info().rows,
             )
         }));
         let order = match (scope, &st.view) {

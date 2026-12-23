@@ -320,6 +320,10 @@ pub struct Overlay {
     /// Row/column inserts and deletes applied (and not undone): addresses of the file moved,
     /// even when no map records it (edits below the source's last row).
     pub structural: u32,
+    /// Where the rows of the opened FILE are now, open-ended: unlike `rows_map` it also records
+    /// edits past the source's last row, so file addresses (validations, hyperlinks) can follow
+    /// them. None = no row edit in effect.
+    pub file_rows: Option<Arc<AxisMap>>,
     /// Values of dynamic-array spill cells (everything a spill covers except its anchor).
     /// DERIVED state: refreshed by the recalculation write-back from the formula engine, never
     /// part of an undo command, never an edit (no input text, no EDITED flag). A user edit at

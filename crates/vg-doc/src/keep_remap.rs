@@ -4,28 +4,23 @@
 //! Their addresses are file coordinates; the overlay's axis maps say where each file row and
 //! column is now ([`crate::overlay::AxisMap::inverse`]). A range grows when rows are inserted
 //! inside it, shrinks when some of its rows are deleted and goes when all of them are, like in
-//! Excel. Rows past the file's last row move by the net number of rows inserted or deleted
-//! above them, so a validation over `A2:A1000` of a sheet with 20 rows follows an insert at row 5.
-//! An edit that is entirely past the last row of the file (no axis map records it) is not seen.
+//! Excel. Rows use `Overlay::file_rows`, an open-ended map that records every row edit, also those
+//! past the file's last row, so a validation over `A2:A1000` of a 20-row sheet follows an insert at
+//! row 5 or at row 500.
 use crate::overlay::{AxisMap, Inverse};
 use vg_xlsx::{AxisRemap, KeptParts};
 
-/// Where the rows and columns of one sheet's file went.
+/// Where the rows and columns of one sheet's file went (both axes open-ended, so edits past the
+/// file's last row count too).
 pub(crate) struct SheetRemap {
-    /// Inverse row map, the logical length it covers and the file's row count.
-    rows: Option<(Inverse, u64, u64)>,
+    rows: Option<Inverse>,
     cols: Option<Inverse>,
 }
 
 impl SheetRemap {
-    /// `file_rows`: the number of rows the file's sheet has (the closed row map covers them).
-    pub(crate) fn new(
-        rows: Option<&AxisMap>,
-        cols: Option<&AxisMap>,
-        file_rows: u64,
-    ) -> SheetRemap {
+    pub(crate) fn new(rows: Option<&AxisMap>, cols: Option<&AxisMap>) -> SheetRemap {
         SheetRemap {
-            rows: rows.map(|m| (m.inverse(), m.len(), file_rows)),
+            rows: rows.map(|m| m.inverse()),
             cols: cols.map(|m| m.inverse()),
         }
     }
@@ -33,35 +28,15 @@ impl SheetRemap {
 
 fn narrow(span: Option<(u64, u64)>) -> Option<(u32, u32)> {
     let (a, b) = span?;
-    Some((
-        u32::try_from(a).ok()?,
-        u32::try_from(b).ok().unwrap_or(u32::MAX),
-    ))
+    Some((u32::try_from(a).ok()?, u32::try_from(b).unwrap_or(u32::MAX)))
 }
 
 impl AxisRemap for SheetRemap {
     fn rows(&self, lo: u32, hi: u32) -> Option<(u32, u32)> {
-        let Some((inv, len, n)) = &self.rows else {
-            return Some((lo, hi));
-        };
-        let (lo, hi, n) = (u64::from(lo), u64::from(hi), *n);
-        // Rows the file has go through the map; the ones past them shift by the net change.
-        let inner = if lo < n {
-            inv.span(lo, hi.min(n - 1))
-        } else {
-            None
-        };
-        let first = match inner {
-            Some((a, _)) => a,
-            None if hi >= n => lo.max(n) - n + len,
-            None => return None,
-        };
-        let last = if hi >= n {
-            hi - n + len
-        } else {
-            inner.map(|x| x.1)?
-        };
-        narrow(Some((first, last)))
+        match &self.rows {
+            None => Some((lo, hi)),
+            Some(inv) => narrow(inv.span(u64::from(lo), u64::from(hi))),
+        }
     }
 
     fn cols(&self, lo: u32, hi: u32) -> Option<(u32, u32)> {
@@ -93,39 +68,48 @@ pub(crate) fn adjust_kept(
 mod tests {
     use super::*;
 
-    /// 10 file rows with 2 inserted above file row 3 and file rows 6..=7 deleted.
-    fn remap() -> SheetRemap {
-        let mut m = AxisMap::identity(10);
-        m.insert(3, 2); // logical: 0 1 2 _ _ 3 4 5 6 7 8 9 (file rows)
-        m.delete(7, 2); // deletes logical 7..=8 = file rows 5..=6
-        SheetRemap::new(Some(&m), None, 10)
+    fn rows_of(m: &AxisMap) -> SheetRemap {
+        SheetRemap::new(Some(m), None)
     }
 
     #[test]
     fn rows_shift_grow_shrink_and_vanish() {
-        let r = remap();
+        let mut m = AxisMap::open_identity();
+        m.insert(3, 2); // file rows 0 1 2, two new rows, then 3..
+        m.delete(7, 2); // deletes logical 7..=8 = file rows 5..=6
+        let r = rows_of(&m);
         assert_eq!(r.rows(0, 1), Some((0, 1)));
-        // Inserted rows inside the range extend it.
         assert_eq!(r.rows(1, 4), Some((1, 6)));
-        // Below the insert: shifted.
         assert_eq!(r.rows(3, 3), Some((5, 5)));
-        // File rows 5..=6 are gone: a range over them only goes, one around them shrinks.
         assert_eq!(r.rows(5, 6), None);
         assert_eq!(r.rows(4, 8), Some((6, 8)));
         assert_eq!(r.rows(5, 8), Some((7, 8)));
-        // Past the file's last row: net +2 -2 = 0 here; check with an insert only.
-        let mut m = AxisMap::identity(10);
-        m.insert(0, 3);
-        let r = SheetRemap::new(Some(&m), None, 10);
-        assert_eq!(r.rows(1, 999), Some((4, 1002)));
-        assert_eq!(r.rows(50, 60), Some((53, 63)));
+        assert_eq!(r.rows(50, 60), Some((50, 60)));
+    }
+
+    #[test]
+    fn edits_past_the_end_of_the_file() {
+        // Delete rows 1..=9 (index): rows below shift up by 9, rows inside go.
+        let mut m = AxisMap::open_identity();
+        m.delete(1, 9);
+        let r = rows_of(&m);
+        assert_eq!(r.rows(1, 9), None);
+        assert_eq!(r.rows(1, 999), Some((1, 990)));
+        assert_eq!(r.rows(99, 99), Some((90, 90)));
+        assert_eq!(r.rows(4, 8), None);
+        // Insert far below the data.
+        let mut m = AxisMap::open_identity();
+        m.insert(49, 1);
+        let r = rows_of(&m);
+        assert_eq!(r.rows(99, 99), Some((100, 100)));
+        assert_eq!(r.rows(1, 999), Some((1, 1000)));
     }
 
     #[test]
     fn open_ended_columns() {
         let mut m = AxisMap::open_identity();
         m.delete(1, 2);
-        let r = SheetRemap::new(None, Some(&m), 0);
+        let r = SheetRemap::new(None, Some(&m));
         assert_eq!(r.cols(0, 0), Some((0, 0)));
         assert_eq!(r.cols(1, 2), None);
         assert_eq!(r.cols(0, 5), Some((0, 3)));

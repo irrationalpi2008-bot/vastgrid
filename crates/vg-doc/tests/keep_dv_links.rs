@@ -32,6 +32,10 @@ fn noop() -> Arc<dyn Notifier> {
 
 /// Sheet "A" (rows 1-3 in column A) with validations and hyperlinks; sheet "B" plain.
 fn write_source(path: &std::path::Path) {
+    write_source_with(path, DV, LINKS);
+}
+
+fn write_source_with(path: &std::path::Path, dv: &str, links: &str) {
     let sheet = |after: &str| {
         format!(
             r#"<worksheet xmlns="{NS}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row></sheetData>{after}</worksheet>"#
@@ -56,7 +60,7 @@ fn write_source(path: &std::path::Path) {
         ("_rels/.rels", root),
         ("xl/workbook.xml", wb),
         ("xl/_rels/workbook.xml.rels", wb_rels),
-        ("xl/worksheets/sheet1.xml", sheet(&format!("{DV}{LINKS}"))),
+        ("xl/worksheets/sheet1.xml", sheet(&format!("{dv}{links}"))),
         ("xl/worksheets/sheet2.xml", sheet("")),
         ("xl/worksheets/_rels/sheet1.xml.rels", rels),
     ] {
@@ -333,4 +337,62 @@ fn editing_another_sheet_leaves_this_one_alone() {
     let k = kept(&out);
     assert_eq!(k.sheets[0].validations.len(), 3);
     assert_eq!(k.sheets[0].hyperlinks.len(), 3);
+}
+
+const FAR_DV: &str = concat!(
+    r#"<dataValidations count="4">"#,
+    r#"<dataValidation type="list" sqref="B2:B10"><formula1>"a,b"</formula1></dataValidation>"#,
+    r#"<dataValidation type="list" sqref="D2:D3 D8:D10"><formula1>"a,b"</formula1></dataValidation>"#,
+    r#"<dataValidation type="list" sqref="C2:C1000"><formula1>"a,b"</formula1></dataValidation>"#,
+    r#"<dataValidation type="list" sqref="G1:G2"><formula1>"a,b"</formula1></dataValidation>"#,
+    r#"</dataValidations>"#,
+);
+const FAR_LINKS: &str = r#"<hyperlinks><hyperlink ref="E100" location="B!A1"/><hyperlink ref="E5:E9" location="B!A2"/></hyperlinks>"#;
+
+fn far_source(dir: &std::path::Path) -> std::path::PathBuf {
+    let src = dir.join("far.xlsx");
+    write_source_with(&src, FAR_DV, FAR_LINKS);
+    src
+}
+
+#[test]
+fn a_delete_straddling_the_end_of_the_file_is_counted_in_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = far_source(dir.path());
+    let mut doc = open_loaded(&src);
+    doc.delete_rows(SheetId(0), 1, 9).unwrap();
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    let k = kept(&out);
+    // B2:B10 and D2:D3 D8:D10 are gone with their rows; C2:C1000 loses 9 rows; G1:G2 shrinks.
+    assert_eq!(dv_ranges(&k, 0), vec![vec![r("C2:C991")], vec![r("G1")]]);
+    assert_eq!(link_ranges(&k, 0), vec![r("E91")]);
+}
+
+#[test]
+fn edits_entirely_past_the_end_of_the_file_move_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = far_source(dir.path());
+    let mut doc = open_loaded(&src);
+    doc.insert_rows(SheetId(0), 49, 1).unwrap();
+    let out = dir.path().join("ins.xlsx");
+    save(&mut doc, &out);
+    let k = kept(&out);
+    assert_eq!(dv_ranges(&k, 0)[2], vec![r("C2:C1001")]);
+    assert_eq!(link_ranges(&k, 0), vec![r("E101"), r("E5:E9")]);
+    let mut doc = open_loaded(&src);
+    doc.delete_rows(SheetId(0), 89, 21).unwrap();
+    let out = dir.path().join("del.xlsx");
+    save(&mut doc, &out);
+    let k = kept(&out);
+    assert_eq!(dv_ranges(&k, 0)[2], vec![r("C2:C979")]);
+    assert_eq!(link_ranges(&k, 0), vec![r("E5:E9")]);
+    // Undo restores the original ranges.
+    let mut doc = open_loaded(&src);
+    doc.insert_rows(SheetId(0), 49, 1).unwrap();
+    assert!(doc.undo());
+    doc.set_cell(SheetId(0), 0, 0, "7").unwrap();
+    let out = dir.path().join("undo.xlsx");
+    save(&mut doc, &out);
+    assert_eq!(link_ranges(&kept(&out), 0), vec![r("E100"), r("E5:E9")]);
 }
