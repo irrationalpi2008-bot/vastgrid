@@ -1222,6 +1222,10 @@ impl EngineImpl {
         ev.names = Some(&self.names);
         ev.tables = Some(&self.tables);
         ev.externals = Some(&self.externals);
+        // Cell formulas are stored with their implicit intersection explicit (legacy ones
+        // through `define_expr`) and formula blocks are typed with dynamic-array semantics:
+        // either way arguments are lifted in array context.
+        ev.array_args = true;
         ev
     }
 
@@ -1333,6 +1337,14 @@ impl EngineImpl {
     ) {
         self.version += 1;
         let gen = self.next_gen();
+        // A legacy formula: its implicit intersection made explicit (`SUM(@A1:A3*2)`), so
+        // every operation inside it intersects as in pre-dynamic-array Excel.
+        // Names count as ranges here (`@` of a single value is that value): the formula
+        // need not be redone when the names change.
+        let mut expr = expr;
+        if mode == crate::ArrayMode::Scalar {
+            crate::array_eval::implicit_intersection_mut(&mut expr, &|_| true);
+        }
         let statics = static_cells(&expr);
         let k = (s, at);
         let (dynamic, fixed) = match mode {

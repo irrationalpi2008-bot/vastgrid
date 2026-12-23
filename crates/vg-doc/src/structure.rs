@@ -216,6 +216,7 @@ impl Document {
         let src_formulas = self.source_formulas(&sheets, &snaps)?;
         let mut budget = MAX_CELL_OP;
         let mut deltas = Vec::new();
+        let range_names = self.shared.range_names();
         for ((s, (data, blocks)), srcf) in sheets.iter().zip(&snaps).zip(&src_formulas) {
             let job = SheetJob {
                 id: s.id,
@@ -226,6 +227,7 @@ impl Document {
                 edit: &edit,
                 ax,
                 names: &names,
+                range_names: &range_names,
             };
             if let Some(d) = job.run(&mut budget)? {
                 deltas.push(d);
@@ -447,6 +449,7 @@ impl Document {
                     // (nothing to do when the edit left every definition as it was).
                     if *names != self.names {
                         self.names = names.clone();
+                        self.shared.set_range_names(&self.names);
                         if let Ok(mut calc) = self.shared.calc.lock() {
                             calc.f.set_names(&self.names);
                         }
@@ -1297,6 +1300,8 @@ struct SheetJob<'a> {
     edit: &'a RefEdit,
     ax: AxisEdit,
     names: &'a [String],
+    /// Which defined names stand for ranges (`@` of a rewritten legacy formula).
+    range_names: &'a crate::source::RangeNames,
 }
 
 impl SheetJob<'_> {
@@ -1433,16 +1438,23 @@ impl SheetJob<'_> {
                 };
                 if let Some(t) = self.adjust_strict(&text, (lr, lc))? {
                     take_budget(budget, 1)?;
+                    let array = data.src.array_formula(sr, sc);
+                    // An ordinary formula keeps its legacy semantics as an edit (evaluated
+                    // like a typed one) with its implicit intersection made explicit; the
+                    // save writes it without the `@` again (`vg_formula::legacy_form`).
+                    let t = match array {
+                        None => {
+                            crate::source::legacy_shown(&t, self.id, self.range_names).unwrap_or(t)
+                        }
+                        Some(_) => t,
+                    };
                     let mut edit = formula_edit(t, data.src_value(lr, lc));
                     // The rewritten formula keeps its array kind (legacy / dynamic).
-                    edit.array =
-                        data.src
-                            .array_formula(sr, sc)
-                            .map(|a| crate::overlay::EditArray {
-                                rows: a.last_row.saturating_sub(a.first_row) as u32,
-                                cols: a.last_col.saturating_sub(a.first_col),
-                                dynamic: a.dynamic,
-                            });
+                    edit.array = array.map(|a| crate::overlay::EditArray {
+                        rows: a.last_row.saturating_sub(a.first_row) as u32,
+                        cols: a.last_col.saturating_sub(a.first_col),
+                        dynamic: a.dynamic,
+                    });
                     d.cells.push((nk, None, edit));
                 }
             }

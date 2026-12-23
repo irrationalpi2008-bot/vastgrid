@@ -952,6 +952,7 @@ fn select_all_and_a_bold_row_make_no_per_cell_entries_in_the_save_feed() {
         with_header: false,
         values_for_tables: None,
         table_text: Default::default(),
+        range_names: Default::default(),
         ctx: vg_formula::ParseCtx {
             sheet: S0,
             sheet_names: vec!["s".into()],

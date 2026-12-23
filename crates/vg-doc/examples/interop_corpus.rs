@@ -805,15 +805,76 @@ fn shared_and_arrays(dir: &Path) -> Case {
     c
 }
 
+/// Plain (legacy) formulas of sheet `Legacy` of the implicit-intersection case: (cell,
+/// formula, value Excel shows). H1:H3 = 1, 2, 3 and G1:G3 = 10, 20, 30.
+const LEGACY_II: [(&str, &str, V); 8] = [
+    // Row 7 is outside H1:H3: implicit intersection fails, SUM(#VALUE!) is #VALUE!.
+    ("H7", "SUM(H1:H3*2)", V::E("#VALUE!")),
+    ("J2", "H1:H3*2", V::N(4.0)),
+    ("K2", "SUM(H1:H3*2)", V::N(4.0)),
+    ("J1", "H:H*10", V::N(10.0)),
+    ("J4", "SUMPRODUCT(H1:H3*G1:G3)", V::N(140.0)),
+    ("J5", "SUM(H1:H3)", V::N(6.0)),
+    ("J6", "INDEX(G1:G3,MATCH(2,H1:H3,0))", V::N(20.0)),
+    ("J8", "IF(H1>0,SUM(H1:H3*G1:G3),0)", V::E("#VALUE!")),
+];
+
 /// Formulas that need array evaluation: Excel 365 stores them as single-cell dynamic arrays;
-/// as plain formulas other engines apply implicit intersection and change the result.
+/// as plain formulas other engines apply implicit intersection and change the result. Sheet
+/// `Legacy` holds plain formulas of a file (no cached values, so vastgrid computes them on
+/// load): they are evaluated with implicit intersection and written back unchanged.
 fn implicit_intersection(dir: &Path) -> Case {
     let src = dir.join("_src_ii.xlsx");
-    write_source(
+    let row = |r: u64, cells: &[(&str, String)]| {
+        let mut x = format!("<row r=\"{r}\">");
+        for (a, c) in cells {
+            x.push_str(&format!("<c r=\"{a}\">{c}</c>"));
+        }
+        x + "</row>"
+    };
+    let v = |n: f64| format!("<v>{n}</v>");
+    let mut legacy: Vec<Vec<(&str, String)>> = vec![Vec::new(); 8];
+    for (i, (g, h)) in [("G1", "H1"), ("G2", "H2"), ("G3", "H3")]
+        .into_iter()
+        .enumerate()
+    {
+        legacy[i].push((g, v((i as f64 + 1.0) * 10.0)));
+        legacy[i].push((h, v(i as f64 + 1.0)));
+    }
+    for (a, f, _) in &LEGACY_II {
+        let r = parse_addr(a).0 as usize;
+        let f = f.replace('>', "&gt;");
+        legacy[r].push((a, format!("<f>{f}</f>")));
+    }
+    let mut legacy_rows = String::new();
+    for (i, cells) in legacy.iter_mut().enumerate() {
+        cells.sort_by_key(|(a, _)| parse_addr(a).1);
+        legacy_rows.push_str(&row(i as u64 + 1, cells));
+    }
+    let mut ii_rows = String::new();
+    for (i, (a, b)) in [(1.0, 10.0), (2.0, 20.0), (3.0, 30.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let r = i + 1;
+        ii_rows.push_str(&row(
+            r as u64,
+            &[(&format!("A{r}"), v(a)), (&format!("B{r}"), v(b))],
+        ));
+    }
+    let sheet = |rows: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"{NS}\"><sheetData>{rows}</sheetData></worksheet>"
+        )
+    };
+    raw_xlsx(
         &src,
-        vec![("II", nums(&[&[1.0, 10.0], &[2.0, 20.0], &[3.0, 30.0]]))],
+        &[
+            ("II", sheet(&ii_rows), None),
+            ("Legacy", sheet(&legacy_rows), None),
+        ],
         &[],
-        &[],
+        "",
     );
     let mut doc = open_ready(&src);
     let list: [(&str, &str, f64); 12] = [
@@ -830,13 +891,16 @@ fn implicit_intersection(dir: &Path) -> Case {
         ("C11", "SUM(IF(A1>0,A1:A3)*2)", 12.0),
         ("C12", "SUM(CHOOSE(1,A1:A3)*2)", 12.0),
     ];
-    let mut c = case("implicit_intersection.xlsx", &["II"]);
+    let mut c = case("implicit_intersection.xlsx", &["II", "Legacy"]);
     for (a, f, _) in list {
         set(&mut doc, 0, a, &format!("={f}"));
     }
     save_doc(&mut doc, &dir.join(&c.file));
     for (a, f, v) in list {
         c.cells.push(n("II", a, v).formula(f));
+    }
+    for (a, f, v) in LEGACY_II {
+        c.cells.push(Ex::new("Legacy", a, v).formula(f));
     }
     c
 }

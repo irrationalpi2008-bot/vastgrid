@@ -108,6 +108,68 @@ pub fn mode_of(af: Option<ArrayFormula>, at: CellRef) -> ArrayMode {
     }
 }
 
+/// Which workbook defined names can stand for more than one cell (a range, or a formula
+/// that may return one), for showing and saving `@` as Excel does: `=Rate*2` for a name of
+/// a constant, `=@Rng*2` for a name of a range. Names it does not know (LET names, undefined
+/// ones) count as ranges, which is always safe for evaluation.
+#[derive(Debug, Default)]
+pub struct RangeNames {
+    /// (scope, upper-case name) -> stands for more than one cell.
+    map: rustc_hash::FxHashMap<(Option<SheetId>, String), bool>,
+}
+
+impl RangeNames {
+    pub fn new(names: &[vg_core::DefinedName]) -> RangeNames {
+        let mut map = rustc_hash::FxHashMap::default();
+        for n in names {
+            let text = n.refers_to.trim();
+            let text = text.strip_prefix('=').unwrap_or(text);
+            let ctx = vg_formula::ParseCtx {
+                sheet: n.scope.unwrap_or(SheetId(0)),
+                sheet_names: Vec::new(),
+            };
+            let multi =
+                vg_formula::parse(text, &ctx).map_or(true, |e| vg_formula::needs_array_eval(&e));
+            map.entry((n.scope, n.name.to_uppercase())).or_insert(multi);
+        }
+        RangeNames { map }
+    }
+
+    /// Whether `name`, used in a formula on `sheet`, can stand for more than one cell.
+    pub fn is_range(&self, sheet: SheetId, name: &str) -> bool {
+        if self.map.is_empty() {
+            return true;
+        }
+        let up = name.to_uppercase();
+        let mut k = (Some(sheet), up);
+        if let Some(&m) = self.map.get(&k) {
+            return m;
+        }
+        k.0 = None;
+        self.map.get(&k).copied().unwrap_or(true)
+    }
+}
+
+/// The text of an ordinary (legacy) source formula `text` of sheet `sheet` with its implicit
+/// intersection made explicit (`vg_formula::implicit_intersection`, printed with `@`), or
+/// None when it has none (and no explicit `SINGLE` call) or does not parse. Formula text read
+/// from a file is in the file dialect, which does not depend on the sheet it is on.
+pub fn legacy_shown(text: &str, sheet: SheetId, names: &RangeNames) -> Option<String> {
+    let ctx = vg_formula::ParseCtx {
+        sheet,
+        sheet_names: Vec::new(),
+    };
+    let e = vg_formula::parse(text, &ctx).ok()?;
+    let x = vg_formula::implicit_intersection(&e, &|n| names.is_range(sheet, n));
+    // An explicit `_xlfn.SINGLE(x)` of the file shows as `@x` too.
+    let explicit = text.to_ascii_uppercase().contains("SINGLE(");
+    match x {
+        Some(x) => Some(vg_formula::print_with_at(&x)),
+        None if explicit => Some(vg_formula::print_with_at(&e)),
+        None => None,
+    }
+}
+
 /// Values of the source cells `r0..=r1 x c0..=c1` (row-major).
 fn read_block(src: &dyn TableSource, r0: Row, c0: Col, r1: Row, c1: Col) -> Vec<Value> {
     let cols = (c1 - c0 + 1) as usize;

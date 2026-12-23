@@ -141,6 +141,8 @@ pub struct SaveFeed<'a> {
     pub values_for_tables: Option<&'a TableReaders>,
     /// Rewrites formula text for renamed and deleted table columns.
     pub table_text: Arc<TableText>,
+    /// Which defined names stand for ranges (how a legacy formula is written back).
+    pub range_names: Arc<crate::source::RangeNames>,
     /// This sheet and the workbook's sheet names (to parse formula text).
     pub ctx: vg_formula::ParseCtx,
 }
@@ -237,15 +239,33 @@ impl SaveFeed<'_> {
     /// those with Excel 365 array semantics, so one that needs them (range arithmetic, ...)
     /// is saved as a single-cell dynamic array (`cm="1"`); written as a plain formula, other
     /// engines would apply implicit intersection and change its result.
-    fn one_cell_array(&self, text: &str, r: Row, c: Col) -> Option<ArrayFormula> {
-        let e = vg_formula::parse(text, &self.ctx).ok()?;
-        vg_formula::needs_array_eval(&e).then_some(ArrayFormula {
+    ///
+    /// A formula whose `@` operators are exactly the implicit intersection of the same
+    /// formula without them (`vg_formula::legacy_form`: a legacy formula of the file after a
+    /// structural edit or fill, or one typed that way) is written as Excel writes it: that
+    /// plain formula without the `@`, which readers evaluate with implicit intersection. The
+    /// text to write instead comes first then.
+    fn one_cell_array(&self, text: &str, r: Row, c: Col) -> (Option<String>, Option<ArrayFormula>) {
+        let Ok(e) = vg_formula::parse(text, &self.ctx) else {
+            return (None, None);
+        };
+        let range_name = |n: &str| self.range_names.is_range(self.sheet, n);
+        if let Some(plain) = vg_formula::legacy_form(&e, &range_name) {
+            return (Some(vg_formula::print(&plain)), None);
+        }
+        // Names of single cells or constants are single values (`Rate*2` stays plain).
+        let array = needs_array_eval_names(&e, &range_name).then_some(ArrayFormula {
             first_row: r,
             first_col: c,
             last_row: r,
             last_col: c,
             dynamic: true,
-        })
+        });
+        // `@x` and `A1#` as typed are not file syntax: files store `SINGLE(x)` and
+        // `ANCHORARRAY(A1)` (prefixed `_xlfn.` by the writer), so such a formula is written
+        // in the canonical file form.
+        let file = typed_operators(&e).then(|| vg_formula::print(&e));
+        (file, array)
     }
 
     /// What to write for formula `text` (without '=') of logical cell `at`: None to write
@@ -345,7 +365,19 @@ impl SaveFeed<'_> {
                                 last_col: c,
                                 dynamic: a.dynamic,
                             }),
-                            _ => self.one_cell_array(f, r, c),
+                            _ => {
+                                // The text as written (renamed table columns rewritten).
+                                let text = rewritten
+                                    .iter()
+                                    .find(|(i, _)| *i == k)
+                                    .map_or_else(|| f.to_string(), |(_, t)| t.clone());
+                                let (plain, array) = self.one_cell_array(&text, r, c);
+                                if let Some(t) = plain {
+                                    rewritten.retain(|(i, _)| *i != k);
+                                    rewritten.push((k, t));
+                                }
+                                array
+                            }
                         },
                         _ => None,
                     }
@@ -367,13 +399,19 @@ impl SaveFeed<'_> {
                 row: r,
                 col: *k as Col,
             };
-            let formula = match self.formula_out(text, at) {
+            let mut formula = match self.formula_out(text, at) {
                 None => None,
                 Some(None) => Some(Cow::Borrowed(text.as_str())),
                 Some(Some(t)) => Some(Cow::Owned(t)),
             };
             let array = match &formula {
-                Some(f) => self.one_cell_array(f, r, *k as Col),
+                Some(f) => {
+                    let (plain, array) = self.one_cell_array(f, r, *k as Col);
+                    if let Some(t) = plain {
+                        formula = Some(Cow::Owned(t));
+                    }
+                    array
+                }
                 None => None,
             };
             row[*k] = OutCell {
@@ -646,5 +684,67 @@ impl SheetFeed for SaveFeed<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether `e` uses the `@` or spill (`#`) operator, which the parser reads as `SINGLE` /
+/// `ANCHORARRAY` calls.
+fn typed_operators(e: &vg_formula::Expr) -> bool {
+    use vg_formula::Expr;
+    match e {
+        Expr::Call { name, args } => {
+            name == "SINGLE" || name == "ANCHORARRAY" || args.iter().any(typed_operators)
+        }
+        Expr::Binary(_, a, b) => typed_operators(a) || typed_operators(b),
+        Expr::Unary(_, x) | Expr::Percent(x) => typed_operators(x),
+        Expr::Array(rows) => rows.iter().flatten().any(typed_operators),
+        Expr::Invoke(f, args) => typed_operators(f) || args.iter().any(typed_operators),
+        _ => false,
+    }
+}
+
+/// [`vg_formula::needs_array_eval`] with the names for which `range_name` is false (defined
+/// names of single cells or constants) read as the single values they are.
+fn needs_array_eval_names(e: &vg_formula::Expr, range_name: &dyn Fn(&str) -> bool) -> bool {
+    fn scalar_names(
+        e: &vg_formula::Expr,
+        range_name: &dyn Fn(&str) -> bool,
+    ) -> Option<vg_formula::Expr> {
+        use vg_formula::Expr;
+        let map = |xs: &[Expr]| -> Option<Vec<Expr>> {
+            let mut out: Option<Vec<Expr>> = None;
+            for (i, x) in xs.iter().enumerate() {
+                if let Some(y) = scalar_names(x, range_name) {
+                    out.get_or_insert_with(|| xs.to_vec())[i] = y;
+                }
+            }
+            out
+        };
+        match e {
+            Expr::Name(n) if !range_name(n) => Some(Expr::Num(0.0)),
+            Expr::Call { name, args } => map(args).map(|args| Expr::Call {
+                name: name.clone(),
+                args,
+            }),
+            Expr::Binary(op, a, b) => {
+                let (x, y) = (scalar_names(a, range_name), scalar_names(b, range_name));
+                (x.is_some() || y.is_some()).then(|| {
+                    Expr::Binary(
+                        *op,
+                        Box::new(x.unwrap_or_else(|| (**a).clone())),
+                        Box::new(y.unwrap_or_else(|| (**b).clone())),
+                    )
+                })
+            }
+            Expr::Unary(op, x) => {
+                scalar_names(x, range_name).map(|x| Expr::Unary(*op, Box::new(x)))
+            }
+            Expr::Percent(x) => scalar_names(x, range_name).map(|x| Expr::Percent(Box::new(x))),
+            _ => None,
+        }
+    }
+    match scalar_names(e, range_name) {
+        Some(x) => vg_formula::needs_array_eval(&x),
+        None => vg_formula::needs_array_eval(e),
     }
 }
