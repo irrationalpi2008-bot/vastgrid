@@ -391,3 +391,78 @@ pub(crate) fn scalar_params(name: &str) -> u64 {
         .find(|(n, _)| *n == name)
         .map_or(0, |(_, m)| *m)
 }
+
+/// Functions that lift inline arrays in some argument positions (vg-fn's `lift_arrays` and
+/// `with_k`) but read a multi-cell *reference* there as a range or intersect it: (name, mask).
+/// In the array context of a spilling formula Excel lifts such a reference too, so the
+/// evaluator passes it as an array. Checked against vg-fn by `array_params_match_vg_fn` in
+/// `eval.rs`.
+const ARRAY_PARAMS: &[(&str, u64)] = &[
+    // lookup.rs: the lookup value (and the VLOOKUP/HLOOKUP index).
+    ("VLOOKUP", 0b101),
+    ("HLOOKUP", 0b101),
+    ("LOOKUP", 0b1),
+    ("MATCH", 0b1),
+    ("XLOOKUP", 0b1),
+    ("XMATCH", 0b1),
+    // stat.rs / math.rs: *IF(S) criteria.
+    ("COUNTIF", 0b10),
+    ("SUMIF", 0b10),
+    ("AVERAGEIF", 0b10),
+    ("COUNTIFS", 0xAAAA_AAAA_AAAA_AAAA),
+    ("SUMIFS", 0x5555_5555_5555_5554),
+    ("AVERAGEIFS", 0x5555_5555_5555_5554),
+    ("MINIFS", 0x5555_5555_5555_5554),
+    ("MAXIFS", 0x5555_5555_5555_5554),
+    // stat.rs: RANK number/order, k of LARGE/SMALL/PERCENTILE/QUARTILE.
+    ("RANK", 0b101),
+    ("RANK.EQ", 0b101),
+    ("RANK.AVG", 0b101),
+    ("LARGE", 0b10),
+    ("SMALL", 0b10),
+    ("PERCENTILE", 0b10),
+    ("PERCENTILE.INC", 0b10),
+    ("PERCENTILE.EXC", 0b10),
+    ("QUARTILE", 0b10),
+    ("QUARTILE.INC", 0b10),
+    ("QUARTILE.EXC", 0b10),
+];
+
+/// Bit mask of the parameters of `name` whose multi-cell references a spilling formula passes
+/// as arrays (0 when it has none). Only the first 64 arguments; see [`array_param`].
+pub(crate) fn array_params(name: &str) -> u64 {
+    ARRAY_PARAMS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(0, |(_, m)| *m)
+}
+
+/// Whether argument `i` of `name` is listed in [`ARRAY_PARAMS`]. Past the 64 bits of the mask
+/// the pattern of its top two bits repeats, so the alternating criteria of the `*IFS` functions
+/// (up to 255 arguments) are covered; other masks have those bits clear. This is the rule of
+/// vg-fn's `util::mask_bit` (vg-formula does not depend on vg-fn); the
+/// `array_param_matches_vg_fn_mask_bit` test in `eval.rs` checks they agree.
+pub(crate) fn array_param(name: &str, i: usize) -> bool {
+    let bit = if i < 64 { i } else { 62 + i % 2 };
+    array_params(name) & (1 << bit) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_param_positions() {
+        assert!(array_param("COUNTIF", 1) && !array_param("COUNTIF", 0));
+        assert!(array_param("VLOOKUP", 0) && array_param("VLOOKUP", 2));
+        assert!(!array_param("VLOOKUP", 1) && !array_param("VLOOKUP", 64));
+        // The *IFS criteria alternate up to the 255-argument limit.
+        for i in [1, 3, 63, 65, 253] {
+            assert!(array_param("COUNTIFS", i), "COUNTIFS {i}");
+            assert!(!array_param("COUNTIFS", i - 1), "COUNTIFS {}", i - 1);
+            assert!(array_param("SUMIFS", i + 1), "SUMIFS {}", i + 1);
+            assert!(!array_param("SUMIFS", i), "SUMIFS {i}");
+        }
+        assert!(!array_param("SUMIFS", 0) && !array_param("SUM", 3));
+    }
+}

@@ -1153,13 +1153,22 @@ impl<'a> Ev<'a> {
         if self.aborted.get() {
             return R::V(verr(ErrorKind::Calc));
         }
-        if self.dynamic && !sc && LOOKUPS.contains(&name) {
-            // Array context of a spilling formula: a multi-cell lookup value is lifted (one
-            // result per cell) instead of implicitly intersected, so pass it as an array.
-            if let Some(Arg::Ref(sr)) = av.first() {
-                if sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1 {
-                    let sr = *sr;
-                    av[0] = Arg::Val(self.ref_array_full(&sr));
+        if self.dynamic && !sc {
+            // Array context of a spilling formula: a multi-cell reference in a parameter that
+            // lifts arrays (lookup value, *IF(S) criteria, RANK number, LARGE k, ...) is lifted
+            // (one result per cell) instead of read as a range or intersected, so pass it as an
+            // array.
+            if crate::scalar_params::array_params(name) != 0 {
+                for (i, a) in av.iter_mut().enumerate() {
+                    if !crate::scalar_params::array_param(name, i) {
+                        continue;
+                    }
+                    if let Arg::Ref(sr) = a {
+                        if sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1 {
+                            let sr = *sr;
+                            *a = Arg::Val(self.ref_array_full(&sr));
+                        }
+                    }
                 }
             }
         }
@@ -1648,9 +1657,6 @@ impl EvalCtx for SkipSubtotals<'_, '_> {
         self.ev.cancelled()
     }
 }
-
-/// Lookup functions whose first argument (the lookup value) lifts over arrays.
-const LOOKUPS: [&str; 6] = ["VLOOKUP", "HLOOKUP", "LOOKUP", "MATCH", "XLOOKUP", "XMATCH"];
 
 /// Strips the `_xlfn.` / `_xlws.` file prefixes kept on names the parser does not know, so a
 /// function registered later still evaluates.
@@ -2141,5 +2147,76 @@ mod tests {
             "scalar_params out of date:\n{}",
             bad.join("\n")
         );
+    }
+
+    /// `array_param` must select the same arguments as the mask rule vg-fn's `lift_arrays`
+    /// uses, including past argument 64.
+    #[test]
+    fn array_param_matches_vg_fn_mask_bit() {
+        for s in vg_fn::default_registry().iter() {
+            let mask = crate::scalar_params::array_params(s.name);
+            for i in 0..255 {
+                assert_eq!(
+                    crate::scalar_params::array_param(s.name, i),
+                    vg_fn::util::mask_bit(mask, i),
+                    "{} arg {i}",
+                    s.name
+                );
+            }
+        }
+    }
+
+    /// Every parameter listed by `array_params` must lift an inline array in vg-fn (the
+    /// evaluator only converts references there to arrays; vg-fn does the lifting).
+    #[test]
+    fn array_params_match_vg_fn() {
+        let reg = vg_fn::default_registry();
+        let arr = Arg::Val(Value::Array(std::sync::Arc::new(vg_core::ArrayVal {
+            rows: 2,
+            cols: 1,
+            data: vec![Value::Number(1.0), Value::Number(1.0)],
+        })));
+        let mut bad = Vec::new();
+        let (mut seen, mut past_64) = (0, 0);
+        for s in reg.iter() {
+            let mask = crate::scalar_params::array_params(s.name);
+            if mask == 0 {
+                continue;
+            }
+            seen += 1;
+            let small = s.max_args.min(8).max(s.min_args) as usize;
+            // Variadic functions (the *IFS) also at argument 64 and later, with an even and an
+            // odd argument count.
+            let counts: &[usize] = if s.max_args == 255 {
+                &[small, 68, 69]
+            } else {
+                &[small]
+            };
+            for &n in counts {
+                let from = if n > 64 { 62 } else { 0 };
+                for i in from..n {
+                    if !crate::scalar_params::array_param(s.name, i) {
+                        continue;
+                    }
+                    if i >= 64 {
+                        past_64 += 1;
+                    }
+                    let mut a = vec![Arg::Val(Value::Number(1.0)); n];
+                    a[i] = arr.clone();
+                    if !matches!((s.imp)(&CallCtx { ctx: &Ones }, &a), Value::Array(_)) {
+                        bad.push(format!("{} arg {i} of {n}", s.name));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen, 25,
+            "every array_params entry names a registered function"
+        );
+        assert!(
+            past_64 >= 10,
+            "the *IFS criteria past argument 64 are checked"
+        );
+        assert!(bad.is_empty(), "not lifted by vg-fn:\n{}", bad.join("\n"));
     }
 }

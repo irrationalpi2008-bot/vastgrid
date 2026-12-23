@@ -534,6 +534,66 @@ pub fn lift(c: &CallCtx<'_>, args: &[Arg], lift_mask: u64, f: &dyn Fn(&[Value]) 
     Value::Array(Arc::new(ArrayVal { rows, cols, data }))
 }
 
+/// Whether argument `i` is selected by a per-argument bit mask (bit i = argument i). Past the
+/// 64 bits the pattern of the top two bits repeats, so a mask of alternating arguments (the
+/// criteria of COUNTIFS / SUMIFS & co., up to 255 arguments) covers every argument; masks with
+/// bits 62 and 63 clear select no argument past 63.
+pub fn mask_bit(mask: u64, i: usize) -> bool {
+    let bit = if i < 64 { i } else { 62 + i % 2 };
+    mask & (1 << bit) != 0
+}
+
+/// Lifts a function over the inline / computed arrays (`Arg::Val(Value::Array)`) passed in the
+/// argument positions of `lift_mask` (see [`mask_bit`]): `f` runs once per element with that
+/// argument replaced by the element, and the results form an array (shape = max of the lifted
+/// arrays, mismatches padded with #N/A as in [`lift`]). A result that is itself an array keeps
+/// its top-left value, as Excel does for nested arrays (unverified). Multi-cell *references* are
+/// passed through untouched: the function sees them as ranges or intersects them, so the
+/// evaluator converts such references to arrays where Excel lifts them (spilling formulas).
+///
+/// When no masked argument is an array, `f` is called once with `args` as they are (no
+/// allocation).
+pub fn lift_arrays(
+    c: &CallCtx<'_>,
+    args: &[Arg],
+    lift_mask: u64,
+    f: &dyn Fn(&CallCtx<'_>, &[Arg]) -> Value,
+) -> Value {
+    let lifted =
+        |i: usize, a: &Arg| mask_bit(lift_mask, i) && matches!(a, Arg::Val(Value::Array(_)));
+    if !args.iter().enumerate().any(|(i, a)| lifted(i, a)) {
+        return f(c, args);
+    }
+    let (mut rows, mut cols) = (1u32, 1u32);
+    let mut arrays: Vec<Option<Arc<ArrayVal>>> = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        match a {
+            Arg::Val(Value::Array(arr)) if lifted(i, a) => {
+                rows = rows.max(arr.rows);
+                cols = cols.max(arr.cols);
+                arrays.push(Some(Arc::clone(arr)));
+            }
+            _ => arrays.push(None),
+        }
+    }
+    let mut buf = args.to_vec();
+    let mut data = Vec::with_capacity(rows as usize * cols as usize);
+    for r in 0..rows {
+        for col in 0..cols {
+            for (i, arr) in arrays.iter().enumerate() {
+                if let Some(arr) = arr {
+                    buf[i] = Arg::Val(array_elem(arr, r, col));
+                }
+            }
+            data.push(match f(c, &buf) {
+                Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
+                v => v,
+            });
+        }
+    }
+    Value::Array(Arc::new(ArrayVal { rows, cols, data }))
+}
+
 /// Element of an array with Excel broadcasting: a 1-row/1-col array repeats along that axis,
 /// out-of-bounds elsewhere is #N/A.
 pub fn array_elem(a: &ArrayVal, r: u32, c: u32) -> Value {
@@ -918,5 +978,91 @@ mod tests {
         assert!(matches!(text("a".repeat(32767)), Value::Text(_)));
         assert_eq!(text("a".repeat(32768)), Value::Error(ErrorKind::Value));
         assert_eq!(utf16_len("a😀"), 3);
+    }
+
+    #[test]
+    fn mask_bit_cases() {
+        assert!(mask_bit(0b10, 1) && !mask_bit(0b10, 0) && !mask_bit(0b10, 64));
+        assert!(mask_bit(u64::MAX, 200));
+        let odd = 0xAAAA_AAAA_AAAA_AAAA;
+        let even_from_2 = 0x5555_5555_5555_5554;
+        for i in [1usize, 63, 65, 253] {
+            assert!(mask_bit(odd, i) && !mask_bit(odd, i - 1), "odd {i}");
+            assert!(
+                mask_bit(even_from_2, i + 1) && !mask_bit(even_from_2, i),
+                "even {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn lift_arrays_past_64_arguments() {
+        use crate::testutil::{arr, n, vn, Mock};
+        let m = Mock::new();
+        let c = CallCtx { ctx: &m };
+        let mut args = vec![n(0.0); 66];
+        args[65] = arr(vec![vec![vn(1.0)], vec![vn(2.0)]]);
+        // Number(1) when called with an element, Number(0) when called with the whole array.
+        let last = |_: &CallCtx<'_>, a: &[Arg]| match &a[65] {
+            Arg::Val(Value::Array(_)) => Value::Number(0.0),
+            _ => Value::Number(1.0),
+        };
+        let lifted = lift_arrays(&c, &args, 0xAAAA_AAAA_AAAA_AAAA, &last);
+        assert!(
+            matches!(&lifted, Value::Array(a) if a.rows == 2),
+            "{lifted:?}"
+        );
+        assert_eq!(lift_arrays(&c, &args, 0b10, &last), Value::Number(0.0));
+    }
+
+    #[test]
+    fn lift_arrays_cases() {
+        use crate::testutil::{arr, arrv, n, r, vn, Mock};
+        let mut m = Mock::new();
+        m.col("A1", vec![vn(1.0), vn(2.0), vn(3.0)]);
+        let c = CallCtx { ctx: &m };
+        // Sum of the scalar arguments; a multi-cell reference counts as -1.
+        let f = |c: &CallCtx<'_>, a: &[Arg]| {
+            let mut s = 0.0;
+            for x in a {
+                s += match x {
+                    Arg::Ref(sr) if sr.range.r0 != sr.range.r1 => -1.0,
+                    x => to_num(&scalar(c, x)).unwrap_or(0.0),
+                };
+            }
+            Value::Number(s)
+        };
+        // No array: one call with the arguments as they are.
+        assert_eq!(lift_arrays(&c, &[n(1.0), n(2.0)], 0b11, &f), vn(3.0));
+        // References are passed through untouched, even in lifted positions.
+        assert_eq!(lift_arrays(&c, &[r("A1:A3"), n(2.0)], 0b11, &f), vn(1.0));
+        // Arrays outside the mask are not lifted.
+        let row = arr(vec![vec![vn(1.0), vn(2.0)]]);
+        assert_eq!(lift_arrays(&c, &[row.clone(), n(5.0)], 0b10, &f), vn(6.0));
+        // Lifted: broadcast a row against a column, pad mismatches with #N/A.
+        let col = arr(vec![vec![vn(10.0)], vec![vn(20.0)]]);
+        assert_eq!(
+            lift_arrays(&c, &[row.clone(), col], 0b11, &f),
+            arrv(vec![vec![vn(11.0), vn(12.0)], vec![vn(21.0), vn(22.0)]])
+        );
+        let three = arr(vec![vec![vn(1.0), vn(1.0), vn(1.0)]]);
+        let g = |_: &CallCtx<'_>, a: &[Arg]| match &a[0] {
+            Arg::Val(v) => v.clone(),
+            _ => Value::Empty,
+        };
+        assert_eq!(
+            lift_arrays(&c, &[row, three], 0b11, &g),
+            arrv(vec![vec![vn(1.0), vn(2.0), Value::Error(ErrorKind::NA)]])
+        );
+        // A nested array result keeps its top-left value.
+        let h = |_: &CallCtx<'_>, a: &[Arg]| match &a[0] {
+            Arg::Val(v) => arrv(vec![vec![v.clone(), vn(0.0)]]),
+            _ => Value::Empty,
+        };
+        let col = arr(vec![vec![vn(7.0)], vec![vn(8.0)]]);
+        assert_eq!(
+            lift_arrays(&c, &[col], 0b1, &h),
+            arrv(vec![vec![vn(7.0)], vec![vn(8.0)]])
+        );
     }
 }
