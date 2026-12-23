@@ -21,6 +21,7 @@ fn write(
         sheets: feeds,
         styles,
         names,
+        keep: None,
     };
     write_workbook(&p, &book, opts, &Cancel::new(), &|_| {}).unwrap();
     (dir, p)
@@ -119,6 +120,7 @@ fn roundtrip_values_formulas_styles_and_props() {
             sheets: &feeds,
             styles: &st,
             names: &names,
+            keep: None,
         },
         &opts,
         &Cancel::new(),
@@ -264,6 +266,7 @@ fn long_strings_truncated_with_warning() {
             sheets: &feeds,
             styles: &st,
             names: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &Cancel::new(),
@@ -331,6 +334,7 @@ fn over_limit_rows_split_or_error() {
         sheets: &feeds,
         styles: &st,
         names: &[],
+        keep: None,
     };
     // Header + 1,048,576 data rows do not fit one sheet.
     let e = write_workbook(&p, &wbk, &WriteOptions::default(), &Cancel::new(), &|_| {});
@@ -378,6 +382,7 @@ fn cancel_leaves_no_files() {
             sheets: &feeds,
             styles: &st,
             names: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &c,
@@ -402,6 +407,7 @@ fn cancel_leaves_no_files() {
             sheets: &feeds,
             styles: &st,
             names: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &c,
@@ -422,6 +428,7 @@ fn empty_book_and_overwrite() {
             sheets: &[],
             styles: &st,
             names: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &Cancel::new(),

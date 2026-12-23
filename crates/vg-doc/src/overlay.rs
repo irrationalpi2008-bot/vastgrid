@@ -269,6 +269,9 @@ pub struct Overlay {
     pub rows_map: Option<Arc<AxisMap>>,
     /// Logical column -> source column after column inserts/deletes (None = identity).
     pub cols_map: Option<Arc<AxisMap>>,
+    /// Row/column inserts and deletes applied (and not undone): addresses of the file moved,
+    /// even when no map records it (edits below the source's last row).
+    pub structural: u32,
     /// Values of dynamic-array spill cells (everything a spill covers except its anchor).
     /// DERIVED state: refreshed by the recalculation write-back from the formula engine, never
     /// part of an undo command, never an edit (no input text, no EDITED flag). A user edit at
@@ -498,6 +501,10 @@ impl Overlay {
     /// True when rows or columns were inserted/deleted (logical != source coordinates).
     pub fn is_mapped(&self) -> bool {
         self.rows_map.is_some() || self.cols_map.is_some()
+    }
+    /// True when any row/column insert or delete is in effect on this sheet.
+    pub fn structurally_edited(&self) -> bool {
+        self.structural > 0 || self.is_mapped()
     }
     pub fn max_col(&self) -> Option<Col> {
         self.cells.keys().map(|k| k.1).max()

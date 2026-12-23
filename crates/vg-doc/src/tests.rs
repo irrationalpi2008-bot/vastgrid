@@ -1216,6 +1216,7 @@ fn spill_over_a_loading_source_is_clipped_then_blocked_by_late_rows() {
         dropped: Vec::new(),
         kind: SourceKind::New,
         keep: None,
+        xlsx: None,
     };
     let mut doc = Document::build(backend, notify, opened, (10, 2));
     doc.set_cell(S0, 0, 1, "=SEQUENCE(15)").unwrap();
@@ -1365,6 +1366,7 @@ fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
         dropped: Vec::new(),
         kind: SourceKind::New,
         keep: None,
+        xlsx: None,
     };
     let mut doc = Document::build(backend.clone(), notify, opened, (10, 3));
     // B2 (row 1, col 1) = SEQUENCE(3): spills B2:B4; the source column A is untouched.
