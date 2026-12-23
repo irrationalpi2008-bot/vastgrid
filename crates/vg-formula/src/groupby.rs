@@ -19,7 +19,9 @@
 use crate::eval::{Ev, R};
 use crate::lambda::{bare, one, Bound, Closure, MAX_CELLS};
 use crate::Expr;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use vg_core::coerce::{cmp_values, to_bool, to_number};
@@ -34,6 +36,32 @@ struct Agg {
     two: bool,
     /// Header of its result column when several functions are given.
     name: Value,
+    /// For PERCENTOF passed by name: SUM, so that the reference total is summed once per
+    /// reference set instead of once per group.
+    sum: Option<Rc<Closure>>,
+}
+
+/// One value column of the rows a two-parameter function compares a group with, built once
+/// and shared by every group that uses the same reference set.
+struct Reference {
+    col: Value,
+    /// SUM of `col` (PERCENTOF's denominator), computed on first use.
+    sum: OnceCell<Res<Value>>,
+}
+
+/// References by (row group, column group, value column): the rows in both groups. Node 0 of
+/// a tree is its root (every kept row); GROUPBY uses (0, 0, column).
+type RefCache = RefCell<HashMap<(usize, usize, usize), Rc<Reference>>>;
+
+/// PERCENTOF from the two sums: errors first, a zero total is #DIV/0!.
+fn percent(part: Value, total: Value) -> Value {
+    match (part, total) {
+        (Value::Error(k), _) | (_, Value::Error(k)) => Value::Error(k),
+        (Value::Number(_), Value::Number(0.0)) => Value::Error(ErrorKind::Div0),
+        (Value::Number(p), Value::Number(t)) if (p / t).is_finite() => Value::Number(p / t),
+        (Value::Number(_), Value::Number(_)) => Value::Error(ErrorKind::Num),
+        _ => Value::Error(ErrorKind::Value),
+    }
 }
 
 /// Header-row handling of `field_headers`.
@@ -74,12 +102,6 @@ struct Tree {
     path: Vec<Vec<usize>>,
     /// Number of key columns.
     k: usize,
-}
-
-/// A blank cell of the result. The engine shows an empty value of a spilled array as 0, so
-/// blanks are empty text (displayed blank, like Excel's).
-fn blank() -> Value {
-    Value::Text("".into())
 }
 
 fn at(a: &ArrayVal, r: usize, c: usize) -> &Value {
@@ -247,16 +269,9 @@ impl Tree {
     fn labels(&self, id: usize, kind: Kind) -> Vec<Value> {
         let mut v: Vec<Value> = match kind {
             Kind::Grand => vec![Value::Text("Total".into())],
-            _ => self.nodes[id]
-                .key
-                .iter()
-                .map(|k| match k {
-                    Value::Empty => blank(),
-                    k => k.clone(),
-                })
-                .collect(),
+            _ => self.nodes[id].key.clone(),
         };
-        v.resize(self.k, blank());
+        v.resize(self.k, Value::Empty);
         v
     }
 
@@ -360,7 +375,14 @@ impl Ev<'_> {
                     }
                 }
             };
-            out.push(Agg { f: c, two, name });
+            let sum = matches!(&*c, Closure::Builtin(n) if n == "PERCENTOF")
+                .then(|| Rc::new(Closure::Builtin("SUM".into())));
+            out.push(Agg {
+                f: c,
+                two,
+                name,
+                sum,
+            });
         }
         Ok(out)
     }
@@ -437,17 +459,54 @@ impl Ev<'_> {
         Ok(out)
     }
 
-    /// One aggregate: `f` over the values of column `c` in `rows` (and `all`, for a
-    /// two-parameter function).
-    fn agg(&self, f: &Agg, vals: &ArrayVal, c: usize, rows: &[usize], all: &[usize]) -> Res<Value> {
-        let mut args = vec![one(column(vals, c, rows))];
-        if f.two {
-            args.push(one(column(vals, c, all)));
+    /// One aggregate: `f` over the values of column `c` in `rows` (and the reference
+    /// values, for a two-parameter function).
+    fn agg(
+        &self,
+        f: &Agg,
+        vals: &ArrayVal,
+        c: usize,
+        rows: &[usize],
+        reference: Option<&Reference>,
+    ) -> Res<Value> {
+        let part = column(vals, c, rows);
+        match (reference, &f.sum) {
+            (Some(r), Some(sum)) => {
+                let s = self.cell_of(self.apply(sum, vec![one(part)], false))?;
+                let total = r
+                    .sum
+                    .get_or_init(|| self.cell_of(self.apply(sum, vec![one(r.col.clone())], false)))
+                    .clone()?;
+                Ok(percent(s, total))
+            }
+            (Some(r), None) if f.two => {
+                self.cell_of(self.apply(&f.f, vec![one(part), one(r.col.clone())], false))
+            }
+            _ => self.cell_of(self.apply(&f.f, vec![one(part)], false)),
         }
-        self.cell_of(self.apply(&f.f, args, false))
     }
 
-    /// Sort values of every group of `t` for the value columns `spec` refers to.
+    /// The reference of `key` (row group, column group, value column) from `cache`, built
+    /// from `rows` (the rows in both groups) when first asked for.
+    fn reference(
+        cache: &RefCache,
+        key: (usize, usize, usize),
+        vals: &ArrayVal,
+        rows: impl FnOnce() -> Vec<usize>,
+    ) -> Rc<Reference> {
+        if let Some(r) = cache.borrow().get(&key) {
+            return r.clone();
+        }
+        let r = Rc::new(Reference {
+            col: column(vals, key.2, &rows()),
+            sum: OnceCell::new(),
+        });
+        cache.borrow_mut().insert(key, r.clone());
+        r
+    }
+
+    /// Sort values of every group of `t` for the value columns `spec` refers to (a
+    /// two-parameter function compares with every kept row).
     fn sort_vals(
         &self,
         t: &Tree,
@@ -455,16 +514,19 @@ impl Ev<'_> {
         funcs: &[Agg],
         outs: &[(usize, usize)],
         vals: &ArrayVal,
+        cache: &RefCache,
     ) -> Res<Vec<Vec<Value>>> {
-        let mut sv = vec![vec![blank(); outs.len()]; t.nodes.len()];
-        let all = &t.nodes[0].rows;
+        let mut sv = vec![vec![Value::Empty; outs.len()]; t.nodes.len()];
         for &(i, _) in spec {
             let Some(j) = i.checked_sub(t.k) else {
                 continue;
             };
             let (f, c) = outs[j];
+            let r = funcs[f]
+                .two
+                .then(|| Self::reference(cache, (0, 0, c), vals, || t.nodes[0].rows.clone()));
             for (id, n) in t.nodes.iter().enumerate().skip(1) {
-                sv[id][j] = self.agg(&funcs[f], vals, c, &n.rows, all)?;
+                sv[id][j] = self.agg(&funcs[f], vals, c, &n.rows, r.as_deref())?;
             }
         }
         Ok(sv)
@@ -486,10 +548,7 @@ impl Ev<'_> {
         (0..a.cols as usize)
             .map(|c| {
                 if has {
-                    match at(a, 0, c) {
-                        Value::Empty => blank(),
-                        v => v.clone(),
-                    }
+                    at(a, 0, c).clone()
                 } else {
                     Value::Text(format!("{generated} {}", c + 1).into())
                 }
@@ -533,7 +592,8 @@ impl Ev<'_> {
             return Err(ErrorKind::Calc);
         }
         let mut t = Tree::build(&keys, rows, total, table);
-        let sv = self.sort_vals(&t, &spec, &funcs, &outs, &vals)?;
+        let cache = RefCache::default();
+        let sv = self.sort_vals(&t, &spec, &funcs, &outs, &vals, &cache)?;
         t.sort(&spec, &sv);
         let slots = t.slots(depth, table);
         too_big(slots.len() + h.show as usize, k + outs.len())?;
@@ -548,11 +608,20 @@ impl Ev<'_> {
             );
             out.push(row);
         }
-        let all = &t.nodes[0].rows;
+        // A two-parameter function compares each group with every kept row.
+        let refs: Vec<Option<Rc<Reference>>> = outs
+            .iter()
+            .map(|&(f, c)| {
+                funcs[f]
+                    .two
+                    .then(|| Self::reference(&cache, (0, 0, c), &vals, || t.nodes[0].rows.clone()))
+            })
+            .collect();
         for (id, kind) in slots {
             let mut row = t.labels(id, kind);
-            for &(f, c) in &outs {
-                row.push(self.agg(&funcs[f], &vals, c, &t.nodes[id].rows, all)?);
+            for (j, &(f, c)) in outs.iter().enumerate() {
+                let r = refs[j].as_deref();
+                row.push(self.agg(&funcs[f], &vals, c, &t.nodes[id].rows, r)?);
             }
             out.push(row);
         }
@@ -598,9 +667,10 @@ impl Ev<'_> {
         }
         let mut rt = Tree::build(&rk, rows.clone(), total, false);
         let mut ct = Tree::build(&ck, rows, total, false);
-        let sv = self.sort_vals(&rt, &rspec, &funcs, &outs, &vals)?;
+        let cache = RefCache::default();
+        let sv = self.sort_vals(&rt, &rspec, &funcs, &outs, &vals, &cache)?;
         rt.sort(&rspec, &sv);
-        let sv = self.sort_vals(&ct, &cspec, &funcs, &outs, &vals)?;
+        let sv = self.sort_vals(&ct, &cspec, &funcs, &outs, &vals, &cache)?;
         ct.sort(&cspec, &sv);
         let rslots = rt.slots(row_depth, false);
         let cslots = ct.slots(col_depth, false);
@@ -612,7 +682,7 @@ impl Ev<'_> {
         let col_labels: Vec<Vec<Value>> = cslots.iter().map(|&(id, k)| ct.labels(id, k)).collect();
         let col_heads = Self::head_labels(&ck_raw, h.has, "Col Field");
         for i in 0..kc {
-            let mut row = vec![blank(); kr];
+            let mut row = vec![Value::Empty; kr];
             if h.show {
                 row[kr - 1] = col_heads[i].clone();
             }
@@ -625,7 +695,7 @@ impl Ev<'_> {
             let mut row = if h.show {
                 Self::head_labels(&rk_raw, h.has, "Row Field")
             } else {
-                vec![blank(); kr]
+                vec![Value::Empty; kr]
             };
             let vh = Self::head_labels(&vals_raw, h.has, "Value");
             for _ in &cslots {
@@ -636,34 +706,58 @@ impl Ev<'_> {
             }
             out.push(row);
         }
-        let all = &rt.nodes[0].rows;
+        // The rows of the current row group, bucketed by column group (every level), filled
+        // in one pass over the group's rows.
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); ct.nodes.len()];
+        let mut touched: Vec<usize> = Vec::new();
         for &(rid, rkind) in &rslots {
+            for &r in &rt.nodes[rid].rows {
+                for level in &ct.path {
+                    let n = level[r];
+                    if buckets[n].is_empty() {
+                        touched.push(n);
+                    }
+                    buckets[n].push(r);
+                }
+            }
             let mut row = rt.labels(rid, rkind);
             let rparent = rt.nodes[rid].parent;
             for &(cid, _) in &cslots {
-                let cell = rt.meet(rid, &ct, cid);
+                let cell = &buckets[cid];
                 for &(f, c) in &outs {
                     if cell.is_empty() {
-                        row.push(blank());
+                        row.push(Value::Empty);
                         continue;
                     }
-                    let reference = if funcs[f].two {
-                        match relative {
+                    let reference = funcs[f].two.then(|| {
+                        // The (row group, column group) whose rows the cell is compared with.
+                        let (rg, cg) = match relative {
                             // Column total: every row of the column group.
-                            0 => ct.nodes[cid].rows.clone(),
+                            0 => (0, cid),
                             // Row total: every column of the row group.
-                            1 => rt.nodes[rid].rows.clone(),
-                            2 => all.clone(),
+                            1 => (rid, 0),
+                            // Grand total.
+                            2 => (0, 0),
                             // Parent column total (same row group).
-                            3 => rt.meet(rid, &ct, ct.nodes[cid].parent),
+                            3 => (rid, ct.nodes[cid].parent),
                             // Parent row total (same column group).
-                            _ => rt.meet(rparent, &ct, cid),
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    row.push(self.agg(&funcs[f], &vals, c, &cell, &reference)?);
+                            _ => (rparent, cid),
+                        };
+                        Self::reference(&cache, (rg, cg, c), &vals, || {
+                            if rg == rid {
+                                buckets[cg].clone()
+                            } else if cg == 0 {
+                                rt.nodes[rg].rows.clone()
+                            } else {
+                                rt.meet(rg, &ct, cg)
+                            }
+                        })
+                    });
+                    row.push(self.agg(&funcs[f], &vals, c, cell, reference.as_deref())?);
                 }
+            }
+            for n in touched.drain(..) {
+                buckets[n].clear();
             }
             out.push(row);
         }
@@ -697,8 +791,8 @@ mod tests {
             .map(|r| {
                 r.iter()
                     .map(|c| match c {
-                        Value::Empty => "<empty>".to_string(),
-                        Value::Text(t) if t.is_empty() => "_".to_string(),
+                        Value::Empty => "_".to_string(),
+                        Value::Text(t) if t.is_empty() => "\"\"".to_string(),
                         Value::Number(x) => format!("{x}"),
                         Value::Text(t) => t.to_string(),
                         Value::Bool(b) => format!("{b}").to_uppercase(),
@@ -1204,5 +1298,75 @@ mod tests {
             crate::eval_standalone("GROUPBY({\"a\";\"b\"},{1;2},SUM)", &Col, &reg),
             Value::Text("a".into())
         );
+    }
+}
+
+/// Two-parameter functions build their reference values once per reference set: 200,000
+/// rows in 50,000 groups used to take minutes (each group re-copied and re-summed every row).
+#[cfg(test)]
+mod perf {
+    use crate::lambda::tests::Col;
+    use std::time::{Duration, Instant};
+    use vg_core::{CellRef, SheetId, Value};
+
+    /// Evaluates `src` (spilling), checks it ran within a budget generous enough for debug
+    /// builds on slow CI machines, and returns the result's cells.
+    fn timed(src: &str) -> (u32, u32, Vec<Value>) {
+        let reg = vg_fn::default_registry();
+        let env = crate::EvalEnv {
+            sheet: SheetId(0),
+            at: CellRef { row: 99, col: 99 },
+            now: Some(45000.0),
+            rand: Some(0.5),
+        };
+        let t = Instant::now();
+        let v = crate::eval_dynamic(src, &Col, &reg, &env);
+        let took = t.elapsed();
+        assert!(took < Duration::from_secs(20), "{took:?} for {src}");
+        let Value::Array(a) = v else {
+            panic!("{v:?} for {src}");
+        };
+        (a.rows, a.cols, a.data.to_vec())
+    }
+
+    fn num(v: &Value) -> f64 {
+        match v {
+            Value::Number(x) => *x,
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn percentof_over_many_groups_is_linear() {
+        // Values 1..=200000 in groups k = i mod 50000 (four values each).
+        let (rows, cols, d) =
+            timed("GROUPBY(MOD(SEQUENCE(200000),50000),SEQUENCE(200000),PERCENTOF,0,1)");
+        assert_eq!((rows, cols), (50_001, 2));
+        let total = 200_000.0 * 200_001.0 / 2.0;
+        // Group 0 holds 50000, 100000, 150000, 200000.
+        assert!((num(&d[1]) - 500_000.0 / total).abs() < 1e-15);
+        assert_eq!(d[2 * 50_000], Value::Text("Total".into()));
+        assert!((num(&d[2 * 50_000 + 1]) - 1.0).abs() < 1e-12);
+
+        let (rows, _, d) = timed(
+            "GROUPBY(MOD(SEQUENCE(200000),50000),SEQUENCE(200000),LAMBDA(x,a,ROWS(x)/ROWS(a)),0,0)",
+        );
+        assert_eq!(rows, 50_000);
+        assert_eq!(num(&d[1]), 4.0 / 200_000.0);
+    }
+
+    #[test]
+    fn pivotby_relative_to_over_many_cells_is_linear() {
+        for rel in 0..=4 {
+            let (rows, cols, d) = timed(&format!(
+                "PIVOTBY(MOD(SEQUENCE(200000),5000),MOD(SEQUENCE(200000),40),SEQUENCE(200000),PERCENTOF,0,1,,1,,,{rel})"
+            ));
+            assert_eq!((rows, cols), (5_002, 42), "relative_to {rel}");
+            // Every reference of the grand-total cell is the whole table: 100%.
+            assert!(
+                (num(&d[d.len() - 1]) - 1.0).abs() < 1e-12,
+                "relative_to {rel}"
+            );
+        }
     }
 }

@@ -401,10 +401,12 @@ fn map1(v: &Value, f: &dyn Fn(&Value) -> Value) -> Value {
     }
 }
 
-/// Final value of a dynamic-array formula: Empty => 0, numbers normalised, nested arrays =>
+/// Final value of a dynamic-array formula: Empty => 0 (unless `keep_blanks`), numbers normalised, nested arrays =>
 /// #VALUE!, a 1x1 array collapses to its element and an empty array is #CALC!.
-pub(crate) fn finish_dynamic(v: Value) -> Value {
+/// With `keep_blanks`, Empty elements of an array result stay Empty.
+pub(crate) fn finish_dynamic(v: Value, keep_blanks: bool) -> Value {
     let fix = |v: Value| match v {
+        Value::Empty if keep_blanks => Value::Empty,
         Value::Empty => Value::Number(0.0),
         Value::Number(n) => norm_num(n),
         Value::Array(_) => verr(ErrorKind::Value),
@@ -551,7 +553,14 @@ impl<'a> Ev<'a> {
             R::Ref(sr) => self.ref_array_full(&sr),
             R::Union(_) | R::Cube(_) => verr(ErrorKind::Value),
         };
-        finish_dynamic(v)
+        // GROUPBY and PIVOTBY spill genuinely blank cells (subtotal keys, empty
+        // intersections): Excel shows them blank and ISBLANK reads them as blank.
+        let keeps_blanks = matches!(
+            e,
+            Expr::Call { name, .. }
+                if matches!(strip_fn_prefix(name), "GROUPBY" | "PIVOTBY")
+        );
+        finish_dynamic(v, keeps_blanks)
     }
 
     /// Materialises a reference with its full declared shape (whole columns/rows are clamped to

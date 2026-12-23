@@ -1,8 +1,8 @@
 # GROUPBY, PIVOTBY (special forms of the evaluator, vg-formula groupby.rs) and PERCENTOF.
 # `array` cases are evaluated with `eval_dynamic` and compared with the whole result. Blank
-# cells of a GROUPBY/PIVOTBY result (subtotal keys, empty intersections) are empty text, which
-# an array constant cannot hold next to the other cells, so the cases here avoid them; the
-# unit tests in groupby.rs cover the full layouts.
+# cells of a GROUPBY/PIVOTBY result (subtotal keys, empty intersections, PIVOTBY's top-left
+# corner) are truly blank, which an array constant cannot hold: the PIVOTBY cases show them as
+# "-" through IF(ISBLANK(...)). The unit tests in groupby.rs cover the full layouts.
 #
 # Layout details not taken from Microsoft's documentation are marked unverified: generated
 # header labels ("Row Field 1", "Value 1"), function-name headers for several functions,
@@ -120,30 +120,30 @@ note = "field_headers out of range"
 # ---------------------------------------------------------------- PIVOTBY
 
 [[case]]
-formula = "PIVOTBY(A2:A5, B2:B5, C2:C5, SUM, 0, 1, , 1)"
+formula = "LET(p, PIVOTBY(A2:A5, B2:B5, C2:C5, SUM, 0, 1, , 1), IF(ISBLANK(p), \"-\", p))"
 inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "West", B2 = 2023, B3 = 2023, B4 = 2024, B5 = 2024, C2 = 10, C3 = 20, C4 = 30, C5 = 40 }
-array = "{\"\",2023,2024,\"Total\";\"East\",10,30,40;\"West\",20,40,60;\"Total\",30,70,100}"
+array = "{\"-\",2023,2024,\"Total\";\"East\",10,30,40;\"West\",20,40,60;\"Total\",30,70,100}"
 status = "unverified"
 note = "cross table with row and column totals; the top-left cell is blank"
 
 [[case]]
-formula = "PIVOTBY(A2:A5, B2:B5, C2:C5, SUM, 0, -1, -2, 0, -1)"
+formula = "LET(p, PIVOTBY(A2:A5, B2:B5, C2:C5, SUM, 0, -1, -2, 0, -1), IF(ISBLANK(p), \"-\", p))"
 inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "West", B2 = 2023, B3 = 2023, B4 = 2024, B5 = 2024, C2 = 10, C3 = 20, C4 = 30, C5 = 40 }
-array = "{\"\",2024,2023;\"Total\",70,30;\"West\",40,20;\"East\",30,10}"
+array = "{\"-\",2024,2023;\"Total\",70,30;\"West\",40,20;\"East\",30,10}"
 status = "unverified"
 note = "grand total row at the top, rows descending by their totals, columns descending"
 
 [[case]]
-formula = "PIVOTBY(A2:A5, B2:B5, C2:C5, PERCENTOF, 0, 0, , 0, , , 1)"
+formula = "LET(p, PIVOTBY(A2:A5, B2:B5, C2:C5, PERCENTOF, 0, 0, , 0, , , 1), IF(ISBLANK(p), \"-\", p))"
 inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "West", B2 = 2023, B3 = 2023, B4 = 2024, B5 = 2024, C2 = 10, C3 = 20, C4 = 30, C5 = 40 }
-array = "{\"\",2023,2024;\"East\",0.25,0.75;\"West\",0.3333333333333333,0.6666666666666666}"
+array = "{\"-\",2023,2024;\"East\",0.25,0.75;\"West\",0.3333333333333333,0.6666666666666666}"
 status = "unverified"
 note = "relative_to 1: percent of the row total"
 
 [[case]]
-formula = "PIVOTBY(A2:A5, B2:B5, C2:C5, PERCENTOF, 0, 0, , 0, , , 2)"
+formula = "LET(p, PIVOTBY(A2:A5, B2:B5, C2:C5, PERCENTOF, 0, 0, , 0, , , 2), IF(ISBLANK(p), \"-\", p))"
 inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "West", B2 = 2023, B3 = 2023, B4 = 2024, B5 = 2024, C2 = 10, C3 = 20, C4 = 30, C5 = 40 }
-array = "{\"\",2023,2024;\"East\",0.1,0.3;\"West\",0.2,0.4}"
+array = "{\"-\",2023,2024;\"East\",0.1,0.3;\"West\",0.2,0.4}"
 status = "unverified"
 note = "relative_to 2: percent of the grand total"
 

@@ -14,6 +14,10 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   (`total_depth`, `row_total_depth`, `col_total_depth`), `sort_order` by key or value columns
   (several, ascending or descending), `filter_array`, `field_relationship` (hierarchy or table) and,
   for `PERCENTOF`, PIVOTBY's `relative_to`. Several functions can be given with `HSTACK(SUM, MAX)`.
+  Blank cells of the result (subtotal keys, empty PIVOTBY intersections) are real blanks
+  (`ISBLANK` is TRUE, nothing is saved for them). Two-parameter functions such as `PERCENTOF` build
+  their reference values once per reference set, so 200,000 rows in 50,000 groups take well under a
+  second.
   The new `PERCENTOF(data_subset, data_all)` is also a worksheet function of its own. Layout details
   Microsoft does not document (generated header labels, PIVOTBY's header rows) are marked
   unverified in the test corpus.

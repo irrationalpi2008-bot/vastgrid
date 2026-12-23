@@ -1801,6 +1801,54 @@ fn groupby_with_an_eta_reduced_function_loads_and_recalculates() {
     expect(&mut doc, S0, 1, 3, "60");
 }
 
+#[test]
+fn groupby_blanks_are_blank_cells_and_are_not_saved_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two key levels (the same column twice): subtotal rows leave the second key blank.
+    let path = book(
+        dir.path(),
+        "gb.xlsx",
+        &[
+            (0, 0, "x"),
+            (1, 0, "x"),
+            (2, 0, "y"),
+            (0, 1, "1"),
+            (1, 1, "2"),
+            (2, 1, "3"),
+            (0, 2, "=GROUPBY(HSTACK(A1:A3,A1:A3),B1:B3,SUM,0,2)"),
+            (0, 6, "=ISBLANK(D2)"),
+            (1, 6, "=COUNTA(D1:D5)"),
+        ],
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 2, 1, "4");
+    // Rows: x x 3 / x _ 3 / y y 4 / y _ 4 / Total _ 7.
+    expect(&mut doc, S0, 4, 4, "7");
+    assert_eq!(text(&doc, S0, 1, 3), "");
+    expect(&mut doc, S0, 0, 6, "TRUE");
+    expect(&mut doc, S0, 1, 6, "2");
+    let out = dir.path().join("gb2.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(
+        &mut z.by_name("xl/worksheets/sheet1.xml").unwrap(),
+        &mut xml,
+    )
+    .unwrap();
+    for blank in ["D2", "D4", "D5"] {
+        let at = format!("r=\"{blank}\"");
+        if let Some(i) = xml.find(&at) {
+            let cell = &xml[i..xml[i..].find("</c>").map_or(xml.len(), |j| i + j)];
+            let cell = &cell[..cell.find("<c ").unwrap_or(cell.len())];
+            assert!(
+                !cell.contains("t=\"str\"") && !cell.contains("<v>"),
+                "{blank}: {cell}"
+            );
+        }
+    }
+}
+
 // ------------------------------------------------------------------ Excel tables
 
 /// Edit text (`=` + formula) of a cell.
