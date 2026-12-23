@@ -8,6 +8,13 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- Saving a sheet of more than 1,048,576 rows as XLSX now splits it into worksheets named `Name`,
+  `Name (2)`, `Name (3)`, ... (at most 31 characters, unique in the workbook) instead of failing. A
+  CSV opened with a header row repeats the header on every part (1,048,575 data rows each). The
+  writer still streams part after part, so memory stays flat. The save dialog names the split ("Sheet1
+  has 3,200,000 rows; it will be saved as 4 worksheets") and warns about formulas on a split sheet,
+  whose references cannot stay right across worksheets. A reopened file shows the parts as separate
+  sheets.
 - Data validation and hyperlinks of an opened XLSX are kept when it is saved (external link targets
   as relationships). After rows or columns are inserted or deleted their ranges follow the edit and
   deleted parts go; a validation whose formula refers to cells is dropped then, and listed in the

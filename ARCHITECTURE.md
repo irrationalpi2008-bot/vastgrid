@@ -95,7 +95,7 @@ Document layers (`vg-doc`; nothing mutates the source): source -> axis maps -> s
 
 Derived state: filter = roaring bitmap (select/rank give view<->source); sort = external parallel merge sort of (order-preserving key, row) runs spilled to temp files, merged into an mmapped u32 (u64 if rows >= 2^32) permutation file, so RAM stays around 150 MB; filter-then-sort chains by passing the previous `RowMap` as `base`.
 
-Save: stream `SheetFeed` (source + overlay + view + computed formula values) to `<target>.tmp`, then atomic rename. Windows cannot replace a mapped file: drop the map, rename, remap and re-index. Whole-file raw copy when nothing changed; per-range byte-copy of unmodified CSV regions is a v1.1 optimisation. XLSX over 1,048,576 rows: dialog offering split into sheets, truncate, or CSV.
+Save: stream `SheetFeed` (source + overlay + view + computed formula values) to `<target>.tmp`, then atomic rename. Windows cannot replace a mapped file: drop the map, rename, remap and re-index. Whole-file raw copy when nothing changed; per-range byte-copy of unmodified CSV regions is a v1.1 optimisation. XLSX over 1,048,576 rows: the dialog names the split into worksheets (`Name`, `Name (2)`, ...; the header row repeated on each part), then the writer streams the parts one after the other.
 
 ## 6. Performance strategy
 
@@ -150,7 +150,7 @@ After wave 1 merges (lead): end-to-end wiring checks with `vg-bench run`, confor
 - Estimated row counts while indexing: resync after a byte anchor can land mid-record on pathological quoting; rows are labelled `~` and fuzzed.
 - mmap hazards: truncation by another process causes SIGBUS/access violation; warn on network/removable paths, offer a buffered fallback later; Windows cannot replace a mapped file (save pipeline drops the map first).
 - SIMD portability: scalar fallback differential-tested on all three OSes; custom SIMD is a stretch behind memchr's SIMD baseline.
-- XLSX memory for very wide million-row sheets: the workbook memory budget (`ReadOptions::memory_budget`, on by default at 2 GiB) truncates at a row boundary with a warning; there is no spill to disk; XLSX save over 1,048,576 rows needs a split dialog.
+- XLSX memory for very wide million-row sheets: the workbook memory budget (`ReadOptions::memory_budget`, on by default at 2 GiB) truncates at a row boundary with a warning; there is no spill to disk; an XLSX save over 1,048,576 rows splits into worksheets (reopened, the parts are separate sheets).
 - XLSX save drops charts/pivots/VBA/etc. in v1: explicit warning dialog and save-as-copy default.
 - egui/OpenGL: macOS GL deprecation, headless VMs lacking GL 3.3, text/IME limits; wgpu feature flag and software fallback are future options.
 - Toolchain/dependency drift: stable Rust 1.100 is pinned by `rust-toolchain.toml` (channel stable; workspace `rust-version = 1.85`); crates whose APIs churn (egui, quick-xml, zip) are used behind thin local adapters; Cargo.lock is committed; the stub manifest prints "unused workspace dependency" notes from cargo until crates start using their pins (harmless).

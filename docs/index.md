@@ -67,14 +67,16 @@ with Data > Edit Links) are supported. Not supported: `GETPIVOTDATA`,
 
 Done: find and replace, fill, insert/delete rows and columns with reference updates, dynamic
 arrays and `LET`/`LAMBDA`, defined names, Excel tables and structured references, a warning before
-an XLSX save drops unsupported content (comments and conditional formatting are kept), and
-fallback fonts for CJK and emoji.
+an XLSX save drops unsupported content (comments and conditional formatting are kept), saving a
+sheet of more than 1,048,576 rows as several XLSX worksheets (with a confirmation naming the split,
+and the header row repeated on every part), and fallback fonts for CJK and emoji.
 
 Still open:
 - Removing links that no formula reads any more; external 3D references (`[1]Sheet1:Sheet3!A1`).
 - Keeping more of an XLSX on save: data validation, merged cells, hyperlinks, threaded
   comments.
-- Splitting XLSX saves above 1,048,576 rows (today: save as CSV).
+- Rejoining the worksheets of a split save when the file is reopened (each part opens as its own
+  sheet) and keeping formula references correct across the parts of a split sheet.
 - Native macOS menu bar; better screen-reader support; colour emoji.
 - Pivot tables and charts.
 - Code-signed and notarized builds.

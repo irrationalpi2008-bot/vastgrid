@@ -364,6 +364,8 @@ pub struct Document {
     /// Per sheet: (rows, done, last reported index fraction).
     seen_rows: Vec<(u64, bool, f32)>,
     xlsx_split: bool,
+    /// Rows one XLSX sheet holds, header row included (Excel's limit; lower only in tests).
+    xlsx_row_limit: u64,
     active: SheetId,
     /// State of recent find/replace jobs (see `find.rs`).
     find_jobs: find::FindJobs,
@@ -500,7 +502,8 @@ impl Document {
             jobs: Vec::new(),
             next_job: 1,
             seen_rows: vec![(u64::MAX, false, -1.0); n],
-            xlsx_split: false,
+            xlsx_split: true,
+            xlsx_row_limit: vg_core::MAX_ROWS_XLSX,
             active: SheetId(0),
             find_jobs: Vec::new(),
         }
@@ -661,9 +664,57 @@ impl Document {
         v
     }
 
-    /// XLSX saves above 1,048,576 rows: true = continue in extra sheets, false = fail the save.
+    /// XLSX saves above 1,048,576 rows: true (the default) = continue in extra sheets
+    /// ("Name (2)", "Name (3)", ...), false = fail the save. [`Self::split_on_save`] says
+    /// which sheets that splits.
     pub fn set_xlsx_split(&mut self, split: bool) {
         self.xlsx_split = split;
+    }
+
+    /// Lowers the rows one XLSX sheet holds (header row included; clamped to 2..=1,048,576)
+    /// so that tests exercise the split without million-row fixtures.
+    pub fn set_xlsx_row_limit(&mut self, rows: u64) {
+        self.xlsx_row_limit = rows.clamp(2, vg_core::MAX_ROWS_XLSX);
+    }
+
+    /// What an XLSX save of the whole document will split into several worksheets, for the
+    /// confirmation shown before saving: one entry per sheet with more rows than a worksheet
+    /// holds ("Sheet1 has 3,200,000 rows; it will be saved as 4 worksheets"), then one per
+    /// such sheet that has formulas (their references cannot stay right across parts). A
+    /// header row (a CSV opened with headers) is repeated on every part, so each holds one
+    /// data row less. Empty when nothing is split, or splitting is off.
+    pub fn split_on_save(&self) -> Vec<String> {
+        if !self.xlsx_split {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut with_formulas = Vec::new();
+        for sh in self.shared.sheet_list() {
+            let data = sh.data();
+            let rows = data.rows();
+            let header = data.src.info().has_header;
+            let Some(parts) = split_parts(rows, header, self.xlsx_row_limit) else {
+                continue;
+            };
+            let name = self
+                .meta
+                .get(sh.id.0 as usize)
+                .map_or_else(|| format!("Sheet{}", sh.id.0 + 1), |m| m.name.clone());
+            out.push(format!(
+                "{name} has {} rows; {SPLIT_MARK} {parts} worksheets",
+                group_digits(rows)
+            ));
+            let has_blocks = sh.state.read().is_ok_and(|st| !st.blocks.is_empty());
+            if has_blocks || sheet_has_formulas(&data) {
+                with_formulas.push(name);
+            }
+        }
+        for name in with_formulas {
+            out.push(format!(
+                "{name}: formulas keep their cell references in every worksheet it is split                  into, so those that refer to rows in another worksheet will be wrong"
+            ));
+        }
+        out
     }
 
     /// Sheet written by CSV saves (defaults to the last sheet that was edited, sorted or filtered).
@@ -1696,6 +1747,7 @@ impl Document {
                 ));
             }
         }
+        let row_limit = self.xlsx_row_limit;
         if matches!(format, SaveFormat::Xlsx) && !self.xlsx_split {
             for s in &sheets {
                 let st = s.state.read().map_err(|_| "poisoned".to_string())?;
@@ -1703,12 +1755,11 @@ impl Document {
                     SaveScope::WholeSheet => st.data.rows(),
                     SaveScope::CurrentView => st.view_len(),
                 };
-                if rows > vg_core::MAX_ROWS_XLSX {
+                if rows > row_limit {
                     return Err(format!(
-                        "{} has {rows} rows; XLSX holds at most {} rows per sheet. Save as CSV, \
+                        "{} has {rows} rows; XLSX holds at most {row_limit} rows per sheet. Save as CSV, \
                          or enable splitting into several sheets.",
-                        self.meta[s.id.0 as usize].name,
-                        vg_core::MAX_ROWS_XLSX
+                        self.meta[s.id.0 as usize].name
                     ));
                 }
             }
@@ -1771,6 +1822,7 @@ impl Document {
                 values_for_tables.as_ref(),
                 table_text,
                 split,
+                row_limit,
                 allow_row_loss,
                 xlsx.as_deref(),
             )?;
@@ -2486,6 +2538,7 @@ fn save_job(
     values_for_tables: Option<&feed::TableReaders>,
     table_text: Arc<shared::TableText>,
     split: bool,
+    row_limit: u64,
     allow_row_loss: bool,
     xlsx: Option<&vg_xlsx::XlsxBook>,
 ) -> vg_core::Result<()> {
@@ -2673,11 +2726,53 @@ fn save_job(
                 tables,
                 date_system: shared.date_system(),
                 split,
+                max_rows: row_limit,
                 keep: kept.as_ref(),
             };
             backend.write_xlsx(out, &book, ctl.cancel_token(), &progress)
         }
     }
+}
+
+/// What `Document::split_on_save` says about a sheet that is split; the app tells these
+/// entries from "will not keep" ones by it (see `vg-app`'s `save_guard`).
+pub const SPLIT_MARK: &str = "it will be saved as";
+
+/// Worksheets a sheet of `rows` rows is saved as, when more than one (`header`: the first
+/// row of every worksheet repeats the header, so it holds one data row less).
+fn split_parts(rows: u64, header: bool, limit: u64) -> Option<u64> {
+    let cap = limit - header as u64;
+    (rows > cap).then(|| rows.div_ceil(cap))
+}
+
+/// `3200000` as `3,200,000`.
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Whether the sheet holds a formula: typed or filled in, or stored in its source.
+fn sheet_has_formulas(data: &overlay::LogicalTable) -> bool {
+    if data.overlay.cells.values().any(|e| e.formula) {
+        return true;
+    }
+    let cancel = vg_core::Cancel::new();
+    let mut found = false;
+    let stop = cancel.clone();
+    // The first formula ends the walk (cancelled, so nothing past it is read).
+    // A source that cannot enumerate its formulas (CSV has none) answers None.
+    let _ = data.src.for_each_formula(&cancel, &mut |_, _, _| {
+        found = true;
+        stop.cancel();
+    });
+    found
 }
 
 /// Why saving would lose rows: a sheet (of those the save writes) whose source stopped

@@ -158,7 +158,13 @@ impl FindState {
 struct SavePrompt {
     kind: SaveKind,
     action: SaveAction,
+    /// Sheets the save will split into several worksheets (and what that breaks), as
+    /// `DocumentHost::split_before_save` lists them; shown apart from what is not kept.
+    split: Vec<String>,
 }
+
+/// Excel's rows per worksheet, as the split confirmation prints it.
+const MAX_XLSX_ROWS: &str = "1,048,576";
 
 /// Lines of a dialog list shown before "and N more".
 const LIST_LINES: usize = 8;
@@ -1415,9 +1421,25 @@ impl VastgridApp {
         };
         // Known once the file has loaded; never waits for it (an XLSX save that starts earlier
         // reports what it dropped afterwards).
+        let split = host.split_before_save(kind);
         match save_action(host.dropped_before_save(kind).as_deref()) {
-            SaveAction::Proceed => self.pick_and_save(kind, false),
-            action => self.save_prompt = Some(SavePrompt { kind, action }),
+            SaveAction::Proceed if split.is_empty() => self.pick_and_save(kind, false),
+            // Only a split to confirm: "Save" with nothing listed as lost.
+            SaveAction::Proceed => {
+                let action = SaveAction::Confirm(Vec::new());
+                self.save_prompt = Some(SavePrompt {
+                    kind,
+                    action,
+                    split,
+                });
+            }
+            action => {
+                self.save_prompt = Some(SavePrompt {
+                    kind,
+                    action,
+                    split,
+                })
+            }
         }
     }
 
@@ -2467,6 +2489,7 @@ impl VastgridApp {
         let Some(p) = &self.save_prompt else {
             return;
         };
+        let split = p.split.clone();
         let (kind, row_loss, issues) = match &p.action {
             SaveAction::RowLoss(i) => (p.kind, true, i.clone()),
             SaveAction::Confirm(i) => (p.kind, false, i.clone()),
@@ -2486,21 +2509,41 @@ impl VastgridApp {
                      The open file is never overwritten; you can save the loaded part to \
                      another file.",
                 );
+            } else if issues.is_empty() {
+                ui.heading("Large sheet will be split");
             } else {
                 ui.heading("Some content will not be saved");
-                ui.label("Saving will not keep:");
             }
-            ui.add_space(4.0);
-            for line in issues.iter().take(LIST_LINES) {
-                ui.label(format!("• {line}"));
+            if !split.is_empty() {
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "An Excel worksheet holds at most {MAX_XLSX_ROWS} rows, so saving will split:"
+                ));
+                for line in split.iter().take(LIST_LINES) {
+                    ui.label(format!("• {line}"));
+                }
+                if split.len() > LIST_LINES {
+                    ui.weak(format!("… and {} more", split.len() - LIST_LINES));
+                }
             }
-            if issues.len() > LIST_LINES {
-                ui.weak(format!("… and {} more", issues.len() - LIST_LINES));
+            if !issues.is_empty() {
+                ui.add_space(4.0);
+                if !row_loss {
+                    ui.label("Saving will not keep:");
+                }
+                for line in issues.iter().take(LIST_LINES) {
+                    ui.label(format!("• {line}"));
+                }
+                if issues.len() > LIST_LINES {
+                    ui.weak(format!("… and {} more", issues.len() - LIST_LINES));
+                }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let label = if row_loss {
                     "Save As… (rows will be lost)"
+                } else if issues.is_empty() {
+                    "Save"
                 } else {
                     "Save anyway"
                 };

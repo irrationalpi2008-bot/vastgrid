@@ -178,6 +178,9 @@ pub struct WriteOptions {
     pub date_system: DateSystem,
     /// >1,048,576 rows: true = continue in "Name (2)", "Name (3)" sheets, false = Err(Unsupported).
     pub split_over_limit: bool,
+    /// Rows per sheet, header row included ([`vg_core::MAX_ROWS_XLSX`], Excel's limit, for a
+    /// real save). Smaller only in tests, so a split needs no million-row fixture.
+    pub max_rows: u64,
 }
 
 pub struct WriteBook<'a> {
