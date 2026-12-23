@@ -46,6 +46,8 @@ pub fn register(r: &mut Registry) {
         ..s
     };
     // Normal.
+    r.register(x(spec("Z.TEST", 2, 3, f_ztest), "_xlfn.Z.TEST"));
+    r.register(spec("ZTEST", 2, 3, f_ztest));
     r.register(x(spec("NORM.DIST", 4, 4, f_norm_dist), "_xlfn.NORM.DIST"));
     r.register(spec("NORMDIST", 4, 4, f_norm_dist));
     r.register(x(
@@ -819,6 +821,31 @@ fn norm_dist(v: &[Value]) -> R<f64> {
     check(s > 0.0)?;
     let z = (x - m) / s;
     Ok(if cum { norm_cdf(z) } else { norm_pdf(z) / s })
+}
+
+/// Z.TEST(array, x, [sigma]): the one-tailed probability `1 - NORM.S.DIST((mean-x)/(sigma/sqrt(n)))`;
+/// sigma defaults to the sample standard deviation. Unverified: a zero sigma gives #DIV/0! and a
+/// negative one #NUM!.
+fn f_ztest(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let data = try_v!(nums(c, &a[..1], false));
+    if data.is_empty() {
+        return err(ErrorKind::NA);
+    }
+    let x = try_v!(crate::util::arg_num(c, &a[1]));
+    let n = data.len() as f64;
+    let m = try_v!(mean(&data));
+    let sigma = if a.len() > 2 && !matches!(a[2], Arg::Missing) {
+        try_v!(crate::util::arg_num(c, &a[2]))
+    } else {
+        try_v!(crate::stat::stdev(&data, true))
+    };
+    if sigma < 0.0 {
+        return err(ErrorKind::Num);
+    }
+    if sigma == 0.0 {
+        return err(ErrorKind::Div0);
+    }
+    num(norm_cdf(-(m - x) / (sigma / n.sqrt())))
 }
 
 fn f_norm_dist(c: &CallCtx<'_>, a: &[Arg]) -> Value {
@@ -2726,6 +2753,21 @@ mod tests {
         assert_eq!(m.call("LINEST", &[r("A1:A6"), r("B1:B3")]), ve(Ref));
         m.set("A3", vt("x"));
         assert_eq!(m.call("LINEST", &[r("A1:A6")]), ve(ErrorKind::Value));
+    }
+
+    #[test]
+    fn z_test() {
+        let mut m = Mock::new();
+        m.col("A1", [3.0, 6.0, 7.0, 8.0, 6.0, 5.0, 4.0, 2.0, 1.0, 9.0].iter().map(|x| vn(*x)).collect());
+        // Excel docs, Z.TEST: Z.TEST(A2:A11,4) = 0.090574; Z.TEST(A2:A11,6) = 0.863043.
+        close(m.call("Z.TEST", &[r("A1:A10"), n(4.0)]), 0.090574, 1e-5);
+        close(m.call("ZTEST", &[r("A1:A10"), n(6.0)]), 0.863043, 1e-5);
+        // Explicit sigma: mean 5.1, sigma 2 => z = (5.1-4)/(2/sqrt(10)).
+        close(m.call("Z.TEST", &[r("A1:A10"), n(4.0), n(2.0)]), 0.040995, 1e-4);
+        assert_eq!(m.call("Z.TEST", &[r("Q1:Q3"), n(4.0)]), ve(NA));
+        assert_eq!(m.call("Z.TEST", &[n(4.0), n(4.0)]), ve(Div0));
+        assert_eq!(m.call("Z.TEST", &[r("A1:A10"), n(4.0), n(0.0)]), ve(Div0));
+        assert_eq!(m.call("Z.TEST", &[r("A1:A10"), n(4.0), n(-1.0)]), ve(Num));
     }
 
     #[test]
