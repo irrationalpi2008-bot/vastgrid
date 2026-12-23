@@ -812,7 +812,7 @@ fn unsupported_stored_formulas_keep_their_cached_values() {
                         "LEN(WEBSERVICE(\"http://x/\"&B1))+B1",
                         Some(5.0),
                     ))],
-                    vec![Some(C::F("SUM(S:T!C1)+B1", Some(16.0)))],
+                    vec![Some(C::F("SUM([1]T!C1)+B1", Some(16.0)))],
                     vec![Some(C::F("GETPIVOTDATA(\"x\",B1)", Some(7.0)))],
                     // Supported: LET names are not defined names.
                     vec![Some(C::F("_xlfn.LET(_xlpm.x,B1,_xlpm.x*2)", Some(6.0)))],
@@ -847,7 +847,7 @@ fn unsupported_stored_formulas_keep_their_cached_values() {
         joined.contains("S: 2 formulas use unsupported functions"),
         "{joined}"
     );
-    assert!(joined.contains("S: 1 formula uses 3D"), "{joined}");
+    assert!(joined.contains("S: 1 formula uses external"), "{joined}");
     // Editing a cell they read does not change them either (no #NAME?).
     set(&mut doc, S0, 0, 2, "20");
     settle(&mut doc);
@@ -1033,6 +1033,98 @@ fn stored_formulas_using_defined_names_recalculate_and_names_survive_a_save() {
     set(&mut again, S0, 0, 2, "1");
     expect(&mut again, S0, 0, 0, "3");
     expect(&mut again, S0, 4, 0, "16.25");
+}
+
+// ------------------------------------------------------------------ 3D references
+
+#[test]
+fn stored_3d_references_recalculate_follow_edits_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("3d.xlsx");
+    let names = [vg_core::DefinedName {
+        name: "Quarter1".into(),
+        refers_to: "Jan:Mar!$B$2".into(),
+        scope: None,
+        hidden: false,
+    }];
+    let month = |v: f64| {
+        vec![
+            vec![None, Some(C::Num(v * 10.0))],
+            vec![None, Some(C::Num(v))],
+        ]
+    };
+    write_named(
+        &path,
+        vec![
+            ("Jan", month(1.0)),
+            ("Feb", month(2.0)),
+            ("Mar", month(4.0)),
+            (
+                "Sum",
+                vec![
+                    vec![Some(C::F("SUM(Jan:Mar!B2)", Some(7.0)))],
+                    vec![Some(C::F("SUM('Jan:Mar'!B1:B2)", Some(77.0)))],
+                    vec![Some(C::F("SUM(Quarter1)*2", Some(14.0)))],
+                    vec![Some(C::F("AVERAGE(Feb:Mar!B2)", Some(3.0)))],
+                    // Excel's results are kept until an input changes.
+                    vec![Some(C::F("MAX(Jan:Mar!B2)", Some(-1.0)))],
+                ],
+            ),
+        ],
+        &names,
+    );
+    let sum = SheetId(3);
+    let feb = SheetId(1);
+    let mut doc = open_ready(&path);
+    assert!(
+        doc.formulas_not_recalculated().is_empty(),
+        "{:?}",
+        doc.formulas_not_recalculated()
+    );
+    assert_eq!(text(&doc, sum, 4, 0), "-1");
+    // An input on the middle sheet.
+    set(&mut doc, feb, 1, 1, "20");
+    expect(&mut doc, sum, 0, 0, "25");
+    expect(&mut doc, sum, 1, 0, "95");
+    expect(&mut doc, sum, 2, 0, "50");
+    expect(&mut doc, sum, 3, 0, "12");
+    expect(&mut doc, sum, 4, 0, "20");
+    // On the first and last sheets.
+    set(&mut doc, SheetId(0), 0, 1, "0");
+    expect(&mut doc, sum, 1, 0, "85");
+    set(&mut doc, SheetId(2), 1, 1, "40");
+    expect(&mut doc, sum, 0, 0, "61");
+    // A typed 3D formula.
+    set(&mut doc, sum, 5, 0, "=COUNT(Jan:Mar!A1:B2)+Jan:Mar!B2");
+    expect(&mut doc, sum, 5, 0, "#VALUE!");
+    set(&mut doc, sum, 5, 0, "=COUNT(Jan:Mar!A1:B2)");
+    expect(&mut doc, sum, 5, 0, "6");
+    // A row inserted on Feb above row 2: the references stay (as in Excel), Feb's 20 moves
+    // to B3 and the readers are recalculated.
+    doc.insert_rows(feb, 1, 1).unwrap();
+    expect(&mut doc, sum, 0, 0, "41");
+    expect(&mut doc, sum, 2, 0, "82");
+    assert_eq!(doc.grid(sum).edit_text(0, 0), "=SUM(Jan:Mar!B2)");
+    assert_eq!(doc.grid(sum).edit_text(1, 0), "=SUM('Jan:Mar'!B1:B2)");
+    assert!(doc.undo());
+    expect(&mut doc, sum, 0, 0, "61");
+
+    let out = dir.path().join("3d-saved.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut again = open_ready(&out);
+    assert!(again.formulas_not_recalculated().is_empty());
+    assert_eq!(again.defined_names(), &names[..]);
+    for (r, f, v) in [
+        (0, "=SUM(Jan:Mar!B2)", "61"),
+        (1, "=SUM('Jan:Mar'!B1:B2)", "121"),
+        (2, "=SUM(Quarter1)*2", "122"),
+        (5, "=COUNT(Jan:Mar!A1:B2)", "6"),
+    ] {
+        assert_eq!(again.grid(sum).edit_text(r, 0), f);
+        assert_eq!(text(&again, sum, r, 0), v, "row {r}");
+    }
+    set(&mut again, feb, 1, 1, "0");
+    expect(&mut again, sum, 0, 0, "41");
 }
 
 #[test]

@@ -17,19 +17,36 @@ fn ctx() -> ParseCtx {
 
 /// Quotes a sheet name for a reference prefix when it is not a plain identifier.
 fn sheet_prefix(name: &str) -> String {
-    let plain = name
-        .chars()
+    if plain_sheet(name) {
+        format!("{name}!")
+    } else {
+        format!("'{}'!", name.replace('\'', "''"))
+    }
+}
+
+/// The prefix of a 3D reference: `Sheet1:Sheet3!`, quoted as a whole (`'Jan 2024:Mar'!`)
+/// when either name needs quotes.
+fn sheets_prefix(first: &str, last: &str) -> String {
+    if plain_sheet(first) && plain_sheet(last) {
+        format!("{first}:{last}!")
+    } else {
+        format!(
+            "'{}:{}'!",
+            first.replace('\'', "''"),
+            last.replace('\'', "''")
+        )
+    }
+}
+
+/// Whether a sheet name can be written without quotes.
+fn plain_sheet(name: &str) -> bool {
+    name.chars()
         .next()
         .is_some_and(|c| c.is_alphabetic() || c == '_')
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
-        && !looks_like_ref(name);
-    if plain {
-        format!("{name}!")
-    } else {
-        format!("'{}'!", name.replace('\'', "''"))
-    }
+        && !looks_like_ref(name)
 }
 
 /// Names that would read back as an A1 or R1C1 reference (or a boolean) must be quoted.
@@ -55,7 +72,10 @@ fn axis_r1c1(tag: char, a: Axis, cur: u64) -> String {
 }
 
 fn ref_r1c1(r: &RefExpr, at: CellRef) -> String {
-    let mut s = r.sheet.as_deref().map(sheet_prefix).unwrap_or_default();
+    let mut s = match (&r.sheet, &r.sheet_end) {
+        (Some(a), Some(b)) => sheets_prefix(a, b),
+        (sheet, _) => sheet.as_deref().map(sheet_prefix).unwrap_or_default(),
+    };
     let row = |a: Axis| axis_r1c1('R', a, at.row);
     let col = |a: Axis| axis_r1c1('C', a, at.col as u64);
     match &r.kind {
@@ -347,6 +367,15 @@ mod tests {
             a1_to_r1c1("'My Sheet'!A1&\"R1C1\"", at(0, 0)).unwrap(),
             "'My Sheet'!R[0]C[0]&\"R1C1\""
         );
+        // 3D references keep their sheet span.
+        assert_eq!(
+            a1_to_r1c1("SUM(January:March!B2)", at(0, 0)).unwrap(),
+            "SUM(January:March!R[1]C[1])"
+        );
+        assert_eq!(
+            a1_to_r1c1("SUM('Jan 1:Mar'!$A$1:B2)", at(1, 1)).unwrap(),
+            "SUM('Jan 1:Mar'!R1C1:R[0]C[0])"
+        );
     }
 
     #[test]
@@ -373,6 +402,10 @@ mod tests {
         assert_eq!(
             r1c1_to_a1("='R1C1 sheet'!R[0]C[0]", at(0, 0)).unwrap(),
             "'R1C1 sheet'!A1"
+        );
+        assert_eq!(
+            r1c1_to_a1("=SUM(Jan:Mar!R[1]C[1])", at(0, 0)).unwrap(),
+            "SUM(Jan:Mar!B2)"
         );
     }
 

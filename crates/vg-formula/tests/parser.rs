@@ -40,6 +40,7 @@ fn references() {
         p("$B$7"),
         Expr::Ref(RefExpr {
             sheet: None,
+            sheet_end: None,
             kind: RefKind::Cell {
                 row: ax(6, true),
                 col: ax(1, true)
@@ -50,6 +51,7 @@ fn references() {
         p("'My Sheet'!A1:B$2"),
         Expr::Ref(RefExpr {
             sheet: Some("My Sheet".into()),
+            sheet_end: None,
             kind: RefKind::Range {
                 r0: ax(0, false),
                 c0: ax(0, false),
@@ -62,6 +64,7 @@ fn references() {
         p("'it''s'!A1"),
         Expr::Ref(RefExpr {
             sheet: Some("it's".into()),
+            sheet_end: None,
             kind: RefKind::Cell {
                 row: ax(0, false),
                 col: ax(0, false)
@@ -72,6 +75,7 @@ fn references() {
         p("A:$C"),
         Expr::Ref(RefExpr {
             sheet: None,
+            sheet_end: None,
             kind: RefKind::Cols {
                 c0: ax(0, false),
                 c1: ax(2, true)
@@ -82,6 +86,7 @@ fn references() {
         p("Sheet2!1:$3"),
         Expr::Ref(RefExpr {
             sheet: Some("Sheet2".into()),
+            sheet_end: None,
             kind: RefKind::Rows {
                 r0: ax(0, false),
                 r1: ax(2, true)

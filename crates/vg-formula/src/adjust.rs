@@ -74,14 +74,21 @@ struct Target<'a> {
 }
 
 impl Target<'_> {
+    /// Whether the edit moves the cells `r` refers to. A 3D reference names the same cells on
+    /// every sheet of its span, so an edit of one of them leaves it unchanged (Excel keeps
+    /// `SUM(Sheet1:Sheet3!A5)` when rows are inserted on Sheet2 alone; the readers are
+    /// recalculated instead), unless its span is that one sheet.
     fn targets(&self, r: &RefExpr) -> bool {
-        match &r.sheet {
-            None => self.ctx.sheet == self.target,
-            Some(name) => self
-                .ctx
+        let is_target = |name: &str| {
+            self.ctx
                 .sheet_names
                 .get(self.target.0 as usize)
-                .is_some_and(|t| t.eq_ignore_ascii_case(name)),
+                .is_some_and(|t| t.eq_ignore_ascii_case(name))
+        };
+        match (&r.sheet, &r.sheet_end) {
+            (None, _) => self.ctx.sheet == self.target,
+            (Some(name), None) => is_target(name),
+            (Some(a), Some(b)) => is_target(a) && is_target(b),
         }
     }
 }
@@ -92,10 +99,7 @@ fn walk(e: &Expr, ctx: &Target<'_>, edit: &RefEdit, changed: &mut bool) -> Expr 
             Adjusted::Same => e.clone(),
             Adjusted::To(kind) => {
                 *changed = true;
-                Expr::Ref(RefExpr {
-                    sheet: r.sheet.clone(),
-                    kind,
-                })
+                Expr::Ref(r.with_kind(kind))
             }
             Adjusted::Invalid => {
                 *changed = true;

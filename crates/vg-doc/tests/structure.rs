@@ -268,6 +268,58 @@ fn xlsx_source_formulas_across_sheets_are_rewritten() {
     assert!(!doc.undo());
 }
 
+/// A 3D reference spanning only the edited sheet is rewritten like an ordinary reference to
+/// it, also in its quoted form (`'My S:My S'!A1`) on another sheet; one spanning several
+/// sheets is left alone.
+#[test]
+fn quoted_single_sheet_3d_references_follow_inserted_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("3d.xlsx");
+    let data = MemTable::from_rows(
+        None,
+        (0..3)
+            .map(|r| vec![Value::Number((r + 1) as f64)])
+            .collect(),
+    );
+    let calc = FormulaTable {
+        table: MemTable::from_rows(None, vec![vec![Value::Number(1.0), Value::Number(2.0)]]),
+        formulas: [
+            ((0, 0), "SUM('My S:My S'!A1)".to_string()),
+            ((0, 1), "SUM('My S:Calc'!A2)".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let feeds = [
+        vg_xlsx::TableFeed::new(&data as &dyn TableSource, "My S"),
+        vg_xlsx::TableFeed::new(&calc as &dyn TableSource, "Calc"),
+    ];
+    let refs: Vec<&dyn vg_core::SheetFeed> =
+        feeds.iter().map(|f| f as &dyn vg_core::SheetFeed).collect();
+    vg_xlsx::write_workbook(
+        &path,
+        &vg_xlsx::WriteBook {
+            sheets: &refs,
+            styles: &StyleSheet::default(),
+            names: &[],
+            tables: &[],
+            keep: None,
+        },
+        &vg_xlsx::WriteOptions::default(),
+        &vg_core::Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+    let mut doc = Document::open(&path, noop()).unwrap();
+    let c = doc.grid(SheetId(1));
+    wait_indexed(&c);
+    wait_indexed(&doc.grid(S0));
+    doc.insert_rows(S0, 0, 2).unwrap();
+    assert_eq!(c.edit_text(0, 0), "=SUM('My S:My S'!A3)");
+    expect(&c, 0, 0, "1");
+    assert_eq!(c.edit_text(0, 1), "=SUM('My S:Calc'!A2)");
+}
+
 /// Review finding: a ragged CSV only learns about its wider records while reading them; a
 /// column edit made before that must not hide or drop those columns.
 #[test]
