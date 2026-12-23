@@ -20,7 +20,7 @@ mod tsv;
 mod viewport;
 
 pub use demo::{format_number, parse_input, wildcard_match, DemoModel, DEMO_QUERY_MAX_ROWS};
-pub use edge::{scan_edge, EdgeFn, EdgeMove, EdgeSeeker};
+pub use edge::{scan_edge, scan_fill_end, EdgeFn, EdgeMove, EdgeSeeker};
 pub use fill::{
     fill_added, fill_dir, fill_target, handle_bounds, handle_hit, FillDir, HANDLE_SIZE, HANDLE_SLOP,
 };

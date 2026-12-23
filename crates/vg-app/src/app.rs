@@ -29,7 +29,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{a1, parse_a1, CellRange, CellRef, Col, ColumnStats, RangeSummary, SearchQuery};
 use vg_core::{Notifier, SortKey, SortKind};
-use vg_grid::{Cursor, EdgeSeeker, NavKey, ViewportService};
+use vg_grid::{Cursor, EdgeSeeker, NavKey, Selection, ViewportService};
+
+/// A double-click fill waiting for the search for the end of the adjacent data.
+#[derive(Copy, Clone)]
+struct FillDown {
+    source: CellRange,
+    /// The right-hand column to try when the left one has no data to follow.
+    try_right: Option<Col>,
+}
+
+/// The background search for [`FillDown`]: Ctrl+Down semantics that only follow a contiguous run.
+fn fill_seeker(model: Arc<dyn vg_core::GridModel>, notify: Arc<dyn Notifier>) -> EdgeSeeker {
+    let m = model.clone();
+    let fast: vg_grid::EdgeFn =
+        Arc::new(move |from, _key, cancel| vg_grid::scan_fill_end(&*m, from, cancel));
+    EdgeSeeker::new(model, Some(fast), notify)
+}
 
 const TOAST_TIME: Duration = Duration::from_secs(5);
 /// A Ctrl+Arrow jump running longer than this shows "Searching for data edge…".
@@ -174,6 +190,10 @@ pub struct VastgridApp {
     pending_host: Option<Box<dyn DocumentHost>>,
     /// Ctrl+Arrow searches of the open document, off the UI thread.
     seeker: Option<EdgeSeeker>,
+    /// Fill-handle double-click searches (end of the adjacent column's data), off the UI thread.
+    fill_seeker: Option<EdgeSeeker>,
+    /// The double-click fill waiting for `fill_seeker`.
+    fill_dbl: Option<FillDown>,
     /// When the running jump started (status-bar notice) and the model epoch it started on.
     jump_since: Option<Instant>,
     jump_epoch: u64,
@@ -256,6 +276,8 @@ impl VastgridApp {
             pending_open,
             pending_host: None,
             seeker: None,
+            fill_seeker: None,
+            fill_dbl: None,
             jump_since: None,
             jump_epoch: 0,
             jump_exact: true,
@@ -355,6 +377,11 @@ impl VastgridApp {
         }
     }
 
+    /// A fill-handle double click is still searching for the end of the adjacent data (tests).
+    pub fn fill_down_pending(&self) -> bool {
+        self.fill_dbl.is_some()
+    }
+
     /// A Ctrl+Arrow jump is queued or running.
     pub fn jump_pending(&self) -> bool {
         self.seeker.as_ref().is_some_and(EdgeSeeker::busy)
@@ -399,6 +426,8 @@ impl VastgridApp {
         self.save_prompt = None;
         self.fill_tip = None;
         self.svc = Some(ViewportService::new(host.grid(), notify.clone()));
+        self.fill_seeker = Some(fill_seeker(host.grid(), notify.clone()));
+        self.fill_dbl = None;
         self.seeker = Some(EdgeSeeker::new(host.grid(), host.edge_fn(), notify));
         self.jump_since = None;
         self.host = Some(host);
@@ -583,6 +612,7 @@ impl VastgridApp {
         self.poll(ctx);
         self.poll_recent();
         self.drain_jumps(ctx);
+        self.drain_fill_down();
         self.global_shortcuts(ctx);
         self.dropped_files(ctx);
         self.close_guard(ctx);
@@ -720,8 +750,74 @@ impl VastgridApp {
         }
     }
 
+    /// Starts the search for the end of the data next to `source` (double-click on the fill
+    /// handle): the column to its left first, then the one to its right.
+    fn start_fill_down(&mut self, source: CellRange) {
+        let shape = self.shape();
+        let Some(seeker) = &mut self.fill_seeker else {
+            return;
+        };
+        let left = source.c0.checked_sub(1);
+        let right = (source.c1 + 1 < shape.cols).then_some(source.c1 + 1);
+        let Some(col) = left.or(right) else {
+            return;
+        };
+        seeker.cancel();
+        let from = Cursor::new(source.r1, col);
+        seeker.push(from, from, NavKey::CtrlDown, false);
+        self.fill_dbl = Some(FillDown {
+            source,
+            try_right: left.and(right),
+        });
+    }
+
+    /// Applies a finished double-click fill search: fills `source` down to the end of the
+    /// adjacent data, or tries the right-hand column when the left one had none.
+    fn drain_fill_down(&mut self) {
+        let (Some(seeker), Some(f)) = (&mut self.fill_seeker, self.fill_dbl) else {
+            return;
+        };
+        let Some(m) = seeker.poll(Duration::ZERO) else {
+            return;
+        };
+        let source = f.source;
+        if m.target.row > source.r1 {
+            self.fill_dbl = None;
+            let target = CellRange {
+                r1: m.target.row,
+                ..source
+            };
+            // Like a finished drag: Excel selects what it filled.
+            self.grid.sel = Selection::cell(target.r0, target.c0);
+            self.grid.sel.click(target.r1, target.c1, true, false);
+            self.cut = None;
+            self.formula = None;
+            self.find.reset_hits();
+            self.summary_for = None;
+            self.mark_stats_stale();
+            if let Some(host) = &mut self.host {
+                if let Err(e) = host.fill_series(source, target, false) {
+                    self.toast(e, true);
+                }
+            }
+        } else if let Some(col) = f.try_right {
+            self.fill_dbl = Some(FillDown {
+                try_right: None,
+                ..f
+            });
+            let from = Cursor::new(source.r1, col);
+            seeker.push(from, from, NavKey::CtrlDown, false);
+        } else {
+            self.fill_dbl = None;
+        }
+    }
+
     /// Drops queued and running Ctrl+Arrow jumps (Esc, a click, an edit, a view change).
     fn cancel_jump(&mut self) {
+        self.fill_dbl = None;
+        if let Some(s) = &mut self.fill_seeker {
+            s.cancel();
+        }
         if let Some(s) = &mut self.seeker {
             if self.jump_since.is_some() {
                 s.cancel();
@@ -1855,6 +1951,8 @@ impl VastgridApp {
         self.svc = None;
         self.seeker = None;
         self.svc = Some(ViewportService::new(host.grid(), notify.clone()));
+        self.fill_seeker = Some(fill_seeker(host.grid(), notify.clone()));
+        self.fill_dbl = None;
         self.seeker = Some(EdgeSeeker::new(host.grid(), host.edge_fn(), notify));
         self.jump_since = None;
         self.grid.reset();
@@ -2511,6 +2609,10 @@ impl VastgridApp {
                     jumped = true;
                     continue;
                 }
+                GridAction::FillDown { source } => {
+                    self.start_fill_down(source);
+                    continue;
+                }
                 GridAction::Command(c) => {
                     self.run_command(c, ctx);
                     continue;
@@ -2625,7 +2727,10 @@ impl VastgridApp {
                     self.view_changed();
                     Ok(())
                 }
-                GridAction::Jump { .. } | GridAction::Command(_) | GridAction::InsDel(_) => Ok(()),
+                GridAction::Jump { .. }
+                | GridAction::FillDown { .. }
+                | GridAction::Command(_)
+                | GridAction::InsDel(_) => Ok(()),
                 GridAction::Stats(col) => {
                     host.column_stats(col);
                     let name = self

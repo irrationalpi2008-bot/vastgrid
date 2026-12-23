@@ -796,7 +796,7 @@ fn unsupported_stored_formulas_keep_their_cached_values() {
                         Some(C::Num(10.0)),
                     ],
                     vec![Some(C::F(
-                        "LEN(HYPERLINK(\"http://x/\"&B1,\"go\"))+B1",
+                        "LEN(WEBSERVICE(\"http://x/\"&B1))+B1",
                         Some(5.0),
                     ))],
                     vec![Some(C::F("SUM(S:T!C1)+B1", Some(16.0)))],
