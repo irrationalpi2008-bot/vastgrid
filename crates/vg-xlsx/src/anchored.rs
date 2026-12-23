@@ -306,7 +306,8 @@ pub(crate) fn remap_vml(vml: &[u8], map: Mapper<'_>) -> Option<Vec<u8>> {
 
 struct Block {
     open: BytesStart<'static>,
-    anchor_ok: bool,
+    /// Rows and columns the formulas' anchor moved by (see [`reanchor`]).
+    shift: (i64, i64),
     dead: bool,
     body: Vec<Event<'static>>,
     rules: usize,
@@ -319,18 +320,43 @@ struct Rule {
     formula: Option<String>,
 }
 
+/// Smallest `x` in `lo..=hi` for which `ok(x)` holds (`ok` is false up to a point and true from
+/// there on; it holds at `hi`).
+fn first_true(lo: u32, hi: u32, ok: impl Fn(u32) -> bool) -> u32 {
+    let (mut a, mut b) = (lo, hi);
+    while a < b {
+        let mid = a + (b - a) / 2;
+        if ok(mid) {
+            b = mid;
+        } else {
+            a = mid + 1;
+        }
+    }
+    a
+}
+
+/// Formulas of a conditional format are written for the top-left cell of its first range. When
+/// rows or columns at the start of the area are deleted the area's new top-left cell is an old
+/// cell further down or to the right: how far from the old anchor, as (rows, columns). `None`
+/// when no range survives.
+fn reanchor(old: &[Rect], m: &dyn AxisRemap, map: Mapper<'_>) -> Option<(i64, i64)> {
+    let first = old.first()?;
+    let k = old.iter().find(|r| map(**r).is_some())?;
+    let r = first_true(k.r0, k.r1, |x| m.rows(k.r0, x).is_some());
+    let c = first_true(k.c0, k.c1, |x| m.cols(k.c0, x).is_some());
+    Some((
+        i64::from(r) - i64::from(first.r0),
+        i64::from(c) - i64::from(first.c0),
+    ))
+}
+
 /// Text of a formula after the edit; `None` when it must go (the rule with it).
-fn edit_formula(text: &str, anchor_ok: bool, m: &dyn AxisRemap) -> Option<String> {
+fn edit_formula(text: &str, shift: (i64, i64), m: &dyn AxisRemap) -> Option<String> {
     let probe = format!("<f>{}</f>", escape(text));
     if !has_references(probe.as_bytes()) {
         return Some(text.to_string());
     }
-    // Relative references are relative to the top-left cell of the first range: if that cell
-    // is gone the formula would mean something else.
-    if !anchor_ok {
-        return None;
-    }
-    match m.formula(text) {
+    match m.formula(text, shift.0, shift.1) {
         FormulaEdit::Same => Some(text.to_string()),
         FormulaEdit::Changed(t) => Some(t),
         FormulaEdit::Unsupported => None,
@@ -360,14 +386,7 @@ pub(crate) fn remap_cond_formats(
                     let sq = attr(&e, "sqref").unwrap_or_default();
                     let old = crate::util::parse_sqref(sq.as_bytes());
                     let new: Vec<Rect> = old.iter().filter_map(|x| map(*x)).collect();
-                    let anchor_ok = old.first().is_some_and(|f| {
-                        map(Rect {
-                            r1: f.r0,
-                            c1: f.c0,
-                            ..*f
-                        })
-                        .is_some()
-                    });
+                    let shift = reanchor(&old, m, map);
                     let open = if new == old {
                         e.into_owned()
                     } else {
@@ -376,7 +395,7 @@ pub(crate) fn remap_cond_formats(
                     };
                     blk = Some(Block {
                         open,
-                        anchor_ok,
+                        shift: shift.unwrap_or((0, 0)),
                         dead: new.is_empty(),
                         body: Vec::new(),
                         rules: 0,
@@ -402,7 +421,7 @@ pub(crate) fn remap_cond_formats(
                 },
                 Event::End(e) if e.local_name().as_ref() == b"formula" => {
                     if let Some(t) = rule.formula.take() {
-                        match edit_formula(&t, b.anchor_ok, m) {
+                        match edit_formula(&t, b.shift, m) {
                             Some(n) => {
                                 let esc = escape(n.as_str()).into_owned();
                                 rule.events.push(Event::Text(BytesText::from_escaped(esc)));
@@ -417,7 +436,7 @@ pub(crate) fn remap_cond_formats(
                         && attr(e, "type").as_deref() == Some("formula") =>
                 {
                     let val = attr(e, "val").unwrap_or_default();
-                    let n = match edit_formula(&val, b.anchor_ok, m) {
+                    let n = match edit_formula(&val, b.shift, m) {
                         Some(n) => n,
                         None => {
                             rule.bad = true;

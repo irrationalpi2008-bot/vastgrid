@@ -185,7 +185,7 @@ impl AxisRemap for Edit {
             self.span(lo, hi)
         }
     }
-    fn formula(&self, text: &str) -> FormulaEdit {
+    fn formula(&self, text: &str, _d_row: i64, _d_col: i64) -> FormulaEdit {
         match &self.formula {
             Some((t, e)) if *t == text => e.clone(),
             _ => FormulaEdit::Unsupported,

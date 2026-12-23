@@ -672,8 +672,8 @@ impl Document {
                 );
                 if now < all {
                     let why = if edited[i] {
-                        "their areas were deleted, or they refer to another sheet or to \
-                         cells that cannot be followed"
+                        "their areas or the cells they refer to were deleted, or they \
+                         refer to another sheet"
                     } else if all - now == 1 {
                         "it refers to another sheet, and rows or columns were inserted or \
                          deleted in the workbook"

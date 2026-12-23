@@ -324,17 +324,51 @@ fn inserted_and_deleted_columns_move_comments_and_formats() {
     assert_eq!(threads_a(&out), ["A2", "A2"]);
     assert_eq!(shapes_a(&out), [(1, 0)]);
     let cf = cf_of(&out, 1);
-    assert!(cf.contains(r#"sqref="A2:A4""#), "{cf}");
-    assert!(cf.contains("<formula>#REF!&gt;A2</formula>"), "{cf}");
+    // The formula read the deleted column A: the rule goes rather than turn into `#REF!`.
+    assert!(!cf.contains("#REF!") && !cf.contains("A2&gt;"), "{cf}");
 }
 
 #[test]
-fn a_rule_whose_anchor_cell_was_deleted_is_dropped_and_reported() {
-    let cf = r#"<conditionalFormatting sqref="B2:B4"><cfRule type="expression" dxfId="0" priority="1"><formula>A2&gt;B2</formula></cfRule><cfRule type="expression" dxfId="0" priority="2"><formula>MOD(ROW(),2)=0</formula></cfRule></conditionalFormatting>"#;
+fn a_rule_is_re_anchored_when_the_top_left_cell_of_its_area_is_deleted() {
+    // B2:B1000 with a rule written for B2; row 2 is deleted: B2:B999, same text (it now
+    // describes the cell that used to be B3, which is B2 now).
+    let cf = r#"<conditionalFormatting sqref="B2:B1000"><cfRule type="expression" dxfId="0" priority="1"><formula>B2&gt;$A$1</formula></cfRule></conditionalFormatting>"#;
     let (dir, _src, mut doc) = setup(cf);
-    // Delete row 2 (index 1): B2:B4 -> B2:B3 now starts at what was B3, so the relative formula
-    // would mean something else.
     doc.delete_rows(SheetId(0), 1, 1).unwrap();
+    let out = dir.path().join("out.xlsx");
+    let d = doc.dropped_on_save();
+    assert!(!d.iter().any(|f| f.contains("conditional")), "{d:?}");
+    save(&mut doc, &out);
+    let cf = cf_of(&out, 1);
+    assert!(cf.contains(r#"sqref="B2:B999""#), "{cf}");
+    assert!(cf.contains("<formula>B2&gt;$A$1</formula>"), "{cf}");
+
+    // Columns: `A2:A5 C2:C5` with a rule for A2, column A deleted: B2:B5 and `B2>0`.
+    let cf = r#"<conditionalFormatting sqref="A2:A5 C2:C5"><cfRule type="expression" dxfId="0" priority="1"><formula>A2&gt;0</formula></cfRule></conditionalFormatting>"#;
+    let (dir, _src, mut doc) = setup(cf);
+    doc.delete_cols(SheetId(0), 0, 1).unwrap();
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    let cf = cf_of(&out, 1);
+    assert!(cf.contains(r#"sqref="B2:B5""#), "{cf}");
+    assert!(cf.contains("<formula>B2&gt;0</formula>"), "{cf}");
+
+    // B2:B4 with `A2>B2`, row 2 deleted: B2:B3 and the same text.
+    let (dir, _src, mut doc) = setup(CF_REL);
+    doc.delete_rows(SheetId(0), 1, 1).unwrap();
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    let cf = cf_of(&out, 1);
+    assert!(cf.contains(r#"sqref="B2:B3""#), "{cf}");
+    assert!(cf.contains("<formula>A2&gt;B2</formula>"), "{cf}");
+}
+
+#[test]
+fn a_rule_that_reads_a_deleted_cell_is_dropped_and_reported() {
+    // B5:B10 with `B4<B5`; row 4 (index 3) is deleted: the rule read it.
+    let cf = r#"<conditionalFormatting sqref="B5:B10"><cfRule type="expression" dxfId="0" priority="1"><formula>B4&lt;B5</formula></cfRule><cfRule type="expression" dxfId="0" priority="2"><formula>MOD(ROW(),2)=0</formula></cfRule></conditionalFormatting>"#;
+    let (dir, _src, mut doc) = setup(cf);
+    doc.delete_rows(SheetId(0), 3, 1).unwrap();
     let d = doc.dropped_on_save();
     assert!(
         d.iter()
@@ -344,11 +378,11 @@ fn a_rule_whose_anchor_cell_was_deleted_is_dropped_and_reported() {
     let out = dir.path().join("out.xlsx");
     save(&mut doc, &out);
     let cf = cf_of(&out, 1);
+    assert!(!cf.contains("#REF!") && !cf.contains("B4&lt;"), "{cf}");
     assert!(
-        cf.contains("MOD(ROW(),2)=0") && !cf.contains("A2&gt;B2"),
+        cf.contains("MOD(ROW(),2)=0") && cf.contains(r#"sqref="B4:B9""#),
         "{cf}"
     );
-    assert!(cf.contains(r#"sqref="B2:B3""#), "{cf}");
 }
 
 #[test]

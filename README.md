@@ -148,10 +148,9 @@ cell comments (legacy notes with their VML drawing, and threaded comments with t
 part), conditional formatting (with the `dxf` styles it uses), data validation, hyperlinks, defined
 names and Excel tables. On a sheet where rows or columns were inserted or deleted, comments (and
 the threads and their fallback notes) move with their cells, conditional-format areas follow like
-Excel's and the formulas of their rules are rewritten; what cannot follow is dropped and listed in
+Excel's and the formulas of their rules are rewritten (and re-anchored when the area's top-left cell was deleted); what cannot follow is dropped and listed in
 the save warning: comments of deleted cells, conditional-format rules whose areas were deleted,
-that refer to another sheet or whose relative formulas lost their anchor cell (the top-left cell of
-the area), and data validations whose formulas refer to cells. Extended conditional-format rules
+that refer to another sheet or read a deleted cell, and data validations whose formulas refer to cells. Extended conditional-format rules
 (x14 data-bar/icon-set extras) and notes that hold form controls are not kept. A table keeps its
 name, range, columns, formulas, totals row, filter buttons, filter and sort state, style and column
 formatting (filter settings of a deleted column are dropped, and the save warning says so). Charts,

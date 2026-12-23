@@ -9,7 +9,6 @@
 //! past the file's last row, so a validation over `A2:A1000` of a 20-row sheet follows an insert at
 //! row 5 or at row 500.
 use crate::overlay::{AxisMap, Inverse};
-use vg_core::ErrorKind;
 use vg_formula::{Axis, Expr, ParseCtx, RefKind};
 use vg_xlsx::{AxisRemap, FormulaEdit, KeptParts};
 
@@ -95,8 +94,8 @@ impl SheetRemap {
         Ok((&new != k).then_some(new))
     }
 
-    /// Moves the references of `e`; `false` when it has one that cannot be followed (it names
-    /// a sheet: that sheet may have moved, and nothing here knows how).
+    /// Moves the references of `e`; `None` when it has one that cannot be followed: it names a
+    /// sheet (that sheet may have moved, and nothing here knows how) or its cells are deleted.
     fn walk(&self, e: &Expr, changed: &mut bool) -> Option<Expr> {
         let all = |xs: &[Expr], changed: &mut bool| -> Option<Vec<Expr>> {
             xs.iter().map(|x| self.walk(x, changed)).collect()
@@ -112,10 +111,7 @@ impl SheetRemap {
                         *changed = true;
                         Expr::Ref(r.with_kind(k))
                     }
-                    Err(()) => {
-                        *changed = true;
-                        Expr::Err(ErrorKind::Ref)
-                    }
+                    Err(()) => return None,
                 }
             }
             Expr::Unary(op, x) => Expr::Unary(*op, Box::new(self.walk(x, changed)?)),
@@ -162,9 +158,11 @@ impl AxisRemap for SheetRemap {
         }
     }
 
-    /// Like `vg_formula::adjust_refs` for this remap: references follow their cells, those of
-    /// deleted cells become `#REF!`, unchanged formulas keep their text.
-    fn formula(&self, text: &str) -> FormulaEdit {
+    /// Like `vg_formula::adjust_refs` for this remap: references follow their cells, unchanged
+    /// formulas keep their text; one that refers to a deleted cell is not kept (Excel would
+    /// write `#REF!`, which no rule is worth). The formula is first shifted to the cell
+    /// `(d_row, d_col)` away from the one it is written for.
+    fn formula(&self, text: &str, d_row: i64, d_col: i64) -> FormulaEdit {
         let Some(ctx) = &self.ctx else {
             return FormulaEdit::Unsupported;
         };
@@ -172,6 +170,17 @@ impl AxisRemap for SheetRemap {
             return FormulaEdit::Unsupported;
         };
         let mut changed = false;
+        let e = if (d_row, d_col) == (0, 0) {
+            e
+        } else {
+            let shifted = vg_formula::shift_expr(&e, d_row, d_col);
+            // Shifted off the grid.
+            if vg_formula::print(&shifted).contains("#REF!") && !text.contains("#REF!") {
+                return FormulaEdit::Unsupported;
+            }
+            changed = shifted != e;
+            shifted
+        };
         match self.walk(&e, &mut changed) {
             None => FormulaEdit::Unsupported,
             Some(_) if !changed => FormulaEdit::Same,
@@ -317,7 +326,7 @@ mod tests {
     }
 
     fn changed(r: &SheetRemap, f: &str) -> String {
-        match r.formula(f) {
+        match r.formula(f, 0, 0) {
             FormulaEdit::Changed(t) => t,
             other => panic!("{f}: {other:?}"),
         }
@@ -332,26 +341,47 @@ mod tests {
         assert_eq!(changed(&r, "SUM(A1:A5)>0"), "SUM(A1:A8)>0");
 
         // Before the insert: unchanged text is reported as such.
-        assert_eq!(r.formula("A1+B2"), FormulaEdit::Same);
-        assert_eq!(r.formula("MOD(ROW(),2)=0"), FormulaEdit::Same);
+        assert_eq!(r.formula("A1+B2", 0, 0), FormulaEdit::Same);
+        assert_eq!(r.formula("MOD(ROW(),2)=0", 0, 0), FormulaEdit::Same);
         // Whole columns do not move with rows, whole rows do.
-        assert_eq!(r.formula("A:A"), FormulaEdit::Same);
+        assert_eq!(r.formula("A:A", 0, 0), FormulaEdit::Same);
         assert_eq!(changed(&r, "3:4"), "6:7");
     }
 
     #[test]
-    fn deleted_cells_become_ref_errors() {
+    fn formulas_that_refer_to_deleted_cells_are_not_kept() {
         let mut m = AxisMap::open_identity();
         m.delete(1, 2); // rows 2 and 3
         let r = formulas(&m, true);
-        assert_eq!(changed(&r, "A2>B5"), "#REF!>B3");
+        assert_eq!(r.formula("A2>B5", 0, 0), FormulaEdit::Unsupported);
+        assert_eq!(r.formula("SUM(A2:A3)", 0, 0), FormulaEdit::Unsupported);
+        assert_eq!(changed(&r, "A5>B5"), "A3>B3");
         assert_eq!(changed(&r, "SUM(A1:A5)"), "SUM(A1:A3)");
-        assert_eq!(changed(&r, "SUM(A2:A3)"), "SUM(#REF!)");
         let mut c = AxisMap::open_identity();
         c.delete(0, 1);
         let r = formulas(&c, false);
-        assert_eq!(changed(&r, "A1>B1"), "#REF!>A1");
+        assert_eq!(r.formula("A1>B1", 0, 0), FormulaEdit::Unsupported);
         assert_eq!(changed(&r, "SUM(A:C)"), "SUM(A:B)");
+    }
+
+    #[test]
+    fn formulas_are_rebased_to_the_new_anchor_first() {
+        // Row 2 deleted from an area anchored at B2: the area now starts at what was B3.
+        let mut m = AxisMap::open_identity();
+        m.delete(1, 1);
+        let r = formulas(&m, true);
+        assert_eq!(r.formula("B2>$A$1", 0, 0), FormulaEdit::Unsupported);
+        // Written for B3 (one row down), then moved up with the delete: the same text again.
+        assert_eq!(
+            r.formula("B2>$A$1", 1, 0),
+            FormulaEdit::Changed("B2>$A$1".into())
+        );
+        // Columns: A deleted, anchor A2 re-anchored two columns right (to C2), then C -> B.
+        let mut c = AxisMap::open_identity();
+        c.delete(0, 1);
+        let r = formulas(&c, false);
+        assert_eq!(r.formula("A2>0", 2, 0), FormulaEdit::Unsupported);
+        assert_eq!(r.formula("A2>0", 0, 2), FormulaEdit::Changed("B2>0".into()));
     }
 
     #[test]
@@ -359,10 +389,10 @@ mod tests {
         let mut m = AxisMap::open_identity();
         m.insert(0, 1);
         let r = formulas(&m, true);
-        assert_eq!(r.formula("B!A1>0"), FormulaEdit::Unsupported);
-        assert_eq!(r.formula("A!A1>0"), FormulaEdit::Unsupported);
-        assert_eq!(r.formula("1+"), FormulaEdit::Unsupported);
+        assert_eq!(r.formula("B!A1>0", 0, 0), FormulaEdit::Unsupported);
+        assert_eq!(r.formula("A!A1>0", 0, 0), FormulaEdit::Unsupported);
+        assert_eq!(r.formula("1+", 0, 0), FormulaEdit::Unsupported);
         // Without a parse context nothing can be rewritten.
-        assert_eq!(rows_of(&m).formula("A1"), FormulaEdit::Unsupported);
+        assert_eq!(rows_of(&m).formula("A1", 0, 0), FormulaEdit::Unsupported);
     }
 }

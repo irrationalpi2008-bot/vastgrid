@@ -109,8 +109,11 @@ pub trait AxisRemap {
     /// The same for columns.
     fn cols(&self, lo: u32, hi: u32) -> Option<(u32, u32)>;
     /// A formula of the sheet (file dialect, no leading `=`) with its references moved the same
-    /// way. The default cannot rewrite formulas: rules that refer to cells are then dropped.
-    fn formula(&self, _text: &str) -> FormulaEdit {
+    /// way. The formula is written for a cell `(d_row, d_col)` away from the one it was
+    /// anchored at (its relative references shift by that first, then follow the edit); this is
+    /// how a conditional-format rule is re-anchored when the top-left cell of its area was
+    /// deleted. The default cannot rewrite formulas: rules that refer to cells are then dropped.
+    fn formula(&self, _text: &str, _d_row: i64, _d_col: i64) -> FormulaEdit {
         FormulaEdit::Unsupported
     }
 }
@@ -120,9 +123,10 @@ pub trait AxisRemap {
 pub enum FormulaEdit {
     /// No reference moved: keep the text as written.
     Same,
-    /// The text after the references moved (deleted cells become `#REF!`).
+    /// The text after the references moved.
     Changed(String),
-    /// Not understood, or it points at another sheet (which may have moved too).
+    /// Not understood, it points at another sheet (which may have moved too), or it refers to
+    /// a cell that was deleted: the rule goes.
     Unsupported,
 }
 
@@ -362,8 +366,9 @@ impl KeptParts {
     ///
     /// Comments move with their cells (a deleted cell's comment goes, its VML shape and threaded
     /// comment with it). Conditional-format areas follow like validation ranges and the
-    /// formulas of their rules are rewritten through [`AxisRemap::formula`]; a rule whose
-    /// formulas refer to cells and cannot be rewritten is dropped. If a part is not understood
+    /// formulas of their rules are rewritten through [`AxisRemap::formula`] (re-anchored when the
+    /// top-left cell of the area was deleted); a rule whose formulas refer to cells and cannot
+    /// be rewritten, or refer to deleted cells, is dropped. If a part is not understood
     /// the sheet's comments or conditional formats are dropped whole.
     pub fn remap_sheet(&self, i: usize, m: &dyn AxisRemap, rows: u32, cols: u32) -> KeptParts {
         let mut k = self.clone();
