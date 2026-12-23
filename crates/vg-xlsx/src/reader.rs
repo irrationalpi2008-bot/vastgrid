@@ -532,13 +532,15 @@ impl XlsxBook {
         }
         self.kept_bytes
             .fetch_add(cx.charged, std::sync::atomic::Ordering::AcqRel);
-        let dxfs = if sheets.iter().any(|s| s.cond_formats.is_some()) {
+        // The `<dxf>` styles are kept for the conditional formats and the tables that use them.
+        let uses_dxfs = sheets.iter().any(|s| s.cond_formats.is_some())
+            || self.list_objects.iter().any(ListObject::uses_dxfs);
+        let dxfs = if uses_dxfs {
             Arc::new(self.shared.styles.dxfs.clone())
         } else {
             Arc::default()
         };
-        let dxf_lossy =
-            self.shared.styles.dxf_lossy && sheets.iter().any(|s| s.cond_formats.is_some());
+        let dxf_lossy = self.shared.styles.dxf_lossy && uses_dxfs;
         KeptState {
             parts: Arc::new(KeptParts {
                 sheets,
@@ -746,7 +748,10 @@ impl WorkbookSource for XlsxBook {
             ));
         }
         if self.kept_state().dxf_lossy {
-            v.push("conditional formatting styles (unreadable or too large)".to_string());
+            v.push(
+                "conditional formatting and table column styles (unreadable or too large)"
+                    .to_string(),
+            );
         }
         for (i, e) in self.entries.iter().enumerate() {
             match e.kind {

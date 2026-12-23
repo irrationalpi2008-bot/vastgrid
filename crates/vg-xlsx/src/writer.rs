@@ -993,8 +993,12 @@ impl Writer<'_> {
                 let id = self.table_parts.len() + 1;
                 self.buf
                     .extend_from_slice(format!("<tablePart r:id=\"rId{next_rid}\"/>").as_bytes());
-                self.table_parts
-                    .push((part, next_rid, id, crate::tables::table_xml(&t, id)));
+                self.table_parts.push((
+                    part,
+                    next_rid,
+                    id,
+                    crate::tables::table_xml(&t, id, self.styles.dxfs.len()),
+                ));
                 next_rid += 1;
             }
             self.buf.extend_from_slice(b"</tableParts>");
@@ -1493,7 +1497,9 @@ fn write_inner(
         commented: Vec::new(),
     };
     w.styles.dxfs = match book.keep {
-        Some(k) if k.any_cond_formats() => k.dxfs.clone(),
+        Some(k) if k.any_cond_formats() || book.tables.iter().any(ListObject::uses_dxfs) => {
+            k.dxfs.clone()
+        }
         _ => Arc::default(),
     };
     let feeds: &[&dyn SheetFeed] = book.sheets;

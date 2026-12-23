@@ -364,6 +364,7 @@ fn comments_and_an_excel_table_share_the_sheet_relationships() {
         auto_filter: true,
         filter: Default::default(),
         removed_columns: Vec::new(),
+        dxfs: Default::default(),
         style: None,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -412,4 +413,126 @@ fn comments_and_an_excel_table_share_the_sheet_relationships() {
         "{:?}",
         b2.dropped_on_save()
     );
+}
+
+/// A one-sheet book whose table `T` (A1:B2) has column and table formatting: the `<dxf>`s of
+/// `STYLES` are `dataDxfId`/`headerRowDxfId` of its columns and table.
+fn table_with_dxfs() -> Vec<u8> {
+    let mut b = Book::new()
+        .sheet(
+            "Data",
+            sheet_with(r#"<tableParts count="1"><tablePart r:id="rId1"/></tableParts>"#),
+        )
+        .styles(STYLES);
+    b.sheet_rels.push((
+        0,
+        format!(r#"<Relationship Id="rId1" Type="{NS_R}/table" Target="../tables/table1.xml"/>"#),
+    ));
+    b.extra_overrides = r#"<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>"#.into();
+    b.extra_parts.push((
+        "xl/tables/table1.xml".into(),
+        format!(
+            r#"<table xmlns="{NS}" id="1" name="T" displayName="T" ref="A1:B2" headerRowDxfId="0" dataDxfId="1" tableBorderDxfId="0"><tableColumns count="2"><tableColumn id="1" name="7" dataDxfId="1" headerRowDxfId="0"/><tableColumn id="2" name="1" dataDxfId="0"/></tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>"#
+        )
+        .into_bytes(),
+    ));
+    b.build()
+}
+
+fn write_with_tables(book: &XlsxBook, keep: Option<&KeptParts>) -> Vec<u8> {
+    let metas = book.sheets();
+    let src = book.sheet(0);
+    let feed = vg_xlsx::TableFeed::new(&*src, metas[0].name.clone());
+    let refs: Vec<&dyn vg_core::SheetFeed> = vec![&feed];
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.xlsx");
+    write_workbook(
+        &p,
+        &WriteBook {
+            sheets: &refs,
+            styles: &book.styles(),
+            names: &[],
+            tables: &book.tables(),
+            keep,
+        },
+        &WriteOptions::default(),
+        &Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+    std::fs::read(&p).unwrap()
+}
+
+#[test]
+fn table_dxf_ids_survive_a_save_and_resolve_to_the_same_formats() {
+    let b = open_all(table_with_dxfs());
+    let t = &b.tables()[0];
+    assert_eq!(
+        (t.dxfs.header_row, t.dxfs.data, t.dxfs.table_border),
+        (Some(0), Some(1), Some(0))
+    );
+    assert_eq!(
+        (t.columns[0].data_dxf, t.columns[0].header_dxf),
+        (Some(1), Some(0))
+    );
+    assert_eq!(
+        (t.columns[1].data_dxf, t.columns[1].header_dxf),
+        (Some(0), None)
+    );
+    let d = b.dropped_on_save();
+    assert!(
+        !d.iter().any(|f| f.contains("table") || f.contains("dxf")),
+        "kept, so not reported: {d:?}"
+    );
+
+    // No sheet has a conditional format: the styles are kept for the table alone.
+    let kept = b.kept_parts();
+    assert!(!kept.has_cond_formats(0));
+    assert_eq!(kept.dxfs.len(), 2);
+    let out = write_with_tables(&b, Some(&kept));
+    let xml = part(&out, "xl/tables/table1.xml");
+    for want in [
+        r#"headerRowDxfId="0""#,
+        r#"dataDxfId="1""#,
+        r#"tableBorderDxfId="0""#,
+        r#"<tableColumn id="1" name="7" dataDxfId="1" headerRowDxfId="0"/>"#,
+        r#"<tableColumn id="2" name="1" dataDxfId="0"/>"#,
+    ] {
+        assert!(xml.contains(want), "{want} in {xml}");
+    }
+
+    // Reopened: the same ids, and the same `<dxf>` behind each of them.
+    let b2 = open_all(out.clone());
+    assert_eq!(b2.tables(), b.tables());
+    let k2 = b2.kept_parts();
+    assert_eq!(k2.dxfs, kept.dxfs);
+    let font_bold =
+        |k: &KeptParts, id: u32| String::from_utf8_lossy(&k.dxfs[id as usize]).contains("<b/>");
+    let t2 = &b2.tables()[0];
+    assert!(
+        font_bold(&k2, t2.dxfs.header_row.unwrap()),
+        "dxf 0 is the bold red font"
+    );
+    assert!(
+        !font_bold(&k2, t2.columns[0].data_dxf.unwrap()),
+        "dxf 1 is the number format"
+    );
+    assert!(part(&out, "xl/styles.xml").contains(r#"<dxfs count="2"><dxf><font><b/>"#));
+    assert!(!b2.dropped_on_save().iter().any(|f| f.contains("table")));
+    // A second round trip does not change the table part.
+    assert_eq!(
+        part(&write_with_tables(&b2, Some(&k2)), "xl/tables/table1.xml"),
+        xml
+    );
+}
+
+#[test]
+fn table_dxf_ids_without_styles_to_point_at_are_dropped() {
+    let b = open_all(table_with_dxfs());
+    // Saved without the kept `<dxf>` styles (a workbook not made from this file): an id would
+    // name some other format, or none, so it is not written.
+    let out = write_with_tables(&b, None);
+    let xml = part(&out, "xl/tables/table1.xml");
+    assert!(!xml.contains("DxfId"), "{xml}");
+    assert!(part(&out, "xl/styles.xml").contains(r#"<dxfs count="0"/>"#));
 }

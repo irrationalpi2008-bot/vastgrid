@@ -811,6 +811,20 @@ impl Document {
         if width > 0 {
             arrays::guard(&data, self.array_scan(), &rows, at.1..=at.1 + width - 1)?;
         }
+        // Pasting next to a table grows it (see the `autoexpand` module).
+        let growth = (width > 0 && !grid.is_empty())
+            .then(|| {
+                self.bulk_growth(
+                    sheet,
+                    CellRange {
+                        r0: at.0,
+                        r1: at.0 + grid.len() as u64 - 1,
+                        c0: at.1,
+                        c1: at.1 + width - 1,
+                    },
+                )
+            })
+            .flatten();
         let mut appended = data.overlay.appended;
         for &r in &rows {
             appended = appended.max(self.appended_for(&data, r)?);
@@ -855,8 +869,7 @@ impl Document {
             appended: (data.overlay.appended, appended),
         };
         self.apply(&cmd, true);
-        self.record(cmd);
-        Ok(())
+        self.record_with_growth(sheet, growth, cmd)
     }
 
     pub fn clear_range(&mut self, sheet: SheetId, range: CellRange) -> Result<(), DocError> {
@@ -1026,6 +1039,14 @@ impl Document {
             )));
         }
         let appended = self.appended_for(&data, last_needed)?;
+        // Filling next to a table grows it (see the `autoexpand` module).
+        let growth = self.bulk_growth(
+            sheet,
+            CellRange {
+                r0: range.r0 + 1,
+                ..range
+            },
+        );
         let backend = self.shared.backend.clone();
         let mut cmds = Vec::new();
         let mut changes = Vec::new();
@@ -1120,8 +1141,7 @@ impl Document {
         }
         let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
-        self.record(cmd);
-        Ok(())
+        self.record_with_growth(sheet, growth, cmd)
     }
 
     pub fn set_numfmt(
