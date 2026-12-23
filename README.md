@@ -52,11 +52,13 @@ What works today on `main`:
 
 **Files**
 - Open CSV and TSV of any size (delimiter detected; UTF-8 zero-copy, UTF-16 and legacy code pages
-  transcoded once), and XLSX workbooks (streamed, rows appear progressively; shared strings,
-  shared formulas, date detection from number formats, 1900 and 1904 date systems).
+  transcoded once), and XLSX workbooks (streamed, rows appear progressively, also for workbooks
+  with a huge shared-strings part; shared strings, shared formulas, date detection from number
+  formats, 1900 and 1904 date systems, defined names, Excel tables).
 - Open from the File menu, the command line, drag and drop, or *Open Recent*.
 - Save as CSV or as an Excel workbook (`.xlsx`). Saves are streamed to a temporary file and
-  atomically renamed, and run in the background with progress.
+  atomically renamed, and run in the background with progress. A workbook opened from XLSX keeps
+  its defined names, Excel tables, cell comments and conditional formatting when saved again.
 - Asks before closing a window with unsaved edits.
 - The CSV reader/indexer, the XLSX reader, the formula parser and the number-format and date code
   have cargo-fuzz targets that run nightly in CI.
@@ -97,39 +99,51 @@ What works today on `main`:
   Excel's formula reference updates (`#REF!` for deleted references) and undo.
 - Formulas with Excel semantics: operators and precedence, A1/range/whole-column references,
   array constants, error values and propagation, 15-significant-digit comparison and display, and
-  431 registered worksheet functions (math, statistics and distributions, text, logical, lookup
+  432 registered worksheet functions (math, statistics and distributions, text, logical, lookup
   including `XLOOKUP`/`XMATCH`, date and time, information, financial, engineering, database)
   plus the evaluator's own forms (`IF`, `OFFSET`, `INDIRECT`, ...). Dependency tracking with
   incremental recalculation; a "Calculating…" indicator in the status bar while it runs.
 - Excel 365 dynamic arrays: `SEQUENCE`, `FILTER`, `SORT`, `SORTBY`, `UNIQUE` and friends spill into
-  the cells below and to the right, and report `#SPILL!` when the target is blocked. `LET`,
+  the cells below and to the right, and report `#SPILL!` when the target is blocked; saving to
+  XLSX writes them back as dynamic-array formulas, so Excel spills them again. `LET`,
   `LAMBDA` and the lambda helpers (`MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, `MAKEARRAY`) work.
+- Workbook- and sheet-scoped defined names (references, constants, formulas, `LAMBDA`s) are read
+  from XLSX, evaluated, adjusted by row/column inserts and deletes, and saved again.
+- Excel tables and structured references (`Sales[Amount]`, `[@Qty]`, `Sales[[#Totals],[Qty]]`)
+  are read from and written to XLSX table parts; references follow inserted and deleted rows and
+  columns of the table.
+- `HYPERLINK` shows its friendly name (or the link text); the cell is not clickable.
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 
-**Known gaps** (see the [roadmap](docs/index.md#roadmap)): no charts or pivot tables. Saving an
-opened XLSX as XLSX carries over cell comments (legacy notes with their VML drawing) and
-conditional formatting (with the `dxf` styles it uses) unchanged, except on a sheet where rows or
-columns were inserted or deleted (their addresses moved, so they are dropped) and for threaded
-comments, extended conditional-format rules (x14 data-bar/icon-set extras) and notes that hold
-form controls. Charts, drawings, images, pivot tables, macros, embedded objects, data validation,
-merged cells, hyperlinks, tables, slicers and the like are dropped, and a warning lists each of them
-(per sheet where it applies) in the save confirmation before the file is written. Saving also
-fails above 1,048,576 rows (save as CSV instead), and writes spilled dynamic-array results as plain
-values rather than dynamic-array formulas ([#23](https://github.com/irrationalpi2008-bot/vastgrid/issues/23));
-no native macOS menu bar, partial screen-reader support; CJK and emoji text relies on fonts installed
-on the system (no colour emoji).
+**Known gaps** (see the [roadmap](docs/index.md#roadmap)): no charts or pivot tables; no 3D
+references (`Sheet1:Sheet3!A1`) or external-workbook references, and `GETPIVOTDATA`, `WEBSERVICE`,
+`IMAGE` and the `CUBE*` functions are not supported. Saving an opened XLSX as XLSX carries over
+cell comments (legacy notes with their VML drawing), conditional formatting (with the `dxf` styles
+it uses), defined names and Excel tables, except that comments and conditional formats are dropped
+on a sheet where rows or columns were inserted or deleted (their addresses moved) and that
+threaded comments, extended conditional-format rules (x14 data-bar/icon-set extras) and notes that
+hold form controls are not kept. A table keeps its name, range, columns, formulas, totals row,
+filter buttons and style, but not its filter and sort state or its column formatting, and typing
+directly below a table does not extend it. Charts, drawings, images, pivot tables, macros, embedded
+objects, data validation, merged cells, hyperlinks, slicers and the like are dropped, and a
+warning lists each of them (per sheet where it applies) in the save confirmation before the file
+is written. Files written by vastgrid have not yet been opened in a real Excel. Saving also fails
+above 1,048,576 rows (save as CSV instead); no native macOS menu bar, partial screen-reader
+support; CJK and emoji text is drawn with fonts found on the system (no colour emoji, weak
+shaping of complex scripts).
 
 **Limits worth knowing**
-- The XLSX memory budget (`ReadOptions::memory_budget`, 2 GiB recommended) is opt-in and off by
-  default: without it a very large workbook is read fully into memory. With it, a sheet that does
-  not fit is truncated at a row boundary and a warning says so.
+- The XLSX memory budget (`ReadOptions::memory_budget`) is on by default at 2 GiB for the whole
+  workbook: a sheet that does not fit is truncated at a row boundary and a warning says so (the
+  truncated rows are also listed as lost when saving). `ReadOptions` can raise it or turn it off.
 - Copy and cut of up to 100,000 cells are built on the UI thread (so formulas and formats can be
   pasted back); larger copies are built on a worker as plain text.
-- A big XLSX file's first rows appear after the first few thousand of its shared strings have been
-  parsed (the rest is read in the background); a corrupt `sharedStrings.xml` of more than 4 MB
-  can therefore be reported after the file has opened (as a warning and as a load error of the
-  sheets that need the strings) instead of failing the open.
+- The first rows of a big XLSX appear without waiting for all of its shared strings: a sheet waits
+  only for the blocks of 4,096 strings its rows use. `sharedStrings.xml` parts up to 4 MiB are
+  parsed before the file opens; for a bigger corrupt one the error is reported after the file has
+  opened (as a warning and as a load error of the sheets that need the strings) instead of
+  failing the open.
 
 ## Install
 
