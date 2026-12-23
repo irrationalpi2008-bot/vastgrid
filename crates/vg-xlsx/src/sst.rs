@@ -31,6 +31,8 @@ use vg_core::{Cancel, CoreError, Result};
 /// lookup cache. Only the last block of a table can be shorter.
 pub(crate) const SST_BLOCK: usize = 4096;
 const BLOCK_SHIFT: u32 = SST_BLOCK.trailing_zeros();
+/// Strings between two looks at the stop signals and the budget.
+const CHECK_EVERY: usize = 256;
 const BLOCK_MASK: usize = SST_BLOCK - 1;
 /// How often a waiting loader looks at the cancel flag.
 const WAIT_SLICE: Duration = Duration::from_millis(25);
@@ -72,6 +74,9 @@ pub(crate) enum Lookup {
 pub(crate) struct SstTable {
     inner: Mutex<Inner>,
     cv: Condvar,
+    /// The book's own stop signal for the parser (set when the open fails or nobody can read
+    /// the book any more), separate from the caller's `Cancel`, which the caller may share.
+    abort: Cancel,
 }
 
 impl SstTable {
@@ -83,7 +88,19 @@ impl SstTable {
                 status: Status::Running,
             }),
             cv: Condvar::new(),
+            abort: Cancel::new(),
         }
+    }
+
+    /// Stops the parser at its next check and wakes every waiter (they see a cancel).
+    pub fn abort(&self) {
+        self.abort.cancel();
+        let _g = self.inner.lock();
+        self.cv.notify_all();
+    }
+
+    fn stopped(&self, cancel: &Cancel) -> bool {
+        cancel.is_cancelled() || self.abort.is_cancelled()
     }
 
     /// Appends a block (all but the last block hold exactly [`SST_BLOCK`] ids).
@@ -147,7 +164,7 @@ impl SstTable {
     pub fn wait_finished(&self, cancel: &Cancel) {
         let mut g = self.inner.lock();
         while matches!(g.status, Status::Running) {
-            if cancel.is_cancelled() {
+            if self.stopped(cancel) {
                 return;
             }
             self.cv.wait_for(&mut g, WAIT_SLICE);
@@ -176,7 +193,7 @@ impl SstTable {
                     Status::Done(_) => return Lookup::Missing,
                     Status::Failed(e) => return Lookup::Failed(e.clone()),
                     Status::Running => {
-                        if cancel.is_cancelled() {
+                        if self.stopped(cancel) {
                             return Lookup::Failed(LoadErr::Cancelled);
                         }
                         self.cv.wait_for(&mut g, WAIT_SLICE);
@@ -193,6 +210,10 @@ pub(crate) struct BlockSink<'a> {
     budget: &'a Budget,
     table: &'a SstTable,
     cancel: &'a Cancel,
+    /// True when nobody can read the book any more (see [`spawn_parse`]).
+    abandoned: &'a dyn Fn() -> bool,
+    /// Strings pushed since the last stop check.
+    since_check: usize,
     /// Text of the strings of the current block, back to back, and where each one ends.
     text: String,
     ends: Vec<usize>,
@@ -206,12 +227,15 @@ impl<'a> BlockSink<'a> {
         budget: &'a Budget,
         table: &'a SstTable,
         cancel: &'a Cancel,
+        abandoned: &'a dyn Fn() -> bool,
     ) -> Self {
         BlockSink {
             pool,
             budget,
             table,
             cancel,
+            abandoned,
+            since_check: 0,
             text: String::new(),
             ends: Vec::with_capacity(SST_BLOCK),
             budget_stopped: false,
@@ -221,9 +245,7 @@ impl<'a> BlockSink<'a> {
     /// Interns the pending strings (within the budget) and publishes their ids. `false` when
     /// the budget refused one: the strings before it are published.
     fn flush(&mut self) -> Result<bool> {
-        if self.cancel.is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
+        self.check_stop()?;
         let mut ids = Vec::with_capacity(self.ends.len());
         let mut ok = true;
         {
@@ -251,6 +273,13 @@ impl<'a> BlockSink<'a> {
         Ok(ok)
     }
 
+    fn check_stop(&self) -> Result<()> {
+        if self.table.stopped(self.cancel) || (self.abandoned)() {
+            return Err(CoreError::Cancelled);
+        }
+        Ok(())
+    }
+
     /// Publishes the last, partial block.
     pub fn finish(&mut self) -> Result<()> {
         if self.ends.is_empty() {
@@ -265,7 +294,20 @@ impl SstSink for BlockSink<'_> {
         self.text.push_str(s);
         self.ends.push(self.text.len());
         if self.ends.len() == SST_BLOCK {
+            self.since_check = 0;
             return self.flush();
+        }
+        // Long runs of repeated strings add nothing to the pool, so the budget and the stop
+        // signals are also looked at every [`CHECK_EVERY`] strings.
+        self.since_check += 1;
+        if self.since_check >= CHECK_EVERY {
+            self.since_check = 0;
+            self.check_stop()?;
+            if self.budget.is_exhausted() {
+                self.flush()?;
+                self.budget_stopped = true;
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -284,8 +326,12 @@ impl Drop for FinishGuard {
 
 /// Parses one sharedStrings.xml stream into the book's pool and table and ends the table either
 /// way. Returns the error that ended it (the table keeps a copy).
-pub(crate) fn parse_into<R: Read>(book: &BookShared, r: R) -> Result<()> {
-    let mut sink = BlockSink::new(&book.pool, &book.budget, &book.sst, &book.cancel);
+pub(crate) fn parse_into<R: Read>(
+    book: &BookShared,
+    abandoned: &dyn Fn() -> bool,
+    r: R,
+) -> Result<()> {
+    let mut sink = BlockSink::new(&book.pool, &book.budget, &book.sst, &book.cancel, abandoned);
     let res = read_sst(r, &mut sink).and_then(|c| sink.finish().map(|()| c));
     // Strings of the last block are not charged yet.
     book.budget.charge_pool(&mut book.pool.write());
@@ -306,7 +352,9 @@ pub(crate) fn parse_into<R: Read>(book: &BookShared, r: R) -> Result<()> {
     }
 }
 
-/// Starts [`parse_into`] on its own thread, reading `part` from a package of its own.
+/// Starts [`parse_into`] on its own thread, reading `part` from a package of its own. The thread
+/// stops (and closes the file) when the table is aborted, the caller cancels, or it holds the
+/// only reference to the book (the book and every sheet were dropped).
 pub(crate) fn spawn_parse(book: Arc<BookShared>, part: String) -> Result<()> {
     std::thread::Builder::new()
         .name("vg-xlsx-sst".into())
@@ -314,8 +362,9 @@ pub(crate) fn spawn_parse(book: Arc<BookShared>, part: String) -> Result<()> {
             let _guard = FinishGuard(book.sst.clone());
             let res = (|| {
                 let mut pkg = Package::open(&book.src)?;
+                let alone = || Arc::strong_count(&book) <= 1;
                 let res = match pkg.open_part(&part, None)? {
-                    Some((r, _)) => parse_into(&book, r),
+                    Some((r, _)) => parse_into(&book, &alone, r),
                     None => {
                         book.sst.finish_empty();
                         Ok(())

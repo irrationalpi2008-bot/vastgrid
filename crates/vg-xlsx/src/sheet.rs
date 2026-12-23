@@ -486,7 +486,17 @@ pub(crate) fn spawn_load(sheet: Arc<XlsxSheet>, part: String) {
     let spawned = std::thread::Builder::new()
         .name("vg-xlsx-sheet".into())
         .spawn(move || match load(&s2, &part) {
-            Ok(None) => s2.finish(Ok(())),
+            // A sheet is complete only once the shared strings are fully read too (a consumer
+            // that sees every sheet complete may then ask `dropped_on_save` without blocking).
+            Ok(None) => {
+                s2.book.sst.wait_finished(&s2.book.cancel);
+                match s2.book.sst.failure() {
+                    Some(e) => s2.finish(Err(e.to_core())),
+                    // Cancelled while the strings were still being read.
+                    None if s2.book.sst.summary().is_none() => s2.finish(Err(CoreError::Cancelled)),
+                    None => s2.finish(Ok(())),
+                }
+            }
             Ok(Some(stop)) => s2.finish_truncated(stop),
             Err(e) => s2.finish(Err(e)),
         });

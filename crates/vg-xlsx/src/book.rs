@@ -688,7 +688,7 @@ mod tests {
         let budget = Budget::new(None);
         let table = SstTable::new();
         let cancel = vg_core::Cancel::new();
-        let mut sink = BlockSink::new(&pool, &budget, &table, &cancel);
+        let mut sink = BlockSink::new(&pool, &budget, &table, &cancel, &|| false);
         let info = read_sst(&xml[..], &mut sink).unwrap();
         sink.finish().unwrap();
         let mut cache = Vec::new();

@@ -110,53 +110,70 @@ fn corrupt_shared_strings_fail_the_open_without_hanging() {
 
 #[test]
 fn corrupt_shared_strings_found_after_the_first_rows_are_reported() {
-    // The sheet only needs the first strings; the corruption is far behind them. The open
-    // returns (or fails); either way nothing hangs, and a load that needs the lost strings
-    // fails with the parse error.
-    let mut items: Vec<String> = (0..20_000)
+    // 1000 rows use string 0 (the first rows are shown at once); the last row needs a string
+    // past the corruption, which lies behind a million good ones.
+    let mut items: Vec<String> = (0..1_000_000)
         .map(|i| format!("<si><t>s{i}</t></si>"))
         .collect();
     items.push("<!-- broken".to_string());
     let refs: Vec<&str> = items.iter().map(String::as_str).collect();
-    let d = r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" t="s"><v>19999</v></c></row><row r="3"><c r="A3" t="s"><v>20005</v></c></row>"#;
-    let bytes = Book::new().sst(&refs).sheet("S", sheet_xml(d, "")).build();
+    let mut d = String::new();
+    for r in 1..=1000u32 {
+        d.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+        ));
+    }
+    d.push_str(r#"<row r="1001"><c r="A1001" t="s"><v>1000005</v></c></row>"#);
+    let bytes = Book::new().sst(&refs).sheet("S", sheet_xml(&d, "")).build();
     within_timeout(move || {
-        if let Ok(book) = open_with(bytes, 0, None) {
-            let t = book.sheet_table(0);
-            let r = t.wait_loaded();
-            assert!(matches!(r, Err(CoreError::Parse(_))), "{r:?}");
-            assert_eq!(cell(&*t, 0, 0), text("s0"), "rows before the error stay");
-            assert!(book
-                .warnings()
-                .iter()
-                .any(|w| w.starts_with("shared strings could not be read")));
-        }
+        let book = open_with(bytes, 0, None).expect("the corruption is far behind the first rows");
+        let t = book.sheet_table(0);
+        let r = t.wait_loaded();
+        assert!(matches!(r, Err(CoreError::Parse(_))), "{r:?}");
+        assert!(!t.info().rows_exact);
+        assert_eq!(cell(&*t, 0, 0), text("s0"), "rows before the error stay");
+        let w = book.warnings();
+        assert!(
+            w.iter()
+                .any(|x| x.starts_with("shared strings could not be read")),
+            "{w:?}"
+        );
+        let d = book.dropped_on_save();
+        assert!(
+            d.iter().any(|x| x.starts_with("shared strings (could not")),
+            "{d:?}"
+        );
     });
 }
 
 #[test]
-fn cancel_while_a_sheet_waits_ends_the_load() {
-    // Strings are huge, so the parser is still busy when the cancel arrives.
-    let bytes = workbook(300_000, 150_000);
-    within_timeout(move || {
-        let cancel = Cancel::new();
-        let r = open_workbook_bytes(
-            bytes,
-            &ReadOptions {
-                sst_inline_limit: 0,
-                ..Default::default()
-            },
-            &cancel,
-            Arc::new(NoopNotifier),
+fn a_loaded_workbook_answers_dropped_on_save_at_once() {
+    // The sheet uses string 0 only; the part has a long unreferenced tail. The sheet is not
+    // reported complete before the strings are, so a consumer that waits for `rows_exact`
+    // (the app does, on its UI thread) never blocks in `dropped_on_save`.
+    let items: Vec<String> = (0..1_500_000)
+        .map(|i| format!("<si><t>shared string number {i}</t></si>"))
+        .collect();
+    let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+    let d = r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#;
+    let bytes = Book::new().sst(&refs).sheet("S", sheet_xml(d, "")).build();
+    let book = open_with(bytes, 0, None).unwrap();
+    let t = book.sheet_table(0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !t.info().rows_exact {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sheet never completed"
         );
-        cancel.cancel();
-        if let Ok(book) = r {
-            // Loaders and the parser see the flag; nothing blocks.
-            let _ = book.wait_all();
-            let _ = book.warnings();
-            let _ = book.dropped_on_save();
-        }
-    });
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let t0 = std::time::Instant::now();
+    let _ = book.dropped_on_save();
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        t0.elapsed()
+    );
 }
 
 #[test]

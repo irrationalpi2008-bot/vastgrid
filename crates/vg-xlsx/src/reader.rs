@@ -34,6 +34,17 @@ pub(crate) struct BookShared {
     pub warnings: Mutex<Vec<String>>,
 }
 
+/// Aborts the shared-strings parser unless disarmed.
+struct AbortOnDrop(Option<Arc<SstTable>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.abort();
+        }
+    }
+}
+
 impl BookShared {
     /// Warnings about sharedStrings.xml (known once it has been read).
     fn sst_warnings(&self) -> Vec<String> {
@@ -211,10 +222,14 @@ impl XlsxBook {
             cancel: cancel.clone(),
             warnings: Mutex::new(Vec::new()),
         });
+        // A failed open stops the strings parser (disarmed once the book exists).
+        let mut guard = AbortOnDrop(Some(shared.sst.clone()));
         match &st.sst_part {
             Some(p) => match pkg.open_part(p, None)? {
                 // Small part: parse it now; a corrupt one fails the open.
-                Some((r, size)) if size <= opts.sst_inline_limit => parse_into(&shared, r)?,
+                Some((r, size)) if size <= opts.sst_inline_limit => {
+                    parse_into(&shared, &|| false, r)?
+                }
                 // Big part: its own thread, so the first rows do not wait for all strings.
                 Some(_) => spawn_parse(shared.clone(), p.clone())?,
                 None => shared.sst.finish_empty(),
@@ -260,6 +275,7 @@ impl XlsxBook {
                 return Err(e.to_core());
             }
         }
+        guard.0 = None;
         Ok(book)
     }
 
@@ -420,7 +436,8 @@ impl WorkbookSource for XlsxBook {
     /// this loads (and waits for) every sheet not loaded yet; saving reads all sheets anyway.
     fn dropped_on_save(&self) -> Vec<String> {
         let mut v = self.pkg_features.clone();
-        self.shared.sst.wait_finished(&self.shared.cancel);
+        // Not waited for here: this runs on the UI thread once every sheet is loaded, and
+        // every worksheet loader ends only after the strings parser did.
         if let Some(info) = self.shared.sst.summary() {
             if info.counters.rich > 0 {
                 v.push(format!(
@@ -428,7 +445,12 @@ impl WorkbookSource for XlsxBook {
                     plural(info.counters.rich, "string", "strings")
                 ));
             }
-        } else if let Some(e) = self.shared.sst.failure() {
+        } else if let Some(e) = self
+            .shared
+            .sst
+            .failure()
+            .filter(|e| !matches!(e, LoadErr::Cancelled))
+        {
             v.push(format!(
                 "shared strings (could not be read: {})",
                 e.to_core()
