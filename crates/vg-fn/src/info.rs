@@ -26,7 +26,7 @@
 //!   cell reference.
 //! - `N` and `T` do not broadcast: an array or reference argument yields its top-left element.
 use crate::util::{lift, scalar, spec, text, to_int, to_num, to_text, R};
-use vg_core::{col_name, Arg, CallCtx, CellRef, ErrorKind, FnSpec, Registry, Value};
+use vg_core::{col_name, Arg, CallCtx, CellRef, ErrorKind, FnFlags, FnSpec, Registry, Value};
 
 /// Registers the information functions.
 pub fn register(r: &mut Registry) {
@@ -39,6 +39,15 @@ pub fn register(r: &mut Registry) {
     r.register(spec("ISERR", 1, 1, iserr));
     r.register(spec("ISNA", 1, 1, isna));
     r.register(spec("ISREF", 1, 1, isref));
+    r.register(FnSpec {
+        file_name: Some("_xlfn.ISFORMULA"),
+        flags: FnFlags::ARRAY_NATIVE,
+        ..spec("ISFORMULA", 1, 1, isformula)
+    });
+    r.register(FnSpec {
+        file_name: Some("_xlfn.FORMULATEXT"),
+        ..spec("FORMULATEXT", 1, 1, formulatext)
+    });
     r.register(spec("ISEVEN", 1, 1, iseven));
     r.register(spec("ISODD", 1, 1, isodd));
     r.register(spec("ERROR.TYPE", 1, 1, error_type));
@@ -98,11 +107,58 @@ fn iserr(c: &CallCtx<'_>, a: &[Arg]) -> Value {
 }
 
 fn isna(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    pred(c, a, |v| matches!(v, Value::Error(ErrorKind::NA)))
+    pred(c, a, |v| matches!(v, Value::Error(vg_core::ErrorKind::NA)))
 }
 
 fn isref(_c: &CallCtx<'_>, a: &[Arg]) -> Value {
     Value::Bool(matches!(a[0], Arg::Ref(_)))
+}
+
+/// Most cells ISFORMULA reports on at once (a whole column is 1,048,576).
+const MAX_FORMULA_CELLS: u64 = 2_000_000;
+
+/// ISFORMULA(reference): TRUE when the cell holds a formula. A multi-cell reference gives an
+/// array of the same shape. Anything that is not a reference => #VALUE!.
+fn isformula(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let Arg::Ref(sr) = &a[0] else {
+        return Value::Error(vg_core::ErrorKind::Value);
+    };
+    let g = sr.range;
+    let at = |row: u64, col: u32| c.ctx.formula_text(sr.sheet, CellRef { row, col }).is_some();
+    if g.r0 == g.r1 && g.c0 == g.c1 {
+        return Value::Bool(at(g.r0, g.c0));
+    }
+    let (rows, cols) = (g.r1 - g.r0 + 1, (g.c1 - g.c0 + 1) as u64);
+    if rows * cols > MAX_FORMULA_CELLS {
+        return Value::Error(vg_core::ErrorKind::Value);
+    }
+    let mut data = Vec::with_capacity((rows * cols) as usize);
+    for row in g.r0..=g.r1 {
+        for col in g.c0..=g.c1 {
+            data.push(Value::Bool(at(row, col)));
+        }
+    }
+    Value::Array(std::sync::Arc::new(vg_core::ArrayVal {
+        rows: rows as u32,
+        cols: cols as u32,
+        data,
+    }))
+}
+
+/// FORMULATEXT(reference): the formula of the (top-left) cell with its leading `=`; #N/A when the
+/// cell holds no formula, #VALUE! when the argument is not a reference.
+fn formulatext(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let Arg::Ref(sr) = &a[0] else {
+        return Value::Error(vg_core::ErrorKind::Value);
+    };
+    let at = CellRef {
+        row: sr.range.r0,
+        col: sr.range.c0,
+    };
+    match c.ctx.formula_text(sr.sheet, at) {
+        Some(f) => text(format!("={f}")),
+        None => Value::Error(vg_core::ErrorKind::NA),
+    }
 }
 
 /// Parity argument: numbers truncate, numeric text is parsed, bools and other text => #VALUE!.
@@ -132,9 +188,9 @@ fn error_type(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     lift(c, a, 1, &|v| match &v[0] {
         Value::Error(e) => match e.error_type_code() {
             Some(code) => Value::Number(code as f64),
-            None => Value::Error(ErrorKind::NA),
+            None => Value::Error(vg_core::ErrorKind::NA),
         },
-        _ => Value::Error(ErrorKind::NA),
+        _ => Value::Error(vg_core::ErrorKind::NA),
     })
 }
 
@@ -156,7 +212,7 @@ fn type_fn(c: &CallCtx<'_>, a: &[Arg]) -> Value {
 }
 
 fn na(_c: &CallCtx<'_>, _a: &[Arg]) -> Value {
-    Value::Error(ErrorKind::NA)
+    Value::Error(vg_core::ErrorKind::NA)
 }
 
 /// Top-left element of an argument without implicit intersection or broadcasting.
@@ -199,8 +255,8 @@ fn sheet(c: &CallCtx<'_>, a: &[Arg]) -> Value {
         Some(Arg::Val(v)) => match first_val(v) {
             Value::Error(e) => Value::Error(e),
             // Sheet names are not visible through EvalCtx.
-            Value::Text(_) => Value::Error(ErrorKind::NA),
-            _ => Value::Error(ErrorKind::Value),
+            Value::Text(_) => Value::Error(vg_core::ErrorKind::NA),
+            _ => Value::Error(vg_core::ErrorKind::Value),
         },
     }
 }
@@ -210,7 +266,7 @@ fn sheets(_c: &CallCtx<'_>, a: &[Arg]) -> Value {
         None | Some(Arg::Missing) | Some(Arg::Ref(_)) => Value::Number(1.0),
         Some(Arg::Val(v)) => match first_val(v) {
             Value::Error(e) => Value::Error(e),
-            _ => Value::Error(ErrorKind::Ref),
+            _ => Value::Error(vg_core::ErrorKind::Ref),
         },
     }
 }
@@ -238,7 +294,7 @@ fn cell_fn(c: &CallCtx<'_>, a: &[Arg]) -> Value {
             },
         )),
         Some(Arg::Val(Value::Error(e))) => return Value::Error(*e),
-        Some(Arg::Val(_)) => return Value::Error(ErrorKind::Value),
+        Some(Arg::Val(_)) => return Value::Error(vg_core::ErrorKind::Value),
     };
     let at = target.map_or(c.ctx.current().1, |t| t.1);
     match kind.as_str() {
@@ -250,7 +306,7 @@ fn cell_fn(c: &CallCtx<'_>, a: &[Arg]) -> Value {
                 Value::Empty => Value::Number(0.0),
                 v => v,
             },
-            None => Value::Error(ErrorKind::NA),
+            None => Value::Error(vg_core::ErrorKind::NA),
         },
         "type" => match target {
             Some((s, at)) => text(match c.ctx.value(s, at) {
@@ -258,12 +314,14 @@ fn cell_fn(c: &CallCtx<'_>, a: &[Arg]) -> Value {
                 Value::Text(_) => "l",
                 _ => "v",
             }),
-            None => Value::Error(ErrorKind::NA),
+            None => Value::Error(vg_core::ErrorKind::NA),
         },
         "filename" => text(""),
         "protect" => Value::Number(1.0),
-        "width" | "format" | "color" | "parentheses" | "prefix" => Value::Error(ErrorKind::NA),
-        _ => Value::Error(ErrorKind::Value),
+        "width" | "format" | "color" | "parentheses" | "prefix" => {
+            Value::Error(vg_core::ErrorKind::NA)
+        }
+        _ => Value::Error(vg_core::ErrorKind::Value),
     }
 }
 
@@ -281,8 +339,8 @@ fn info(c: &CallCtx<'_>, a: &[Arg]) -> Value {
             "recalc" => text("Automatic"),
             "release" => text("16.0"),
             "system" => text("pcdos"),
-            "memavail" | "memused" | "totmem" => Value::Error(ErrorKind::NA),
-            _ => Value::Error(ErrorKind::Value),
+            "memavail" | "memused" | "totmem" => Value::Error(vg_core::ErrorKind::NA),
+            _ => Value::Error(vg_core::ErrorKind::Value),
         }
     })
 }
@@ -360,6 +418,41 @@ mod tests {
         assert_eq!(m.call("ERROR.TYPE", &[e(Calc)]), vn(14.0));
         assert_eq!(m.call("ERROR.TYPE", &[n(1.0)]), ve(NA));
         assert_eq!(m.call("NA", &[]), ve(NA));
+    }
+
+    #[test]
+    fn isformula_formulatext() {
+        let mut m = Mock::new();
+        m.set("A1", vn(3.0))
+            .set("A2", vn(4.0))
+            .formula("A2", "A1+1");
+        m.formula("B1", "SUM(A1:A2)");
+        // Excel docs: ISFORMULA(reference) is TRUE for a cell holding a formula.
+        assert_eq!(m.call("ISFORMULA", &[r("A2")]), TR);
+        assert_eq!(m.call("ISFORMULA", &[r("A1")]), FA);
+        assert_eq!(
+            m.call("ISFORMULA", &[n(1.0)]),
+            Value::Error(vg_core::ErrorKind::Value)
+        );
+        let v = m.call("ISFORMULA", &[r("A1:B2")]);
+        let Value::Array(a) = v else { panic!("{v:?}") };
+        assert_eq!((a.rows, a.cols), (2, 2));
+        assert_eq!(a.data, vec![FA, TR, TR, FA]);
+        // Excel docs: FORMULATEXT shows the formula with its leading "=".
+        assert_eq!(m.call("FORMULATEXT", &[r("B1")]), vt("=SUM(A1:A2)"));
+        assert_eq!(
+            m.call("FORMULATEXT", &[r("A1")]),
+            Value::Error(vg_core::ErrorKind::NA)
+        );
+        assert_eq!(m.call("FORMULATEXT", &[r("B1:B3")]), vt("=SUM(A1:A2)"));
+        assert_eq!(
+            m.call("FORMULATEXT", &[t("x")]),
+            Value::Error(vg_core::ErrorKind::Value)
+        );
+        let Value::Array(col) = m.call("ISFORMULA", &[r("A:A")]) else {
+            panic!("whole column")
+        };
+        assert_eq!((col.rows, col.cols), (1_048_576, 1));
     }
 
     #[test]

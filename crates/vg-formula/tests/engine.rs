@@ -96,6 +96,57 @@ fn n(x: f64) -> Value {
 }
 
 #[test]
+fn isformula_and_formulatext_see_engine_formulas() {
+    let p = Prov::default();
+    p.set("A1", n(2.0));
+    let mut e = eng();
+    e.set_formula(S, at("B1"), "A1*10").unwrap();
+    e.set_formula(S, at("C1"), "ISFORMULA(B1)").unwrap();
+    e.set_formula(S, at("C2"), "ISFORMULA(A1)").unwrap();
+    e.set_formula(S, at("C3"), "FORMULATEXT(B1)").unwrap();
+    e.set_formula(S, at("C4"), "FORMULATEXT(A1)").unwrap();
+    assert_eq!(e.ensure(&p, S, at("C1")), Value::Bool(true));
+    assert_eq!(e.ensure(&p, S, at("C2")), Value::Bool(false));
+    assert_eq!(e.ensure(&p, S, at("C3")), Value::Text("=A1*10".into()));
+    // The text is the normalised print of the formula, not what was typed.
+    e.set_formula(S, at("D1"), "sum( a1:a3 )+b1").unwrap();
+    e.set_formula(S, at("D2"), "FORMULATEXT(D1)").unwrap();
+    assert_eq!(
+        e.ensure(&p, S, at("D2")),
+        Value::Text("=SUM(A1:A3)+B1".into())
+    );
+    // Display form: spill references, the implicit-intersection operator and General numbers.
+    e.set_dynamic_arrays(true);
+    e.set_formula(S, at("H1"), "SEQUENCE(2)").unwrap();
+    e.set_formula(S, at("H2"), "SUM(H1#)").unwrap();
+    e.set_formula(S, at("H3"), "FORMULATEXT(H2)").unwrap();
+    e.set_formula(S, at("I1"), "@A1:A3+1E+20+0.1+1.5E-7")
+        .unwrap();
+    e.set_formula(S, at("I2"), "FORMULATEXT(I1)").unwrap();
+    assert_eq!(e.ensure(&p, S, at("H3")), Value::Text("=SUM(H1#)".into()));
+    assert_eq!(
+        e.ensure(&p, S, at("I2")),
+        Value::Text("=@A1:A3+1E+20+0.1+1.5E-07".into())
+    );
+    // The stored (file) spelling is unchanged.
+    assert_eq!(e.formula_text(S, at("H2")).as_deref(), Some("SUM(H1#)"));
+    // Unverified: cells inside a spill range other than the anchor hold no formula of their own.
+    e.set_dynamic_arrays(true);
+    e.set_formula(S, at("F1"), "SEQUENCE(3)").unwrap();
+    e.set_formula(S, at("G1"), "ISFORMULA(F2)").unwrap();
+    e.set_formula(S, at("G2"), "FORMULATEXT(F2)").unwrap();
+    assert_eq!(e.ensure(&p, S, at("G1")), Value::Bool(false));
+    assert_eq!(
+        e.ensure(&p, S, at("G2")),
+        Value::Error(vg_core::ErrorKind::NA)
+    );
+    assert_eq!(
+        e.ensure(&p, S, at("C4")),
+        Value::Error(vg_core::ErrorKind::NA)
+    );
+}
+
+#[test]
 fn simple_and_mark_changed() {
     let p = Prov::default();
     p.set("A1", n(2.0));

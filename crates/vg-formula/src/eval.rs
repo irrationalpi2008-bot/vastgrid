@@ -37,6 +37,11 @@ pub(crate) trait Host {
     fn spill_range(&self, _ev: &Ev<'_>, _s: SheetId, _at: CellRef) -> Option<CellRange> {
         None
     }
+    /// Formula text of the cell (no leading `=`); None when it holds no formula or the host does
+    /// not track formulas. May flag `ev` as aborted when the answer is not available yet.
+    fn formula_text(&self, _ev: &Ev<'_>, _s: SheetId, _at: CellRef) -> Option<String> {
+        None
+    }
 }
 
 /// Host over a bare `CellProvider`.
@@ -1545,6 +1550,9 @@ impl EvalCtx for SkipSubtotals<'_, '_> {
     fn used_range(&self, sheet: SheetId) -> CellRange {
         self.ev.used_range(sheet)
     }
+    fn formula_text(&self, sheet: SheetId, at: CellRef) -> Option<String> {
+        self.ev.formula_text(sheet, at)
+    }
     fn rand(&self) -> f64 {
         self.ev.rand()
     }
@@ -1765,6 +1773,9 @@ impl EvalCtx for Ev<'_> {
     }
     fn cancelled(&self) -> bool {
         self.cancel.is_some_and(Cancel::is_cancelled)
+    }
+    fn formula_text(&self, sheet: SheetId, at: CellRef) -> Option<String> {
+        self.host.formula_text(self, sheet, at)
     }
 }
 

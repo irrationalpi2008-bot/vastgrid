@@ -59,6 +59,8 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 crc32fast = "1"
 quick-xml = "0.37"
 libm = "0.2"
+# Linear-time regular expressions (REGEXTEST / REGEXEXTRACT / REGEXREPLACE in vg-fn).
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 rustc-hash = "2"
 smallvec = "1"
 parking_lot = "0.12"

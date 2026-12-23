@@ -13,6 +13,8 @@ pub struct Mock {
     pub cells: BTreeMap<(u32, u64, u32), Value>,
     pub cur: (SheetId, CellRef),
     pub now: f64,
+    /// Formula text (without `=`) of cells on sheet 0, as `(row, col)`.
+    pub formulas: BTreeMap<(u64, u32), String>,
 }
 
 impl Default for Mock {
@@ -22,6 +24,7 @@ impl Default for Mock {
             cur: (SheetId(0), CellRef { row: 99, col: 9 }),
             // 2024-03-15 12:00:00
             now: 45366.5,
+            formulas: BTreeMap::new(),
         }
     }
 }
@@ -34,6 +37,12 @@ impl Mock {
     pub fn set(&mut self, a1: &str, v: Value) -> &mut Self {
         let p = parse_a1(a1).expect("bad A1");
         self.cells.insert((0, p.row, p.col), v);
+        self
+    }
+    /// Marks "A1" (sheet 0) as holding the formula `text` (no leading `=`).
+    pub fn formula(&mut self, a1: &str, text: &str) -> &mut Self {
+        let p = parse_a1(a1).expect("bad A1");
+        self.formulas.insert((p.row, p.col), text.to_string());
         self
     }
     /// Fills a column starting at `a1` downwards.
@@ -125,6 +134,13 @@ impl EvalCtx for Mock {
     }
     fn cancelled(&self) -> bool {
         false
+    }
+    fn formula_text(&self, sheet: SheetId, at: CellRef) -> Option<String> {
+        if sheet.0 == 0 {
+            self.formulas.get(&(at.row, at.col)).cloned()
+        } else {
+            None
+        }
     }
 }
 

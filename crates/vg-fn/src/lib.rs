@@ -6,6 +6,7 @@ use vg_core::Registry;
 
 pub mod util;
 
+pub mod complex;
 pub mod database;
 pub mod datetime;
 pub mod dynarray;
@@ -16,6 +17,7 @@ pub mod info;
 pub mod logical;
 pub mod lookup;
 pub mod math;
+pub mod regexfn;
 pub mod stat;
 pub mod statdist;
 pub mod text;
@@ -28,6 +30,7 @@ pub fn default_registry() -> Registry {
     math::register(&mut r);
     stat::register(&mut r);
     text::register(&mut r);
+    regexfn::register(&mut r);
     logical::register(&mut r);
     info::register(&mut r);
     datetime::register(&mut r);
@@ -35,6 +38,7 @@ pub fn default_registry() -> Registry {
     dynarray::register(&mut r);
     finance::register(&mut r);
     engineering::register(&mut r);
+    complex::register(&mut r);
     database::register(&mut r);
     statdist::register(&mut r);
     r

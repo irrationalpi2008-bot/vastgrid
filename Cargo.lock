@@ -3812,6 +3812,7 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "proptest",
+ "regex",
  "vg-core",
  "vg-datetime",
  "vg-numfmt",

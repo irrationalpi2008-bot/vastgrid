@@ -543,6 +543,17 @@ impl ParHost<'_> {
 }
 
 impl Host for ParHost<'_> {
+    fn formula_text(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Option<String> {
+        if let Some(fc) = self.cells.get(&(s, at)) {
+            return Some(crate::print_display(&fc.expr));
+        }
+        if self.blocks.iter().any(|(bs, r)| *bs == s && r.contains(at)) {
+            // Block text needs the sequential engine: abort so it retries there.
+            self.fail(ev);
+        }
+        None
+    }
+
     fn cell(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Value {
         if let Some(fc) = self.cells.get(&(s, at)) {
             return match (&fc.value, fc.dirty) {
@@ -790,6 +801,10 @@ impl EHost<'_> {
 }
 
 impl Host for EHost<'_> {
+    fn formula_text(&self, _ev: &Ev<'_>, s: SheetId, at: CellRef) -> Option<String> {
+        self.e.formula_display(s, at)
+    }
+
     fn is_subtotal_cell(&self, s: SheetId, at: CellRef) -> bool {
         self.is_subtotal_cell_impl(s, at.row, at.col)
     }
@@ -3046,6 +3061,21 @@ impl EngineImpl {
         }
         self.block_at(s, at)
             .is_some_and(|(_, b)| is_subtotal_expr(&b.expr))
+    }
+
+    /// Formula as FORMULATEXT shows it (without `=`): printed from the parsed formula in display
+    /// form (upper-case names, `A1#`, `@x`, General number format); block cells are shifted
+    /// from their template.
+    pub(crate) fn formula_display(&self, s: SheetId, at: CellRef) -> Option<String> {
+        if let Some(fc) = self.cells.get(&(s, at)) {
+            return Some(crate::print_display(&fc.expr));
+        }
+        let (_, b) = self.block_at(s, at)?;
+        let dr = at.row as i64 - b.origin.row as i64;
+        let dc = at.col as i64 - b.origin.col as i64;
+        Some(crate::print_display(&crate::shift::shift_expr(
+            &b.expr, dr, dc,
+        )))
     }
 
     pub(crate) fn formula_text(&self, s: SheetId, at: CellRef) -> Option<String> {

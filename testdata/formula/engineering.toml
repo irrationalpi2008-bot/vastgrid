@@ -1589,3 +1589,15 @@ formula = "BESSELK(\"a\",1)"
 expected = "#VALUE!"
 status = "verified"
 note = "nonnumeric => #VALUE! (documented)"
+
+[[case]]
+formula = "IMSQRT(\"-4\")"
+expected = "2i"
+status = "unverified"
+note = "principal square root of a negative real; not in the documentation"
+
+[[case]]
+formula = "IMPOWER(\"2+3i\",3)"
+expected = "-46+9.00000000000001i"
+status = "verified"
+note = "Microsoft docs example (polar-form rounding noise)"

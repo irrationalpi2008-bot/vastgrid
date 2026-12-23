@@ -51,6 +51,10 @@ pub fn register(r: &mut Registry) {
     r.register(x(spec("VAR.S", 1, 255, f_var_s), "_xlfn.VAR.S"));
     r.register(x(spec("VAR.P", 1, 255, f_var_p), "_xlfn.VAR.P"));
     r.register(spec("VARP", 1, 255, f_var_p));
+    r.register(spec("STDEVA", 1, 255, f_stdeva));
+    r.register(spec("STDEVPA", 1, 255, f_stdevpa));
+    r.register(spec("VARA", 1, 255, f_vara));
+    r.register(spec("VARPA", 1, 255, f_varpa));
     r.register(spec("LARGE", 2, 2, f_large));
     r.register(spec("SMALL", 2, 2, f_small));
     r.register(spec("RANK", 2, 3, f_rank_eq));
@@ -433,6 +437,24 @@ fn f_stdev_s(c: &CallCtx<'_>, a: &[Arg]) -> Value {
 
 fn f_stdev_p(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     r2v(stdev(&try_v!(nums(c, a, false)), false))
+}
+
+/// STDEVA / STDEVPA / VARA / VARPA: like STDEV/STDEVP/VAR/VARP but text in ranges counts as 0
+/// and TRUE/FALSE as 1/0 (as AVERAGEA).
+fn f_stdeva(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    r2v(stdev(&try_v!(nums_a(c, a)), true))
+}
+
+fn f_stdevpa(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    r2v(stdev(&try_v!(nums_a(c, a)), false))
+}
+
+fn f_vara(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    r2v(var(&try_v!(nums_a(c, a)), true))
+}
+
+fn f_varpa(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    r2v(var(&try_v!(nums_a(c, a)), false))
 }
 
 fn f_var_s(c: &CallCtx<'_>, a: &[Arg]) -> Value {
@@ -1501,6 +1523,39 @@ mod tests {
         assert_num(m.call("AVERAGE", &[r("D1:D5")]), 7.0);
         m.set("E1", vb(true));
         assert_num(m.call("MAXA", &[r("C2:C5"), r("E1")]), 1.0);
+    }
+
+    #[test]
+    fn dispersion_a_variants() {
+        // Excel docs, STDEVA/VARA sample: strength of 10 tools in column A; same data as STDEV.
+        let mut m = Mock::new();
+        let s = [
+            1345.0, 1301.0, 1368.0, 1322.0, 1310.0, 1370.0, 1318.0, 1350.0, 1303.0, 1299.0,
+        ];
+        m.col("A1", s.iter().map(|x| vn(*x)).collect());
+        assert_num(m.call("STDEVA", &[r("A1:A10")]), 27.463915719843);
+        assert_num(m.call("STDEVPA", &[r("A1:A10")]), 26.054558142482);
+        assert_num(m.call("VARA", &[r("A1:A10")]), 754.266666666667);
+        assert_num(m.call("VARPA", &[r("A1:A10")]), 678.84);
+        // Text and FALSE in a range count as 0, TRUE as 1; STDEV ignores them.
+        let mut m = Mock::new();
+        m.col(
+            "A1",
+            vec![vn(2.0), vt("x"), vn(4.0), b_val(true), b_val(false)],
+        );
+        // data 2,0,4,1,0: mean 1.4, devsq 9.2 + ... = 0.36+1.96+6.76+0.16+1.96 = 11.2
+        assert_num(m.call("VARA", &[r("A1:A5")]), 2.8);
+        assert_num(m.call("VARPA", &[r("A1:A5")]), 2.24);
+        assert_num(m.call("VAR", &[r("A1:A5")]), 2.0);
+        assert_eq!(m.call("VARA", &[n(1.0)]), ve(Div0));
+        assert_num(m.call("STDEVPA", &[n(1.0)]), 0.0);
+        assert_eq!(m.call("STDEVA", &[r("Z1:Z3")]), ve(Div0));
+        m.set("B1", ve(NA));
+        assert_eq!(m.call("VARA", &[r("B1:B2")]), ve(NA));
+    }
+
+    fn b_val(x: bool) -> vg_core::Value {
+        vg_core::Value::Bool(x)
     }
 
     #[test]
