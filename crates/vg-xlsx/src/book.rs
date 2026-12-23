@@ -1,11 +1,9 @@
 //! Workbook-level parts: workbook.xml (sheets, props, defined names), styles.xml and
 //! sharedStrings.xml.
-use crate::budget::Budget;
 use crate::datefmt::numfmt_is_date;
 use crate::keep::{Capture, RawCapture, DXF_STOP, MAX_CF_BYTES};
 use crate::opc::{attr, truthy, xml_err, xml_reader, Package, Rel};
 use crate::shift::strip_xlfn;
-use crate::store::StringPool;
 use crate::util::{decode_text, utf16_len};
 use quick_xml::events::{BytesStart, Event};
 use rustc_hash::FxHashMap;
@@ -524,49 +522,32 @@ fn build_styles(
     }
 }
 
-/// Shared strings: returns sst index -> pool id, plus diagnostic counters.
-pub(crate) struct SstInfo {
-    pub ids: Vec<u32>,
+/// Diagnostic counters of one sharedStrings.xml read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SstCounters {
     pub rich: usize,
     pub too_long: usize,
     pub truncated: usize,
-    /// The memory budget refused a string: `ids` holds only the strings read before it.
-    pub budget_stopped: bool,
 }
 
-/// Reads sharedStrings.xml into `pool` within `budget` (strings and the index -> id table are
-/// charged as they grow; reading stops at the first string the budget refuses).
-pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool, budget: &Budget) -> Result<SstInfo> {
+/// Receives the shared strings in order (see [`crate::sst::BlockSink`]).
+pub(crate) trait SstSink {
+    /// Takes the next string. `Ok(false)` stops the read (the memory budget refused it).
+    fn push(&mut self, s: &str) -> Result<bool>;
+}
+
+/// Reads sharedStrings.xml and hands every string, in index order, to `sink` (rich-text runs
+/// are concatenated, phonetic runs dropped). Stops at the first string the sink refuses.
+pub(crate) fn read_sst<R: Read>(r: R, sink: &mut impl SstSink) -> Result<SstCounters> {
     let mut x = xml_reader(r);
     let mut buf = Vec::new();
-    let mut info = SstInfo {
-        ids: Vec::new(),
-        rich: 0,
-        too_long: 0,
-        truncated: 0,
-        budget_stopped: false,
-    };
-    let mut ids_cap = 0usize;
-    // Charges the growth of the index -> id table (4 bytes per slot).
-    let mut charge_ids = |ids: &Vec<u32>| {
-        if ids.capacity() != ids_cap {
-            budget.charge((ids.capacity() as isize - ids_cap as isize) * 4);
-            ids_cap = ids.capacity();
-        }
-    };
+    let mut info = SstCounters::default();
     let mut text: Vec<u8> = Vec::new();
     let (mut in_si, mut in_t, mut rph, mut rich) = (false, false, 0u32, false);
     loop {
         let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
         match ev {
             Event::Start(ref e) => match e.local_name().as_ref() {
-                b"sst" => {
-                    let n: usize = attr(e, b"uniqueCount")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
-                    info.ids.reserve(n.min(1 << 20));
-                    charge_ids(&info.ids);
-                }
                 b"si" => {
                     in_si = true;
                     rich = false;
@@ -579,12 +560,9 @@ pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool, budget: &Budget) ->
             },
             Event::Empty(ref e) => match e.local_name().as_ref() {
                 b"si" => {
-                    let Some(id) = budget.intern(pool, "") else {
-                        info.budget_stopped = true;
+                    if !sink.push("")? {
                         break;
-                    };
-                    info.ids.push(id);
-                    charge_ids(&info.ids);
+                    }
                 }
                 b"rPr" if in_si => rich = true,
                 _ => {}
@@ -612,12 +590,9 @@ pub(crate) fn read_sst<R: Read>(r: R, pool: &mut StringPool, budget: &Budget) ->
                         info.too_long += 1;
                     }
                     info.rich += rich as usize;
-                    let Some(id) = budget.intern(pool, &s) else {
-                        info.budget_stopped = true;
+                    if !sink.push(&s)? {
                         break;
-                    };
-                    info.ids.push(id);
-                    charge_ids(&info.ids);
+                    }
                     in_si = false;
                     in_t = false;
                 }
@@ -708,6 +683,9 @@ pub(crate) fn read_dynamic_cm<R: std::io::Read>(r: R) -> Result<Vec<bool>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::Budget;
+    use crate::sst::{BlockSink, Lookup, SstTable};
+    use crate::store::StringPool;
 
     #[test]
     fn rgb_never_panics_on_non_ascii() {
@@ -769,14 +747,27 @@ mod tests {
 <si/>
 <si><t>plain</t></si>
 </sst>"#;
-        let mut pool = StringPool::default();
-        let info = read_sst(&xml[..], &mut pool, &Budget::new(None)).unwrap();
-        let got: Vec<&str> = info.ids.iter().map(|&i| pool.get(i)).collect();
+        let pool = parking_lot::RwLock::new(StringPool::default());
+        let budget = Budget::new(None);
+        let table = SstTable::new();
+        let cancel = vg_core::Cancel::new();
+        let mut sink = BlockSink::new(&pool, &budget, &table, &cancel, &|| false);
+        let info = read_sst(&xml[..], &mut sink).unwrap();
+        sink.finish().unwrap();
+        let mut cache = Vec::new();
+        let ids: Vec<u32> = (0..5)
+            .map(|i| match table.get(i, &mut cache, &cancel) {
+                Lookup::Id(id) => id,
+                _ => panic!("missing {i}"),
+            })
+            .collect();
+        let pool = pool.read();
+        let got: Vec<&str> = ids.iter().map(|&i| pool.get(i)).collect();
         assert_eq!(
             got,
             vec!["plain", "bold ", "line\rbreak & more", "", "plain"]
         );
-        assert_eq!(info.ids[0], info.ids[4], "deduplicated");
+        assert_eq!(ids[0], ids[4], "deduplicated");
         assert_eq!(info.rich, 1);
     }
 }

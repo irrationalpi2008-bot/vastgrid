@@ -1,11 +1,10 @@
 //! `XlsxBook`: workbook structure, lazy per-sheet loading and dropped-feature detection.
-use crate::book::{
-    read_dynamic_cm, read_sst, read_structure, read_styles, SheetEntry, SheetKind, Styles,
-};
+use crate::book::{read_dynamic_cm, read_structure, read_styles, SheetEntry, SheetKind, Styles};
 use crate::budget::{Budget, BudgetStop};
 use crate::keep::{KeptComments, KeptParts, KeptSheet, MAX_KEPT_TOTAL};
 use crate::opc::{Package, Source};
 use crate::sheet::{spawn_load, LoadErr, XlsxSheet};
+use crate::sst::{parse_into, spawn_parse, SstSummary, SstTable};
 use crate::store::StringPool;
 use crate::ReadOptions;
 use parking_lot::{Mutex, RwLock};
@@ -22,9 +21,8 @@ use vg_core::{
 pub(crate) struct BookShared {
     pub src: Source,
     pub pool: RwLock<StringPool>,
-    pub sst: Vec<u32>,
-    /// False when the memory budget stopped reading sharedStrings.xml.
-    pub sst_complete: bool,
+    /// sst index -> pool id; filled while sharedStrings.xml is parsed (see `crate::sst`).
+    pub sst: Arc<SstTable>,
     pub styles: Styles,
     /// Per `cm` value (1-based): does it point at a dynamic-array metadata record?
     pub dynamic_cm: Vec<bool>,
@@ -36,6 +34,59 @@ pub(crate) struct BookShared {
     pub notify: Arc<dyn Notifier>,
     pub cancel: Cancel,
     pub warnings: Mutex<Vec<String>>,
+}
+
+/// Aborts the shared-strings parser unless disarmed.
+struct AbortOnDrop(Option<Arc<SstTable>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.abort();
+        }
+    }
+}
+
+impl BookShared {
+    /// Warnings about sharedStrings.xml (known once it has been read).
+    fn sst_warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if let Some(e) = self.sst.failure() {
+            if !matches!(e, LoadErr::Cancelled) {
+                w.push(format!("shared strings could not be read: {}", e.to_core()));
+            }
+            return w;
+        }
+        let Some(SstSummary {
+            count,
+            counters,
+            budget_stopped,
+        }) = self.sst.summary()
+        else {
+            return w;
+        };
+        if budget_stopped {
+            w.push(format!(
+                "shared strings: stopped after {} strings because the workbook \
+                 memory budget ({}) was reached; no sheet rows can be loaded",
+                crate::budget::fmt_count(count as u64),
+                crate::budget::fmt_bytes(self.budget.limit().unwrap_or(0))
+            ));
+        }
+        if counters.too_long > 0 {
+            w.push(format!(
+                "{} shared strings are longer than 32,767 characters (kept; Excel truncates them)",
+                counters.too_long
+            ));
+        }
+        if counters.truncated > 0 {
+            w.push(format!(
+                "{} oversized shared strings were truncated",
+                counters.truncated
+            ));
+        }
+        w
+    }
 }
 
 /// A loaded workbook: one columnar in-memory store per sheet, filled by background loaders.
@@ -291,49 +342,37 @@ impl XlsxBook {
             },
             None => Vec::new(),
         };
-        let mut pool = StringPool::default();
         let budget = Budget::new(opts.memory_budget);
-        let mut sst_complete = true;
-        let mut warnings = Vec::new();
         let mut pkg_features = package_features(&pkg);
         pkg_features.extend(styles.features.iter().cloned());
-        let sst = match &st.sst_part {
+        let shared = Arc::new(BookShared {
+            src,
+            pool: RwLock::new(StringPool::default()),
+            sst: Arc::new(SstTable::new()),
+            styles,
+            dynamic_cm,
+            date_system: st.props.date_system,
+            max_cells: opts.max_cells,
+            cells: AtomicU64::new(0),
+            budget,
+            notify,
+            cancel: cancel.clone(),
+            warnings: Mutex::new(Vec::new()),
+        });
+        // A failed open stops the strings parser (disarmed once the book exists).
+        let mut guard = AbortOnDrop(Some(shared.sst.clone()));
+        match &st.sst_part {
             Some(p) => match pkg.open_part(p, None)? {
-                Some((r, _)) => {
-                    let info = read_sst(r, &mut pool, &budget)?;
-                    if info.budget_stopped {
-                        sst_complete = false;
-                        warnings.push(format!(
-                            "shared strings: stopped after {} strings because the workbook \
-                             memory budget ({}) was reached; no sheet rows can be loaded",
-                            crate::budget::fmt_count(info.ids.len() as u64),
-                            crate::budget::fmt_bytes(budget.limit().unwrap_or(0))
-                        ));
-                    }
-                    if info.too_long > 0 {
-                        warnings.push(format!(
-                            "{} shared strings are longer than 32,767 characters (kept; Excel truncates them)",
-                            info.too_long
-                        ));
-                    }
-                    if info.truncated > 0 {
-                        warnings.push(format!(
-                            "{} oversized shared strings were truncated",
-                            info.truncated
-                        ));
-                    }
-                    if info.rich > 0 {
-                        pkg_features.push(format!(
-                            "rich text formatting in {}",
-                            plural(info.rich, "string", "strings")
-                        ));
-                    }
-                    info.ids
+                // Small part: parse it now; a corrupt one fails the open.
+                Some((r, size)) if size <= opts.sst_inline_limit => {
+                    parse_into(&shared, &|| false, r)?
                 }
-                None => Vec::new(),
+                // Big part: its own thread, so the first rows do not wait for all strings.
+                Some(_) => spawn_parse(shared.clone(), p.clone())?,
+                None => shared.sst.finish_empty(),
             },
-            None => Vec::new(),
-        };
+            None => shared.sst.finish_empty(),
+        }
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
@@ -349,22 +388,6 @@ impl XlsxBook {
             }
             rel_features.push(f);
         }
-        budget.charge_pool(&mut pool);
-        let shared = Arc::new(BookShared {
-            src,
-            pool: RwLock::new(pool),
-            sst,
-            sst_complete,
-            styles,
-            dynamic_cm,
-            date_system: st.props.date_system,
-            max_cells: opts.max_cells,
-            cells: AtomicU64::new(0),
-            budget,
-            notify,
-            cancel: cancel.clone(),
-            warnings: Mutex::new(warnings),
-        });
         let book = XlsxBook {
             shared,
             tables: st.sheets.iter().map(|_| OnceLock::new()).collect(),
@@ -385,7 +408,13 @@ impl XlsxBook {
             if let Some(e @ (LoadErr::Cancelled | LoadErr::Unsupported(_))) = s0.wait_first_rows() {
                 return Err(e.to_core());
             }
+            // A corrupt sharedStrings.xml that was parsed in the background fails the open when
+            // it is already known by now (later, it shows up as a warning and as load errors).
+            if let Some(e) = book.shared.sst.failure() {
+                return Err(e.to_core());
+            }
         }
+        guard.0 = None;
         Ok(book)
     }
 
@@ -471,6 +500,8 @@ impl XlsxBook {
         for i in 0..self.entries.len() {
             self.sheet_table(i).wait_loaded()?;
         }
+        // A sheet that uses no shared strings can finish before the strings parser does.
+        self.shared.sst.wait_finished(&self.shared.cancel);
         Ok(())
     }
 
@@ -478,7 +509,7 @@ impl XlsxBook {
     /// every sheet started so far.
     pub fn memory_bytes(&self) -> usize {
         self.shared.pool.read().bytes()
-            + self.shared.sst.capacity() * 4
+            + self.shared.sst.bytes()
             + self.kept_bytes.load(std::sync::atomic::Ordering::Acquire)
             + self
                 .tables
@@ -491,7 +522,15 @@ impl XlsxBook {
     /// Non-fatal problems found so far (over-long strings, sheets that failed to load, sheets
     /// truncated by the memory budget, ...), as user-facing sentences.
     pub fn warnings(&self) -> Vec<String> {
-        self.shared.warnings.lock().clone()
+        // Once the budget is exhausted the strings parser stops at its next block (it interns
+        // nothing more), so this wait is short: it makes the budget warning appear together
+        // with the sheet stops it explains.
+        if self.shared.budget.is_exhausted() {
+            self.shared.sst.wait_finished(&self.shared.cancel);
+        }
+        let mut w = self.shared.sst_warnings();
+        w.extend(self.shared.warnings.lock().iter().cloned());
+        w
     }
 
     /// The first sheet whose load was stopped by `ReadOptions::memory_budget`, if any. Once this
@@ -591,6 +630,26 @@ impl WorkbookSource for XlsxBook {
     /// this loads (and waits for) every sheet not loaded yet; saving reads all sheets anyway.
     fn dropped_on_save(&self) -> Vec<String> {
         let mut v = self.pkg_features.clone();
+        // Not waited for here: this runs on the UI thread once every sheet is loaded, and
+        // every worksheet loader ends only after the strings parser did.
+        if let Some(info) = self.shared.sst.summary() {
+            if info.counters.rich > 0 {
+                v.push(format!(
+                    "rich text formatting in {}",
+                    plural(info.counters.rich, "string", "strings")
+                ));
+            }
+        } else if let Some(e) = self
+            .shared
+            .sst
+            .failure()
+            .filter(|e| !matches!(e, LoadErr::Cancelled))
+        {
+            v.push(format!(
+                "shared strings (could not be read: {})",
+                e.to_core()
+            ));
+        }
         for (i, e) in self.entries.iter().enumerate() {
             match e.kind {
                 SheetKind::Chart => v.push(format!("chart sheet '{}'", e.name)),

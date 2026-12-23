@@ -47,7 +47,8 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "vastgrid",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            vg_app::fonts::spawn_fallback_loader(&cc.egui_ctx);
             let mut app = VastgridApp::new(AppOptions {
                 args,
                 settings,

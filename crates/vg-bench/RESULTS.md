@@ -37,7 +37,7 @@ Cells: time of the measured operation · peak RSS of its process (decimal MB/GB;
 | scenario | format | 100M | 1G | 5G |
 |---|---|---|---|---|
 | first-rows | csv | 2 ms · 58 MB | 4 ms · 59 MB | 8 ms · 59 MB |
-| first-rows | xlsx | 809 ms · 133 MB | 9.7 s · 1.08 GB | skipped[^1] |
+| first-rows | xlsx | 809 ms · 133 MB | 50 ms · 13 MB | skipped[^1] |
 | load | csv | 20 ms · 107 MB | 201 ms · 1.01 GB | 1.2 s · 5.01 GB |
 | load | xlsx | 4.7 s · 234 MB | 49.1 s · 2.09 GB | skipped[^1] |
 | sort | csv | 95 ms · 145 MB | 1.6 s · 1.14 GB | 8.8 s · 5.14 GB |
@@ -78,10 +78,12 @@ Reading the table:
 - CSV peak RSS includes the resident pages of the memory-mapped file, so it grows to roughly the
   file size for scenarios that touch every row; those pages are reclaimable cache, not heap
   (heap-only figures are `rss_anon_mb` in the JSON).
-- XLSX first-rows is dominated by `xl/sharedStrings.xml`, which vg-xlsx parses completely before
-  the first sheet rows: 36 MB in the 100M file (0.81 s) and 323 MB in the 1G file (9.7 s). The
-  generated text columns are all unique words, which is close to the worst case; workbooks with
-  few distinct strings open faster.
+- XLSX first-rows used to be dominated by `xl/sharedStrings.xml`, which vg-xlsx parsed completely
+  before the first sheet rows: 36 MB in the 100M file (0.81 s) and 323 MB in the 1G file (9.7 s;
+  12.0-12.4 s when re-measured on the same machine later). vg-xlsx now parses parts over 4 MB on
+  a background thread and a sheet waits only for the strings it uses: the 1G file shows its
+  first rows in 18-50 ms (two runs; 1G only, 100M not re-measured), and its full load stayed at
+  71-75 s (noise-level difference before/after).
 - XLSX sort/filter/stats are about as fast at "1G" as at "100M": both tables have about 1M rows
   and the operation touches a single column; "1G" XLSX is wider (120 columns), not longer.
 - 5G as XLSX is `skipped`: the 1,048,576-row limit forces 596 columns, which is 625M cells or
