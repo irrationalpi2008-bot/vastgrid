@@ -474,6 +474,13 @@ pub trait DocumentHost {
     }
     /// The most important running job, if any (shown with a progress bar and Cancel).
     fn job_status(&self) -> Option<JobStatus>;
+    /// Whether background work is running or its result is still to be delivered by
+    /// [`DocumentHost::poll`]: everything [`DocumentHost::job_status`] shows plus the work it
+    /// leaves out of the status bar (selection summaries, loading a file). Tests and headless
+    /// tools wait for this to turn false; the UI never waits. Defaults to `job_status`.
+    fn busy(&self) -> bool {
+        self.job_status().is_some()
+    }
     fn cancel_jobs(&mut self);
     fn poll(&mut self) -> Vec<HostEvent>;
 
@@ -1148,6 +1155,10 @@ impl DocumentHost for DemoHost {
         self.structural(false, |m| m.delete_cols(at, count))
     }
 
+    fn busy(&self) -> bool {
+        !self.jobs.is_empty() || !self.pending.is_empty()
+    }
+
     fn job_status(&self) -> Option<JobStatus> {
         self.jobs
             .iter()
@@ -1469,7 +1480,8 @@ pub mod doc {
         sheet: SheetId,
         jobs: HashMap<JobId, (JobKind, f32)>,
         view_active: bool,
-        indexing: Option<f32>,
+        /// Loading progress (below 1.0) of each sheet still loading.
+        indexing: HashMap<SheetId, f32>,
         notify: Arc<dyn Notifier>,
         /// Builds the text/HTML flavours of a copy off the UI thread. Up to
         /// [`SNAPSHOT_LIMIT`] cells it works from a `Document::copy`/`cut` snapshot (taken on
@@ -1524,12 +1536,19 @@ pub mod doc {
             let sheet = SheetId(first_shown);
             let mut doc = doc;
             doc.set_active_sheet(sheet);
+            // Loading until the document's first `poll` reports each sheet's progress (it
+            // reports every sheet once), so `busy` is right before then too.
+            let indexing = (0..doc.sheets().len() as u32)
+                .map(SheetId)
+                .filter(|&s| !doc.grid(s).shape().rows_exact)
+                .map(|s| (s, 0.0))
+                .collect();
             Ok(DocHost {
                 doc,
                 sheet,
                 jobs: HashMap::new(),
                 view_active: false,
-                indexing: None,
+                indexing,
                 notify,
                 copy_job: None,
                 html_clipboard: true,
@@ -1689,6 +1708,16 @@ pub mod doc {
 
         fn track(&mut self, id: JobId, kind: JobKind) {
             self.jobs.insert(id, (kind, 0.0));
+        }
+
+        /// Loading progress of the least loaded sheet (1.0 once every sheet has loaded), so
+        /// one sheet finishing does not end "Indexing" while another is still loading.
+        fn index_fraction(&self) -> f32 {
+            self.indexing
+                .values()
+                .copied()
+                .reduce(f32::min)
+                .unwrap_or(1.0)
         }
 
         fn cancel_kind(&mut self, kind: JobKind) {
@@ -2077,6 +2106,15 @@ pub mod doc {
                 .delete_cols(self.sheet, at, count)
                 .map_err(|e| e.to_string())
         }
+        fn busy(&self) -> bool {
+            !self.jobs.is_empty()
+                || self.copy_job.is_some()
+                || !self.indexing.is_empty()
+                || self.link_job.is_some()
+                || self.link_counts.is_some()
+                || self.save_warn_pending
+                || !self.pending.is_empty()
+        }
         fn job_status(&self) -> Option<JobStatus> {
             if self.copy_job.is_some() {
                 return Some(JobStatus {
@@ -2084,10 +2122,10 @@ pub mod doc {
                     fraction: None,
                 });
             }
-            if let Some(f) = self.indexing {
+            if !self.indexing.is_empty() {
                 return Some(JobStatus {
                     label: "Indexing",
-                    fraction: Some(f),
+                    fraction: Some(self.index_fraction()),
                 });
             }
             self.jobs
@@ -2294,11 +2332,22 @@ pub mod doc {
                     });
                 }
             }
+            if !self.indexing.is_empty() {
+                // A sheet deleted (or a document reloaded with fewer sheets) while loading
+                // reports no more progress.
+                let n = self.doc.sheets().len();
+                self.indexing.retain(|s, _| (s.0 as usize) < n);
+            }
             for ev in events {
                 match ev {
-                    DocEvent::IndexProgress { fraction, .. } => {
-                        self.indexing = (fraction < 1.0).then_some(fraction);
-                        out.push(HostEvent::IndexProgress(fraction));
+                    DocEvent::IndexProgress { sheet, fraction } => {
+                        if fraction < 1.0 {
+                            self.indexing.insert(sheet, fraction);
+                        } else {
+                            self.indexing.remove(&sheet);
+                        }
+                        // The app shows one progress: 1.0 once every sheet has loaded.
+                        out.push(HostEvent::IndexProgress(self.index_fraction()));
                     }
                     DocEvent::RowsGrown(_) | DocEvent::Invalidated(_) => {}
                     DocEvent::JobProgress { id, fraction } => {
@@ -2415,7 +2464,7 @@ pub mod doc {
             while Instant::now() < deadline {
                 all.extend(h.poll());
                 if h.jobs.is_empty()
-                    && h.indexing.is_none()
+                    && h.indexing.is_empty()
                     && h.copy_job.is_none()
                     && !h.save_warn_pending
                 {
@@ -2474,6 +2523,50 @@ pub mod doc {
             assert_eq!(h.break_link(1).unwrap(), 5);
             assert!(h.undo());
             assert_eq!(h.break_link(1).unwrap(), 5);
+        }
+
+        /// A file still loading is `busy` from the moment it is opened (before any `poll`)
+        /// until it has loaded.
+        #[test]
+        fn loading_is_busy_from_open_until_done() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("big.csv");
+            let mut body = String::from("a,b,c\n");
+            for i in 0..100_000 {
+                body.push_str(&format!("{i},{},text {i}\n", i * 2));
+            }
+            std::fs::write(&path, body).unwrap();
+            let mut h = DocHost::open(&path, Arc::new(NoopNotifier)).unwrap();
+            if !h.busy() {
+                // Only when it had already finished inside `open`.
+                assert!(h.grid().shape().rows_exact);
+            }
+            wait(&mut h);
+            assert!(!h.busy());
+            assert!(h.grid().shape().rows_exact, "loaded once no longer busy");
+            assert_eq!(h.grid().shape().rows, 100_000);
+        }
+
+        /// Loading is tracked per sheet: the status shows the least loaded one, one sheet
+        /// finishing does not end it for another, and a sheet that no longer exists does not
+        /// keep it going.
+        #[test]
+        fn loading_progress_is_per_sheet() {
+            let (_d, mut h) = open_csv("data.csv", "a,b\n1,2\n");
+            assert!(!h.busy() && h.job_status().is_none());
+            h.indexing.insert(SheetId(0), 0.5);
+            h.indexing.insert(SheetId(7), 0.25);
+            assert!(h.busy());
+            let st = h.job_status().unwrap();
+            assert_eq!((st.label, st.fraction), ("Indexing", Some(0.25)));
+            // Sheet 7 does not exist: the next poll drops it.
+            h.poll();
+            let st = h.job_status().unwrap();
+            assert_eq!((st.label, st.fraction), ("Indexing", Some(0.5)));
+            assert_eq!(h.index_fraction(), 0.5);
+            h.indexing.clear();
+            assert_eq!(h.index_fraction(), 1.0);
+            assert!(!h.busy());
         }
 
         fn open_csv(name: &str, body: &str) -> (tempfile::TempDir, DocHost) {
@@ -3213,6 +3306,25 @@ mod tests {
             edge(Cursor::new(1, 0), NavKey::CtrlDown, &vg_core::Cancel::new()),
             Some(Cursor::new(10, 0))
         );
+    }
+
+    /// `busy` covers selection summaries, which `job_status` leaves out of the status bar: a
+    /// test (or tool) waiting on `job_status` alone missed them.
+    #[test]
+    fn busy_includes_the_hidden_summary_job() {
+        let mut h = host();
+        assert!(!h.busy());
+        h.selection_summary(&[CellRange {
+            r0: 1,
+            c0: 0,
+            r1: 2,
+            c1: 1,
+        }]);
+        assert!(h.job_status().is_none(), "not shown in the status bar");
+        assert!(h.busy(), "but running");
+        let ev = wait(&mut h);
+        assert!(ev.iter().any(|e| matches!(e, HostEvent::Summary(_))));
+        assert!(!h.busy());
     }
 
     #[test]

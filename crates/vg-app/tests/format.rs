@@ -3,19 +3,18 @@
 use egui::{Key, Modifiers};
 #[path = "common/keys.rs"]
 mod keys;
+#[path = "common/wait.rs"]
+mod wait;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use keys::chord;
 use std::path::Path;
-use std::time::{Duration, Instant};
 use vg_app::args::Args;
 use vg_app::host::SaveKind;
 use vg_app::keymap::{Command, FormatCmd};
 use vg_app::{AppOptions, VastgridApp};
 use vg_core::{Col, Underline};
 use vg_grid::{Cursor, Selection};
-
-const T: Duration = Duration::from_secs(10);
 
 struct Ui {
     h: Harness<'static, VastgridApp>,
@@ -55,22 +54,7 @@ fn csv() -> (tempfile::TempDir, std::path::PathBuf) {
 
 impl Ui {
     fn settle(&mut self) {
-        self.h.run_steps(4);
-        let deadline = Instant::now() + T;
-        loop {
-            assert!(self.h.state().wait_for_fetch(T), "viewport fetch timed out");
-            self.h.run_steps(4);
-            let busy = self
-                .h
-                .state()
-                .host()
-                .is_some_and(|h| h.job_status().is_some());
-            if !busy || Instant::now() > deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        self.h.run_steps(4);
+        wait::settle(&mut self.h);
     }
 
     fn range(&mut self, r0: u64, c0: Col, r1: u64, c1: Col) {
@@ -319,11 +303,10 @@ fn rows_grow_for_wrapped_text_and_big_fonts_and_shrink_back() {
     assert_eq!(ui.h.state().grid.metrics.row_height(2), rh);
     ui.h.get_by_label("Wrap").click();
     // The viewport refetches on its own thread; wait for the taller row to show up.
-    let deadline = Instant::now() + T;
-    while ui.h.state().grid.metrics.row_height(2) <= rh && Instant::now() < deadline {
-        ui.settle();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait::until(&mut ui.h, "the wrapped row to grow", |a| {
+        a.grid.metrics.row_height(2) > rh
+    });
+    ui.settle();
     let m = &ui.h.state().grid.metrics;
     assert!(
         m.row_height(2) > rh * 1.8,
@@ -337,11 +320,9 @@ fn rows_grow_for_wrapped_text_and_big_fonts_and_shrink_back() {
     assert!((y2 - m.row_height(2)).abs() < 0.01);
     // Un-wrapping (undo) restores the height.
     ui.h.press_key_modifiers(Modifiers::COMMAND, Key::Z);
-    let deadline = Instant::now() + T;
-    while ui.h.state().grid.metrics.row_height(2) != rh && Instant::now() < deadline {
-        ui.settle();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait::until(&mut ui.h, "the row to shrink back", |a| {
+        a.grid.metrics.row_height(2) == rh
+    });
     assert_eq!(ui.h.state().grid.metrics.row_height(2), rh);
 }
 
@@ -366,11 +347,10 @@ fn a_tall_row_stays_tall_when_its_wrapped_cell_scrolls_out_sideways() {
     // Bring the cell into view so it is measured.
     ui.h.state_mut().grid.vp.first_col = 12;
     let rh = ui.h.state().grid.metrics.row_h;
-    let deadline = Instant::now() + T;
-    while ui.h.state().grid.metrics.row_height(2) <= rh && Instant::now() < deadline {
-        ui.settle();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait::until(&mut ui.h, "the wrapped row to grow", |a| {
+        a.grid.metrics.row_height(2) > rh
+    });
+    ui.settle();
     let tall = ui.h.state().grid.metrics.row_height(2);
     assert!(tall > rh * 1.8, "{tall}");
     // Scrolled back to the left, the wrapped cell is out of the window; the row keeps its height.
