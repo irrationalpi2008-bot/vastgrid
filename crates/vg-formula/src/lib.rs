@@ -14,6 +14,7 @@ mod array_eval;
 mod engine;
 mod eval;
 mod external;
+mod groupby;
 mod lambda;
 mod lexer;
 mod names;

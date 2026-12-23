@@ -4,7 +4,7 @@
 //! (`LET(x,1,x+1)`). [`strip_params`] removes the prefix on load and [`prefix_params`] puts it
 //! back on save, by scope: a LET name is visible in the values after it and in the result, a
 //! LAMBDA parameter in its body (so it also covers lambdas given to MAP, REDUCE, SCAN, BYROW,
-//! BYCOL and MAKEARRAY). Work is linear in the formula for a bounded nesting depth; formulas
+//! BYCOL, MAKEARRAY, GROUPBY and PIVOTBY). Work is linear in the formula for a bounded nesting depth; formulas
 //! beyond the caps below are written unchanged rather than slowly.
 use crate::shift::skip_bracket;
 use std::borrow::Cow;
@@ -48,14 +48,21 @@ fn is_builtin(upper: &str) -> bool {
         "BYCOL",
         "MAKEARRAY",
         "ISOMITTED",
+        "GROUPBY",
+        "PIVOTBY",
     ];
-    static REG: std::sync::OnceLock<vg_core::Registry> = std::sync::OnceLock::new();
     SPECIAL_FORMS.contains(&upper)
         || crate::shift::xlfn_prefix(upper).is_some()
-        || REG
-            .get_or_init(vg_fn::default_registry)
-            .get(upper)
-            .is_some()
+        || is_worksheet_fn(upper)
+}
+
+/// Whether `upper` (upper case) is a worksheet function of the registry (one a formula can
+/// pass by name as a lambda: `BYROW(A1:B2, SUM)`).
+pub(crate) fn is_worksheet_fn(upper: &str) -> bool {
+    static REG: std::sync::OnceLock<vg_core::Registry> = std::sync::OnceLock::new();
+    REG.get_or_init(vg_fn::default_registry)
+        .get(upper)
+        .is_some()
 }
 
 fn is_ident_byte(c: u8) -> bool {

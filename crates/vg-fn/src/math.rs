@@ -40,6 +40,7 @@ pub fn register(r: &mut Registry) {
     r.register(spec("SUMIFS", 3, 255, f_sumifs));
     r.register(spec("SUMPRODUCT", 1, 255, f_sumproduct));
     r.register(spec("SUMSQ", 1, 255, f_sumsq));
+    r.register(x(spec("PERCENTOF", 2, 2, f_percentof), "_xlfn.PERCENTOF"));
     r.register(spec("PRODUCT", 1, 255, f_product));
     r.register(spec("ABS", 1, 1, f_abs));
     r.register(spec("SIGN", 1, 1, f_sign));
@@ -285,6 +286,18 @@ fn f_sum(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     let mut s = 0.0;
     try_v!(fold_numbers(c, a, &mut |x| s += x));
     num(s)
+}
+
+/// PERCENTOF(data_subset, data_all): SUM(data_subset) / SUM(data_all); #DIV/0! when the
+/// second sum is 0. Arguments are read like SUM's.
+fn f_percentof(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    let (mut part, mut all) = (0.0, 0.0);
+    try_v!(fold_numbers(c, &a[..1], &mut |x| part += x));
+    try_v!(fold_numbers(c, &a[1..], &mut |x| all += x));
+    if all == 0.0 {
+        return Value::Error(ErrorKind::Div0);
+    }
+    num(part / all)
 }
 
 fn f_sumsq(c: &CallCtx<'_>, a: &[Arg]) -> Value {
@@ -1395,6 +1408,23 @@ mod tests {
         // Sequential accumulation (no compensation).
         let s = m.call("SUM", &[n(0.1), n(0.2), n(-0.3)]);
         assert_eq!(s, vn(0.1 + 0.2 - 0.3));
+    }
+
+    #[test]
+    fn percentof() {
+        let mut m = Mock::new();
+        // A1:A5 = -5, 15, 30, "5", TRUE: text and logicals in a range are ignored, as by SUM.
+        m.col(
+            "A1",
+            vec![vn(-5.0), vn(15.0), vn(30.0), vt("5"), Value::Bool(true)],
+        );
+        assert_num(m.call("PERCENTOF", &[r("A3"), r("A1:A5")]), 0.75);
+        assert_num(m.call("PERCENTOF", &[r("A2:A3"), r("A1:A3")]), 1.125);
+        assert_num(m.call("PERCENTOF", &[n(1.0), n(4.0)]), 0.25);
+        assert_eq!(m.call("PERCENTOF", &[r("A1"), r("A4:A5")]), ve(Div0));
+        assert_eq!(m.call("PERCENTOF", &[r("A1"), t("x")]), ve(Value));
+        m.set("B1", ve(NA));
+        assert_eq!(m.call("PERCENTOF", &[r("B1"), r("A1:A3")]), ve(NA));
     }
 
     #[test]
