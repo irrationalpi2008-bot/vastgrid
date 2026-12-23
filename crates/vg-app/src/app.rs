@@ -1015,23 +1015,33 @@ impl VastgridApp {
         host.column_stats(sv.col);
     }
 
-    /// Undo and redo restore data and row/column layouts; custom column widths are not moved
-    /// along with an undone column insert/delete (the host does not say which columns moved).
+    /// Undo and redo restore data and row/column layouts, and custom column widths with them
+    /// (see [`crate::col_widths`]).
     fn undo(&mut self) {
+        let before = self.shape().cols;
         if let Some(h) = &mut self.host {
             if !h.undo() {
                 self.toast("Nothing to undo", false);
             }
+            let after = self.shape().cols;
+            self.grid
+                .col_log
+                .undone(&mut self.grid.metrics, before, after);
             self.data_changed();
             self.grid.clear_header_cache();
         }
     }
 
     fn redo(&mut self) {
+        let before = self.shape().cols;
         if let Some(h) = &mut self.host {
             if !h.redo() {
                 self.toast("Nothing to redo", false);
             }
+            let after = self.shape().cols;
+            self.grid
+                .col_log
+                .redone(&mut self.grid.metrics, before, after);
             self.data_changed();
             self.grid.clear_header_cache();
         }
@@ -1148,18 +1158,12 @@ impl VastgridApp {
             return;
         }
         self.data_changed();
-        let widths = &mut self.grid.metrics.col_w;
         match op {
-            InsDelOp::InsertCols { at, count } if (at as usize) < widths.len() => {
-                let w = self.grid.metrics.default_col_w;
-                let at = at as usize;
-                widths.splice(at..at, std::iter::repeat_n(w, count as usize));
+            InsDelOp::InsertCols { at, count } => {
+                self.grid.col_log.insert(&mut self.grid.metrics, at, count);
             }
-            InsDelOp::DeleteCols { at, count } if (at as usize) < widths.len() => {
-                let end = (at as usize)
-                    .saturating_add(count as usize)
-                    .min(widths.len());
-                widths.drain(at as usize..end);
+            InsDelOp::DeleteCols { at, count } => {
+                self.grid.col_log.delete(&mut self.grid.metrics, at, count);
             }
             _ => {}
         }
@@ -1554,6 +1558,7 @@ impl VastgridApp {
                         }
                         if ui.button("Reset column widths").clicked() {
                             self.grid.metrics.col_w.clear();
+                            self.grid.col_log.clear();
                             ui.close_menu();
                         }
                     });

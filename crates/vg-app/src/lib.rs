@@ -15,8 +15,9 @@
 //!
 //! # Known gaps
 //!
-//! - CJK and emoji glyphs are not in egui's default fonts and render as boxes (fallback fonts
-//!   via `fontdb` are planned for v1.1); right-to-left shaping is not supported.
+//! - CJK and emoji glyphs come from system fonts found at startup ([`fonts`]); they render as
+//!   boxes where none is installed, emoji are monochrome, and right-to-left shaping is not
+//!   supported.
 //! - No IME composition in the cell editor beyond what egui's `TextEdit` offers.
 //! - No native macOS menu bar: the menu is drawn inside the window on every platform.
 //! - Partial accessibility: the grid is exposed as one widget, not as individual cells.
@@ -45,9 +46,11 @@ pub mod app;
 pub mod args;
 pub mod clipboard;
 pub mod clock;
+pub mod col_widths;
 pub mod filter;
 pub mod find_replace;
 pub mod fmt;
+pub mod fonts;
 pub mod grid_view;
 pub mod host;
 pub mod insert_delete;

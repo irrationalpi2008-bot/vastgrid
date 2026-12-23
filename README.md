@@ -110,8 +110,8 @@ What works today on `main`:
 XLSX drops charts, pivots, macros, images, comments and conditional formats without a warning yet,
 fails above 1,048,576 rows (save as CSV instead), and writes spilled dynamic-array results as plain
 values rather than dynamic-array formulas ([#23](https://github.com/irrationalpi2008-bot/vastgrid/issues/23));
-undoing a column insert/delete does not restore custom column widths; CJK/emoji glyphs are not in the bundled font, no native macOS menu
-bar, partial screen-reader support.
+no native macOS menu bar, partial screen-reader support; CJK and emoji text relies on fonts installed
+on the system (no colour emoji).
 
 **Limits worth knowing**
 - The XLSX memory budget (`ReadOptions::memory_budget`, 2 GiB recommended) is opt-in and off by

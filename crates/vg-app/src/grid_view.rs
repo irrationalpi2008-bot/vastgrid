@@ -323,6 +323,8 @@ pub struct GridView {
     pub editor: Option<Editor>,
     /// Sorted column and direction, for the header arrow.
     pub sort_mark: Option<(Col, bool)>,
+    /// Column insert/delete history for moving custom widths (see `crate::col_widths`).
+    pub col_log: crate::col_widths::ColWidthLog,
     /// Columns with an active filter, for the header funnel.
     pub filter_mark: bool,
     /// The document can fill series: the fill handle is drawn (set by the app every frame).
@@ -385,6 +387,7 @@ impl GridView {
             sel: Selection::default(),
             editor: None,
             sort_mark: None,
+            col_log: Default::default(),
             filter_mark: false,
             fill_enabled: false,
             fill_drag: None,
