@@ -5,8 +5,9 @@ use crate::*;
 use proptest::prelude::*;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use vg_core::{
     Cancel, Col, ColType, CoreError, NoopNotifier, Notifier, OutCell, Raw, Row, RowAnchor,
     SearchQuery, SheetFeed, TableSource,
@@ -761,6 +762,7 @@ fn hundred_k_rows_all_paths() {
     let data = big_csv(N);
     let (_d, p) = tmp_file(&data, "csv");
     let wakes = Arc::new(CountWakes(AtomicUsize::new(0)));
+    let started = Instant::now();
     let t = CsvTable::open_with_chunk(
         &p,
         CsvOptions {
@@ -787,7 +789,9 @@ fn hundred_k_rows_all_paths() {
         std::thread::yield_now();
     }
     t.wait_indexed();
-    assert!(wakes.0.load(Ordering::Relaxed) >= 1);
+    // No wake-count assertion here: the indexer publishes `done` first and makes its final
+    // `wake()` just after, so the count is only settled once the indexer thread is joined
+    // (checked at the end of the test).
     let info = t.info();
     assert_eq!(info.rows, N as u64);
     assert!(info.done && info.rows_exact);
@@ -886,6 +890,55 @@ fn hundred_k_rows_all_paths() {
         col: None,
     };
     assert!(t.byte_search(&q, &Cancel::new(), &mut |_, _| {}).is_none());
+
+    // Dropping the table joins the indexer, so every wake it will ever make has happened.
+    drop(t);
+    let elapsed = started.elapsed();
+    let n = wakes.0.load(Ordering::Relaxed);
+    assert!(n >= 1, "the final wake must not be lost");
+    // Periodic wakes are rate limited to one per WAKE_INTERVAL; plus the final one and slack.
+    let bound = elapsed.as_millis() as usize / 33 + 3;
+    assert!(n <= bound, "{n} wakes in {elapsed:?} exceeds bound {bound}");
+}
+
+/// Records whether any wake found the table already reporting itself done.
+struct ObserveWakes {
+    table: std::sync::OnceLock<std::sync::Weak<CsvTable>>,
+    saw_done: AtomicBool,
+    count: AtomicUsize,
+}
+impl Notifier for ObserveWakes {
+    fn wake(&self) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        if let Some(t) = self.table.get().and_then(|w| w.upgrade()) {
+            if t.info().done {
+                self.saw_done.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+#[test]
+fn final_wake_observes_done_state() {
+    let data = big_csv(30_000);
+    let (_d, p) = tmp_file(&data, "csv");
+    let obs = Arc::new(ObserveWakes {
+        table: Default::default(),
+        saw_done: AtomicBool::new(false),
+        count: AtomicUsize::new(0),
+    });
+    let t = CsvTable::open_with_chunk(&p, CsvOptions::default(), obs.clone(), 64 << 10).unwrap();
+    let _ = obs.table.set(Arc::downgrade(&t));
+    t.wait_indexed();
+    // The final wake follows the state change it announces, so it arrives just after `done` is
+    // visible. Wait (condition-based, generous deadline) for a wake that saw `done`: a lost final
+    // wake would leave a UI that sleeps until woken stuck on stale progress forever.
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    while !obs.saw_done.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "no wake ever observed done");
+        std::thread::yield_now();
+    }
+    assert!(obs.count.load(Ordering::SeqCst) >= 1);
 }
 
 #[test]
