@@ -1,7 +1,7 @@
 //! Thin call site for [`vg_formula::adjust_refs`]: Excel reference rewriting for structural edits
 //! (insert/delete rows/columns) and cut-paste moves.
 use vg_core::SheetId;
-use vg_formula::{adjust_refs, ParseCtx};
+use vg_formula::{adjust_name_refs, adjust_refs, ParseCtx};
 
 pub(crate) use vg_formula::RefEdit;
 
@@ -28,4 +28,18 @@ pub(crate) fn adjust_formula(
         sheet_names: ctx.sheet_names.to_vec(),
     };
     adjust_refs(src, &pctx, ctx.target_sheet, edit).map_err(|e| e.to_string())
+}
+
+/// [`adjust_formula`] for the definition of a defined name: only absolute (`$`) axes follow the
+/// edit (see [`vg_formula::adjust_name_refs`]).
+pub(crate) fn adjust_name_formula(
+    src: &str,
+    ctx: &RefCtx<'_>,
+    edit: &RefEdit,
+) -> Result<Option<String>, String> {
+    let pctx = ParseCtx {
+        sheet: ctx.formula_sheet,
+        sheet_names: ctx.sheet_names.to_vec(),
+    };
+    adjust_name_refs(src, &pctx, ctx.target_sheet, edit).map_err(|e| e.to_string())
 }

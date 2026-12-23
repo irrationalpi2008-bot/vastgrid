@@ -153,11 +153,17 @@ pub struct WorkbookProps {
     pub manual_calc: bool,
 }
 
-#[derive(Clone, Debug)]
+/// A workbook defined name (`<definedName>`): `refers_to` is its formula without the leading
+/// '=' in the file dialect (`Sheet1!$A$1:$A$9`, `0.07`, `Sheet1!$B$1*2`); `scope` is the sheet
+/// a sheet-scoped name belongs to (index into `WorkbookSource::sheets`), None for a
+/// workbook-scoped one. Built-in names keep their `_xlnm.` prefix (`_xlnm.Print_Area`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefinedName {
     pub name: String,
     pub refers_to: String,
     pub scope: Option<SheetId>,
+    /// Hidden from the user interface (`hidden="1"`).
+    pub hidden: bool,
 }
 
 /// A multi-sheet source (XLSX). CSV/TSV are a one-sheet workbook created by vg-doc.

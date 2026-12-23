@@ -290,6 +290,15 @@ pub struct EngineImpl {
     spills: FxHashMap<SheetId, Vec<(CellRange, CellRef)>>,
     /// Ranges blocked anchors tried to spill into (re-evaluated when a cell there changes).
     spill_blocked: FxHashMap<SheetId, Vec<(CellRange, CellRef)>>,
+    /// Workbook defined names.
+    names: crate::names::NameTable,
+    /// Nodes whose formula mentions a name (recalculated when the names change). May hold
+    /// nodes that no longer exist.
+    name_users: FxHashSet<Node>,
+    /// What each defined name amounts to (supported, volatile, references), by (sheet the
+    /// definition is evaluated on, name id): computed on first use, cleared when the names
+    /// change.
+    name_facts: RefCell<FxHashMap<crate::names::FactsKey, Arc<crate::names::NameFacts>>>,
     /// Fixed clock / random value (tests and golden runs).
     pub(crate) fixed_now: Option<f64>,
     pub(crate) fixed_rand: Option<f64>,
@@ -650,6 +659,7 @@ impl EHost<'_> {
             r = z + 1;
         }
         let reg: &Registry = &self.e.reg;
+        let names = &self.e.names;
         let now = self.e.now;
         let expr: &Expr = &b.expr;
         let (sheet, origin) = (b.sheet, b.origin);
@@ -666,6 +676,7 @@ impl EHost<'_> {
                     for col in chunk.c0..=chunk.c1 {
                         let at = CellRef { row, col };
                         let mut sub = Ev::new(host.p, host, reg, sheet, at, now, Rand::Fixed(0.0));
+                        sub.names = Some(names);
                         sub.shift = (
                             row as i64 - origin.row as i64,
                             col as i64 - origin.col as i64,
@@ -956,6 +967,51 @@ impl Host for EHost<'_> {
     }
 }
 
+/// The range a reference of a formula on sheet `s` covers (whole columns/rows extend over the
+/// whole grid); None when its sheet does not exist.
+fn ref_range(
+    p: &dyn CellProvider,
+    s: SheetId,
+    sheet: &Option<String>,
+    kind: &crate::RefKind,
+) -> Option<SheetRange> {
+    let mr = crate::parse::MAX_ROW;
+    let mc = crate::parse::MAX_COL as Col;
+    let sheet = match sheet {
+        None => s,
+        Some(n) => p.sheet_id(n)?,
+    };
+    let range = match *kind {
+        crate::RefKind::Cell { row, col } => cell_range(CellRef {
+            row: row.idx,
+            col: col.idx as Col,
+        }),
+        crate::RefKind::Range { r0, c0, r1, c1 } => CellRange::new(
+            CellRef {
+                row: r0.idx,
+                col: c0.idx as Col,
+            },
+            CellRef {
+                row: r1.idx,
+                col: c1.idx as Col,
+            },
+        ),
+        crate::RefKind::Cols { c0, c1 } => CellRange {
+            r0: 0,
+            c0: c0.idx.min(c1.idx) as Col,
+            r1: mr,
+            c1: c0.idx.max(c1.idx) as Col,
+        },
+        crate::RefKind::Rows { r0, r1 } => CellRange {
+            r0: r0.idx.min(r1.idx),
+            c0: 0,
+            r1: r0.idx.max(r1.idx),
+            c1: mc,
+        },
+    };
+    Some(SheetRange { sheet, range })
+}
+
 fn parse_at(src: &str, s: SheetId) -> Result<Expr, ParseError> {
     crate::parse::parse(
         src,
@@ -1043,6 +1099,9 @@ impl EngineImpl {
             dynamic_default: false,
             spills: FxHashMap::default(),
             spill_blocked: FxHashMap::default(),
+            names: crate::names::NameTable::default(),
+            name_users: FxHashSet::default(),
+            name_facts: RefCell::new(FxHashMap::default()),
             fixed_now: None,
             fixed_rand: None,
         }
@@ -1079,7 +1138,9 @@ impl EngineImpl {
                 Rand::Xor(Cell::new(mix | 1))
             }
         };
-        Ev::new(p, host, &self.reg, s, at, self.now, rand)
+        let mut ev = Ev::new(p, host, &self.reg, s, at, self.now, rand);
+        ev.names = Some(&self.names);
+        ev
     }
 
     pub(crate) fn set_dynamic_arrays(&mut self, on: bool) {
@@ -1162,7 +1223,7 @@ impl EngineImpl {
         cached: Option<Value>,
     ) -> Result<(), crate::Unsupported> {
         let expr = parse_at(src, s).map_err(|_| crate::Unsupported::Syntax)?;
-        if let Some(u) = self.unsupported_expr(p, &expr) {
+        if let Some(u) = self.unsupported_expr(p, s, &expr) {
             return Err(u);
         }
         self.define_expr(s, at, src, expr, mode, cached.map(|v| (p, v)));
@@ -1189,11 +1250,16 @@ impl EngineImpl {
             crate::ArrayMode::Fixed(r) => (false, fixed_range(at, r)),
         };
         let clean = cached.is_some();
-        let volatile = clean && crate::shift::is_volatile(&expr, &self.reg);
+        let volatile = clean && self.is_volatile(s, &expr);
+        if self.mentions_names(&expr) {
+            self.name_users.insert(Node::Cell(k));
+        } else {
+            self.name_users.remove(&Node::Cell(k));
+        }
         let mut deps = Vec::new();
         let (value, spill) = match cached {
             Some((p, v)) => {
-                deps = self.static_deps(p, s, &expr);
+                deps = self.static_deps(p, s, at, &expr);
                 let (v, sp) = seed_array(at, v, dynamic, fixed);
                 (Some(v), sp)
             }
@@ -1252,20 +1318,43 @@ impl EngineImpl {
         self.propagate(s, cell_range(at));
     }
 
-    /// The first construct of the formula `src` the evaluator cannot calculate (None: it can).
-    pub(crate) fn unsupported(
+    /// The first construct of the formula `src` on sheet `s` the evaluator cannot calculate
+    /// (None: it can).
+    pub(crate) fn unsupported_on(
         &self,
         p: &dyn CellProvider,
+        s: SheetId,
         src: &str,
     ) -> Option<crate::Unsupported> {
-        let Ok(expr) = parse_at(src, SheetId(0)) else {
+        let Ok(expr) = parse_at(src, s) else {
             return Some(crate::Unsupported::Syntax);
         };
-        self.unsupported_expr(p, &expr)
+        self.unsupported_expr(p, s, &expr)
     }
 
-    fn unsupported_expr(&self, p: &dyn CellProvider, expr: &Expr) -> Option<crate::Unsupported> {
-        if let Some(u) = crate::lambda::unsupported_in(expr, &self.reg) {
+    /// [`Self::unsupported_on`] of a parsed formula evaluated on sheet `s`.
+    fn unsupported_expr(
+        &self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        expr: &Expr,
+    ) -> Option<crate::Unsupported> {
+        let defined = |n: &str| {
+            let f = self.name_facts_of(s, n)?;
+            Some(f.ok.and_then(|()| {
+                let missing = f.refs.iter().any(|r| {
+                    r.sheet_name
+                        .as_deref()
+                        .is_some_and(|n| p.sheet_id(n).is_none())
+                });
+                if missing {
+                    Err(crate::Unsupported::Reference)
+                } else {
+                    Ok(())
+                }
+            }))
+        };
+        if let Some(u) = crate::lambda::unsupported_in(expr, &self.reg, &defined) {
             return Some(u);
         }
         let missing_sheet = crate::shift::precedents(expr)
@@ -1274,50 +1363,141 @@ impl EngineImpl {
         missing_sheet.then_some(crate::Unsupported::Reference)
     }
 
-    /// Precedents of `expr` (written at sheet `s`) as ranges, resolved without evaluating:
-    /// every reference in the text, whichever branch would read it (a superset of what an
-    /// evaluation discovers; OFFSET/INDIRECT targets are covered by volatility instead).
-    fn static_deps(&self, p: &dyn CellProvider, s: SheetId, expr: &Expr) -> Vec<SheetRange> {
-        let mr = crate::parse::MAX_ROW;
-        let mc = crate::parse::MAX_COL as Col;
+    /// The facts of the defined name `name` used from sheet `s` (None: no such name),
+    /// memoised per name table.
+    fn name_facts_of(&self, s: SheetId, name: &str) -> Option<Arc<crate::names::NameFacts>> {
+        let id = self.names.lookup(s, name)?;
+        let key = (self.names.eval_sheet(id, s), id);
+        if let Some(f) = self.name_facts.borrow().get(&key) {
+            return Some(f.clone());
+        }
+        let mut memo = self.name_facts.borrow_mut();
+        Some(crate::names::name_facts(
+            &self.names,
+            &self.reg,
+            &mut memo,
+            key,
+        ))
+    }
+
+    /// The facts of the defined names `expr` (on sheet `s`) mentions directly; each covers
+    /// the names its definition uses, so this is all `expr` reaches through names.
+    fn used_facts(&self, s: SheetId, expr: &Expr) -> Vec<Arc<crate::names::NameFacts>> {
+        if self.names.is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        crate::lambda::names_in(expr, &self.reg, &mut found);
+        found.sort_unstable();
+        found.dedup();
+        found
+            .into_iter()
+            .filter_map(|n| self.name_facts_of(s, n))
+            .collect()
+    }
+
+    /// Whether `expr` mentions a name that may be a defined name.
+    fn mentions_names(&self, expr: &Expr) -> bool {
+        let mut st = vec![expr];
+        while let Some(e) = st.pop() {
+            match e {
+                Expr::Name(_) => return true,
+                Expr::Call { name, args } => {
+                    if !crate::lambda::is_function_name(name, &self.reg) {
+                        return true;
+                    }
+                    st.extend(args.iter());
+                }
+                Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
+                Expr::Binary(_, a, b) => {
+                    st.push(a);
+                    st.push(b);
+                }
+                Expr::Array(rows) => st.extend(rows.iter().flatten()),
+                Expr::Invoke(..) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// True when `expr` on sheet `s` calls a volatile function, itself or through the
+    /// definitions of the names it uses.
+    fn is_volatile(&self, s: SheetId, expr: &Expr) -> bool {
+        crate::shift::is_volatile(expr, &self.reg)
+            || self.used_facts(s, expr).iter().any(|f| f.volatile)
+    }
+
+    /// Replaces the defined names; formulas mentioning a name are recalculated.
+    pub(crate) fn set_names(&mut self, names: &[vg_core::DefinedName]) {
+        if self.names.same_source(names) {
+            return;
+        }
+        self.names = crate::names::NameTable::new(names, &self.reg);
+        self.name_facts.borrow_mut().clear();
+        self.version += 1;
+        let users: Vec<Node> = self.name_users.iter().copied().collect();
+        for n in users {
+            match n {
+                Node::Cell(k) => {
+                    let Some(fc) = self.cells.get(&k) else {
+                        self.name_users.remove(&n);
+                        continue;
+                    };
+                    let volatile = self.is_volatile(k.0, &fc.expr);
+                    if let Some(fc) = self.cells.get_mut(&k) {
+                        fc.volatile = volatile;
+                    }
+                    if volatile {
+                        self.volatile.insert(k);
+                    }
+                    self.dirty_cell(k);
+                }
+                Node::Block(i) => {
+                    let Some(Some(b)) = self.blocks.get(i as usize) else {
+                        self.name_users.remove(&n);
+                        continue;
+                    };
+                    let volatile = self.is_volatile(b.sheet, &b.expr);
+                    let Some(Some(b)) = self.blocks.get_mut(i as usize) else {
+                        continue;
+                    };
+                    b.volatile = volatile;
+                    b.deps_known = false;
+                    b.stale.set(true);
+                    b.cache.borrow_mut().clear();
+                    let (sheet, range) = (b.sheet, b.range);
+                    self.changed.push((sheet, range));
+                    self.propagate(sheet, range);
+                }
+            }
+        }
+    }
+
+    /// Precedents of `expr` (written at sheet `s`, cell `at`) as ranges, resolved without
+    /// evaluating: every reference in the text and in the definitions of the names it uses,
+    /// whichever branch would read it (a superset of what an evaluation discovers;
+    /// OFFSET/INDIRECT targets are covered by volatility instead).
+    fn static_deps(
+        &self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        at: CellRef,
+        expr: &Expr,
+    ) -> Vec<SheetRange> {
         let mut out = Vec::new();
         for r in crate::shift::precedents(expr) {
-            let sheet = match &r.sheet {
-                None => s,
-                Some(n) => match p.sheet_id(n) {
-                    Some(id) => id,
-                    None => continue,
-                },
-            };
-            let range = match r.kind {
-                crate::RefKind::Cell { row, col } => cell_range(CellRef {
-                    row: row.idx,
-                    col: col.idx as Col,
-                }),
-                crate::RefKind::Range { r0, c0, r1, c1 } => CellRange::new(
-                    CellRef {
-                        row: r0.idx,
-                        col: c0.idx as Col,
-                    },
-                    CellRef {
-                        row: r1.idx,
-                        col: c1.idx as Col,
-                    },
-                ),
-                crate::RefKind::Cols { c0, c1 } => CellRange {
-                    r0: 0,
-                    c0: c0.idx.min(c1.idx) as Col,
-                    r1: mr,
-                    c1: c0.idx.max(c1.idx) as Col,
-                },
-                crate::RefKind::Rows { r0, r1 } => CellRange {
-                    r0: r0.idx.min(r1.idx),
-                    c0: 0,
-                    r1: r0.idx.max(r1.idx),
-                    c1: mc,
-                },
-            };
-            out.push(SheetRange { sheet, range });
+            out.extend(ref_range(p, s, &r.sheet, &r.kind));
+        }
+        for f in self.used_facts(s, expr) {
+            for r in f.refs.iter() {
+                if r.relative {
+                    let kind = crate::names::wrap_kind(&r.kind, at);
+                    out.extend(ref_range(p, r.sheet, &r.sheet_name, &kind));
+                } else {
+                    out.extend(ref_range(p, r.sheet, &r.sheet_name, &r.kind));
+                }
+            }
         }
         out
     }
@@ -1334,7 +1514,11 @@ impl EngineImpl {
         self.remove_stored(s, range);
         self.cut_blocks(s, range);
         let gen = self.next_gen();
-        let volatile = crate::shift::is_volatile(&expr, &self.reg);
+        let volatile = self.is_volatile(s, &expr);
+        if self.mentions_names(&expr) {
+            self.name_users
+                .insert(Node::Block(self.blocks.len() as u32));
+        }
         self.blocks.push(Some(Block {
             sheet: s,
             range,
@@ -1372,6 +1556,7 @@ impl EngineImpl {
                 self.release_spill(k, old.spill.map(|sp| sp.range), old.blocked);
             }
             self.forget_deps(Node::Cell(k));
+            self.name_users.remove(&Node::Cell(k));
             self.dirty.remove(&k);
             self.volatile.remove(&k);
             self.circular.remove(&k);
@@ -1427,17 +1612,30 @@ impl EngineImpl {
                     c1: br.c1,
                 });
             }
+            let named = self.name_users.contains(&Node::Block(i as u32));
             for p in parts {
-                add.push((p, b.origin, b.expr.clone(), b.src.clone(), b.volatile));
+                add.push((
+                    p,
+                    b.origin,
+                    b.expr.clone(),
+                    b.src.clone(),
+                    b.volatile,
+                    named,
+                ));
             }
             *slot = None;
             removed.push(Node::Block(i as u32));
         }
         for n in removed {
             self.forget_deps(n);
+            self.name_users.remove(&n);
         }
-        for (range, origin, expr, src, volatile) in add {
+        for (range, origin, expr, src, volatile, named) in add {
             let gen = self.next_gen();
+            if named {
+                self.name_users
+                    .insert(Node::Block(self.blocks.len() as u32));
+            }
             self.blocks.push(Some(Block {
                 sheet: s,
                 range,
@@ -2054,6 +2252,32 @@ impl EngineImpl {
                 }
             };
             out.push(SheetRange { sheet, range });
+        }
+        // Names the template uses: their references, with relative axes (offsets from the
+        // cell using the name) widened to the whole grid.
+        for f in self.used_facts(b.sheet, &b.expr) {
+            for r in f.refs.iter() {
+                let Some(mut sr) = ref_range(p, r.sheet, &r.sheet_name, &r.kind) else {
+                    continue;
+                };
+                let (rows_rel, cols_rel) = match r.kind {
+                    crate::RefKind::Cell { row, col } => (!row.abs, !col.abs),
+                    crate::RefKind::Range { r0, c0, r1, c1 } => {
+                        (!r0.abs || !r1.abs, !c0.abs || !c1.abs)
+                    }
+                    crate::RefKind::Cols { c0, c1 } => (false, !c0.abs || !c1.abs),
+                    crate::RefKind::Rows { r0, r1 } => (!r0.abs || !r1.abs, false),
+                };
+                if rows_rel {
+                    sr.range.r0 = 0;
+                    sr.range.r1 = crate::parse::MAX_ROW;
+                }
+                if cols_rel {
+                    sr.range.c0 = 0;
+                    sr.range.c1 = crate::parse::MAX_COL as Col;
+                }
+                out.push(sr);
+            }
         }
         out
     }

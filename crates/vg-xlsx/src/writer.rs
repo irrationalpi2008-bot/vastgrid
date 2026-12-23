@@ -1065,7 +1065,7 @@ fn write_inner(
             if let Some(s) = scope {
                 wb.extend_from_slice(format!(" localSheetId=\"{s}\"").as_bytes());
             }
-            if n.name.starts_with("_xlnm._FilterDatabase") {
+            if n.hidden || n.name.starts_with("_xlnm._FilterDatabase") {
                 wb.extend_from_slice(b" hidden=\"1\"");
             }
             wb.push(b'>');
