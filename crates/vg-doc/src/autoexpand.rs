@@ -9,8 +9,8 @@
 //!   one, typing in a sorted or filtered view, or typing where the new row or column would not
 //!   be otherwise empty or would run into another table or off the sheet.
 //! - Columns with a calculated-column formula fill the new row with it (the formula text of
-//!   `ListColumn::formula`, used as is: structured references are position independent; a
-//!   formula with plain cell references is not shifted). The typed column keeps what was
+//!   `ListColumn::formula`, written for the first data row: plain cell references are
+//!   shifted to the new row, structured references are position independent). The typed column keeps what was
 //!   typed.
 //! - A table with a totals row does not grow downwards: as in Excel, typing below the totals
 //!   row is just a cell edit (columns still grow).
@@ -205,6 +205,16 @@ impl Document {
                     continue;
                 }
                 let f = f.strip_prefix('=').unwrap_or(f);
+                // The stored text is written for the first data row: plain references move
+                // with the row (structured ones are position independent).
+                let first = nt.range.r0 + nt.header_rows as u64;
+                let Ok(f) = self
+                    .shared
+                    .backend
+                    .shift_formula(f, at.0 as i64 - first as i64, 0)
+                else {
+                    continue;
+                };
                 put(
                     (at.0, col),
                     CellEdit {

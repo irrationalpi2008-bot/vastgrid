@@ -19,12 +19,18 @@ use vg_core::{
     SortState,
 };
 
-/// The attributes of `e` except `skip`, unescaped, in file order.
+/// The attributes of `e` except `skip`, unescaped, in file order. Namespace declarations and
+/// prefixed attributes (extensions such as `xr:uid`) are left out: they would not be written
+/// back with their prefix, and Excel treats them as optional.
 fn attrs_except(e: &BytesStart, skip: &[&str]) -> Vec<(String, String)> {
     e.attributes()
         .flatten()
         .filter_map(|a| {
-            let k = String::from_utf8_lossy(a.key.local_name().as_ref()).into_owned();
+            let key = a.key.as_ref();
+            if key == b"xmlns" || key.contains(&b':') {
+                return None;
+            }
+            let k = String::from_utf8_lossy(key).into_owned();
             let v = a.unescape_value().ok()?.into_owned();
             (!skip.contains(&k.as_str())).then_some((k, v))
         })
@@ -48,6 +54,7 @@ fn push_attrs(out: &mut Vec<u8>, attrs: &[(String, String)]) {
 /// text; None when they hold an `extLst` (its namespaces would be lost) or are not well formed.
 fn capture_children<R: Read>(
     x: &mut quick_xml::Reader<std::io::BufReader<R>>,
+    main: Option<&str>,
 ) -> Result<Option<String>> {
     let mut w = quick_xml::Writer::new(Vec::new());
     let mut depth = 0usize;
@@ -55,23 +62,49 @@ fn capture_children<R: Read>(
     let mut ok = true;
     loop {
         let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
-        match &ev {
-            Event::Start(e) => {
-                ok &= e.local_name().as_ref() != b"extLst";
-                depth += 1;
+        // Elements are rewritten without the prefix of the main namespace (the output uses
+        // it as the default one); elements of any other namespace make the setting
+        // unsupported.
+        let rewrite = |e: &BytesStart| -> Option<BytesStart<'static>> {
+            let prefix = e
+                .name()
+                .prefix()
+                .map(|p| String::from_utf8_lossy(p.as_ref()).into_owned());
+            let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+            if prefix.as_deref() != main || local == "extLst" {
+                return None;
             }
-            Event::Empty(e) => ok &= e.local_name().as_ref() != b"extLst",
-            Event::End(_) => {
+            let mut out = BytesStart::new(local);
+            for (k, v) in attrs_except(e, &[]) {
+                out.push_attribute((k.as_str(), v.as_str()));
+            }
+            Some(out)
+        };
+        let out = match &ev {
+            Event::Start(e) => {
+                depth += 1;
+                rewrite(e).map(Event::Start)
+            }
+            Event::Empty(e) => rewrite(e).map(Event::Empty),
+            Event::End(e) => {
                 if depth == 0 {
                     break;
                 }
                 depth -= 1;
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                Some(Event::End(quick_xml::events::BytesEnd::new(local)))
             }
             Event::Eof => return Ok(None),
-            _ => {}
-        }
-        if ok && w.write_event(ev.borrow()).is_err() {
-            ok = false;
+            other => Some(other.clone().into_owned()),
+        };
+        match out {
+            Some(o) if ok => {
+                if w.write_event(o).is_err() {
+                    ok = false;
+                }
+            }
+            Some(_) => {}
+            None => ok = false,
         }
         buf.clear();
     }
@@ -140,6 +173,7 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
     let mut lost = Vec::new();
     let mut inside = In::None;
     let mut text = Vec::new();
+    let mut main: Option<String> = None;
     let mut sort: Option<SortState> = None;
     let mut in_sort = false;
     let mut sort_bad = false;
@@ -150,6 +184,10 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
                 let start = matches!(ev, Event::Start(_));
                 match e.local_name().as_ref() {
                     b"table" => {
+                        main = e
+                            .name()
+                            .prefix()
+                            .map(|p| String::from_utf8_lossy(p.as_ref()).into_owned());
                         t.name = attr(e, b"displayName")
                             .or_else(|| attr(e, b"name"))
                             .unwrap_or_default();
@@ -165,7 +203,7 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
                     b"filterColumn" => {
                         let col = attr(e, b"colId").and_then(|v| v.trim().parse::<u32>().ok());
                         let xml = if start {
-                            capture_children(&mut x)?
+                            capture_children(&mut x, main.as_deref())?
                         } else {
                             Some(String::new())
                         };
@@ -717,6 +755,62 @@ mod tests {
             "{xml}"
         );
         assert!(xml.contains("showFirstColumn=\"1\" showLastColumn=\"1\" showRowStripes=\"0\" showColumnStripes=\"1\""), "{xml}");
+    }
+
+    /// Excel 365 writes `xmlns:xlrd2` on every sortState and `xr:uid` on filter columns: the
+    /// extension attributes are left out, never written back with their prefix stripped.
+    #[test]
+    fn namespaced_attributes_are_not_mangled() {
+        let xml = FILTERED
+            .replace(
+                "<sortState ref=",
+                "<sortState xmlns:xlrd2=\"http://schemas.microsoft.com/office/spreadsheetml/2017/richdata2\" ref=",
+            )
+            .replace(
+                "<filterColumn colId=\"1\"",
+                "<filterColumn xmlns:xr=\"http://schemas.microsoft.com/office/spreadsheetml/2014/revision\" xr:uid=\"{X}\" colId=\"1\"",
+            );
+        let (t, lost) = read(&xml);
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!(
+            t.filter.columns[0].attrs,
+            vec![("hiddenButton".into(), "1".into())]
+        );
+        let out = String::from_utf8(table_xml(&t, 1)).unwrap();
+        for bad in ["xlrd2", "uid=", " xr=", "xmlns:"] {
+            assert!(!out.contains(bad), "{bad}: {out}");
+        }
+        assert!(out.contains("<sortState caseSensitive=\"1\" ref="), "{out}");
+        assert!(read_table(out.as_bytes(), SheetId(0)).is_ok());
+    }
+
+    /// A part written with a prefixed main namespace (`<x:table xmlns:x=...>`, as the OpenXML
+    /// SDK does) gives well-formed filter XML back.
+    #[test]
+    fn prefixed_main_namespace_stays_well_formed() {
+        let xml = r#"<x:table xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="B2:D6">
+<x:autoFilter ref="B2:D6"><x:filterColumn colId="0"><x:filters><x:filter val="a"/></x:filters></x:filterColumn>
+<x:sortState ref="B3:D6"><x:sortCondition ref="B3:B6"/></x:sortState></x:autoFilter>
+<x:tableColumns count="3"><x:tableColumn id="1" name="a"/><x:tableColumn id="2" name="b"/><x:tableColumn id="3" name="c"/></x:tableColumns></x:table>"#;
+        let (t, lost) = read(xml);
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!(
+            t.filter.columns[0].xml,
+            "<filters><filter val=\"a\"/></filters>"
+        );
+        let out = String::from_utf8(table_xml(&t, 1)).unwrap();
+        assert!(!out.contains("x:"), "{out}");
+        let (back, lost) = read(&out);
+        assert!(lost.is_empty());
+        assert_eq!(back.filter, t.filter);
+        // Elements of another namespace inside a filter: dropped and reported.
+        let foreign = xml.replace(
+            "<x:filters><x:filter val=\"a\"/></x:filters>",
+            "<q:thing xmlns:q=\"urn:q\"/>",
+        );
+        let (t, lost) = read(&foreign);
+        assert!(t.filter.columns.is_empty());
+        assert_eq!(lost.len(), 1);
     }
 
     #[test]

@@ -2234,6 +2234,59 @@ fn typing_below_a_table_grows_it_and_fills_calculated_columns() {
     assert_eq!(again.tables()[0].columns.len(), 3);
 }
 
+/// A calculated column written with plain references (`A2*B2`, for the first data row) is
+/// shifted to the new row; one with structured references is used as it is.
+#[test]
+fn calculated_column_fill_shifts_plain_references() {
+    for (calc, want, text_want) in [
+        ("A2*B2", "=A5*B5", "20"),
+        (
+            "Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]",
+            "=Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]",
+            "20",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.xlsx");
+        let t = lt(
+            (0, 0, 3, 2),
+            &[("Qty", None), ("Price", None), ("Total", Some(calc))],
+            0,
+        );
+        write_book(
+            &path,
+            vec![(
+                "S",
+                vec![
+                    vec![None],
+                    vec![
+                        Some(C::Num(1.0)),
+                        Some(C::Num(10.0)),
+                        Some(C::F(calc, Some(10.0))),
+                    ],
+                    vec![
+                        Some(C::Num(2.0)),
+                        Some(C::Num(20.0)),
+                        Some(C::F(calc, Some(40.0))),
+                    ],
+                    vec![
+                        Some(C::Num(3.0)),
+                        Some(C::Num(10.0)),
+                        Some(C::F(calc, Some(30.0))),
+                    ],
+                ],
+            )],
+            &[],
+            std::slice::from_ref(&t),
+        );
+        let mut doc = open_ready(&path);
+        set(&mut doc, S0, 4, 0, "4");
+        set(&mut doc, S0, 4, 1, "5");
+        expect(&mut doc, S0, 4, 2, text_want);
+        assert_eq!(formula_text(&doc, 4, 2), want, "{calc}");
+    }
+}
+
 /// Typing right of a table adds a column: named after the header text, or `ColumnN` when
 /// typed in a data row (the header cell then shows the name).
 #[test]
