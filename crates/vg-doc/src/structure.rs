@@ -1332,16 +1332,21 @@ impl SheetJob<'_> {
                 };
                 if let Some(t) = self.adjust_strict(&text, (lr, lc))? {
                     take_budget(budget, 1)?;
+                    let array = data.src.array_formula(sr, sc);
+                    // An ordinary formula keeps its legacy semantics as an edit (evaluated
+                    // like a typed one) with its implicit intersection made explicit; the
+                    // save writes it without the `@` again (`vg_formula::legacy_form`).
+                    let t = match array {
+                        None => crate::source::legacy_shown(&t).unwrap_or(t),
+                        Some(_) => t,
+                    };
                     let mut edit = formula_edit(t, data.src_value(lr, lc));
                     // The rewritten formula keeps its array kind (legacy / dynamic).
-                    edit.array =
-                        data.src
-                            .array_formula(sr, sc)
-                            .map(|a| crate::overlay::EditArray {
-                                rows: a.last_row.saturating_sub(a.first_row) as u32,
-                                cols: a.last_col.saturating_sub(a.first_col),
-                                dynamic: a.dynamic,
-                            });
+                    edit.array = array.map(|a| crate::overlay::EditArray {
+                        rows: a.last_row.saturating_sub(a.first_row) as u32,
+                        cols: a.last_col.saturating_sub(a.first_col),
+                        dynamic: a.dynamic,
+                    });
                     d.cells.push((nk, None, edit));
                 }
             }

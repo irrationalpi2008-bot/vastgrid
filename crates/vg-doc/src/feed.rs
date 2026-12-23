@@ -195,15 +195,31 @@ impl SaveFeed<'_> {
     /// those with Excel 365 array semantics, so one that needs them (range arithmetic, ...)
     /// is saved as a single-cell dynamic array (`cm="1"`); written as a plain formula, other
     /// engines would apply implicit intersection and change its result.
-    fn one_cell_array(&self, text: &str, r: Row, c: Col) -> Option<ArrayFormula> {
-        let e = vg_formula::parse(text, &self.ctx).ok()?;
-        vg_formula::needs_array_eval(&e).then_some(ArrayFormula {
+    ///
+    /// A formula whose `@` operators are exactly the implicit intersection of the same
+    /// formula without them (`vg_formula::legacy_form`: a legacy formula of the file after a
+    /// structural edit or fill, or one typed that way) is written as Excel writes it: that
+    /// plain formula without the `@`, which readers evaluate with implicit intersection. The
+    /// text to write instead comes first then.
+    fn one_cell_array(&self, text: &str, r: Row, c: Col) -> (Option<String>, Option<ArrayFormula>) {
+        let Ok(e) = vg_formula::parse(text, &self.ctx) else {
+            return (None, None);
+        };
+        if let Some(plain) = vg_formula::legacy_form(&e) {
+            return (Some(vg_formula::print(&plain)), None);
+        }
+        let array = vg_formula::needs_array_eval(&e).then_some(ArrayFormula {
             first_row: r,
             first_col: c,
             last_row: r,
             last_col: c,
             dynamic: true,
-        })
+        });
+        // `@x` and `A1#` as typed are not file syntax: files store `SINGLE(x)` and
+        // `ANCHORARRAY(A1)` (prefixed `_xlfn.` by the writer), so such a formula is written
+        // in the canonical file form.
+        let file = typed_operators(&e).then(|| vg_formula::print(&e));
+        (file, array)
     }
 
     /// What to write for formula `text` (without '=') of logical cell `at`: None to write
@@ -293,7 +309,19 @@ impl SaveFeed<'_> {
                                 last_col: c,
                                 dynamic: a.dynamic,
                             }),
-                            _ => self.one_cell_array(f, r, c),
+                            _ => {
+                                // The text as written (renamed table columns rewritten).
+                                let text = rewritten
+                                    .iter()
+                                    .find(|(i, _)| *i == k)
+                                    .map_or_else(|| f.to_string(), |(_, t)| t.clone());
+                                let (plain, array) = self.one_cell_array(&text, r, c);
+                                if let Some(t) = plain {
+                                    rewritten.retain(|(i, _)| *i != k);
+                                    rewritten.push((k, t));
+                                }
+                                array
+                            }
                         },
                         _ => None,
                     }
@@ -315,13 +343,19 @@ impl SaveFeed<'_> {
                 row: r,
                 col: *k as Col,
             };
-            let formula = match self.formula_out(text, at) {
+            let mut formula = match self.formula_out(text, at) {
                 None => None,
                 Some(None) => Some(Cow::Borrowed(text.as_str())),
                 Some(Some(t)) => Some(Cow::Owned(t)),
             };
             let array = match &formula {
-                Some(f) => self.one_cell_array(f, r, *k as Col),
+                Some(f) => {
+                    let (plain, array) = self.one_cell_array(f, r, *k as Col);
+                    if let Some(t) = plain {
+                        formula = Some(Cow::Owned(t));
+                    }
+                    array
+                }
                 None => None,
             };
             row[*k] = OutCell {
@@ -389,5 +423,21 @@ impl SheetFeed for SaveFeed<'_> {
             i = end;
         }
         Ok(())
+    }
+}
+
+/// Whether `e` uses the `@` or spill (`#`) operator, which the parser reads as `SINGLE` /
+/// `ANCHORARRAY` calls.
+fn typed_operators(e: &vg_formula::Expr) -> bool {
+    use vg_formula::Expr;
+    match e {
+        Expr::Call { name, args } => {
+            name == "SINGLE" || name == "ANCHORARRAY" || args.iter().any(typed_operators)
+        }
+        Expr::Binary(_, a, b) => typed_operators(a) || typed_operators(b),
+        Expr::Unary(_, x) | Expr::Percent(x) => typed_operators(x),
+        Expr::Array(rows) => rows.iter().flatten().any(typed_operators),
+        Expr::Invoke(f, args) => typed_operators(f) || args.iter().any(typed_operators),
+        _ => false,
     }
 }

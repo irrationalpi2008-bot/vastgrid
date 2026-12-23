@@ -108,6 +108,22 @@ pub fn mode_of(af: Option<ArrayFormula>, at: CellRef) -> ArrayMode {
     }
 }
 
+/// The text of an ordinary (legacy) source formula `text` with its implicit intersection
+/// made explicit (`vg_formula::implicit_intersection`, printed with `@`), or None when it
+/// has none (and no explicit `SINGLE` call) or does not parse. Formula text read from a file
+/// is in the file dialect, which does not depend on the sheet it is on.
+pub fn legacy_shown(text: &str) -> Option<String> {
+    let ctx = vg_formula::ParseCtx {
+        sheet: SheetId(0),
+        sheet_names: Vec::new(),
+    };
+    let e = vg_formula::parse(text, &ctx).ok()?;
+    let x = vg_formula::implicit_intersection(&e);
+    // An explicit `_xlfn.SINGLE(x)` of the file shows as `@x` too.
+    let explicit = text.to_ascii_uppercase().contains("SINGLE(");
+    (x != e || explicit).then(|| vg_formula::print_with_at(&x))
+}
+
 /// Values of the source cells `r0..=r1 x c0..=c1` (row-major).
 fn read_block(src: &dyn TableSource, r0: Row, c0: Col, r1: Row, c1: Col) -> Vec<Value> {
     let cols = (c1 - c0 + 1) as usize;

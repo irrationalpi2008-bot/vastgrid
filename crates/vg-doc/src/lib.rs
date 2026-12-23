@@ -989,7 +989,7 @@ impl Document {
                                 c as i64 - b.range.c0 as i64,
                             )
                             .ok(),
-                        None => data.formula(top, c).map(|f| f.into_owned()),
+                        None => data.formula_shown(top, c).map(|f| f.into_owned()),
                     },
                 };
                 let input = match data.edit(top, c) {

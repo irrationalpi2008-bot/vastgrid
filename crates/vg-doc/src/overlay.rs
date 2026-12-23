@@ -826,6 +826,26 @@ impl LogicalTable {
         }
     }
 
+    /// The formula of cell (row, col) as the user sees and edits it (formula bar, copy,
+    /// fill): like [`TableSource::formula`], except that an ordinary formula of the source
+    /// (stored without an array flag, so written for legacy implicit intersection) shows that
+    /// intersection with the `@` operator, as Excel 365 does (`SUM(@H1:H3*2)`; see
+    /// [`crate::source::legacy_shown`]). The save writes the source text unchanged.
+    pub fn formula_shown(&self, row: Row, col: Col) -> Option<Cow<'_, str>> {
+        let src_rows = self.src_rows();
+        if self.edit(row, col).is_some() || row >= src_rows {
+            return self.formula_in(src_rows, row, col);
+        }
+        let (sr, sc) = self.src_cell_in(src_rows, row, col)?;
+        let text = self.src.formula(sr, sc)?;
+        if self.src.array_formula(sr, sc).is_none() {
+            if let Some(t) = crate::source::legacy_shown(&text) {
+                return Some(Cow::Owned(t));
+            }
+        }
+        Some(text)
+    }
+
     /// [`TableSource::formula`] given `src_rows()` (see [`Self::src_cell_in`]).
     pub fn formula_in(&self, src_rows: u64, row: Row, col: Col) -> Option<Cow<'_, str>> {
         match self.edit(row, col) {

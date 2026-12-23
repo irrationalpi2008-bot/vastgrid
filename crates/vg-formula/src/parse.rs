@@ -1030,7 +1030,7 @@ fn op_text(op: BinOp) -> &'static str {
     }
 }
 
-fn print_child(out: &mut String, e: &Expr, min: u8, d: bool) {
+fn print_child(out: &mut String, e: &Expr, min: u8, d: Style) {
     if prec(e) < min {
         out.push('(');
         print_into(out, e, d);
@@ -1040,7 +1040,7 @@ fn print_child(out: &mut String, e: &Expr, min: u8, d: bool) {
     }
 }
 
-fn print_union_inner(out: &mut String, e: &Expr, d: bool) {
+fn print_union_inner(out: &mut String, e: &Expr, d: Style) {
     if let Expr::Binary(BinOp::Union, a, b) = e {
         print_union_inner(out, a, d);
         out.push(',');
@@ -1055,7 +1055,7 @@ fn print_union_inner(out: &mut String, e: &Expr, d: bool) {
     }
 }
 
-fn print_args(out: &mut String, args: &[Expr], d: bool) {
+fn print_args(out: &mut String, args: &[Expr], d: Style) {
     out.push('(');
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
@@ -1066,9 +1066,22 @@ fn print_args(out: &mut String, args: &[Expr], d: bool) {
     out.push(')');
 }
 
-pub(crate) fn print_into(out: &mut String, e: &Expr, d: bool) {
+/// How [`print_into`] writes a formula.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Style {
+    /// The file dialect: `SINGLE(x)`, `ANCHORARRAY(A1)`, numbers round-tripping exactly.
+    File,
+    /// The file dialect with the `@` operator for `SINGLE(x)`.
+    At,
+    /// For the user: `@x`, `A1#`, numbers as Excel's General format writes them.
+    Display,
+}
+
+pub(crate) fn print_into(out: &mut String, e: &Expr, d: Style) {
     match e {
-        Expr::Num(n) if d => out.push_str(&vg_numfmt::number_to_text(*n, vg_core::Locale::en_us())),
+        Expr::Num(n) if d == Style::Display => {
+            out.push_str(&vg_numfmt::number_to_text(*n, vg_core::Locale::en_us()))
+        }
         Expr::Num(n) => out.push_str(&fmt_num(*n)),
         Expr::Str(s) => {
             out.push('"');
@@ -1103,12 +1116,14 @@ pub(crate) fn print_into(out: &mut String, e: &Expr, d: bool) {
         }
         // Display form (FORMULATEXT): `A1#` and `@x` instead of the file-level calls.
         Expr::Call { name, args }
-            if d && name == "ANCHORARRAY" && matches!(args[..], [Expr::Ref(_)]) =>
+            if d == Style::Display
+                && name == "ANCHORARRAY"
+                && matches!(args[..], [Expr::Ref(_)]) =>
         {
             print_into(out, &args[0], d);
             out.push('#');
         }
-        Expr::Call { name, args } if d && name == "SINGLE" && args.len() == 1 => {
+        Expr::Call { name, args } if d != Style::File && name == "SINGLE" && args.len() == 1 => {
             out.push('@');
             print_child(out, &args[0], 7, d);
         }

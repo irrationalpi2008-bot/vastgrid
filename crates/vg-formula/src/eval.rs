@@ -1095,7 +1095,9 @@ impl<'a> Ev<'a> {
                 if args.len() != 1 {
                     return R::V(verr(ErrorKind::Value));
                 }
-                return R::V(self.scalar(&args[0], true));
+                // The `@` operator: a reference intersects the formula's row or column (or
+                // #VALUE!); anything else is computed as an array and gives its top-left value.
+                return R::V(self.scalar(&args[0], false));
             }
             "OFFSET" => {
                 self.volatile.set(true);

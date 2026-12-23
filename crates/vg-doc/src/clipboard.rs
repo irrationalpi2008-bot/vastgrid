@@ -584,7 +584,7 @@ impl Document {
                                 }),
                                 true,
                             ),
-                            None => (data.formula(r, c).map(|f| f.into_owned()), false),
+                            None => (data.formula_shown(r, c).map(|f| f.into_owned()), false),
                         },
                     };
                     // Copied as the formula bar shows it: renamed table columns by their

@@ -1333,6 +1333,12 @@ impl EngineImpl {
     ) {
         self.version += 1;
         let gen = self.next_gen();
+        // A legacy formula: its implicit intersection made explicit (`SUM(@A1:A3*2)`), so
+        // every operation inside it intersects as in pre-dynamic-array Excel.
+        let expr = match mode {
+            crate::ArrayMode::Scalar => crate::implicit_intersection(&expr),
+            _ => expr,
+        };
         let statics = static_cells(&expr);
         let k = (s, at);
         let (dynamic, fixed) = match mode {

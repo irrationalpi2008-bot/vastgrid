@@ -15,6 +15,13 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 - Data > Edit Links: list the links with their status, update their values from the linked
   XLSX/CSV (on request only), change a link's source, or break a link (one undo step).
 
+### Fixed
+- Ordinary formulas of an XLSX file (a plain `<f>`, no dynamic-array flag) are evaluated with
+  legacy implicit intersection, as Excel 365 does: `=SUM(H1:H3*2)` in row 7 is `#VALUE!`, not 12.
+  The formula bar shows the intersection with `@` (`=SUM(@H1:H3*2)`), copy and fill keep it, and
+  saving writes the formula back unchanged (without `@` or `cm`). Typed formulas keep dynamic-array
+  semantics; a typed `@` is saved as `_xlfn.SINGLE`.
+
 ## [0.1.0]
 
 First public version: all v1 engines integrated into the desktop app.

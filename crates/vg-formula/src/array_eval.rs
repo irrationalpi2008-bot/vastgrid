@@ -24,7 +24,7 @@
 //! return a range or one of their value arguments is multi-valued; unknown functions and
 //! LAMBDA calls always are.
 use crate::scalar_params::scalar_params;
-use crate::{Expr, ExtTarget, RefKind, TableArea};
+use crate::{BinOp, Expr, ExtTarget, RefKind, TableArea};
 
 /// Functions whose result is an array whatever their arguments.
 const ARRAY_FUNCS: &[&str] = &[
@@ -227,6 +227,10 @@ fn two_dimensional(e: &Expr) -> bool {
 
 /// Whether a call of `name` can return more than one value.
 fn call_multi(name: &str, args: &[Expr]) -> bool {
+    // The `@` operator: one value.
+    if name == "SINGLE" {
+        return false;
+    }
     if ARRAY_FUNCS.contains(&name) || matches!(name, "OFFSET" | "INDIRECT") {
         return true;
     }
@@ -302,6 +306,11 @@ fn inner(e: &Expr) -> bool {
     match e {
         Expr::Unary(_, x) | Expr::Percent(x) => multi(x) || inner(x),
         Expr::Binary(_, a, b) => multi(a) || multi(b) || inner(a) || inner(b),
+        // `@` of a range-returning call intersects the range it returns.
+        Expr::Call { name, args } if name == "SINGLE" && args.len() == 1 => match &args[0] {
+            a @ Expr::Call { name: f, .. } if LEGACY_REF_FUNCS.contains(&f.as_str()) => inner(a),
+            a => computed_multi(a) || inner(a),
+        },
         Expr::Call { name, args } => args.iter().enumerate().any(|(i, a)| {
             // A per-element parameter, an `IF` condition or a `CHOOSE` index given an array is
             // evaluated element-wise (implicit intersection otherwise).
@@ -321,6 +330,202 @@ fn inner(e: &Expr) -> bool {
 /// True when formula `e` must be stored as a dynamic-array formula (see the module docs).
 pub fn needs_array_eval(e: &Expr) -> bool {
     multi(e) || inner(e)
+}
+
+/// Parameters that legacy (pre-dynamic-array) Excel evaluates as arrays even in an ordinary
+/// formula: nothing inside them is implicitly intersected (`SUMPRODUCT(A1:A3*B1:B3)`,
+/// `INDEX((A1:A3=1)*1,0)` and `LOOKUP(2,1/(A1:A3>0),B1:B3)` work without Ctrl+Shift+Enter).
+/// `None` stands for every parameter. Unverified against Excel: `AGGREGATE`, the regression
+/// functions and `SUMX2MY2` & co. (taken from their array parameter type).
+const LEGACY_ARRAY_PARAMS: &[(&str, Option<&[usize]>)] = &[
+    ("SUMPRODUCT", None),
+    ("INDEX", Some(&[0])),
+    ("LOOKUP", Some(&[1, 2])),
+    ("AGGREGATE", Some(&[2, 3])),
+    ("MMULT", None),
+    ("MDETERM", None),
+    ("MINVERSE", None),
+    ("TRANSPOSE", None),
+    ("FREQUENCY", None),
+    ("LINEST", Some(&[0, 1])),
+    ("LOGEST", Some(&[0, 1])),
+    ("TREND", Some(&[0, 1, 2])),
+    ("GROWTH", Some(&[0, 1, 2])),
+    ("SUMX2MY2", None),
+    ("SUMX2PY2", None),
+    ("SUMXMY2", None),
+];
+
+/// Reference-returning functions: a call that can return a multi-cell range is implicitly
+/// intersected where a single value is expected (`@INDEX(A1:B3,0,1)`).
+const LEGACY_REF_FUNCS: &[&str] = &["OFFSET", "INDIRECT", "INDEX", "XLOOKUP"];
+
+fn legacy_array_param(name: &str, i: usize) -> bool {
+    LEGACY_ARRAY_PARAMS
+        .iter()
+        .any(|(n, idx)| *n == name && idx.is_none_or(|idx| idx.contains(&i)))
+}
+
+fn single(e: Expr) -> Expr {
+    Expr::Call {
+        name: "SINGLE".into(),
+        args: vec![e],
+    }
+}
+
+/// Whether the range-returning call `e` (`OFFSET`, `INDEX`, ...) can return more than one
+/// cell. Unlike [`multi`] (conservative towards yes), `INDEX` with computed indices into a
+/// one-dimensional range (`INDEX(A:A,MATCH(..))`) is taken to return one cell: only a
+/// literal 0 or omitted index, or a single index into a 2-D range, selects a row or column.
+fn may_return_range(e: &Expr) -> bool {
+    match e {
+        Expr::Call { name, args } if name == "INDEX" => {
+            let whole = |a: Option<&Expr>| matches!(a, Some(Expr::Missing) | Some(Expr::Num(0.0)));
+            args.first().is_some_and(multi)
+                && match args.len() {
+                    0 | 1 => true,
+                    2 => args.first().is_some_and(two_dimensional) || whole(args.get(1)),
+                    _ => whole(args.get(1)) || whole(args.get(2)),
+                }
+        }
+        e => multi(e),
+    }
+}
+
+/// `e` with the implicit intersection legacy Excel applies made explicit: `SINGLE(x)` (shown
+/// as `@x`) wherever a multi-cell reference, a name or a range-returning call reaches a place
+/// that takes one value (an operator operand, a scalar parameter, the formula's result).
+/// `want` is true in such a place.
+fn intersect_into(e: &Expr, want: bool) -> Expr {
+    match e {
+        Expr::Ref(_) | Expr::Table(_) | Expr::Name(_) | Expr::External(_) => {
+            if want && multi(e) {
+                single(e.clone())
+            } else {
+                e.clone()
+            }
+        }
+        // Reference operators build a reference: intersected as a whole.
+        Expr::Binary(BinOp::Range | BinOp::Intersect | BinOp::Union, ..) => {
+            if want && multi(e) {
+                single(e.clone())
+            } else {
+                e.clone()
+            }
+        }
+        Expr::Binary(op, a, b) => Expr::Binary(
+            *op,
+            Box::new(intersect_into(a, true)),
+            Box::new(intersect_into(b, true)),
+        ),
+        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(intersect_into(x, true))),
+        Expr::Percent(x) => Expr::Percent(Box::new(intersect_into(x, true))),
+        // Already explicit.
+        Expr::Call { name, .. } if name == "SINGLE" => e.clone(),
+        Expr::Call { name, args } => {
+            let n = name.as_str();
+            let args = args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    if legacy_array_param(n, i) {
+                        a.clone()
+                    } else if matches!(n, "IF" | "IFS" | "CHOOSE" | "SWITCH" | "IFERROR" | "IFNA") {
+                        // Conditions / selectors take one value; the other arguments are
+                        // passed through to the caller, which decides.
+                        let selector = match n {
+                            "IF" | "CHOOSE" | "SWITCH" => i == 0,
+                            "IFS" => i % 2 == 0,
+                            _ => false,
+                        };
+                        intersect_into(a, want || selector)
+                    } else {
+                        intersect_into(a, lifted(n, i))
+                    }
+                })
+                .collect();
+            let call = Expr::Call {
+                name: name.clone(),
+                args,
+            };
+            if want && LEGACY_REF_FUNCS.contains(&n) && may_return_range(&call) {
+                single(call)
+            } else {
+                call
+            }
+        }
+        // Array constants are arrays in legacy formulas too; lambdas do not occur in them.
+        Expr::Array(_) | Expr::Invoke(..) => e.clone(),
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Err(_) | Expr::Missing => e.clone(),
+    }
+}
+
+/// Makes the implicit intersection of an ordinary (legacy, pre-dynamic-array) formula
+/// explicit, as Excel 365 does when it opens a file: an `<f>` stored without the
+/// dynamic-array flag was written for legacy semantics, where a multi-cell reference given
+/// to an operator, to a parameter that takes one value, or returned as the result is reduced
+/// to the cell in the formula's row or column (`#VALUE!` when there is none). The result
+/// wraps each such operand in `SINGLE` (printed `@` by [`crate::print_display`] and
+/// [`crate::print_with_at`]), so evaluating it with dynamic-array semantics gives the
+/// legacy result: `SUM(H1:H3*2)` becomes `SUM(@H1:H3*2)`.
+///
+/// References given to parameters that take ranges (`SUM(H1:H3)`, `COUNTIF(A:A,1)`) are left
+/// alone, and so is everything inside parameters that legacy Excel evaluates as arrays
+/// (`SUMPRODUCT`, the array of `INDEX`, `LOOKUP`'s vectors, `MMULT`, ...). Array constants
+/// are not intersected (legacy formulas compute them element-wise). Names are treated as
+/// ranges: `@` before a name of a single value changes nothing.
+pub fn implicit_intersection(e: &Expr) -> Expr {
+    intersect_into(e, true)
+}
+
+/// `e` without any `SINGLE` (`@`) call.
+fn strip_single(e: &Expr) -> Expr {
+    match e {
+        Expr::Call { name, args } if name == "SINGLE" && args.len() == 1 => strip_single(&args[0]),
+        Expr::Call { name, args } => Expr::Call {
+            name: name.clone(),
+            args: args.iter().map(strip_single).collect(),
+        },
+        Expr::Binary(op, a, b) => {
+            Expr::Binary(*op, Box::new(strip_single(a)), Box::new(strip_single(b)))
+        }
+        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(strip_single(x))),
+        Expr::Percent(x) => Expr::Percent(Box::new(strip_single(x))),
+        Expr::Array(rows) => Expr::Array(
+            rows.iter()
+                .map(|r| r.iter().map(strip_single).collect())
+                .collect(),
+        ),
+        Expr::Invoke(f, args) => Expr::Invoke(
+            Box::new(strip_single(f)),
+            args.iter().map(strip_single).collect(),
+        ),
+        _ => e.clone(),
+    }
+}
+
+fn has_single(e: &Expr) -> bool {
+    match e {
+        Expr::Call { name, args } => name == "SINGLE" || args.iter().any(has_single),
+        Expr::Binary(_, a, b) => has_single(a) || has_single(b),
+        Expr::Unary(_, x) | Expr::Percent(x) => has_single(x),
+        Expr::Array(rows) => rows.iter().flatten().any(has_single),
+        Expr::Invoke(f, args) => has_single(f) || args.iter().any(has_single),
+        _ => false,
+    }
+}
+
+/// The ordinary (legacy) formula that `e` is the explicit form of, as Excel writes it to a
+/// file: when `e` has `@` operators and is exactly [`implicit_intersection`] of itself
+/// without them, that formula without them; else None (no `@`, or one that legacy
+/// semantics would not apply and must be kept). Writing the result as a plain `<f>` keeps
+/// the meaning of `e` and round-trips a legacy formula read with [`implicit_intersection`].
+pub fn legacy_form(e: &Expr) -> Option<Expr> {
+    if !has_single(e) {
+        return None;
+    }
+    let plain = strip_single(e);
+    (implicit_intersection(&plain) == *e).then_some(plain)
 }
 
 #[cfg(test)]
@@ -441,5 +646,139 @@ mod tests {
             "Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]"
         ));
         assert!(!needs("SUM({1,2,3})"));
+    }
+
+    /// The legacy formula `src` with its implicit intersection made explicit, as shown.
+    fn at(src: &str) -> String {
+        let ctx = ParseCtx {
+            sheet: SheetId(0),
+            sheet_names: vec!["S".into()],
+        };
+        crate::print_with_at(&implicit_intersection(&parse(src, &ctx).unwrap()))
+    }
+
+    #[test]
+    fn implicit_intersection_marks_scalar_places() {
+        // The repro: an operator inside SUM.
+        assert_eq!(at("SUM(H1:H3*2)"), "SUM(@H1:H3*2)");
+        assert_eq!(at("A1:A3"), "@A1:A3");
+        assert_eq!(at("A1:A3*B1:B3"), "@A1:A3*@B1:B3");
+        assert_eq!(at("-A1:A3"), "-@A1:A3");
+        assert_eq!(at("A1:A3%"), "@A1:A3%");
+        assert_eq!(at("ABS(A1:A3)"), "ABS(@A1:A3)");
+        assert_eq!(at("SUM(ABS(A1:A3))"), "SUM(ABS(@A1:A3))");
+        // Whole columns and rows, names, tables, other sheets.
+        assert_eq!(at("A:A*2"), "@A:A*2");
+        assert_eq!(at("SUM(A:A)+1:1"), "SUM(A:A)+@1:1");
+        assert_eq!(at("Rng*2"), "@Rng*2");
+        assert_eq!(at("Sales[Qty]*2"), "@Sales[Qty]*2");
+        assert_eq!(
+            at("Sales[[#This Row],[Qty]]*2"),
+            "Sales[[#This Row],[Qty]]*2"
+        );
+        assert_eq!(at("S!A1:A3&\"x\""), "@S!A1:A3&\"x\"");
+        assert_eq!(at("(A1:A3 A2:B2)*2"), "@A1:A3 A2:B2*2");
+        // Nested: conditions and selected values of IF / CHOOSE.
+        assert_eq!(at("IF(A1:A3>1,B1:B3,0)"), "IF(@A1:A3>1,@B1:B3,0)");
+        assert_eq!(at("SUM(IF(A1>1,B1:B3,0))"), "SUM(IF(A1>1,B1:B3,0))");
+        assert_eq!(at("SUM(IF(A1>1,B1:B3*2,0))"), "SUM(IF(A1>1,@B1:B3*2,0))");
+        assert_eq!(at("CHOOSE(A1:A3,1,2)"), "CHOOSE(@A1:A3,1,2)");
+        assert_eq!(
+            at("ROUND(AVERAGE(A1:A3*B1:B3),2)"),
+            "ROUND(AVERAGE(@A1:A3*@B1:B3),2)"
+        );
+        // Range-returning functions where a value is expected.
+        assert_eq!(at("INDEX(A1:B3,0,1)"), "@INDEX(A1:B3,0,1)");
+        assert_eq!(at("OFFSET(A1,0,0,3,1)*2"), "@OFFSET(A1,0,0,3,1)*2");
+        assert_eq!(at("SUM(OFFSET(A1,0,0,3,1))"), "SUM(OFFSET(A1,0,0,3,1))");
+        assert_eq!(
+            at("INDEX(A1:A3,MATCH(1,B1:B3,0))"),
+            "INDEX(A1:A3,MATCH(1,B1:B3,0))"
+        );
+        assert_eq!(at("INDEX(A1:B3,,2)*2"), "@INDEX(A1:B3,,2)*2");
+        assert_eq!(at("INDEX(A1:B3,2)"), "@INDEX(A1:B3,2)");
+        // Lookup values and criteria take one value.
+        assert_eq!(
+            at("VLOOKUP(A1:A3,B1:C3,2,FALSE)"),
+            "VLOOKUP(@A1:A3,B1:C3,2,FALSE)"
+        );
+        assert_eq!(at("COUNTIF(A1:A3,B1:B3)"), "COUNTIF(A1:A3,@B1:B3)");
+    }
+
+    #[test]
+    fn implicit_intersection_leaves_range_and_array_parameters() {
+        for f in [
+            "SUM(H1:H3)",
+            "SUM(A:A)",
+            "SUM(A1:A3,B1:B3)*2",
+            "SUM(Rng)",
+            "SUM(Sales[Qty])",
+            "SUMPRODUCT(A1:A3*B1:B3)",
+            "SUMPRODUCT((A1:A3>1)*B1:B3)",
+            "INDEX(A1:A3,2)",
+            "INDEX(A1:B3,2,2)*2",
+            "LOOKUP(2,1/(A1:A3>0),B1:B3)",
+            "MATCH(1,A1:A3,0)",
+            "VLOOKUP(1,A1:B3,2,FALSE)",
+            "COUNTIF(A1:A3,\">1\")",
+            "SUMIFS(A1:A3,B1:B3,\">1\")",
+            "SUM(MMULT(A1:B2,C1:D2))",
+            "ROWS(A1:A3)+COLUMNS(A1:C1)",
+            "SUM({1,2,3}*2)",
+            "A1+B1",
+            "@A1:A3*2",
+            "SUM(@A1:A3*2)",
+        ] {
+            assert_eq!(at(f), f, "{f}");
+        }
+    }
+
+    fn legacy(src: &str) -> Option<String> {
+        let ctx = ParseCtx {
+            sheet: SheetId(0),
+            sheet_names: vec!["S".into()],
+        };
+        legacy_form(&parse(src, &ctx).unwrap()).map(|e| crate::print(&e))
+    }
+
+    #[test]
+    fn legacy_form_undoes_implicit_intersection() {
+        assert_eq!(legacy("SUM(@H1:H3*2)").as_deref(), Some("SUM(H1:H3*2)"));
+        assert_eq!(legacy("@A1:A3").as_deref(), Some("A1:A3"));
+        assert_eq!(legacy("@Rng*2").as_deref(), Some("Rng*2"));
+        // No `@`: nothing to undo.
+        assert_eq!(legacy("SUM(H1:H3*2)"), None);
+        assert_eq!(legacy("SUM(A1:A3)"), None);
+        // An `@` legacy Excel would not apply, or one missing where it would: kept.
+        assert_eq!(legacy("SUM(@A1:A3)"), None);
+        assert_eq!(legacy("@A1:A3*B1:B3"), None);
+        assert_eq!(legacy("SUMPRODUCT(@A1:A3*B1:B3)"), None);
+        assert_eq!(legacy("@INDEX(A1:A3,2)"), None);
+        // Every legacy formula round-trips.
+        for f in [
+            "SUM(H1:H3*2)",
+            "IF(A1:A3>1,B1:B3,0)",
+            "A:A*2",
+            "Sales[Qty]*2",
+            "@INDEX(A1:B3,0,1)",
+        ] {
+            let ctx = ParseCtx {
+                sheet: SheetId(0),
+                sheet_names: vec![],
+            };
+            let e = parse(f, &ctx).unwrap();
+            let shown = implicit_intersection(&e);
+            let back = legacy_form(&shown).unwrap_or(shown.clone());
+            assert_eq!(implicit_intersection(&back), shown, "{f}");
+        }
+    }
+
+    #[test]
+    fn single_is_one_value() {
+        assert!(!needs("SUM(@A1:A3*2)"));
+        assert!(!needs("@A1:A3"));
+        assert!(!needs("@INDEX(A1:B3,0,1)*2"));
+        // `@` of a computed array takes its top-left value; the inside still needs arrays.
+        assert!(needs("@(A1:A3*2)"));
     }
 }

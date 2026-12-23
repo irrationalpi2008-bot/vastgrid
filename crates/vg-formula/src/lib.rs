@@ -26,7 +26,7 @@ mod tables;
 pub use adjust::{
     adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, ColumnEdit, RefEdit,
 };
-pub use array_eval::needs_array_eval;
+pub use array_eval::{implicit_intersection, legacy_form, needs_array_eval};
 pub use external::{display_external, external_refs, resolve_external_books, ExternalLinks};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
 pub use tables::{TableArea, TableRef};
@@ -336,7 +336,16 @@ pub fn parse(src: &str, ctx: &ParseCtx) -> Result<Expr, ParseError> {
 /// Canonical text without leading '='.
 pub fn print(e: &Expr) -> String {
     let mut s = String::new();
-    parse::print_into(&mut s, e, false);
+    parse::print_into(&mut s, e, parse::Style::File);
+    s
+}
+
+/// Like [`print`] (the file dialect, numbers written exactly) but with the `@` operator for
+/// the stored `SINGLE(x)` calls: the text of a formula with explicit implicit intersection
+/// ([`implicit_intersection`]) for the user to see and edit. [`parse`] reads it back.
+pub fn print_with_at(e: &Expr) -> String {
+    let mut s = String::new();
+    parse::print_into(&mut s, e, parse::Style::At);
     s
 }
 
@@ -345,7 +354,7 @@ pub fn print(e: &Expr) -> String {
 /// writes them (15 significant digits, `1E+20`). Not for the XLSX writer.
 pub fn print_display(e: &Expr) -> String {
     let mut s = String::new();
-    parse::print_into(&mut s, e, true);
+    parse::print_into(&mut s, e, parse::Style::Display);
     s
 }
 /// Copy/fill/shared-formula translation: relative parts move, `$` parts stay, off-grid => #REF!.

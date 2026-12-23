@@ -207,7 +207,7 @@ impl Document {
                             .map_err(DocError::Parse)?,
                     );
                     value = Value::Empty;
-                } else if let Some(f) = data.formula(r, c) {
+                } else if let Some(f) = data.formula_shown(r, c) {
                     formula = Some(f.into_owned());
                 } else if let Value::Text(s) = &value {
                     // Untyped source text (CSV): numbers and dates count as what they look like.

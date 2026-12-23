@@ -374,7 +374,7 @@ impl GridModel for Sheet {
                 Err(_) => format!("={}", b.anchor),
             };
         }
-        if let Some(f) = data.formula(r, col) {
+        if let Some(f) = data.formula_shown(r, col) {
             return show(&f);
         }
         match data.value(r, col) {
