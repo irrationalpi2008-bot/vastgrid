@@ -281,11 +281,30 @@ impl Document {
             )));
         }
         // Seed rows (vertical) or line rows (horizontal), in logical coordinates.
-        let (data, blocks, identity, rows) = {
+        // The cells the fill writes: the target without the seed.
+        let mut written = target;
+        match dir {
+            FillDir::Down => written.r0 = seed.r1 + 1,
+            FillDir::Up => written.r1 = seed.r0.saturating_sub(1),
+            FillDir::Right => written.c0 = seed.c1 + 1,
+            FillDir::Left => written.c1 = seed.c0.saturating_sub(1),
+        }
+        let (data, blocks, identity, rows, wrows) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let rows: Vec<Row> = (seed.r0..=seed.r1).map(|r| st.logical_row(r)).collect();
-            (st.data.clone(), st.blocks.clone(), st.view.is_none(), rows)
+            let wrows: Vec<Row> = (written.r0..=written.r1)
+                .map(|r| st.logical_row(r))
+                .collect();
+            (
+                st.data.clone(),
+                st.blocks.clone(),
+                st.view.is_none(),
+                rows,
+                wrows,
+            )
         };
+        // Excel: "You can't change part of an array."
+        crate::arrays::guard(&data, self.array_scan(), &wrows, written.c0..=written.c1)?;
         let styles = self.shared.style_sheet();
         let sys = self.shared.date_system();
         let mut kinds = FxHashMap::default();
@@ -400,6 +419,7 @@ impl Document {
                                     input: format!("={shifted}").into(),
                                     value: Value::Empty,
                                     formula: true,
+                                    array: None,
                                 })
                             }
                             (None, Some(e)) if !e.input.is_empty() => Some(e.clone()),
@@ -409,11 +429,13 @@ impl Document {
                                     input: number_input(*x, s.seed.num, self, sys),
                                     value: Value::Number(*x),
                                     formula: false,
+                                    array: None,
                                 }),
                                 v => Some(CellEdit {
                                     input: plain_text(v).into(),
                                     value: v.clone(),
                                     formula: false,
+                                    array: None,
                                 }),
                             },
                         };
@@ -427,6 +449,7 @@ impl Document {
                                 input: number_input(*x, s.seed.num, self, sys),
                                 value: v.clone(),
                                 formula: false,
+                                array: None,
                             }),
                             Value::Text(t) => {
                                 let plain = matches!(backend.parse_entry(t, sys), Entry::Text(ref p) if p == &**t);
@@ -438,12 +461,14 @@ impl Document {
                                     },
                                     value: v.clone(),
                                     formula: false,
+                                    array: None,
                                 })
                             }
                             other => Some(CellEdit {
                                 input: plain_text(other).into(),
                                 value: other.clone(),
                                 formula: false,
+                                array: None,
                             }),
                         };
                         (new, s.out_code.clone())
