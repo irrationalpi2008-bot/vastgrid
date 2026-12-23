@@ -83,7 +83,7 @@
 //! - Running or finished-but-undelivered searches, statistics and find/replace jobs are
 //!   cancelled (their results would be in the old coordinates).
 use crate::backend::SourceKind;
-use crate::overlay::{AxisMap, CellEdit, Key, LogicalTable, Overlay};
+use crate::overlay::{AxisMap, CellEdit, Key, LogicalTable, Overlay, StyleLayer};
 use crate::refs::{adjust_formula, adjust_name_formula, RefCtx, RefEdit};
 use crate::shared::{Block, DocShared, Sheet};
 use crate::source::{Skipped, SrcFormula};
@@ -942,6 +942,9 @@ pub struct SheetDelta {
     pub removed_cells: Vec<(Key, CellEdit)>,
     pub removed_fmt: Vec<(Key, Arc<str>)>,
     pub removed_col_fmt: Vec<(Col, Arc<str>)>,
+    /// The style layer (cell/row/column formats, merged ranges) before and after, for the
+    /// edited sheet (shared, so this costs no copy when the layer is empty).
+    pub style: Option<(Arc<StyleLayer>, Arc<StyleLayer>)>,
     /// Formula cells rewritten or created, at their NEW keys: (key, before, after).
     pub cells: Vec<(Key, Option<CellEdit>, CellEdit)>,
     /// Formula blocks (before, after).
@@ -962,6 +965,83 @@ impl PartialEq for StructureChange {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
     }
+}
+
+/// The style layer after edit `ax`: formats follow their rows and columns (those of deleted
+/// ones go), merged ranges grow, shrink, move or vanish with the rows and columns they cover.
+fn shift_style(l: &StyleLayer, data: &LogicalTable, ax: AxisEdit) -> StyleLayer {
+    let mut n = l.clone();
+    // Merges still read from the source (its coordinates are the logical ones until now).
+    let merges = match &l.merges {
+        Some(m) => m.clone(),
+        None => Arc::new(data.src.merges()),
+    };
+    rekey(&mut n.cells, ax);
+    if ax.rows {
+        n.rows = std::mem::take(&mut n.rows)
+            .into_iter()
+            .filter_map(|(r, v)| ax.index(r).map(|r| (r, v)))
+            .collect();
+    } else {
+        rekey_cols(&mut n.cols, ax);
+    }
+    let moved: Vec<CellRange> = merges
+        .iter()
+        .filter_map(|m| shift_range(*m, ax))
+        .collect();
+    n.merges = Some(Arc::new(moved));
+    n
+}
+
+/// A merged range after edit `ax`; None when it no longer spans two cells.
+fn shift_range(m: CellRange, ax: AxisEdit) -> Option<CellRange> {
+    let (lo, hi) = if ax.rows {
+        (m.r0, m.r1)
+    } else {
+        (m.c0 as u64, m.c1 as u64)
+    };
+    let (nlo, nhi) = if ax.insert {
+        if lo >= ax.at {
+            (lo + ax.n, hi + ax.n)
+        } else if hi >= ax.at {
+            // Rows inserted inside the range extend it.
+            (lo, hi + ax.n)
+        } else {
+            (lo, hi)
+        }
+    } else {
+        let end = ax.at + ax.n; // first index after the deleted block
+        let map = |i: u64, is_hi: bool| -> Option<u64> {
+            if i < ax.at {
+                Some(i)
+            } else if i >= end {
+                Some(i - ax.n)
+            } else if is_hi {
+                ax.at.checked_sub(1)
+            } else {
+                Some(ax.at)
+            }
+        };
+        let a = map(lo, false)?;
+        let b = map(hi, true)?;
+        if a > b || (lo >= ax.at && hi < end) {
+            return None;
+        }
+        (a, b)
+    };
+    if nhi > ax.max() {
+        return None;
+    }
+    let mut out = m;
+    if ax.rows {
+        out.r0 = nlo;
+        out.r1 = nhi;
+    } else {
+        out.c0 = nlo as Col;
+        out.c1 = nhi as Col;
+    }
+    let single = out.r0 == out.r1 && out.c0 == out.c1;
+    (!single).then_some(out)
 }
 
 fn rekey<V>(m: &mut FxHashMap<Key, V>, ax: AxisEdit) {
@@ -988,6 +1068,9 @@ fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
                 rekey_cols(&mut o.col_fmt, ax);
             }
         }
+        if let Some((_, after)) = &d.style {
+            o.style = after.clone();
+        }
         for (k, _, new) in &d.cells {
             o.cells.insert(*k, new.clone());
         }
@@ -1011,6 +1094,9 @@ fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
             o.cells.extend(d.removed_cells.iter().cloned());
             o.fmt.extend(d.removed_fmt.iter().cloned());
             o.col_fmt.extend(d.removed_col_fmt.iter().cloned());
+        }
+        if let Some((before, _)) = &d.style {
+            o.style = before.clone();
         }
     }
     let pick = |p: &(Option<Arc<AxisMap>>, Option<Arc<AxisMap>>)| {
@@ -1266,6 +1352,7 @@ impl SheetJob<'_> {
             removed_cells: Vec::new(),
             removed_fmt: Vec::new(),
             removed_col_fmt: Vec::new(),
+            style: None,
             cells: Vec::new(),
             blocks: (self.blocks.to_vec(), Vec::new()),
         };
@@ -1362,6 +1449,7 @@ impl SheetJob<'_> {
             .filter(|(k, _)| ax.key(**k).is_none())
             .map(|(k, f)| (*k, f.clone()))
             .collect();
+        d.style = Some((ov.style.clone(), Arc::new(shift_style(&ov.style, data, ax))));
         let mut appended = ov.appended;
         if ax.rows {
             let backed = data.src_rows();
@@ -1758,7 +1846,7 @@ fn touched_ranges(cmd: &Command, out: &mut Vec<(SheetId, CellRange)>) {
         }
         Command::Block { sheet, block, .. } => out.push((*sheet, block.range)),
         Command::Group(v) => v.iter().for_each(|c| touched_ranges(c, out)),
-        Command::ColFmt { .. } | Command::Structure(_) => {}
+        Command::ColFmt { .. } | Command::Style { .. } | Command::Structure(_) => {}
     }
 }
 

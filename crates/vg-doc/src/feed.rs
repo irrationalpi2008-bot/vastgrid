@@ -1,7 +1,7 @@
 //! Save pipeline input: a `SheetFeed` over (source + overlay + view + computed formula values).
 use crate::backend::Backend;
 use crate::calc::{Calc, Provider};
-use crate::overlay::LogicalTable;
+use crate::overlay::{LogicalTable, SrcDefaults};
 use crate::shared::{Block, TableText};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -24,6 +24,8 @@ pub enum Order {
 pub struct OutStyles {
     pub styles: StyleSheet,
     by_code: FxHashMap<Arc<str>, StyleId>,
+    /// Number-format code applied over a cell's own format.
+    by_style_code: FxHashMap<(StyleId, Arc<str>), StyleId>,
 }
 
 impl OutStyles {
@@ -35,7 +37,45 @@ impl OutStyles {
         OutStyles {
             styles,
             by_code: FxHashMap::default(),
+            by_style_code: FxHashMap::default(),
         }
+    }
+
+    /// Registers number-format `code` applied over the format `base` (a cell with its own
+    /// format whose number format the user changed keeps the rest of `base`).
+    pub fn add_over(&mut self, base: StyleId, code: &Arc<str>, backend: &dyn Backend) -> StyleId {
+        if base == 0 {
+            return self.add(code, backend);
+        }
+        if let Some(&s) = self.by_style_code.get(&(base, code.clone())) {
+            return s;
+        }
+        let numfmt_id = {
+            let plain = self.add(code, backend);
+            self.styles.xf(plain).numfmt_id
+        };
+        let mut xf = self.styles.xf(base);
+        xf.numfmt_id = numfmt_id;
+        let sid = match self.styles.xfs.iter().position(|x| *x == xf) {
+            Some(i) => i as StyleId,
+            None => {
+                self.styles.xfs.push(xf);
+                (self.styles.xfs.len() - 1) as StyleId
+            }
+        };
+        self.by_style_code.insert((base, code.clone()), sid);
+        sid
+    }
+
+    /// The output format of number-format `code` over `base`, if registered.
+    pub fn get_over(&self, base: StyleId, code: &Arc<str>) -> Option<StyleId> {
+        if base == 0 {
+            return self.get(code);
+        }
+        self.by_style_code
+            .get(&(base, code.clone()))
+            .copied()
+            .or_else(|| self.get(code))
     }
 
     /// Registers a number-format code (built-in codes reuse their id).
@@ -217,6 +257,7 @@ impl SaveFeed<'_> {
         out_row: Row,
         r: Row,
         cells: &[Raw<'_>],
+        defaults: Option<&SrcDefaults>,
         f: &mut dyn FnMut(Row, &[OutCell<'_>]),
     ) {
         let mut row: Vec<OutCell<'_>> = Vec::with_capacity(cells.len());
@@ -225,9 +266,10 @@ impl SaveFeed<'_> {
         let src_rows = self.data.src_rows();
         for (k, raw) in cells.iter().enumerate() {
             let c = k as Col;
+            let own = self.data.style_with(src_rows, r, c, defaults);
             let style = match (self.styles, self.data.fmt_override(r, c)) {
-                (Some(s), Some(code)) => s.get(code).unwrap_or(0),
-                _ => self.data.style_in(src_rows, r, c),
+                (Some(s), Some(code)) => s.get_over(own, code).unwrap_or(0),
+                _ => own,
             };
             let at = CellRef { row: r, col: c };
             let block = if !self.blocks.is_empty() && self.data.edit(r, c).is_none() {
@@ -323,9 +365,61 @@ impl SheetFeed for SaveFeed<'_> {
                 .collect(),
         )
     }
+    fn merges(&self) -> Vec<vg_core::CellRange> {
+        match self.order {
+            Order::All => (*self.data.merges()).clone(),
+            // An exported view has its rows in another order: merges no longer apply.
+            Order::View(_) => Vec::new(),
+        }
+    }
+    fn col_styles(&self) -> Vec<(Col, Col, StyleId)> {
+        if !matches!(self.order, Order::All) {
+            return Vec::new();
+        }
+        let mut by_col: std::collections::BTreeMap<Col, StyleId> = Default::default();
+        if !self.data.overlay.structurally_edited() {
+            for (a, b, s) in self.data.src.col_styles() {
+                for c in a..=b.min(a.saturating_add(vg_formula::MAX_COL as Col)) {
+                    by_col.insert(c, s);
+                }
+            }
+        }
+        for (&c, &(s, _)) in &self.data.overlay.style.cols {
+            by_col.insert(c, s);
+        }
+        let mut runs: Vec<(Col, Col, StyleId)> = Vec::new();
+        for (c, s) in by_col {
+            match runs.last_mut() {
+                Some(l) if l.1 + 1 == c && l.2 == s => l.1 = c,
+                _ => runs.push((c, c, s)),
+            }
+        }
+        // Style 0 (explicitly default) only matters over a non-default source style; keep it
+        // simple: runs of 0 are dropped.
+        runs.retain(|r| r.2 != 0);
+        runs
+    }
+    fn row_styles(&self) -> Vec<(Row, StyleId)> {
+        if !matches!(self.order, Order::All) {
+            return Vec::new();
+        }
+        let mut by_row: std::collections::BTreeMap<Row, StyleId> = Default::default();
+        if !self.data.overlay.structurally_edited() {
+            for (r, s) in self.data.src.row_styles() {
+                by_row.insert(r, s);
+            }
+        }
+        for (&r, &(s, _)) in &self.data.overlay.style.rows {
+            by_row.insert(r, s);
+        }
+        by_row.into_iter().filter(|r| r.1 != 0).collect()
+    }
     fn for_each_row(&self, cancel: &Cancel, f: &mut dyn FnMut(Row, &[OutCell<'_>])) -> Result<()> {
         let n = self.rows();
         let cols = 0..self.cols();
+        let defaults = SrcDefaults::new(&*self.data.src);
+        let defaults = (!defaults.is_empty() && !self.data.overlay.structurally_edited())
+            .then_some(defaults);
         let mut i = 0u64;
         while i < n {
             if cancel.is_cancelled() {
@@ -346,7 +440,7 @@ impl SheetFeed for SaveFeed<'_> {
                     start..start + len,
                     cols.clone(),
                     &mut |r, cells| {
-                        self.emit_row(base_out + (r - start), r, cells, f);
+                        self.emit_row(base_out + (r - start), r, cells, defaults.as_ref(), f);
                     },
                 )?;
                 k += len;

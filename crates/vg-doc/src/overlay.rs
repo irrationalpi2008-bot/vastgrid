@@ -20,8 +20,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use vg_core::{
-    col_name, Cancel, Col, CoreError, Raw, Result, Row, RowAnchor, SearchQuery, StyleId, TableInfo,
-    TableSource, Value,
+    col_name, Cancel, CellRange, Col, CoreError, Raw, Result, Row, RowAnchor, SearchQuery, StyleId,
+    TableInfo, TableSource, Value,
 };
 
 /// One run of consecutive logical indices: `start..start + len` maps to `src..src + len`, or to
@@ -284,6 +284,89 @@ pub struct Overlay {
     /// The other cells of their ranges hold cached values in the file; they are formula
     /// output, never data (see [`SpillCells::masked`]).
     pub src_arrays: Arc<Vec<SrcArray>>,
+    /// Cell formats and merged ranges the user changed (see [`StyleLayer`]). Copy-on-write:
+    /// edits of values never copy it, structural edits keep the layer before and after.
+    pub style: Arc<StyleLayer>,
+}
+
+/// What the user changed about formatting, keyed by LOGICAL coordinates. Style ids index the
+/// document's shared style sheet (`DocShared::intern_xf`), so the grid, the clipboard and the
+/// XLSX writer read them exactly like source styles.
+///
+/// Whole-column and whole-row formats are single entries, never one per cell, so formatting a
+/// column of a million-row sheet costs the same as formatting a cell. A cell's own entry beats
+/// the row and column entries; of those the one applied last wins (`seq`).
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct StyleLayer {
+    /// Cells with a format of their own (full format, id 0 = explicitly default).
+    pub cells: FxHashMap<Key, StyleId>,
+    /// Whole-column formats and the order they were applied in.
+    pub cols: FxHashMap<Col, (StyleId, u64)>,
+    /// Whole-row formats and the order they were applied in.
+    pub rows: FxHashMap<Row, (StyleId, u64)>,
+    /// Merged ranges (disjoint, two cells at least). `None` = the source's own, unchanged
+    /// (no structural edit and no merge command yet, so source and logical coordinates agree).
+    pub merges: Option<Arc<Vec<CellRange>>>,
+    /// Applied-order counter for `cols` / `rows`.
+    pub seq: u64,
+}
+
+impl StyleLayer {
+    /// Nothing is formatted or merged by the user.
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+            && self.cols.is_empty()
+            && self.rows.is_empty()
+            && self.merges.is_none()
+    }
+
+    /// The format the layer gives a cell, if any: its own, else the newest of its row's and
+    /// column's.
+    pub fn get(&self, r: Row, c: Col) -> Option<StyleId> {
+        if let Some(&s) = self.cells.get(&(r, c)) {
+            return Some(s);
+        }
+        match (self.rows.get(&r), self.cols.get(&c)) {
+            (Some(&(a, sa)), Some(&(b, sb))) => Some(if sa >= sb { a } else { b }),
+            (Some(&(a, _)), None) => Some(a),
+            (None, Some(&(b, _))) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Source default formats of whole columns and rows (XLSX `<cols style>`, `<row s>`), in
+/// SOURCE coordinates, for the cells whose own source format is the default one.
+#[derive(Clone, Debug, Default)]
+pub struct SrcDefaults {
+    cols: Vec<(Col, Col, StyleId)>,
+    rows: Vec<(Row, StyleId)>,
+}
+
+impl SrcDefaults {
+    pub fn new(src: &dyn TableSource) -> SrcDefaults {
+        let mut cols = src.col_styles();
+        cols.sort_by_key(|c| c.0);
+        let mut rows = src.row_styles();
+        rows.sort_by_key(|r| r.0);
+        SrcDefaults { cols, rows }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cols.is_empty() && self.rows.is_empty()
+    }
+
+    /// Default format of source cell (`row`, `col`): its row's, else its column's, else 0.
+    pub fn get(&self, row: Row, col: Col) -> StyleId {
+        if let Ok(i) = self.rows.binary_search_by_key(&row, |r| r.0) {
+            return self.rows[i].1;
+        }
+        let k = self.cols.partition_point(|c| c.1 < col);
+        match self.cols.get(k) {
+            Some(&(lo, _, s)) if lo <= col => s,
+            _ => 0,
+        }
+    }
 }
 
 /// An array formula stored in the source (SOURCE coordinates).
@@ -785,14 +868,43 @@ impl LogicalTable {
         Some((sr, self.src_col(c)?))
     }
 
-    /// [`TableSource::style`] given `src_rows()` (see [`Self::src_cell_in`]).
+    /// [`TableSource::style`] given `src_rows()` (see [`Self::src_cell_in`]): what the user
+    /// formatted first, then the source cell's own format. The source's whole-column and
+    /// whole-row defaults are not consulted (see [`Self::style_with`]).
     pub fn style_in(&self, src_rows: u64, row: Row, col: Col) -> StyleId {
+        self.style_with(src_rows, row, col, None)
+    }
+
+    /// [`Self::style_in`] that also falls back to the source's whole-column and whole-row
+    /// default formats `defaults` for cells whose own source format is the default one.
+    pub fn style_with(
+        &self,
+        src_rows: u64,
+        row: Row,
+        col: Col,
+        defaults: Option<&SrcDefaults>,
+    ) -> StyleId {
+        if let Some(s) = self.overlay.style.get(row, col) {
+            return s;
+        }
         if row >= src_rows {
             return 0;
         }
         match self.src_cell_in(src_rows, row, col) {
-            Some((sr, sc)) => self.src.style(sr, sc),
+            Some((sr, sc)) => match self.src.style(sr, sc) {
+                0 => defaults.map_or(0, |d| d.get(sr, sc)),
+                s => s,
+            },
             None => 0,
+        }
+    }
+
+    /// The merged ranges, in logical coordinates: the user's, or the source's while no merge
+    /// or structural edit has happened.
+    pub fn merges(&self) -> Arc<Vec<CellRange>> {
+        match &self.overlay.style.merges {
+            Some(m) => m.clone(),
+            None => Arc::new(self.src.merges()),
         }
     }
 
@@ -1147,6 +1259,9 @@ impl TableSource for LogicalTable {
     }
     fn style(&self, row: Row, col: Col) -> StyleId {
         self.style_in(self.src_rows(), row, col)
+    }
+    fn merges(&self) -> Vec<CellRange> {
+        (*LogicalTable::merges(self)).clone()
     }
     fn byte_search(
         &self,

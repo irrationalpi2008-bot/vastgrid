@@ -33,6 +33,7 @@ mod clipboard;
 mod feed;
 mod fill;
 mod find;
+mod format;
 mod grid;
 mod overlay;
 mod refs;
@@ -52,6 +53,10 @@ use undo::{Change, Command};
 pub use clipboard::*;
 pub use fill::*;
 pub use find::*;
+pub use format::{
+    border_style_name, merge_containing, BorderOp, MergeKind, StyleChange, StylePatch,
+    MAX_STYLE_CELLS,
+};
 pub use structure::*;
 
 /// Largest number of cells one paste/clear/fill/format operation may touch cell by cell.
@@ -400,6 +405,7 @@ impl Document {
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
                 calc_epoch: std::sync::atomic::AtomicU64::new(0),
                 table_text: RwLock::new(Arc::new(shared::TableText::new(&opened.tables))),
+                xf_index: Mutex::default(),
             }
         });
         let n = opened.sheets.len();
@@ -2267,14 +2273,23 @@ fn save_job(
             (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
             _ => feed::Order::All,
         };
-        for code in st
-            .data
-            .overlay
-            .fmt
-            .values()
-            .chain(st.data.overlay.col_fmt.values())
-        {
+        let src_rows = st.data.src_rows();
+        for (&(r, c), code) in &st.data.overlay.fmt {
+            let base = st.data.style_with(src_rows, r, c, None);
+            out_styles.add_over(base, code, backend);
+        }
+        for (c, code) in &st.data.overlay.col_fmt {
             out_styles.add(code, backend);
+            // Cells of that column the user formatted keep their own format under it.
+            for (&(r, cc), &s) in &st.data.overlay.style.cells {
+                if cc == *c && s != 0 {
+                    let _ = r;
+                    out_styles.add_over(s, code, backend);
+                }
+            }
+            if let Some(&(s, _)) = st.data.overlay.style.cols.get(c) {
+                out_styles.add_over(s, code, backend);
+            }
         }
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));
     }

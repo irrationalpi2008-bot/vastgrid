@@ -9,7 +9,9 @@ use crate::overlay::{LogicalTable, Overlay};
 use crate::DocEvent;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use vg_core::{CellRange, DateSystem, Notifier, Row, RowMap, SheetId, StyleSheet, TableSource};
+use vg_core::{
+    CellRange, CellXf, DateSystem, Notifier, Row, RowMap, SheetId, StyleId, StyleSheet, TableSource,
+};
 
 /// Rewrites the structured references of formula text for the table columns renamed or
 /// deleted since the file was opened. Such an edit changes only the tables (renamed columns
@@ -197,9 +199,56 @@ pub struct DocShared {
     /// How formula text written before table columns were renamed or deleted reads now
     /// (shown in the formula bar and saved that way).
     pub table_text: RwLock<Arc<TableText>>,
+    /// Index of `styles` by format, for [`DocShared::intern_xf`].
+    pub xf_index: Mutex<XfIndex>,
+}
+
+/// Format -> style id of the shared style sheet, built incrementally (the first `indexed`
+/// entries of the sheet are in `ids`).
+#[derive(Default)]
+pub struct XfIndex {
+    indexed: usize,
+    ids: rustc_hash::FxHashMap<CellXf, StyleId>,
 }
 
 impl DocShared {
+    /// The id of format `xf` in the shared style sheet, appending it when the sheet has no such
+    /// entry yet. Entries are never removed (undo only changes which ids cells use), so ids
+    /// stay valid for the life of the document.
+    pub fn intern_xf(&self, xf: CellXf) -> StyleId {
+        let Ok(mut idx) = self.xf_index.lock() else {
+            return 0;
+        };
+        let Ok(mut guard) = self.styles.write() else {
+            return 0;
+        };
+        let sheet = Arc::make_mut(&mut *guard);
+        if sheet.xfs.is_empty() {
+            sheet.xfs.push(CellXf::default());
+        }
+        if idx.indexed > sheet.xfs.len() {
+            idx.indexed = 0;
+            idx.ids.clear();
+        }
+        for i in idx.indexed..sheet.xfs.len() {
+            idx.ids.entry(sheet.xfs[i].clone()).or_insert(i as StyleId);
+        }
+        idx.indexed = sheet.xfs.len();
+        if let Some(&id) = idx.ids.get(&xf) {
+            return id;
+        }
+        sheet.xfs.push(xf.clone());
+        let id = (sheet.xfs.len() - 1) as StyleId;
+        idx.ids.insert(xf, id);
+        idx.indexed = sheet.xfs.len();
+        id
+    }
+
+    /// The format of style `id`.
+    pub fn xf(&self, id: StyleId) -> CellXf {
+        self.style_sheet().xf(id)
+    }
+
     /// How formula text of `sheet` reads now (see [`TableText`]), with the context to parse
     /// it; None when it reads as written.
     pub fn table_text_of(&self, sheet: SheetId) -> Option<(Arc<TableText>, vg_formula::ParseCtx)> {
