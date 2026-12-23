@@ -8,6 +8,13 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- Screen-reader support through egui's AccessKit integration. The grid is published as a table
+  (`Grid` with the sheet's row and column counts) of `Row`s holding `RowHeader`, `ColumnHeader`
+  and `Cell` nodes; each cell has its A1 address as name, its formatted text as value, its
+  selected state and its merged span, and the grid's active descendant is the active cell, whose
+  formula is announced as its description. The name box, formula bar, sheet tabs (a tab list) and
+  dialogs (windows) are labelled. Nodes exist only for the visible rows and columns, so the cost
+  is independent of the sheet size, and nothing is built while no screen reader is connected.
 - `GROUPBY` and `PIVOTBY` group a table by one or more key columns and aggregate its values with
   any function passed by name (`SUM`, `AVERAGE`, `PERCENTOF`, ...) or a `LAMBDA`, and spill the
   result: `field_headers` (detected when omitted), grand totals and subtotals at the bottom or top
