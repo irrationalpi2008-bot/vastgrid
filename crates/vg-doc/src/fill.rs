@@ -395,6 +395,7 @@ impl Document {
                                     input: format!("={shifted}").into(),
                                     value: Value::Empty,
                                     formula: true,
+                                    array: None,
                                 })
                             }
                             (None, Some(e)) if !e.input.is_empty() => Some(e.clone()),
@@ -404,11 +405,13 @@ impl Document {
                                     input: number_input(*x, s.seed.num, self, sys),
                                     value: Value::Number(*x),
                                     formula: false,
+                                    array: None,
                                 }),
                                 v => Some(CellEdit {
                                     input: plain_text(v).into(),
                                     value: v.clone(),
                                     formula: false,
+                                    array: None,
                                 }),
                             },
                         };
@@ -422,6 +425,7 @@ impl Document {
                                 input: number_input(*x, s.seed.num, self, sys),
                                 value: v.clone(),
                                 formula: false,
+                                array: None,
                             }),
                             Value::Text(t) => {
                                 let plain = matches!(backend.parse_entry(t, sys), Entry::Text(ref p) if p == &**t);
@@ -433,12 +437,14 @@ impl Document {
                                     },
                                     value: v.clone(),
                                     formula: false,
+                                    array: None,
                                 })
                             }
                             other => Some(CellEdit {
                                 input: plain_text(other).into(),
                                 value: other.clone(),
                                 formula: false,
+                                array: None,
                             }),
                         };
                         (new, s.out_code.clone())

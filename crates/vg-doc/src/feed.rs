@@ -283,10 +283,19 @@ impl SaveFeed<'_> {
                 Some(f) => self.spill_array(r, c).or_else(|| {
                     // Typed formulas only: those stored in the source keep their own
                     // (legacy, implicit intersection) semantics.
-                    if self.data.edit(r, c).is_some_and(|e| e.formula) {
-                        self.one_cell_array(f, r, c)
-                    } else {
-                        None
+                    match self.data.edit(r, c) {
+                        Some(e) if e.formula => match e.array {
+                            // A rewritten single-cell array of the file keeps its kind.
+                            Some(a) if (a.rows, a.cols) == (0, 0) => Some(ArrayFormula {
+                                first_row: r,
+                                first_col: c,
+                                last_row: r,
+                                last_col: c,
+                                dynamic: a.dynamic,
+                            }),
+                            _ => self.one_cell_array(f, r, c),
+                        },
+                        _ => None,
                     }
                 }),
                 None => None,

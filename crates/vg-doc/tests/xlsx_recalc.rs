@@ -634,6 +634,79 @@ fn range_returning_functions_in_scalar_position_save_as_arrays() {
     assert!(array_in(&path, 7, 3).is_none(), "scalar IF stays plain");
 }
 
+/// {=A1:A3*10} over B1:B3, single-cell legacy {=SUM(A1:A3*A1:A3)} in C1 and a single-cell
+/// dynamic array SUM(A1:A3) in D1 (with the legacy-array kinds the file carries).
+fn array_kinds_source(path: &Path) {
+    write(
+        path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::A("A1:A3*10", 10.0, (2, 1), false)),
+                    Some(C::A("SUM(A1:A3*A1:A3)", 14.0, (0, 2), false)),
+                    Some(C::A("SUM(A1:A3)", 6.0, (0, 3), true)),
+                ],
+                vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+                vec![Some(C::Num(3.0)), Some(C::Num(30.0))],
+            ],
+        )],
+    );
+}
+
+/// Array info of the three arrays of [`array_kinds_source`] at their (row, col) shifted by
+/// (dr, dc): (multi-cell legacy, single legacy, single dynamic).
+fn assert_array_kinds(path: &Path, dr: u64, dc: Col) {
+    let a = array_in(path, dr, 1 + dc).expect("multi-cell legacy array kept");
+    assert!(
+        !a.dynamic && (a.last_row, a.last_col) == (2 + dr, 1 + dc),
+        "{a:?}"
+    );
+    let b = array_in(path, dr, 2 + dc).expect("single-cell legacy array kept");
+    assert!(
+        !b.dynamic && (b.last_row, b.last_col) == (dr, 2 + dc),
+        "{b:?}"
+    );
+    let c = array_in(path, dr, 3 + dc).expect("single-cell dynamic array kept");
+    assert!(
+        c.dynamic && (c.last_row, c.last_col) == (dr, 3 + dc),
+        "{c:?}"
+    );
+}
+
+#[test]
+fn array_kinds_survive_row_and_column_inserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kinds.xlsx");
+    array_kinds_source(&path);
+    let plain = dir.path().join("kinds0.xlsx");
+    let mut doc = open_ready(&path);
+    save_xlsx(&mut doc, &plain);
+    assert_array_kinds(&plain, 0, 0);
+    // Rows inserted above: everything moves down.
+    doc.insert_rows(S0, 0, 2).unwrap();
+    wait(&mut doc, "recalculated", |_| true);
+    let out = dir.path().join("kinds-rows.xlsx");
+    save_xlsx(&mut doc, &out);
+    assert_array_kinds(&out, 2, 0);
+    // Columns inserted to the left: everything moves right.
+    doc.insert_cols(S0, 0, 1).unwrap();
+    wait(&mut doc, "recalculated", |_| true);
+    let out = dir.path().join("kinds-cols.xlsx");
+    save_xlsx(&mut doc, &out);
+    assert_array_kinds(&out, 2, 1);
+    // Undo restores the file's own arrays.
+    let mut fresh = open_ready(&path);
+    fresh.insert_rows(S0, 0, 2).unwrap();
+    wait(&mut fresh, "recalculated", |_| true);
+    assert!(fresh.undo());
+    wait(&mut fresh, "recalculated", |_| true);
+    let out = dir.path().join("kinds-undo.xlsx");
+    save_xlsx(&mut fresh, &out);
+    assert_array_kinds(&out, 0, 0);
+}
+
 #[test]
 fn single_cell_dynamic_array_from_a_file_stays_an_array_on_save() {
     let dir = tempfile::tempdir().unwrap();

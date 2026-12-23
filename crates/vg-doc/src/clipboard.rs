@@ -776,6 +776,7 @@ impl Document {
                                     input,
                                     value: Value::Empty,
                                     formula: true,
+                                    array: None,
                                 }
                             } else {
                                 // Unparseable here: kept as text, like paste_tsv.
@@ -783,6 +784,7 @@ impl Document {
                                     value: Value::Text(input.clone()),
                                     input,
                                     formula: false,
+                                    array: None,
                                 }
                             };
                             (Some(e), None)
@@ -792,6 +794,7 @@ impl Document {
                                 input: input.into(),
                                 value,
                                 formula: false,
+                                array: None,
                             }),
                             None,
                         ),
@@ -934,6 +937,7 @@ impl Document {
                         input: format!("={f}").into(),
                         value: cell.value.clone(),
                         formula: true,
+                        array: None,
                     })
                 } else if cell.value == Value::Empty {
                     src_nonempty(r, c).then(CellEdit::cleared)
@@ -945,6 +949,7 @@ impl Document {
                         },
                         value: cell.value.clone(),
                         formula: false,
+                        array: None,
                     })
                 };
                 let fmt = cell
@@ -991,6 +996,7 @@ impl Document {
                             input: format!("={f}").into(),
                             value: e.value.clone(),
                             formula: true,
+                            array: None,
                         }),
                         old_fmt: fmt.clone(),
                         new_fmt: fmt,

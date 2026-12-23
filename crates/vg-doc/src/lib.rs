@@ -610,6 +610,7 @@ impl Document {
                         input: format!("={f}").into(),
                         value: Value::Empty,
                         formula: true,
+                        array: None,
                     }),
                     old_fmt,
                 )
@@ -629,6 +630,7 @@ impl Document {
                 input: input.into(),
                 value,
                 formula,
+                array: None,
             }),
             fmt,
         )
@@ -1888,7 +1890,7 @@ impl Document {
                 };
                 for (&(r, c), e) in sh.data().overlay.cells.iter().filter(|(_, e)| e.formula) {
                     let at = CellRef { row: r, col: c };
-                    any |= calc.f.set_formula(id, at, &e.input[1..]).is_ok();
+                    any |= crate::undo::register_edit(&mut calc, id, at, e);
                 }
             }
         }
