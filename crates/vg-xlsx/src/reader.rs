@@ -704,6 +704,7 @@ pub fn list_sheets(path: &Path) -> Result<Vec<SheetMeta>> {
         .map(|e| SheetMeta {
             name: e.name,
             hidden: e.hidden,
+            very_hidden: e.very_hidden,
         })
         .collect())
 }
@@ -746,6 +747,7 @@ impl WorkbookSource for XlsxBook {
             .map(|e| SheetMeta {
                 name: e.name.clone(),
                 hidden: e.hidden,
+                very_hidden: e.very_hidden,
             })
             .collect()
     }
@@ -780,13 +782,17 @@ impl WorkbookSource for XlsxBook {
         let mut v = self.pkg_features.clone();
         // Not waited for here: this runs on the UI thread once every sheet is loaded, and
         // every worksheet loader ends only after the strings parser did.
-        if let Some(info) = self.shared.sst.summary() {
-            if info.counters.rich > 0 {
-                v.push(format!(
-                    "rich text formatting in {}",
-                    plural(info.counters.rich, "string", "strings")
-                ));
-            }
+        // Formatted runs are written back for cells that were not edited; what is lost is what
+        // was too large or too many to keep (see `crate::rich`). Inline strings count too, so
+        // this does not depend on a sharedStrings part.
+        let lost = self.shared.sst.rich.dropped();
+        if lost > 0 {
+            v.push(format!(
+                "rich text formatting in {} (too large or too many to keep; saved as plain text)",
+                plural(lost, "cell", "cells")
+            ));
+        }
+        if self.shared.sst.summary().is_some() {
         } else if let Some(e) = self
             .shared
             .sst

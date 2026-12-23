@@ -100,10 +100,12 @@ fn cell_types_fixture() {
     assert_eq!(names[0].refers_to, "'Types & Formulas'!$A$1:$H$6");
     assert_eq!(names[2].scope, Some(SheetId(1)));
     assert_eq!(cell(&*b.sheet(1), 0, 0), text("Ünïcödé 😀 & <xml>"));
-    assert!(b
+    // Its rich text is carried over (not listed as lost).
+    assert!(!b
         .dropped_on_save()
         .iter()
         .any(|d| d.starts_with("rich text")));
+    assert!(b.sheet(1).has_rich_text());
 }
 
 #[test]
