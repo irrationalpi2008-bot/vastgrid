@@ -1633,6 +1633,20 @@ fn write_inner(
         );
     }
     wb.extend_from_slice(b"</sheets>");
+    // External links of the opened file, parts verbatim: formulas keep their `[n]`.
+    let links: &[crate::external::KeptExternalLink] =
+        book.keep.map_or(&[], |k| k.external_links.as_slice());
+    let link_base = w.sheets.len() + 3 + usize::from(w.uses_dynamic);
+    let link_rid = |i: usize| link_base + i;
+    if !links.is_empty() {
+        wb.extend_from_slice(b"<externalReferences>");
+        for i in 0..links.len() {
+            wb.extend_from_slice(
+                format!("<externalReference r:id=\"rId{}\"/>", link_rid(i)).as_bytes(),
+            );
+        }
+        wb.extend_from_slice(b"</externalReferences>");
+    }
     let first_part = |feed: usize| w.sheets.iter().position(|s| s.feed == feed);
     let mut names = Vec::new();
     let mut seen: FxHashSet<(String, Option<usize>)> = FxHashSet::default();
@@ -1692,6 +1706,18 @@ fn write_inner(
     if w.uses_dynamic {
         w.small("xl/metadata.xml", METADATA_XML.as_bytes())?;
     }
+    for (i, l) in links.iter().enumerate() {
+        w.small(
+            &format!("xl/externalLinks/externalLink{}.xml", i + 1),
+            &l.part,
+        )?;
+        if let Some(r) = &l.rels {
+            w.small(
+                &format!("xl/externalLinks/_rels/externalLink{}.xml.rels", i + 1),
+                r,
+            )?;
+        }
+    }
     // Table parts and their relationships.
     let parts = std::mem::take(&mut w.table_parts);
     for (sheet, rid, id, xml) in &parts {
@@ -1731,6 +1757,13 @@ fn write_inner(
             n + 3
         ));
     }
+    for i in 0..links.len() {
+        rels.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"{NS_R}/externalLink\" Target=\"externalLinks/externalLink{}.xml\"/>",
+            link_rid(i),
+            i + 1
+        ));
+    }
     rels.push_str("</Relationships>");
     w.small("xl/_rels/workbook.xml.rels", rels.as_bytes())?;
 
@@ -1753,6 +1786,9 @@ fn write_inner(
     ct.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>");
     if w.uses_dynamic {
         ct.push_str("<Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/>");
+    }
+    for i in 0..links.len() {
+        ct.push_str(&format!("<Override PartName=\"/xl/externalLinks/externalLink{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml\"/>", i + 1));
     }
     for (_, _, id, _) in &parts {
         ct.push_str(&format!("<Override PartName=\"/xl/tables/table{id}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"));

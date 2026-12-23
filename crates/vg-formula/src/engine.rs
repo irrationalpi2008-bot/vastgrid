@@ -257,7 +257,11 @@ impl Dependents {
 #[derive(Default)]
 struct Deps {
     list: Vec<SheetRange>,
-    cube: Vec<SheetRange>,
+    cube: FxHashSet<SheetRange>,
+    /// Bounding ranges of what an evaluation read past `eval::MAX_DEPS` (one per sheet), always
+    /// indexed as ranges. Not part of `list`: they are supersets, so they are not used to
+    /// decide whether a spill covers cells the formula reads.
+    coarse: Vec<SheetRange>,
 }
 
 impl Deps {
@@ -318,6 +322,8 @@ pub struct EngineImpl {
     name_facts: RefCell<FxHashMap<crate::names::FactsKey, Arc<crate::names::NameFacts>>>,
     /// Excel tables (structured references).
     tables: crate::tables::TableReg,
+    /// Cached cells of the linked workbooks ([`Self::set_externals`]).
+    externals: crate::external::ExternalReg,
     /// Nodes whose formula reads a table (a structured reference, a bare table name or a
     /// defined name whose definition does), by what they read: (upper-case table name,
     /// upper-case column name or None for the table as a whole); unqualified references
@@ -543,6 +549,17 @@ impl ParHost<'_> {
 }
 
 impl Host for ParHost<'_> {
+    fn formula_text(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Option<String> {
+        if let Some(fc) = self.cells.get(&(s, at)) {
+            return Some(crate::print_display(&fc.expr));
+        }
+        if self.blocks.iter().any(|(bs, r)| *bs == s && r.contains(at)) {
+            // Block text needs the sequential engine: abort so it retries there.
+            self.fail(ev);
+        }
+        None
+    }
+
     fn cell(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Value {
         if let Some(fc) = self.cells.get(&(s, at)) {
             return match (&fc.value, fc.dirty) {
@@ -688,6 +705,7 @@ impl EHost<'_> {
         let reg: &Registry = &self.e.reg;
         let names = &self.e.names;
         let tables = &self.e.tables;
+        let externals = &self.e.externals;
         let now = self.e.now;
         let expr: &Expr = &b.expr;
         let (sheet, origin) = (b.sheet, b.origin);
@@ -706,6 +724,7 @@ impl EHost<'_> {
                         let mut sub = Ev::new(host.p, host, reg, sheet, at, now, Rand::Fixed(0.0));
                         sub.names = Some(names);
                         sub.tables = Some(tables);
+                        sub.externals = Some(externals);
                         sub.shift = (
                             row as i64 - origin.row as i64,
                             col as i64 - origin.col as i64,
@@ -790,6 +809,10 @@ impl EHost<'_> {
 }
 
 impl Host for EHost<'_> {
+    fn formula_text(&self, _ev: &Ev<'_>, s: SheetId, at: CellRef) -> Option<String> {
+        self.e.formula_display(s, at)
+    }
+
     fn is_subtotal_cell(&self, s: SheetId, at: CellRef) -> bool {
         self.is_subtotal_cell_impl(s, at.row, at.col)
     }
@@ -1156,6 +1179,7 @@ impl EngineImpl {
             name_users: FxHashSet::default(),
             name_facts: RefCell::new(FxHashMap::default()),
             tables: crate::tables::TableReg::default(),
+            externals: crate::external::ExternalReg::default(),
             table_users: FxHashMap::default(),
             table_keys: FxHashMap::default(),
             fixed_now: None,
@@ -1197,6 +1221,7 @@ impl EngineImpl {
         let mut ev = Ev::new(p, host, &self.reg, s, at, self.now, rand);
         ev.names = Some(&self.names);
         ev.tables = Some(&self.tables);
+        ev.externals = Some(&self.externals);
         ev
     }
 
@@ -1415,7 +1440,7 @@ impl EngineImpl {
             Some(f.ok.and_then(|()| {
                 let missing = f.refs.iter().any(|r| {
                     crate::sheet_span_of(p, r.sheet, &r.sheet_name, &r.sheet_end).is_none()
-                });
+                }) || f.books.iter().any(|&b| !self.externals.has_book(b));
                 if missing {
                     Err(crate::Unsupported::Reference)
                 } else {
@@ -1431,6 +1456,15 @@ impl EngineImpl {
             .any(|t| t.table.is_some() && self.tables.unknown(t, s, None));
         if unknown_table {
             return Some(crate::Unsupported::Table);
+        }
+        let bad_link = crate::external::external_refs(expr)
+            .iter()
+            .any(|x| match &x.book {
+                crate::ExtBook::Index(n) => !self.externals.has_book(*n),
+                crate::ExtBook::File { .. } => true,
+            });
+        if bad_link {
+            return Some(crate::Unsupported::Reference);
         }
         let missing_sheet = crate::shift::precedents(expr)
             .iter()
@@ -1625,6 +1659,43 @@ impl EngineImpl {
         }
     }
 
+    /// Replaces the cached cells of the linked workbooks external references read; formulas
+    /// with an external reference are recalculated.
+    pub(crate) fn set_externals(&mut self, books: &[vg_core::ExternalBook]) {
+        self.externals = crate::external::ExternalReg::new(books);
+        self.version += 1;
+        // Formulas with an external reference, and those that reach one through a defined
+        // name.
+        let users: Vec<(SheetId, CellRef)> = self
+            .cells
+            .iter()
+            .filter(|(k, fc)| {
+                !crate::external::external_refs(&fc.expr).is_empty()
+                    || self.name_users.contains(&Node::Cell(**k))
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for k in users {
+            self.dirty_cell(k);
+        }
+        for i in 0..self.blocks.len() {
+            let Some(Some(b)) = self.blocks.get_mut(i) else {
+                continue;
+            };
+            if crate::external::external_refs(&b.expr).is_empty()
+                && !self.name_users.contains(&Node::Block(i as u32))
+            {
+                continue;
+            }
+            b.deps_known = false;
+            b.stale.set(true);
+            b.cache.borrow_mut().clear();
+            let (sheet, range) = (b.sheet, b.range);
+            self.changed.push((sheet, range));
+            self.propagate(sheet, range);
+        }
+    }
+
     /// Replaces the tables; formulas reading what resolves differently now (a table that
     /// appeared, went away or moved, or a column name that means another column) are
     /// recalculated, directly or through a defined name. Renaming a column while keeping its
@@ -1698,7 +1769,7 @@ impl EngineImpl {
     /// OFFSET/INDIRECT targets are covered by volatility instead).
     fn static_deps(&self, p: &dyn CellProvider, s: SheetId, at: CellRef, expr: &Expr) -> Deps {
         let mut out = Vec::new();
-        let mut cube = Vec::new();
+        let mut cube = FxHashSet::default();
         for r in crate::shift::precedents(expr) {
             let rs = ref_ranges(p, s, &r.sheet, &r.sheet_end, &r.kind);
             if r.is_3d() {
@@ -1726,7 +1797,11 @@ impl EngineImpl {
         out.extend(self.table_deps(s, expr, |t| {
             self.tables.resolve(t, s, at, false).into_iter().collect()
         }));
-        Deps { list: out, cube }
+        Deps {
+            list: out,
+            cube,
+            coarse: Vec::new(),
+        }
     }
 
     /// The ranges the structured references of `expr` (on sheet `s`) read, each resolved by
@@ -2280,11 +2355,10 @@ impl EngineImpl {
     /// (only those whose cell on the edited sheet lies in the moved band).
     fn register_deps(&mut self, n: Node, deps: &Deps) {
         let Some(gen) = self.node_gen(n) else { return };
-        let cube: FxHashSet<&SheetRange> = deps.cube.iter().collect();
         let mut ranges: Vec<SheetRange> = Vec::new();
         for d in &deps.list {
             let r = d.range;
-            if r.r0 == r.r1 && r.c0 == r.c1 && !cube.contains(d) {
+            if r.r0 == r.r1 && r.c0 == r.c1 && !deps.cube.contains(d) {
                 let k = (
                     d.sheet,
                     CellRef {
@@ -2297,6 +2371,7 @@ impl EngineImpl {
                 ranges.push(*d);
             }
         }
+        ranges.extend(deps.coarse.iter().copied());
         if self
             .node_deps
             .get(&n)
@@ -2379,6 +2454,7 @@ impl EngineImpl {
         let v = ev.eval_formula(&expr);
         let deps = Deps {
             list: ev.deps.take(),
+            coarse: ev.take_coarse_deps(),
             cube: ev.cube_deps.take(),
         };
         let vol = ev.volatile.get();
@@ -2439,7 +2515,7 @@ impl EngineImpl {
     /// Footprint of a block: union of its template references over all block cells.
     fn block_footprint(&self, p: &dyn CellProvider, b: &Block) -> Deps {
         let mut out = Vec::new();
-        let mut cube = Vec::new();
+        let mut cube = FxHashSet::default();
         let rows = b.range.r1 - b.range.r0;
         let cols = (b.range.c1 - b.range.c0) as u64;
         let dr0 = b.range.r0 as i64 - b.origin.row as i64;
@@ -2537,7 +2613,7 @@ impl EngineImpl {
                         sr.range.c1 = crate::parse::MAX_COL as Col;
                     }
                     if r.sheet_end.is_some() {
-                        cube.push(sr);
+                        cube.insert(sr);
                     }
                     out.push(sr);
                 }
@@ -2549,7 +2625,11 @@ impl EngineImpl {
         out.extend(self.table_deps(b.sheet, &b.expr, |t| {
             self.tables.footprint(t, b.sheet, b.range)
         }));
-        Deps { list: out, cube }
+        Deps {
+            list: out,
+            cube,
+            coarse: Vec::new(),
+        }
     }
 
     fn ensure_block_deps(&mut self, p: &dyn CellProvider) {
@@ -3047,6 +3127,21 @@ impl EngineImpl {
         }
         self.block_at(s, at)
             .is_some_and(|(_, b)| is_subtotal_expr(&b.expr))
+    }
+
+    /// Formula as FORMULATEXT shows it (without `=`): printed from the parsed formula in display
+    /// form (upper-case names, `A1#`, `@x`, General number format); block cells are shifted
+    /// from their template.
+    pub(crate) fn formula_display(&self, s: SheetId, at: CellRef) -> Option<String> {
+        if let Some(fc) = self.cells.get(&(s, at)) {
+            return Some(crate::print_display(&fc.expr));
+        }
+        let (_, b) = self.block_at(s, at)?;
+        let dr = at.row as i64 - b.origin.row as i64;
+        let dc = at.col as i64 - b.origin.col as i64;
+        Some(crate::print_display(&crate::shift::shift_expr(
+            &b.expr, dr, dc,
+        )))
     }
 
     pub(crate) fn formula_text(&self, s: SheetId, at: CellRef) -> Option<String> {

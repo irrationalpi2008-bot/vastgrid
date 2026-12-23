@@ -397,3 +397,108 @@ fn structural_edits_only_dirty_3d_readers_of_the_moved_band() {
         assert_eq!(e.ensure(&b, SUMMARY, at(a)), n(1.0), "{a}");
     }
 }
+
+/// `count` names `Part0..`, each the sum of `per` terms `term(i)` (i counting across names):
+/// `a+b+...`, or `SUM(a,b,...)` with `sum` (operators do not take 3D references).
+fn parts(
+    count: usize,
+    per: usize,
+    sum: bool,
+    term: impl Fn(usize) -> String,
+) -> (Vec<DefinedName>, String) {
+    let names = (0..count)
+        .map(|k| DefinedName {
+            name: format!("Part{k}"),
+            refers_to: (k * per..(k + 1) * per)
+                .map(&term)
+                .collect::<Vec<_>>()
+                .join(if sum { "," } else { "+" }),
+            ..DefinedName::default()
+        })
+        .collect();
+    let formula = (0..count)
+        .map(|k| format!("Part{k}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    (names, formula)
+}
+
+/// More than 4096 distinct cells read (here through names): those past the cap are kept as a
+/// bounding range, so an edit of any of them still recalculates the formula, before and after
+/// its first evaluation, entered or stored with a cached value.
+#[test]
+fn formulas_reading_more_cells_than_the_exact_cap_still_recalculate() {
+    let b = Book::default();
+    for r in 1..=5000 {
+        b.set(0, &format!("A{r}"), 1.0);
+    }
+    let mut e = eng();
+    let (names, formula) = parts(10, 500, false, |i| format!("Sheet1!$A${}", i + 1));
+    e.set_names(&names);
+    e.set_formula(SUMMARY, at("A1"), &formula).unwrap();
+    e.set_formula_stored(
+        &b,
+        SUMMARY,
+        at("A2"),
+        &formula,
+        ArrayMode::Scalar,
+        Some(n(5000.0)),
+    )
+    .unwrap();
+    recalc(&mut e, &b);
+    assert_eq!(e.value(SUMMARY, at("A1")), Some(n(5000.0)));
+    let mut cur = vec![1.0f64; 5001];
+    // A2 is evaluated (its deps replaced by the evaluated set) after the first edit.
+    for (row, v) in [(4097, 3.0), (5000, 5.0), (1, 2.0), (4097, 1.0), (4500, 0.0)] {
+        cur[row] = v;
+        let want: f64 = cur[1..].iter().sum();
+        b.set(0, &format!("A{row}"), v);
+        e.mark_changed(SheetId(0), at(&format!("A{row}")));
+        recalc(&mut e, &b);
+        assert_eq!(e.value(SUMMARY, at("A1")), Some(n(want)), "A{row}");
+        assert_eq!(e.value(SUMMARY, at("A2")), Some(n(want)), "A{row} (stored)");
+    }
+}
+
+/// The same past the cap with 3D references (three cells per term): edits and structural
+/// edits on a covered sheet reach the formula.
+#[test]
+fn many_3d_references_past_the_exact_cap_still_recalculate() {
+    let b = Book::default();
+    for s in 0..3 {
+        for r in 1..=1500 {
+            b.set(s, &format!("A{r}"), 1.0);
+        }
+    }
+    let mut e = eng();
+    let (mut names, formula) = parts(6, 250, true, |i| format!("Sheet1:Sheet3!$A${}", i + 1));
+    for d in &mut names {
+        d.refers_to = format!("SUM({})", d.refers_to);
+    }
+    e.set_names(&names);
+    e.set_formula(SUMMARY, at("A1"), &format!("SUM({formula})"))
+        .unwrap();
+    recalc(&mut e, &b);
+    assert_eq!(e.value(SUMMARY, at("A1")), Some(n(4500.0)));
+    b.set(2, "A1500", 11.0);
+    e.mark_changed(SheetId(2), at("A1500"));
+    recalc(&mut e, &b);
+    assert_eq!(e.value(SUMMARY, at("A1")), Some(n(4510.0)));
+    // A row inserted above A1499 on Sheet3: A1499 and A1500 move down; the 3D references
+    // stay, so the readers must be found through the bounding range too.
+    let moved: Vec<(u64, Value)> = (1498..1500u64)
+        .rev()
+        .filter_map(|r| {
+            let v = b.take(2, &format!("A{}", r + 1))?;
+            Some((r, v))
+        })
+        .collect();
+    for (r, v) in moved {
+        b.cells.write().unwrap().insert((2, r + 1, 0), v);
+    }
+    e.mark_range_readers_changed(SheetId(2), band(1498));
+    recalc(&mut e, &b);
+    // Sheet3's A1:A1500 now holds 1498 ones, a blank, then the old A1499 (1): 4510 would mean
+    // the reader was missed.
+    assert_eq!(e.value(SUMMARY, at("A1")), Some(n(4499.0)));
+}

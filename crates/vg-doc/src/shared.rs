@@ -204,6 +204,12 @@ pub struct DocShared {
     /// How many formats the opened file's style sheet had (more than one: the file has
     /// formatting).
     pub src_xfs: std::sync::atomic::AtomicUsize,
+    /// The workbooks external references (`[1]Sheet1!A1`) point into: cached cells and the
+    /// file names formulas show for `[n]`.
+    pub externals: RwLock<Arc<Vec<vg_core::ExternalBook>>>,
+    /// Per link: its target or cached cells changed since the file was read, so a save writes
+    /// it again (the others are written back byte for byte).
+    pub link_dirty: RwLock<Vec<bool>>,
 }
 
 /// Format -> style id of the shared style sheet, built incrementally (the first `indexed`
@@ -264,6 +270,24 @@ impl DocShared {
             sheet_names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
         };
         Some((tt, ctx))
+    }
+
+    /// The linked workbooks (empty for a file without external links).
+    pub fn externals(&self) -> Arc<Vec<vg_core::ExternalBook>> {
+        self.externals.read().map(|e| e.clone()).unwrap_or_default()
+    }
+
+    /// Formula text (without '=') as the user reads it: `[1]Sheet1!A1` shows the linked file's
+    /// name, `[Book2.xlsx]Sheet1!A1`.
+    pub fn show_externals(&self, formula: &str) -> String {
+        if !formula.contains('[') {
+            return formula.to_string();
+        }
+        let books = self.externals();
+        if books.is_empty() {
+            return formula.to_string();
+        }
+        vg_formula::display_external(formula, &books)
     }
 
     pub fn sheet_list(&self) -> Vec<Arc<Sheet>> {

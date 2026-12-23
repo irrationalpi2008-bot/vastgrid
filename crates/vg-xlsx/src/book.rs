@@ -41,6 +41,9 @@ pub(crate) struct Structure {
     pub sst_part: Option<String>,
     pub styles_part: Option<String>,
     pub metadata_part: Option<String>,
+    /// `<externalReferences>`: the part of each external link in file order (the `n` of
+    /// `[n]`); None when its relationship is missing.
+    pub external_parts: Vec<Option<String>>,
 }
 
 /// Locates and parses the workbook part. Rejects macro-enabled and binary workbooks.
@@ -85,6 +88,7 @@ pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
             .iter()
             .find(|r| r.is("sheetMetadata") && !r.external)
             .map(|r| r.target.clone()),
+        external_parts: Vec::new(),
     };
     let Some((r, _)) = pkg.open_part(&wb, None)? else {
         return Err(CoreError::Parse("workbook part missing".into()));
@@ -108,6 +112,16 @@ pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
                         s.props.manual_calc = attr(e, b"calcMode").as_deref() == Some("manual");
                         s.props.iterate = truthy(attr(e, b"iterate"));
                         s.props.full_calc_on_load = truthy(attr(e, b"fullCalcOnLoad"));
+                    }
+                    b"externalReference" => {
+                        let part = attr(e, b"id")
+                            .as_deref()
+                            .and_then(|id| by_id.get(id))
+                            .filter(|r| r.is("externalLink") && !r.external)
+                            .map(|r| r.target.clone());
+                        if s.external_parts.len() < crate::external::MAX_LINKS + 1 {
+                            s.external_parts.push(part);
+                        }
                     }
                     b"sheet" => {
                         let rid = attr(e, b"id");

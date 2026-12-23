@@ -631,7 +631,8 @@ fn column_rename_rewrites_only_structured_references() {
         (
             "SUM(Sales[Qty]) + '[Book.xlsx]Sheet1'!A1",
             None,
-            Some("SUM(Sales[Quantity])+'[Book.xlsx]Sheet1'!A1"),
+            // Re-printed canonically: the quotes are not needed.
+            Some("SUM(Sales[Quantity])+[Book.xlsx]Sheet1!A1"),
         ),
         (
             "LAMBDA(x,[y],x)(1)+SUM(Sales[Qty])",
@@ -646,8 +647,15 @@ fn column_rename_rewrites_only_structured_references() {
     ] {
         assert_eq!(run(src, home).unwrap().as_deref(), want, "{src}");
     }
-    // An external reference by index does not parse: the caller keeps the text as it is.
-    assert!(run("SUM(Sales[Qty]) + [1]Sheet1!A1", None).is_err());
+    // Text that does not parse: the caller keeps it as it is.
+    assert!(run("SUM(Sales[Qty]) + [1]Sheet1!", None).is_err());
+    // An external reference parses and is carried through untouched.
+    assert_eq!(
+        run("SUM(Sales[Qty]) + [1]Sheet1!A1", None)
+            .unwrap()
+            .as_deref(),
+        Some("SUM(Sales[Quantity])+[1]Sheet1!A1")
+    );
     // Any new name prints so that it parses back to itself.
     for to in [
         "Unit Price",
@@ -681,4 +689,21 @@ fn column_rename_rewrites_only_structured_references() {
             assert_eq!(t.cols, Some((to.to_string(), to.to_string())), "{out}");
         }
     }
+}
+
+#[test]
+fn display_print_uses_user_spelling() {
+    let show = |s: &str| vg_formula::print_display(&parse(s, &ctx()).unwrap());
+    assert_eq!(show("sum(a1#)"), "SUM(A1#)");
+    assert_eq!(show("@A1:A3"), "@A1:A3");
+    assert_eq!(
+        show("1E+20+1.5E-7+123456789012345678"),
+        "1E+20+1.5E-07+1.23456789012346E+17"
+    );
+    assert_eq!(show("0.1+100000000000"), "0.1+100000000000");
+    // The stored spelling used by the XLSX path is unchanged.
+    let plain = |s: &str| vg_formula::print(&parse(s, &ctx()).unwrap());
+    assert_eq!(plain("A1#"), "ANCHORARRAY(A1)");
+    assert_eq!(plain("@A1:A3"), "SINGLE(A1:A3)");
+    assert_eq!(plain("1E+20"), "100000000000000000000");
 }

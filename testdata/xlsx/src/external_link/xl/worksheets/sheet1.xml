@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>5</v></c><c r="B1"><f>[1]Sheet1!A1*2</f><v>20</v></c><c r="C1"><f>SUM([1]Sheet1!A1:B2)+A1</f><v>40</v></c><c r="D1"><f>[1]!Rate*A1</f><v>1.25</v></c></row><row r="2"><c r="A2"><f>'[1]My Sheet'!A1&amp;"!"</f><t>x</t></c><c r="B2"><f>[1]Sheet1!A1+[1]Sheet1!A2</f><v>30</v></c></row></sheetData></worksheet>
