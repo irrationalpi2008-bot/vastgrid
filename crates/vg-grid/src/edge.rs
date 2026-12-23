@@ -154,6 +154,27 @@ fn scan_edge_with(
     Some(at(last))
 }
 
+/// Fill-handle double-click support: from `from` (a cell of the column next to the filled
+/// selection, on the selection's last row) returns the last cell of the contiguous run of
+/// non-empty cells that continues below it, or `from` itself when `from` or the cell under it is
+/// empty (no data to follow). Same chunked, cancellable scan as Ctrl+Down; `None` when
+/// cancelled.
+pub fn scan_fill_end(model: &dyn GridModel, from: Cursor, cancel: &Cancel) -> Option<Cursor> {
+    let shape = model.shape();
+    if from.row.checked_add(1).is_none_or(|n| n >= shape.rows) || from.col >= shape.cols {
+        return Some(from);
+    }
+    let mut win = CellWindow::default();
+    win.rows = from.row..from.row + 2;
+    win.cols = from.col..from.col + 1;
+    win.clear();
+    model.fetch(win.rows.clone(), win.cols.clone(), &mut win);
+    if !is_filled(&win, from.row, from.col) || !is_filled(&win, from.row + 1, from.col) {
+        return Some(from);
+    }
+    scan_edge_with(model, from, NavKey::CtrlDown, cancel, &mut win)
+}
+
 /// A finished jump, in the order the keys were pushed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EdgeMove {
