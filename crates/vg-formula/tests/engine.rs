@@ -108,6 +108,23 @@ fn isformula_and_formulatext_see_engine_formulas() {
     assert_eq!(e.ensure(&p, S, at("C1")), Value::Bool(true));
     assert_eq!(e.ensure(&p, S, at("C2")), Value::Bool(false));
     assert_eq!(e.ensure(&p, S, at("C3")), Value::Text("=A1*10".into()));
+    // The text is the normalised print of the formula, not what was typed.
+    e.set_formula(S, at("D1"), "sum( a1:a3 )+b1").unwrap();
+    e.set_formula(S, at("D2"), "FORMULATEXT(D1)").unwrap();
+    assert_eq!(
+        e.ensure(&p, S, at("D2")),
+        Value::Text("=SUM(A1:A3)+B1".into())
+    );
+    // Unverified: cells inside a spill range other than the anchor hold no formula of their own.
+    e.set_dynamic_arrays(true);
+    e.set_formula(S, at("F1"), "SEQUENCE(3)").unwrap();
+    e.set_formula(S, at("G1"), "ISFORMULA(F2)").unwrap();
+    e.set_formula(S, at("G2"), "FORMULATEXT(F2)").unwrap();
+    assert_eq!(e.ensure(&p, S, at("G1")), Value::Bool(false));
+    assert_eq!(
+        e.ensure(&p, S, at("G2")),
+        Value::Error(vg_core::ErrorKind::NA)
+    );
     assert_eq!(
         e.ensure(&p, S, at("C4")),
         Value::Error(vg_core::ErrorKind::NA)

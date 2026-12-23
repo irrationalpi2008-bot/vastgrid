@@ -531,7 +531,7 @@ impl ParHost<'_> {
 impl Host for ParHost<'_> {
     fn formula_text(&self, ev: &Ev<'_>, s: SheetId, at: CellRef) -> Option<String> {
         if let Some(fc) = self.cells.get(&(s, at)) {
-            return Some(fc.src.to_string());
+            return Some(normalised_formula(&fc.src, s));
         }
         if self.blocks.iter().any(|(bs, r)| *bs == s && r.contains(at)) {
             // Block text needs the sequential engine: abort so it retries there.
@@ -786,9 +786,17 @@ impl EHost<'_> {
     }
 }
 
+/// Formula text as FORMULATEXT shows it: re-printed from the parsed formula (upper-case
+/// references and function names), falling back to the stored text when it does not parse.
+fn normalised_formula(src: &str, s: SheetId) -> String {
+    parse_at(src, s).map_or_else(|_| src.to_string(), |e| crate::print(&e))
+}
+
 impl Host for EHost<'_> {
     fn formula_text(&self, _ev: &Ev<'_>, s: SheetId, at: CellRef) -> Option<String> {
-        self.e.formula_text(s, at)
+        self.e
+            .formula_text(s, at)
+            .map(|f| normalised_formula(&f, s))
     }
 
     fn is_subtotal_cell(&self, s: SheetId, at: CellRef) -> bool {

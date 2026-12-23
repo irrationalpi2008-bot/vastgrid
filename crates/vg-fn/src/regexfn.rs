@@ -8,8 +8,13 @@
 //! - `$` matches only at the very end of the text (PCRE2 also matches before a final newline).
 //! - Patterns longer than [`MAX_PATTERN`] characters or whose compiled size exceeds the limits
 //!   below give #VALUE!, as do `REGEXEXTRACT` results with more than [`MAX_MATCHES`] matches.
-//! - Replacement text: `$1`..`$99` insert capture groups (an absent group inserts nothing), `$0`
-//!   the whole match, `$$` a literal `$`; any other `$` is literal. Unverified against Excel.
+//! - Replacement text: `$1`..`$99`, `${n}` and `${name}` insert capture groups, `$0` the whole
+//!   match, `$$` a literal `$`; any other `$` is literal. A group the pattern lacks, an unknown
+//!   name or an unterminated `${` gives #VALUE!. The result is built with a running UTF-16 count
+//!   and gives #VALUE! as soon as it passes the 32,767-unit cell limit (no giant intermediate
+//!   strings). Unverified against Excel.
+//! - REGEXEXTRACT modes 1 and 2 return arrays and so refuse array / multi-cell text, pattern or
+//!   case arguments with #VALUE! (mode 0 lifts over them).
 //! - REGEXEXTRACT with `return_mode` 1 gives the matches as a column and with 2 the capture
 //!   groups of the first match as a row. Unverified against Excel.
 use crate::try_v;
@@ -177,38 +182,111 @@ fn f_extract(c: &CallCtx<'_>, a: &[Arg]) -> Value {
         // Text, pattern and case flag lift over arrays; the mode must be a scalar.
         lift(c, a, 0b1011, &|v| extract(v).unwrap_or_else(err_val))
     } else {
+        // Modes 1 and 2 return arrays, which cannot be nested per element: refuse array
+        // arguments instead of silently using only their first element.
+        let multi = |x: &Arg| match x {
+            Arg::Val(Value::Array(arr)) => arr.data.len() > 1,
+            Arg::Ref(sr) => sr.range.r0 != sr.range.r1 || sr.range.c0 != sr.range.c1,
+            _ => false,
+        };
+        if [0usize, 1, 3].iter().any(|&i| a.get(i).is_some_and(multi)) {
+            return Value::Error(VErr);
+        }
         let vals: Vec<Value> = a.iter().map(|x| scalar(c, x)).collect();
         extract(&vals).unwrap_or_else(err_val)
     }
 }
 
-/// Expands `$n` / `$$` in `rep` for one match.
-fn expand(rep: &str, caps: &regex::Captures<'_>, out: &mut String) {
-    let b = rep.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'$' {
-            if b.get(i + 1) == Some(&b'$') {
-                out.push('$');
-                i += 2;
-                continue;
-            }
-            let digits = b[i + 1..]
-                .iter()
-                .take(2)
-                .take_while(|d| d.is_ascii_digit())
-                .count();
-            if digits > 0 {
-                let n: usize = rep[i + 1..i + 1 + digits].parse().unwrap_or(usize::MAX);
-                out.push_str(caps.get(n).map_or("", |m| m.as_str()));
-                i += 1 + digits;
-                continue;
-            }
+/// A parsed piece of REGEXREPLACE replacement text.
+enum Tok {
+    Lit(String),
+    Group(usize),
+}
+
+/// Parses replacement text: `$n` (one or two digits), `${n}`, `${name}`, `$$`; any other `$` is
+/// literal. A group the pattern does not have, a `${` without `}` or an unknown name => #VALUE!
+/// (PCRE2's substitution treats them as errors).
+fn parse_replacement(rep: &str, re: &Regex) -> R<Vec<Tok>> {
+    let groups = re.captures_len();
+    let group = |n: usize| {
+        if n < groups {
+            Ok(Tok::Group(n))
+        } else {
+            Err(VErr)
         }
-        // Copy one (possibly multi-byte) character.
-        let ch = rep[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8().max(1);
+    };
+    let mut toks = Vec::new();
+    let mut lit = String::new();
+    let mut it = rep.char_indices().peekable();
+    while let Some((i, ch)) = it.next() {
+        if ch != '$' {
+            lit.push(ch);
+            continue;
+        }
+        let tok = match it.peek().copied() {
+            Some((_, '$')) => {
+                it.next();
+                lit.push('$');
+                continue;
+            }
+            Some((_, '{')) => {
+                let end = rep[i..].find('}').ok_or(VErr)? + i;
+                let name = &rep[i + 2..end];
+                while it.peek().is_some_and(|&(j, _)| j <= end) {
+                    it.next();
+                }
+                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+                    group(name.parse().map_err(|_| VErr)?)?
+                } else {
+                    let idx = re
+                        .capture_names()
+                        .position(|n| n == Some(name))
+                        .ok_or(VErr)?;
+                    Tok::Group(idx)
+                }
+            }
+            Some((_, d)) if d.is_ascii_digit() => {
+                let mut n = d.to_digit(10).unwrap_or(0) as usize;
+                it.next();
+                if let Some(&(_, d2)) = it.peek() {
+                    if d2.is_ascii_digit() {
+                        n = n * 10 + d2.to_digit(10).unwrap_or(0) as usize;
+                        it.next();
+                    }
+                }
+                group(n)?
+            }
+            _ => {
+                lit.push('$');
+                continue;
+            }
+        };
+        if !lit.is_empty() {
+            toks.push(Tok::Lit(std::mem::take(&mut lit)));
+        }
+        toks.push(tok);
+    }
+    if !lit.is_empty() {
+        toks.push(Tok::Lit(lit));
+    }
+    Ok(toks)
+}
+
+/// Output buffer that refuses to grow past the 32,767 UTF-16 unit cell limit, so an expanding
+/// replacement fails early instead of allocating gigabytes.
+struct Out {
+    s: String,
+    units: usize,
+}
+
+impl Out {
+    fn push(&mut self, piece: &str) -> R<()> {
+        self.units += crate::util::utf16_len(piece);
+        if self.units > vg_core::MAX_CELL_CHARS {
+            return Err(VErr);
+        }
+        self.s.push_str(piece);
+        Ok(())
     }
 }
 
@@ -218,35 +296,43 @@ fn f_replace(c: &CallCtx<'_>, a: &[Arg]) -> Value {
             let (t, p, rep) = (to_text(&v[0])?, to_text(&v[1])?, to_text(&v[2])?);
             let occ = int_opt(v.get(3))?.unwrap_or(0);
             let re = compile(&p, case_flag(v.get(4))?)?;
-            let all: Vec<regex::Captures<'_>> = re.captures_iter(&t).collect();
-            let chosen: Vec<usize> = match occ {
-                0 => (0..all.len()).collect(),
-                n if n > 0 => {
-                    if (n as usize) <= all.len() {
-                        vec![n as usize - 1]
-                    } else {
-                        vec![]
-                    }
-                }
+            let toks = parse_replacement(&rep, &re)?;
+            // Index (0-based) of the single match to replace, or None for all of them.
+            let only: Option<usize> = match occ {
+                0 => None,
+                n if n > 0 => Some(n as usize - 1),
                 n => {
-                    let k = n.unsigned_abs() as usize;
-                    if k <= all.len() {
-                        vec![all.len() - k]
-                    } else {
-                        vec![]
+                    let total = re.find_iter(&t).count();
+                    match total.checked_sub(n.unsigned_abs() as usize) {
+                        Some(i) => Some(i),
+                        None => return Ok(text(&*t)),
                     }
                 }
             };
-            let mut out = String::with_capacity(t.len());
+            let mut out = Out {
+                s: String::new(),
+                units: 0,
+            };
             let mut last = 0;
-            for i in chosen {
-                let whole = all[i].get(0).ok_or(VErr)?;
-                out.push_str(&t[last..whole.start()]);
-                expand(&rep, &all[i], &mut out);
+            for (i, caps) in re.captures_iter(&t).enumerate() {
+                if only.is_some_and(|k| i != k) {
+                    continue;
+                }
+                let whole = caps.get(0).ok_or(VErr)?;
+                out.push(&t[last..whole.start()])?;
+                for tok in &toks {
+                    match tok {
+                        Tok::Lit(l) => out.push(l)?,
+                        Tok::Group(g) => out.push(caps.get(*g).map_or("", |m| m.as_str()))?,
+                    }
+                }
                 last = whole.end();
+                if only.is_some() {
+                    break;
+                }
             }
-            out.push_str(&t[last..]);
-            Ok(text(out))
+            out.push(&t[last..])?;
+            Ok(text(out.s))
         };
         go().unwrap_or_else(err_val)
     })
@@ -353,6 +439,66 @@ mod tests {
     }
 
     #[test]
+    fn regexreplace_is_bounded() {
+        let m = Mock::new();
+        // An empty pattern matches between every character: 32,767 matches times a 32,767-char
+        // replacement would be ~1 GB. It must fail fast with #VALUE!.
+        let a = "a".repeat(32_767);
+        let b = "b".repeat(32_767);
+        assert_eq!(m.call("REGEXREPLACE", &[t(&a), t(""), t(&b)]), ve(ErrKind));
+        let euro = "€".repeat(32_767);
+        assert_eq!(
+            m.call("REGEXREPLACE", &[t(&a), t(""), t(&euro)]),
+            ve(ErrKind)
+        );
+        assert_eq!(
+            s(m.call(
+                "REGEXREPLACE",
+                &[t("abc"), t("b"), t(&"x".repeat(100)), n(1.0)]
+            ))
+            .len(),
+            102
+        );
+        // Exactly at the limit is fine, one over is not.
+        assert_eq!(
+            s(m.call("REGEXREPLACE", &[t("a"), t("a"), t(&"x".repeat(32_767))])).len(),
+            32_767
+        );
+        assert_eq!(
+            m.call("REGEXREPLACE", &[t("ab"), t("a"), t(&"x".repeat(32_767))]),
+            ve(ErrKind)
+        );
+    }
+
+    #[test]
+    fn regexextract_arrays() {
+        let m = Mock::new();
+        let col = arr(vec![vec![vt("a1")], vec![vt("b2")]]);
+        // Modes 1 and 2 refuse multi-element array arguments.
+        assert_eq!(
+            m.call("REGEXEXTRACT", &[col.clone(), t(r"\d"), n(1.0)]),
+            ve(ErrKind)
+        );
+        assert_eq!(
+            m.call("REGEXEXTRACT", &[col, t(r"(\d)"), n(2.0)]),
+            ve(ErrKind)
+        );
+        assert_eq!(
+            m.call(
+                "REGEXEXTRACT",
+                &[t("a1"), arr(vec![vec![vt(r"\d"), vt("a")]]), n(1.0)]
+            ),
+            ve(ErrKind)
+        );
+        // A one-element array is fine.
+        let one = arr(vec![vec![vt("a1")]]);
+        assert_eq!(
+            m.call("REGEXEXTRACT", &[one, t(r"\d"), n(1.0)]),
+            arrv(vec![vec![vt("1")]])
+        );
+    }
+
+    #[test]
     fn regexreplace() {
         let m = Mock::new();
         assert_eq!(
@@ -375,9 +521,24 @@ mod tests {
             "Smith, John"
         );
         assert_eq!(
-            s(m.call("REGEXREPLACE", &[t("a"), t("a"), t("$$1$9x$")])),
-            "$1x$"
+            s(m.call("REGEXREPLACE", &[t("a"), t("(a)"), t("$$1$0x$")])),
+            "$1ax$"
         );
+        // ${n} and ${name}; a group that does not exist is an error.
+        assert_eq!(
+            s(m.call(
+                "REGEXREPLACE",
+                &[t("ab"), t("(?P<x>a)(b)"), t("${2}${x}${0}1")]
+            )),
+            "baab1"
+        );
+        for bad in ["$2", "$10", "${9}", "${nope}", "${1"] {
+            assert_eq!(
+                m.call("REGEXREPLACE", &[t("ab"), t("(a)b"), t(bad)]),
+                ve(ErrKind),
+                "{bad}"
+            );
+        }
         assert_eq!(
             s(m.call("REGEXREPLACE", &[t("é1"), t(r"\d"), t("€")])),
             "é€"
