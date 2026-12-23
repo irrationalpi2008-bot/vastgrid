@@ -337,10 +337,7 @@ fn change_source_repoints_the_link_and_saves_the_new_target() {
     );
     assert_eq!(
         edit_text(&doc, 0, 1),
-        format!(
-            "='{}[Other.xlsx]Sheet1'!A1*2",
-            format!("{}/", dir.display())
-        )
+        format!("='{}/[Other.xlsx]Sheet1'!A1*2", dir.display())
     );
     // Values stay until the user updates.
     assert_eq!(text(&doc, S0, 0, 1), "20");
