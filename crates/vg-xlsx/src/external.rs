@@ -194,21 +194,21 @@ pub(crate) fn parse_link(xml: &[u8], target: String) -> ExternalBook {
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
                 b"sheetName" if book.sheets.len() < MAX_SHEETS => {
                     book.sheets.push(ExternalSheet {
-                        name: clip(attr(e, b"val").unwrap_or_default()),
+                        name: clip(xdecode(attr(e, b"val").unwrap_or_default())),
                         cells: Vec::new(),
                     });
                 }
                 b"definedName" if book.names.len() < MAX_NAMES => {
                     if let Some(name) = attr(e, b"name") {
                         book.names.push(ExternalName {
-                            name: clip(name),
+                            name: clip(xdecode(name)),
                             sheet: attr(e, b"sheetId").and_then(|v| v.parse().ok()),
-                            refers_to: clip(
+                            refers_to: clip(xdecode(
                                 attr(e, b"refersTo")
                                     .unwrap_or_default()
                                     .trim_start_matches('=')
                                     .to_string(),
-                            ),
+                            )),
                         });
                     }
                 }
@@ -259,7 +259,21 @@ pub(crate) fn parse_link(xml: &[u8], target: String) -> ExternalBook {
         }
         buf.clear();
     }
+    // One value per address, the last one in the part (what `write_link` keeps too).
+    for sh in &mut book.sheets {
+        let mut m: rustc_hash::FxHashMap<(u64, u32), Value> = rustc_hash::FxHashMap::default();
+        for (r, c, v) in sh.cells.drain(..) {
+            m.insert((r, c), v);
+        }
+        sh.cells = m.into_iter().map(|((r, c), v)| (r, c, v)).collect();
+        sh.cells.sort_by_key(|c| (c.0, c.1));
+    }
     book
+}
+
+/// An attribute value with its `_xHHHH_` escapes decoded (names are written with them).
+fn xdecode(s: String) -> String {
+    crate::util::decode_x_escapes(&s).into_owned()
 }
 
 /// Serialises `book` as an external link part with its relationship (the target is written
@@ -304,8 +318,10 @@ pub fn write_link(book: &ExternalBook) -> KeptExternalLink {
                 continue;
             }
             let mut cells: Vec<&(u64, u32, Value)> = sh.cells.iter().collect();
+            // One element per address, whatever the cache holds; the last one wins, as when
+            // the part is read (the reversal keeps the order of equal addresses reversed).
+            cells.reverse();
             cells.sort_by_key(|c| (c.0, c.1));
-            // One element per address, whatever the cache holds.
             cells.dedup_by_key(|c| (c.0, c.1));
             x.extend_from_slice(format!("<sheetData sheetId=\"{i}\">").as_bytes());
             let mut row = None;
@@ -451,6 +467,44 @@ mod tests {
         assert_eq!(
             back.sheets[0].cells,
             vec![(0, 0, Value::Text(text.as_str().into()))]
+        );
+    }
+
+    #[test]
+    fn names_with_escape_lookalikes_and_duplicates_round_trip() {
+        let b = ExternalBook {
+            target: "B.xlsx".into(),
+            sheets: vec![ExternalSheet {
+                name: "S_x0041_\u{2}".into(),
+                cells: vec![
+                    (0, 0, Value::Number(1.0)),
+                    (3, 2, Value::Text("first".into())),
+                    (0, 0, Value::Number(2.0)),
+                    (3, 2, Value::Text("last".into())),
+                ],
+            }],
+            names: vec![ExternalName {
+                name: "N_x005F_x_x0041_\u{3}".into(),
+                sheet: None,
+                refers_to: "S_x0041_!$A$1".into(),
+            }],
+        };
+        let back = parse_link(&write_link(&b).part, "B.xlsx".into());
+        assert_eq!(back.sheets[0].name, "S_x0041_\u{2}");
+        assert_eq!(back.names[0].name, "N_x005F_x_x0041_\u{3}");
+        assert_eq!(back.names[0].refers_to, "S_x0041_!$A$1");
+        // The last value of an address wins, when writing and when reading.
+        assert_eq!(
+            back.sheets[0].cells,
+            vec![
+                (0, 0, Value::Number(2.0)),
+                (3, 2, Value::Text("last".into()))
+            ]
+        );
+        let dup = br#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><externalBook><sheetNames><sheetName val="S"/></sheetNames><sheetDataSet><sheetData sheetId="0"><row r="1"><cell r="A1"><v>1</v></cell><cell r="A1"><v>2</v></cell></row></sheetData></sheetDataSet></externalBook></externalLink>"#;
+        assert_eq!(
+            parse_link(dup, String::new()).sheets[0].cells,
+            vec![(0, 0, Value::Number(2.0))]
         );
     }
 

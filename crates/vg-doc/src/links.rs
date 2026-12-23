@@ -164,19 +164,23 @@ fn looks_like_windows_path(t: &str) -> bool {
     (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || t.starts_with("\\\\")
 }
 
-/// Whether the target names a network location: `\\host\share`, `//host/share` or
-/// `file://host/...` (anything but `localhost`).
+/// Whether a RESOLVED path is a network location: two leading separators of either kind
+/// (`\\host\share`, `//host/share`, `\/host`, `/\host`, `\\?\UNC\host`, `\\.\device`).
+/// Windows reads all of those as UNC paths and would authenticate to the host when it looks
+/// at the file. (On other systems `//x` is an ordinary path, treated as a network one all the
+/// same: it is never looked at without the user's say-so.)
+pub fn is_network_path(p: &Path) -> bool {
+    let s = p.as_os_str().to_string_lossy();
+    let mut c = s.chars();
+    matches!((c.next(), c.next()), (Some('/' | '\\'), Some('/' | '\\')))
+}
+
+/// Whether the target names a network location, judged by what it resolves to (so every
+/// spelling that ends up as a UNC path counts: `\\host\share`, `file://host/share`,
+/// `file:///\\host\s`, `file:////host/s`, `\/host/s`, ...). False for a target that does not
+/// resolve.
 pub fn is_network_target(target: &str) -> bool {
-    if target.starts_with("\\\\") || target.starts_with("//") {
-        return true;
-    }
-    match target.strip_prefix("file://") {
-        Some(r) if !r.starts_with('/') => {
-            let host = r.split('/').next().unwrap_or("");
-            !host.is_empty() && !host.eq_ignore_ascii_case("localhost")
-        }
-        _ => false,
-    }
+    resolve_link_path(target, Some(Path::new("/base"))).is_some_and(|p| is_network_path(&p))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -243,18 +247,16 @@ pub fn resolve_link_path(target: &str, base: Option<&Path>) -> Option<PathBuf> {
         t = t.replace('\\', "/");
     }
     let p = PathBuf::from(&t);
-    if p.is_absolute() || is_network_target(&t) {
+    if p.is_absolute() || is_network_path(&p) {
         Some(p)
     } else {
         Some(base?.join(p))
     }
 }
 
-fn status_of(target: &str, path: &Option<PathBuf>) -> LinkStatus {
-    if is_network_target(target) {
-        return LinkStatus::Network;
-    }
+fn status_of(path: &Option<PathBuf>) -> LinkStatus {
     match path {
+        Some(p) if is_network_path(p) => LinkStatus::Network,
         None => LinkStatus::Unsupported,
         Some(p) if std::fs::metadata(p).is_ok_and(|m| m.is_file()) => LinkStatus::Found,
         Some(_) => LinkStatus::NotFound,
@@ -383,7 +385,7 @@ impl Document {
                     } else {
                         b.file_name().to_string()
                     },
-                    status: status_of(&b.target, &path),
+                    status: status_of(&path),
                     path,
                     formulas: None,
                     changed: dirty.get(i).copied().unwrap_or(false),
@@ -710,8 +712,17 @@ impl LinkUpdatePlan {
     /// Opens the linked file (read-only, memory-capped, only if it is a regular file) and reads
     /// the cells the formulas use. Cancellable; stops with what it has after two minutes.
     pub fn run(&self, cancel: &Cancel) -> Result<LinkRefresh, DocError> {
+        self.run_with_deadline(cancel, LINK_TIMEOUT)
+    }
+
+    /// [`LinkUpdatePlan::run`] with another time limit (tests use a zero one).
+    pub fn run_with_deadline(
+        &self,
+        cancel: &Cancel,
+        limit: Duration,
+    ) -> Result<LinkRefresh, DocError> {
         let cancelled = || DocError::Core(vg_core::CoreError::Cancelled);
-        let network = is_network_target(&self.base.target);
+        let network = is_network_path(&self.path);
         if !network && !is_regular_file(&self.path) {
             return Err(DocError::Core(vg_core::CoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -792,7 +803,7 @@ impl LinkUpdatePlan {
         };
         let mut lim = Limits {
             cancel,
-            deadline: Instant::now() + LINK_TIMEOUT,
+            deadline: Instant::now() + limit,
             visited: 0,
         };
         let mut total = 0usize;
@@ -878,7 +889,19 @@ impl LinkUpdatePlan {
             read_kind(&**src, &kind, cells, &mut total, &mut report, &mut lim)?;
         }
         for (slot, cells) in fresh {
-            book.sheets[slot].cells = cells.into_iter().map(|((r, c), v)| (r, c, v)).collect();
+            // A cut-short read must not throw away what it did not reach: the cells it found
+            // go over the old cache, the others keep their old values.
+            let mut all: FxHashMap<(u64, u32), Value> = if report.truncated {
+                book.sheets[slot]
+                    .cells
+                    .iter()
+                    .map(|(r, c, v)| ((*r, *c), v.clone()))
+                    .collect()
+            } else {
+                FxHashMap::default()
+            };
+            all.extend(cells);
+            book.sheets[slot].cells = all.into_iter().map(|((r, c), v)| (r, c, v)).collect();
             book.sheets[slot].cells.sort_by_key(|c| (c.0, c.1));
         }
         report.cells = book.sheets.iter().map(|s| s.cells.len()).sum();

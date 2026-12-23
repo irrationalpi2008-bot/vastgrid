@@ -672,3 +672,87 @@ fn break_link_keeps_the_values_of_array_and_spill_results() {
     expect(&mut doc, S0, 6, 1, "8");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn every_spelling_of_a_network_location_is_one() {
+    use vg_doc::{is_network_path, is_network_target, resolve_link_path as r};
+    let base = Path::new("/work");
+    for t in [
+        "\\\\host\\s\\x.xlsx",
+        "//host/s/x.xlsx",
+        "file://host/s/x.xlsx",
+        "file:///\\\\host\\s\\x.xlsx",
+        "file:////host/s/x.xlsx",
+        "\\/host/s/x.xlsx",
+        "/\\host\\s\\x.xlsx",
+        "file://localhost/\\\\host\\s\\x.xlsx",
+        "\\\\?\\UNC\\host\\s\\x.xlsx",
+        "\\\\.\\pipe\\x",
+        "file:///%5C%5Chost%5Cs%5Cx.xlsx",
+    ] {
+        let p = r(t, Some(base)).unwrap_or_else(|| panic!("{t:?} did not resolve"));
+        assert!(is_network_path(&p), "{t:?} resolved to {p:?}");
+        assert!(is_network_target(t), "{t:?}");
+    }
+    for t in [
+        "Book2.xlsx",
+        "sub/Book2.xlsx",
+        "/tmp/x.xlsx",
+        "file:///tmp/x.xlsx",
+        "file://localhost/tmp/x.xlsx",
+        "C:\\data\\x.xlsx",
+        "file:///C:\\data\\x.xlsx",
+        "../x.xlsx",
+    ] {
+        assert!(!is_network_target(t), "{t:?}");
+    }
+}
+
+#[test]
+fn change_source_to_a_unc_path_still_needs_confirmation() {
+    let dir = tmp("unc");
+    let main = relative_fixture(&dir);
+    let mut doc = open_ready(&main);
+    doc.change_link_source(1, Path::new("\\\\host\\share\\Other.xlsx"))
+        .unwrap();
+    assert_eq!(doc.external_links()[0].status, vg_doc::LinkStatus::Network);
+    assert!(doc.plan_link_update(1).is_err());
+    assert!(doc.update_link_values(1).is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_cut_short_update_keeps_the_cells_it_did_not_reach() {
+    // The merge rule, on the data itself: fresh cells go over the old cache.
+    let dir = tmp("trunc");
+    let main = relative_fixture(&dir);
+    linked_book(&dir, "Book2.xlsx");
+    let mut doc = open_ready(&main);
+    // A complete update first: the cache is the linked file's.
+    doc.update_link_values(1).unwrap();
+    expect(&mut doc, S0, 0, 1, "200");
+    // An update whose deadline passed before it read anything keeps every old cell.
+    let plan = doc.plan_link_update(1).unwrap();
+    let c = vg_core::Cancel::new();
+    let refresh = plan
+        .run_with_deadline(&c, std::time::Duration::ZERO)
+        .unwrap();
+    assert!(refresh.report().truncated);
+    doc.apply_link_update(refresh).unwrap();
+    expect(&mut doc, S0, 0, 1, "200");
+    expect(&mut doc, S0, 0, 2, "316");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn spilled_cells_show_the_linked_file_name_too() {
+    let dir = tmp("spillshow");
+    let main = relative_fixture(&dir);
+    let mut doc = open_ready(&main);
+    set(&mut doc, S0, 5, 0, "=[1]Sheet1!A1:B2*2");
+    expect(&mut doc, S0, 6, 1, "8");
+    // The formula bar of a spilled cell shows the anchor's formula, with the file name.
+    assert_eq!(edit_text(&doc, 6, 1), "=[Book2.xlsx]Sheet1!A1:B2*2");
+    assert_eq!(edit_text(&doc, 5, 0), "=[Book2.xlsx]Sheet1!A1:B2*2");
+    std::fs::remove_dir_all(&dir).ok();
+}

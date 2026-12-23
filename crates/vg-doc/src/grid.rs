@@ -344,11 +344,14 @@ impl GridModel for Sheet {
                 .and_then(|c| c.f.spill_anchor(self.id, CellRef { row: r, col }));
             if let Some(a) = anchor {
                 if let Some(e) = data.edit(a.row, a.col) {
-                    return e.input.to_string();
+                    return match e.input.strip_prefix('=').filter(|_| e.formula) {
+                        Some(f) => show(f),
+                        None => e.input.to_string(),
+                    };
                 }
                 // An array formula stored in the source.
                 if let Some(f) = data.formula(a.row, a.col) {
-                    return format!("={f}");
+                    return show(&f);
                 }
             }
             return String::new();
