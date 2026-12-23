@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use vg_core::{
-    Cancel, CoreError, DateSystem, DefinedName, Notifier, Result, SheetMeta, StyleSheet,
-    TableSource, WorkbookProps, WorkbookSource,
+    Cancel, CoreError, DateSystem, DefinedName, ListObject, Notifier, Result, SheetId, SheetMeta,
+    StyleSheet, TableSource, WorkbookProps, WorkbookSource,
 };
 
 /// State shared by the book and all its sheets (and their loader threads).
@@ -94,6 +94,8 @@ pub struct XlsxBook {
     tables: Vec<OnceLock<Arc<XlsxSheet>>>,
     props: WorkbookProps,
     names: Vec<DefinedName>,
+    /// Excel tables of the worksheets (`xl/tables/tableN.xml`), in sheet order.
+    list_objects: Vec<ListObject>,
     /// Package-level features the writer drops (charts, pivots, VBA, ...).
     pkg_features: Vec<String>,
     /// Per sheet: features known from its relationships (comments).
@@ -148,8 +150,9 @@ fn package_features(pkg: &Package) -> Vec<String> {
     if vba > 0 {
         v.push("VBA macros".to_string());
     }
+    // Excel tables are read and written back (`crate::tables`); what of them is lost is
+    // reported per table when they are read.
     for (suffix, one, many) in [
-        ("spreadsheetml.table+xml", "Excel table", "Excel tables"),
         (
             "spreadsheetml.externallink+xml",
             "external link",
@@ -240,12 +243,23 @@ impl XlsxBook {
             return Err(CoreError::Cancelled);
         }
         let mut rel_features = Vec::with_capacity(st.sheets.len());
-        for e in &st.sheets {
+        let mut list_objects = Vec::new();
+        for (i, e) in st.sheets.iter().enumerate() {
             let mut f = Vec::new();
             if let Some(p) = &e.part {
                 for r in pkg.rels(p)? {
                     if (r.is("comments") || r.is("threadedComment")) && !f.contains(&"comments") {
                         f.push("comments");
+                    }
+                    if r.is("table") && !r.external && e.kind == SheetKind::Work {
+                        read_list_object(
+                            &mut pkg,
+                            &r.target,
+                            SheetId(i as u32),
+                            &e.name,
+                            &mut list_objects,
+                            &mut pkg_features,
+                        );
                     }
                 }
             }
@@ -257,6 +271,7 @@ impl XlsxBook {
             entries: st.sheets,
             props: st.props,
             names: st.names,
+            list_objects,
             pkg_features,
             rel_features,
         };
@@ -360,6 +375,37 @@ impl XlsxBook {
     }
 }
 
+/// Reads the table part `part` of sheet `sheet` into `out`; a table that cannot be kept (or
+/// read) is described in `dropped` instead. Never fails the open.
+fn read_list_object(
+    pkg: &mut Package,
+    part: &str,
+    sheet: SheetId,
+    sheet_name: &str,
+    out: &mut Vec<ListObject>,
+    dropped: &mut Vec<String>,
+) {
+    let read = match pkg.open_part(part, None) {
+        Ok(Some((r, _))) => crate::tables::read_table(r, sheet),
+        Ok(None) => return,
+        Err(e) => Err(e),
+    };
+    match read {
+        Ok(crate::tables::ReadTable::Table { table, lost }) => {
+            for l in lost {
+                dropped.push(format!("{l} of table '{}' on {sheet_name}", table.name));
+            }
+            out.push(table);
+        }
+        Ok(crate::tables::ReadTable::Dropped(what)) => {
+            dropped.push(format!("{what} on {sheet_name}"))
+        }
+        Err(e) => dropped.push(format!(
+            "an Excel table on {sheet_name} (could not be read: {e})"
+        )),
+    }
+}
+
 /// Cheap: reads `[Content_Types].xml`, `workbook.xml` and rels only (no sheet data).
 pub fn list_sheets(path: &Path) -> Result<Vec<SheetMeta>> {
     let mut pkg = Package::open(&Source::Path(path.to_path_buf()))?;
@@ -430,6 +476,10 @@ impl WorkbookSource for XlsxBook {
 
     fn defined_names(&self) -> Vec<DefinedName> {
         self.names.clone()
+    }
+
+    fn tables(&self) -> Vec<ListObject> {
+        self.list_objects.clone()
     }
 
     /// Package-level features plus per-sheet ones. Sheet-level detection needs the sheet XML, so

@@ -1,0 +1,482 @@
+//! Excel tables (`xl/tables/tableN.xml`, ListObjects): reading a table part into a
+//! [`ListObject`], writing one back, and the file dialect of structured references.
+//!
+//! What is kept: the name (`displayName`, which formulas use), the range, header and totals
+//! row counts, every column's name, calculated-column formula and totals-row function, label
+//! and formula, whether the table has an AutoFilter, and its table style. What is not: the
+//! AutoFilter's filter and sort settings, column formatting (`dxf`s), XML mappings and query
+//! tables (tables fed by a data connection are not exposed at all); these are reported by
+//! `dropped_on_save`.
+use crate::opc::{attr, truthy, xml_err, xml_reader};
+use crate::shift::{restore_xlfn, skip_bracket, strip_xlfn};
+use crate::util::{decode_text, decode_x_escapes, push_ooxml_text, push_xml_attr};
+use quick_xml::events::Event;
+use std::io::Read;
+use vg_core::{CellRange, ListColumn, ListObject, ListStyle, Result, SheetId};
+
+/// A table part as read: the table, or why it is not exposed.
+pub(crate) enum ReadTable {
+    Table {
+        table: ListObject,
+        /// Parts of it the writer will not keep ("filter settings").
+        lost: Vec<&'static str>,
+    },
+    /// A table the writer cannot keep (a query table, an XML-mapped table, a broken part).
+    Dropped(String),
+}
+
+/// Parses `A1:C9` (or a single cell) into a range.
+pub(crate) fn parse_range(s: &str) -> Option<CellRange> {
+    let (a, b) = s.split_once(':').unwrap_or((s, s));
+    let (r0, c0) = crate::util::parse_cell_ref(a.trim().as_bytes())?;
+    let (r1, c1) = crate::util::parse_cell_ref(b.trim().as_bytes())?;
+    Some(CellRange {
+        r0: r0.min(r1),
+        c0: c0.min(c1),
+        r1: r0.max(r1),
+        c1: c0.max(c1),
+    })
+}
+
+fn count(v: Option<String>, default: u32) -> u32 {
+    v.and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(default)
+        .min(1)
+}
+
+/// Reads one table part of the sheet `sheet`.
+pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
+    #[derive(PartialEq)]
+    enum In {
+        None,
+        Calc,
+        Totals,
+    }
+    let mut x = xml_reader(r);
+    let mut buf = Vec::new();
+    let mut t = ListObject {
+        name: String::new(),
+        sheet,
+        range: CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 0,
+            c1: 0,
+        },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: Vec::new(),
+        auto_filter: false,
+        style: None,
+    };
+    let mut kind: Option<String> = None;
+    let mut range_ok = false;
+    let mut lost = Vec::new();
+    let mut inside = In::None;
+    let mut text = Vec::new();
+    loop {
+        let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+        match ev {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let start = matches!(ev, Event::Start(_));
+                match e.local_name().as_ref() {
+                    b"table" => {
+                        t.name = attr(e, b"displayName")
+                            .or_else(|| attr(e, b"name"))
+                            .unwrap_or_default();
+                        if let Some(r) = attr(e, b"ref").as_deref().and_then(parse_range) {
+                            t.range = r;
+                            range_ok = true;
+                        }
+                        t.header_rows = count(attr(e, b"headerRowCount"), 1);
+                        t.totals_rows = count(attr(e, b"totalsRowCount"), 0);
+                        kind = attr(e, b"tableType");
+                    }
+                    b"autoFilter" => t.auto_filter = true,
+                    b"filterColumn" | b"sortState" => {
+                        if !lost.contains(&"filter and sort settings") {
+                            lost.push("filter and sort settings");
+                        }
+                    }
+                    b"tableColumn" => t.columns.push(ListColumn {
+                        name: decode_x_escapes(&attr(e, b"name").unwrap_or_default()).into_owned(),
+                        formula: None,
+                        totals_function: attr(e, b"totalsRowFunction"),
+                        totals_label: attr(e, b"totalsRowLabel")
+                            .map(|s| decode_x_escapes(&s).into_owned()),
+                        totals_formula: None,
+                    }),
+                    b"calculatedColumnFormula" if start => {
+                        inside = In::Calc;
+                        text.clear();
+                    }
+                    b"totalsRowFormula" if start => {
+                        inside = In::Totals;
+                        text.clear();
+                    }
+                    b"xmlColumnPr" => kind = Some("xml".into()),
+                    b"tableStyleInfo" => {
+                        let flag = |k: &[u8]| truthy(attr(e, k));
+                        t.style = Some(ListStyle {
+                            name: attr(e, b"name"),
+                            first_column: flag(b"showFirstColumn"),
+                            last_column: flag(b"showLastColumn"),
+                            row_stripes: flag(b"showRowStripes"),
+                            column_stripes: flag(b"showColumnStripes"),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(ref s) if inside != In::None => {
+                if text.len() < crate::book::MAX_TEXT_BYTES {
+                    text.extend_from_slice(s.as_ref());
+                }
+            }
+            Event::End(ref e) => match e.local_name().as_ref() {
+                b"calculatedColumnFormula" | b"totalsRowFormula" => {
+                    let f = strip_xlfn(decode_text(&text).trim());
+                    if let Some(c) = t.columns.last_mut() {
+                        match inside {
+                            In::Calc => c.formula = Some(f),
+                            In::Totals => c.totals_formula = Some(f),
+                            In::None => {}
+                        }
+                    }
+                    inside = In::None;
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    let name = if t.name.is_empty() {
+        "(unnamed)".to_string()
+    } else {
+        t.name.clone()
+    };
+    match kind.as_deref() {
+        None | Some("worksheet") => {}
+        Some("xml") => return Ok(ReadTable::Dropped(format!("XML-mapped table '{name}'"))),
+        Some(_) => return Ok(ReadTable::Dropped(format!("query table '{name}'"))),
+    }
+    if !range_ok
+        || t.name.is_empty()
+        || t.columns.len() as u64 != t.range.cols() as u64
+        || t.range.rows() <= (t.header_rows + t.totals_rows) as u64
+    {
+        return Ok(ReadTable::Dropped(format!(
+            "Excel table '{name}' (its definition is invalid)"
+        )));
+    }
+    Ok(ReadTable::Table { table: t, lost })
+}
+
+/// A1 text of a range.
+fn push_range(out: &mut Vec<u8>, r: CellRange) {
+    let cell = |out: &mut Vec<u8>, row: u64, col: u32| {
+        crate::util::push_col_name(out, col);
+        out.extend_from_slice(itoa::Buffer::new().format(row + 1).as_bytes());
+    };
+    cell(out, r.r0, r.c0);
+    if (r.r0, r.c0) != (r.r1, r.c1) {
+        out.push(b':');
+        cell(out, r.r1, r.c1);
+    }
+}
+
+/// `_xHHHH_`-escaped (control characters and line breaks, as Excel writes header names that
+/// hold them) and XML-escaped attribute text.
+fn push_name_attr(out: &mut Vec<u8>, s: &str) {
+    let mut tmp = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        if c.is_control() {
+            tmp.push_str(&format!("_x{:04X}_", c as u32));
+        } else if c == '_' && crate::util::escape_at(s.as_bytes(), i).is_some() {
+            // An underscore that would read as the start of an escape.
+            tmp.push_str("_x005F_");
+        } else {
+            tmp.push(c);
+        }
+    }
+    push_xml_attr(out, &tmp);
+}
+
+/// A formula of the table (calculated column, totals row) in the file dialect.
+fn push_formula(out: &mut Vec<u8>, f: &str, table: &str) {
+    let f = f.strip_prefix('=').unwrap_or(f);
+    let f = restore_xlfn(&strip_xlfn(f));
+    push_ooxml_text(out, &file_structured(&f, Some(table)));
+}
+
+/// The XML of table part number `id` for `t` (whose column names are final).
+pub(crate) fn table_xml(t: &ListObject, id: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(512 + 64 * t.columns.len());
+    b.extend_from_slice(
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"",
+    );
+    b.extend_from_slice(itoa::Buffer::new().format(id).as_bytes());
+    for key in [&b"\" name=\""[..], b"\" displayName=\""] {
+        b.extend_from_slice(key);
+        push_xml_attr(&mut b, &t.name);
+    }
+    b.extend_from_slice(b"\" ref=\"");
+    push_range(&mut b, t.range);
+    b.push(b'"');
+    if t.header_rows == 0 {
+        b.extend_from_slice(b" headerRowCount=\"0\"");
+    }
+    if t.totals_rows > 0 {
+        b.extend_from_slice(b" totalsRowCount=\"1\"");
+    } else {
+        b.extend_from_slice(b" totalsRowShown=\"0\"");
+    }
+    b.push(b'>');
+    if t.auto_filter && t.header_rows > 0 {
+        let mut f = t.range;
+        f.r1 -= t.totals_rows as u64;
+        b.extend_from_slice(b"<autoFilter ref=\"");
+        push_range(&mut b, f);
+        b.extend_from_slice(b"\"/>");
+    }
+    b.extend_from_slice(b"<tableColumns count=\"");
+    b.extend_from_slice(itoa::Buffer::new().format(t.columns.len()).as_bytes());
+    b.extend_from_slice(b"\">");
+    for (i, c) in t.columns.iter().enumerate() {
+        b.extend_from_slice(b"<tableColumn id=\"");
+        b.extend_from_slice(itoa::Buffer::new().format(i + 1).as_bytes());
+        b.extend_from_slice(b"\" name=\"");
+        push_name_attr(&mut b, &c.name);
+        b.push(b'"');
+        if t.totals_rows > 0 {
+            if let Some(f) = &c.totals_function {
+                b.extend_from_slice(b" totalsRowFunction=\"");
+                push_xml_attr(&mut b, f);
+                b.push(b'"');
+            }
+            if let Some(l) = &c.totals_label {
+                b.extend_from_slice(b" totalsRowLabel=\"");
+                push_name_attr(&mut b, l);
+                b.push(b'"');
+            }
+        }
+        let calc = c.formula.as_deref().filter(|f| !f.trim().is_empty());
+        let totals = c
+            .totals_formula
+            .as_deref()
+            .filter(|f| !f.trim().is_empty() && t.totals_rows > 0);
+        if calc.is_none() && totals.is_none() {
+            b.extend_from_slice(b"/>");
+            continue;
+        }
+        b.push(b'>');
+        if let Some(f) = calc {
+            b.extend_from_slice(b"<calculatedColumnFormula>");
+            push_formula(&mut b, f, &t.name);
+            b.extend_from_slice(b"</calculatedColumnFormula>");
+        }
+        if let Some(f) = totals {
+            b.extend_from_slice(b"<totalsRowFormula>");
+            push_formula(&mut b, f, &t.name);
+            b.extend_from_slice(b"</totalsRowFormula>");
+        }
+        b.extend_from_slice(b"</tableColumn>");
+    }
+    b.extend_from_slice(b"</tableColumns>");
+    if let Some(s) = &t.style {
+        b.extend_from_slice(b"<tableStyleInfo");
+        if let Some(n) = &s.name {
+            b.extend_from_slice(b" name=\"");
+            push_xml_attr(&mut b, n);
+            b.push(b'"');
+        }
+        for (k, v) in [
+            ("showFirstColumn", s.first_column),
+            ("showLastColumn", s.last_column),
+            ("showRowStripes", s.row_stripes),
+            ("showColumnStripes", s.column_stripes),
+        ] {
+            b.extend_from_slice(format!(" {k}=\"{}\"", v as u8).as_bytes());
+        }
+        b.extend_from_slice(b"/>");
+    }
+    b.extend_from_slice(b"</table>");
+    b
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '\\')
+}
+
+/// Rewrites the structured references of `f` into the form Excel stores in files: `[@Col]`
+/// becomes `[[#This Row],[Col]]` (`[@]` is `[#This Row]`), and an unqualified reference gets
+/// the name `table` of the table holding the formula when there is one. Strings, quoted sheet
+/// names and external-workbook prefixes (`[1]Sheet1!A1`) are left alone.
+pub(crate) fn file_structured<'a>(f: &'a str, table: Option<&str>) -> std::borrow::Cow<'a, str> {
+    if !f.contains('[') {
+        return std::borrow::Cow::Borrowed(f);
+    }
+    let b = f.as_bytes();
+    let mut out = String::with_capacity(f.len() + 16);
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'') => {
+                let mut j = i + 1;
+                while j < b.len() {
+                    if b[j] == q {
+                        if b.get(j + 1) == Some(&q) {
+                            j += 2;
+                            continue;
+                        }
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                let j = j.min(b.len());
+                out.push_str(&f[i..j]);
+                i = j;
+            }
+            b'[' => {
+                let j = skip_bracket(b, i).min(b.len());
+                let group = &f[i..j];
+                let after = f[j..].chars().next();
+                let qualified = out.chars().next_back().is_some_and(is_name_char);
+                let external = after.is_some_and(|c| is_name_char(c) || c == '!');
+                if external || !group.ends_with(']') {
+                    out.push_str(group);
+                    i = j;
+                    continue;
+                }
+                if !qualified {
+                    if let Some(t) = table {
+                        out.push_str(t);
+                    }
+                }
+                let body = &group[1..group.len() - 1];
+                match body.strip_prefix('@') {
+                    Some(rest) if rest.trim().is_empty() => out.push_str("[#This Row]"),
+                    Some(rest) if rest.trim_start().starts_with('[') => {
+                        out.push_str("[[#This Row],");
+                        out.push_str(rest.trim_start());
+                        out.push(']');
+                    }
+                    Some(rest) => {
+                        out.push_str("[[#This Row],[");
+                        out.push_str(rest);
+                        out.push_str("]]");
+                    }
+                    None => out.push_str(group),
+                }
+                i = j;
+            }
+            _ => {
+                let len = f[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&f[i..i + len]);
+                i += len;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_row_and_unqualified_references_get_the_file_form() {
+        let t = Some("Sales");
+        for (src, want) in [
+            ("[@Qty]*2", "Sales[[#This Row],[Qty]]*2"),
+            ("Sales[@Qty]", "Sales[[#This Row],[Qty]]"),
+            ("Other[@[Unit Price]]", "Other[[#This Row],[Unit Price]]"),
+            ("[@[A]:[B]]", "Sales[[#This Row],[A]:[B]]"),
+            ("COUNTA(Sales[@])", "COUNTA(Sales[#This Row])"),
+            ("SUM([Qty])", "SUM(Sales[Qty])"),
+            ("SUM(Sales[[#Data],[Qty]])", "SUM(Sales[[#Data],[Qty]])"),
+            ("Sales[Price '[USD']]", "Sales[Price '[USD']]"),
+            ("[@It''s]", "Sales[[#This Row],[It''s]]"),
+            ("\"[@x]\"&[1]Sheet1!A1", "\"[@x]\"&[1]Sheet1!A1"),
+            ("'[1]Sheet 1'!A1", "'[1]Sheet 1'!A1"),
+            ("A1+1", "A1+1"),
+        ] {
+            assert_eq!(file_structured(src, t), want, "{src}");
+        }
+        // Outside every table an unqualified reference stays as it is (it is #REF!).
+        assert_eq!(file_structured("[@Qty]", None), "[[#This Row],[Qty]]");
+    }
+
+    #[test]
+    fn table_parts_parse() {
+        let xml = r#"<?xml version="1.0"?>
+<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="3" name="Table3" displayName="Sales" ref="B2:D6" totalsRowCount="1">
+<autoFilter ref="B2:D5"><filterColumn colId="0"><filters><filter val="a"/></filters></filterColumn></autoFilter>
+<tableColumns count="3">
+<tableColumn id="1" name="Item" totalsRowLabel="Total"/>
+<tableColumn id="2" name="Qty_x000a_(units)" totalsRowFunction="sum"/>
+<tableColumn id="3" name="Amount" totalsRowFunction="custom"><calculatedColumnFormula>Sales[[#This Row],[Qty_x000a_(units)]]*_xlfn.XLOOKUP(1,1,1)</calculatedColumnFormula><totalsRowFormula>SUBTOTAL(109,Sales[Amount])</totalsRowFormula></tableColumn>
+</tableColumns>
+<tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/>
+</table>"#;
+        let ReadTable::Table { table: t, lost } = read_table(xml.as_bytes(), SheetId(2)).unwrap()
+        else {
+            panic!("dropped")
+        };
+        assert_eq!(t.name, "Sales");
+        assert_eq!(t.sheet, SheetId(2));
+        assert_eq!(parse_range("B2:D6"), Some(t.range));
+        assert_eq!((t.header_rows, t.totals_rows), (1, 1));
+        assert!(t.auto_filter);
+        assert_eq!(lost, vec!["filter and sort settings"]);
+        assert_eq!(t.columns[1].name, "Qty\n(units)");
+        assert_eq!(t.columns[0].totals_label.as_deref(), Some("Total"));
+        assert_eq!(t.columns[1].totals_function.as_deref(), Some("sum"));
+        assert_eq!(
+            t.columns[2].formula.as_deref(),
+            Some("Sales[[#This Row],[Qty\n(units)]]*XLOOKUP(1,1,1)")
+        );
+        assert_eq!(
+            t.columns[2].totals_formula.as_deref(),
+            Some("SUBTOTAL(109,Sales[Amount])")
+        );
+        let st = t.style.clone().unwrap();
+        assert_eq!(st.name.as_deref(), Some("TableStyleMedium2"));
+        assert!(st.row_stripes && !st.first_column);
+        // Written back, it reads the same (filter settings aside).
+        let out = table_xml(&t, 7);
+        let ReadTable::Table { table: back, lost } = read_table(&out[..], SheetId(2)).unwrap()
+        else {
+            panic!("dropped")
+        };
+        assert_eq!(back, t);
+        assert!(lost.is_empty());
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("id=\"7\""), "{s}");
+        assert!(s.contains("<autoFilter ref=\"B2:D5\"/>"), "{s}");
+        assert!(s.contains("_xlfn.XLOOKUP"), "{s}");
+    }
+
+    #[test]
+    fn unusual_tables_are_dropped() {
+        let q = r#"<table id="1" name="Q" displayName="Q" ref="A1:B3" tableType="queryTable"><tableColumns count="2"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/></tableColumns></table>"#;
+        assert!(matches!(
+            read_table(q.as_bytes(), SheetId(0)).unwrap(),
+            ReadTable::Dropped(m) if m.contains("query table 'Q'")
+        ));
+        let bad = r#"<table id="1" name="T" displayName="T" ref="A1:C3"><tableColumns count="2"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/></tableColumns></table>"#;
+        assert!(matches!(
+            read_table(bad.as_bytes(), SheetId(0)).unwrap(),
+            ReadTable::Dropped(_)
+        ));
+        let no_ref = r#"<table id="1" name="T" displayName="T"><tableColumns/></table>"#;
+        assert!(matches!(
+            read_table(no_ref.as_bytes(), SheetId(0)).unwrap(),
+            ReadTable::Dropped(_)
+        ));
+    }
+}

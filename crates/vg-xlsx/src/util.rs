@@ -38,7 +38,7 @@ fn is_hex(b: u8) -> bool {
 }
 
 /// True when `b[i..]` starts with an `_xHHHH_` escape.
-fn escape_at(b: &[u8], i: usize) -> Option<u16> {
+pub(crate) fn escape_at(b: &[u8], i: usize) -> Option<u16> {
     if i + 7 <= b.len()
         && b[i] == b'_'
         && b[i + 1] == b'x'

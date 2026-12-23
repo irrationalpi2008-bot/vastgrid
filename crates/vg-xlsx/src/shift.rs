@@ -25,11 +25,13 @@ fn skip_delimited(b: &[u8], mut i: usize, q: u8) -> usize {
     b.len()
 }
 
-/// End of a (possibly nested) `[...]` group starting at `i`.
-fn skip_bracket(b: &[u8], mut i: usize) -> usize {
+/// End of a (possibly nested) `[...]` group starting at `i`; inside it `'` escapes the next
+/// character (structured references: `Tbl[Price '[USD']]`).
+pub(crate) fn skip_bracket(b: &[u8], mut i: usize) -> usize {
     let mut depth = 0usize;
     while i < b.len() {
         match b[i] {
+            b'\'' => i += 1,
             b'[' => depth += 1,
             b']' => {
                 depth -= 1;
@@ -193,7 +195,8 @@ pub(crate) fn shared_formula_shift(formula: &str, drow: i64, dcol: i64) -> Strin
             b'#' => error_end(b, i),
             _ if is_ident_byte(c) => {
                 let j = ident_end(b, i);
-                if matches!(b.get(j), Some(b'(') | Some(b'!')) {
+                // A function, a sheet prefix or a table name (`T1[Col]`).
+                if matches!(b.get(j), Some(b'(') | Some(b'!') | Some(b'[')) {
                     j
                 } else if let Some(n) = shift_ref_at(b, i, j, drow, dcol, &mut out) {
                     i = n;
@@ -287,6 +290,11 @@ pub(crate) fn strip_xlfn(formula: &str) -> String {
         match b[i] {
             b'"' | b'\'' => {
                 let j = skip_delimited(b, i, b[i]);
+                out.push_str(&formula[i..j]);
+                i = j;
+            }
+            b'[' => {
+                let j = skip_bracket(b, i);
                 out.push_str(&formula[i..j]);
                 i = j;
             }
@@ -569,6 +577,16 @@ mod tests {
         );
         assert_eq!(sh("\u{e9}t\u{e9}+A1", 1, 0), "\u{e9}t\u{e9}+A2");
         assert_eq!(sh("[1]Sheet1!A1", 1, 0), "[1]Sheet1!A2");
+        // A table named like a cell, and escaped brackets and quotes in column names.
+        assert_eq!(sh("T1[Col]+A1", 1, 0), "T1[Col]+A2");
+        assert_eq!(sh("T[A ']B1]+B1", 1, 0), "T[A ']B1]+B2");
+        assert_eq!(sh("T[It''s B1]+B1", 1, 0), "T[It''s B1]+B2");
+        assert_eq!(
+            sh("T[[#This Row],[x '#1]]*A1", 2, 0),
+            "T[[#This Row],[x '#1]]*A3"
+        );
+        assert_eq!(strip_xlfn("T[a '#1]+_xlfn.XOR(1)"), "T[a '#1]+XOR(1)");
+        assert_eq!(strip_xlfn("T[it''s _xlfn.x]"), "T[it''s _xlfn.x]");
     }
 
     #[test]

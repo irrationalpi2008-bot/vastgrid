@@ -196,6 +196,7 @@ fn roundtrip(b: &XlsxBook) -> XlsxBook {
             sheets: &refs,
             styles: &st,
             names: &names,
+            tables: &[],
         },
         &opts,
         &Cancel::new(),

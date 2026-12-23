@@ -21,6 +21,7 @@ fn write(
         sheets: feeds,
         styles,
         names,
+        tables: &[],
     };
     write_workbook(&p, &book, opts, &Cancel::new(), &|_| {}).unwrap();
     (dir, p)
@@ -119,6 +120,7 @@ fn roundtrip_values_formulas_styles_and_props() {
             sheets: &feeds,
             styles: &st,
             names: &names,
+            tables: &[],
         },
         &opts,
         &Cancel::new(),
@@ -264,6 +266,7 @@ fn long_strings_truncated_with_warning() {
             sheets: &feeds,
             styles: &st,
             names: &[],
+            tables: &[],
         },
         &WriteOptions::default(),
         &Cancel::new(),
@@ -331,6 +334,7 @@ fn over_limit_rows_split_or_error() {
         sheets: &feeds,
         styles: &st,
         names: &[],
+        tables: &[],
     };
     // Header + 1,048,576 data rows do not fit one sheet.
     let e = write_workbook(&p, &wbk, &WriteOptions::default(), &Cancel::new(), &|_| {});
@@ -378,6 +382,7 @@ fn cancel_leaves_no_files() {
             sheets: &feeds,
             styles: &st,
             names: &[],
+            tables: &[],
         },
         &WriteOptions::default(),
         &c,
@@ -402,6 +407,7 @@ fn cancel_leaves_no_files() {
             sheets: &feeds,
             styles: &st,
             names: &[],
+            tables: &[],
         },
         &WriteOptions::default(),
         &c,
@@ -422,6 +428,7 @@ fn empty_book_and_overwrite() {
             sheets: &[],
             styles: &st,
             names: &[],
+            tables: &[],
         },
         &WriteOptions::default(),
         &Cancel::new(),
@@ -633,4 +640,206 @@ fn defined_names_round_trip_with_scope_formula_and_hidden_flag() {
     );
     let again = open_all(bytes);
     assert_eq!(again.defined_names(), expected);
+}
+
+/// A workbook with the Excel table `Sales` (Data!A1:C4: header, two data rows, totals row;
+/// `Total` is a calculated column) and formulas using structured references.
+fn table_book() -> Vec<u8> {
+    let is = |r: &str, s: &str| format!(r#"<c r="{r}" t="inlineStr"><is><t>{s}</t></is></c>"#);
+    let rows = format!(
+        r#"<row r="1">{}{}{}<c r="E1"><f>SUM(Sales[Qty])</f><v>3</v></c></row>
+<row r="2">{}<c r="B2"><v>1</v></c><c r="C2"><f>Sales[[#This Row],[Qty]]*2</f><v>2</v></c></row>
+<row r="3">{}<c r="B3"><v>2</v></c><c r="C3"><f>Sales[[#This Row],[Qty]]*2</f><v>4</v></c></row>
+<row r="4">{}<c r="B4"><f>SUBTOTAL(109,Sales[Qty])</f><v>3</v></c></row>"#,
+        is("A1", "Item"),
+        is("B1", "Qty"),
+        is("C1", "Total"),
+        is("A2", "a"),
+        is("A3", "b"),
+        is("A4", "Total"),
+    );
+    let mut book = Book::new().sheet(
+        "Data",
+        sheet_xml(
+            &rows,
+            r#"<tableParts count="1"><tablePart r:id="rId1"/></tableParts>"#,
+        ),
+    );
+    book.sheet_rels.push((
+        0,
+        format!(r#"<Relationship Id="rId1" Type="{NS_R}/table" Target="../tables/table1.xml"/>"#),
+    ));
+    book.extra_overrides = r#"<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>"#.into();
+    book.extra_parts.push((
+        "xl/tables/table1.xml".into(),
+        format!(
+            r#"<table xmlns="{NS}" id="1" name="Table1" displayName="Sales" ref="A1:C4" totalsRowCount="1"><autoFilter ref="A1:C3"/><tableColumns count="3"><tableColumn id="1" name="Item" totalsRowLabel="Total"/><tableColumn id="2" name="Qty" totalsRowFunction="sum"/><tableColumn id="3" name="Total"><calculatedColumnFormula>Sales[[#This Row],[Qty]]*2</calculatedColumnFormula></tableColumn></tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>"#
+        )
+        .into_bytes(),
+    ));
+    book.build()
+}
+
+#[test]
+fn excel_tables_round_trip() {
+    let b = open_all(table_book());
+    let tables = b.tables();
+    assert_eq!(tables.len(), 1);
+    let t = &tables[0];
+    assert_eq!(t.name, "Sales");
+    assert_eq!(t.sheet, SheetId(0));
+    assert_eq!(
+        (t.range.r0, t.range.c0, t.range.r1, t.range.c1),
+        (0, 0, 3, 2)
+    );
+    assert_eq!((t.header_rows, t.totals_rows), (1, 1));
+    let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Item", "Qty", "Total"]);
+    assert_eq!(
+        t.columns[2].formula.as_deref(),
+        Some("Sales[[#This Row],[Qty]]*2")
+    );
+    assert!(b.dropped_on_save().is_empty(), "{:?}", b.dropped_on_save());
+    let s0 = b.sheet(0);
+    assert_eq!(
+        s0.formula(1, 2).as_deref(),
+        Some("Sales[[#This Row],[Qty]]*2")
+    );
+
+    // Written back through a feed, with the tables.
+    let feed = vg_xlsx::TableFeed::new(&*s0, "Data");
+    let feeds: [&dyn SheetFeed; 1] = [&feed];
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.xlsx");
+    let book = WriteBook {
+        sheets: &feeds,
+        styles: &StyleSheet::default(),
+        names: &[],
+        tables: &tables,
+    };
+    let report =
+        write_workbook_report(&p, &book, &WriteOptions::default(), &Cancel::new(), &|_| {})
+            .unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let bytes = std::fs::read(&p).unwrap();
+    let sheet = part(&bytes, "xl/worksheets/sheet1.xml");
+    // `tableParts` is the last element (after pageMargins), referencing the sheet's rels.
+    assert!(
+        sheet.ends_with(
+            "/><tableParts count=\"1\"><tablePart r:id=\"rId1\"/></tableParts></worksheet>"
+        ),
+        "{sheet}"
+    );
+    assert!(
+        sheet.contains("<f>Sales[[#This Row],[Qty]]*2</f>"),
+        "{sheet}"
+    );
+    let rels = part(&bytes, "xl/worksheets/_rels/sheet1.xml.rels");
+    assert!(
+        rels.contains("/table\" Target=\"../tables/table1.xml\""),
+        "{rels}"
+    );
+    let ct = part(&bytes, "[Content_Types].xml");
+    assert!(
+        ct.contains("<Override PartName=\"/xl/tables/table1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"),
+        "{ct}"
+    );
+    let back = open_all(bytes);
+    assert_eq!(back.tables(), tables);
+    assert!(back.dropped_on_save().is_empty());
+    let s = back.sheet(0);
+    assert_eq!(s.formula(0, 4).as_deref(), Some("SUM(Sales[Qty])"));
+    assert_eq!(s.formula(3, 1).as_deref(), Some("SUBTOTAL(109,Sales[Qty])"));
+    assert_eq!(cell(&*s, 0, 1), text("Qty"));
+}
+
+#[test]
+fn table_headers_and_typed_references_are_written_as_excel_needs() {
+    // Header cells: one edited (renames the column), one emptied (takes the column name),
+    // one number (written as text); duplicates get a suffix.
+    let mut feed = MemFeed::values(
+        "S",
+        vec![
+            vec![text("Renamed"), Value::Empty, n(7.0), text("renamed")],
+            vec![n(1.0), n(2.0), n(3.0), n(4.0)],
+            vec![n(5.0), n(6.0), n(7.0), n(8.0)],
+        ],
+    );
+    // Typed formulas use the shorthand and unqualified forms.
+    feed.rows[1][3].1 = Some("[@Renamed]*2".into());
+    feed.rows[2][3].1 = Some("Tbl[@[Renamed]]+SUM([Renamed])".into());
+    feed.rows[2].push((Value::Empty, Some("Tbl[@]".into()), 0));
+    feed.cols = 5;
+    let col = |n: &str| vg_core::ListColumn {
+        name: n.into(),
+        ..Default::default()
+    };
+    let t = vg_core::ListObject {
+        name: "Tbl".into(),
+        sheet: SheetId(0),
+        range: vg_core::CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 2,
+            c1: 3,
+        },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: vec![col("A"), col("B"), col("C"), col("D")],
+        auto_filter: true,
+        style: None,
+    };
+    // A second table with the same name, and one that does not fit, are dropped.
+    let mut dup = t.clone();
+    dup.range.c0 = 10;
+    dup.range.c1 = 13;
+    let mut off = t.clone();
+    off.name = "Off".into();
+    off.range.r0 = 50;
+    off.range.r1 = 52;
+    let tables = [t, dup, off];
+    let feeds: [&dyn SheetFeed; 1] = [&feed];
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.xlsx");
+    let book = WriteBook {
+        sheets: &feeds,
+        styles: &StyleSheet::default(),
+        names: &[],
+        tables: &tables,
+    };
+    let report =
+        write_workbook_report(&p, &book, &WriteOptions::default(), &Cancel::new(), &|_| {})
+            .unwrap();
+    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("'Tbl' dropped"),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings[1].contains("'Off' dropped"),
+        "{:?}",
+        report.warnings
+    );
+    let bytes = std::fs::read(&p).unwrap();
+    let sheet = part(&bytes, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains("<f>Tbl[[#This Row],[Renamed]]*2</f>"),
+        "{sheet}"
+    );
+    assert!(
+        sheet.contains("<f>Tbl[[#This Row],[Renamed]]+SUM(Tbl[Renamed])</f>"),
+        "{sheet}"
+    );
+    // E3 is outside the table: `Tbl[@]` is only rewritten to the file form.
+    assert!(sheet.contains("<f>Tbl[#This Row]</f>"), "{sheet}");
+    let back = open_all(bytes);
+    let got = back.tables();
+    assert_eq!(got.len(), 1);
+    let names: Vec<&str> = got[0].columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Renamed", "B", "7", "renamed2"]);
+    let s = back.sheet(0);
+    assert_eq!(cell(&*s, 0, 1), text("B"));
+    assert_eq!(cell(&*s, 0, 2), text("7"));
+    assert_eq!(cell(&*s, 0, 3), text("renamed2"));
 }

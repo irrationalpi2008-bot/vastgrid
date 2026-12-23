@@ -396,6 +396,7 @@ impl Backend for RealBackend {
             sheets: book.sheets,
             styles: book.styles,
             names: book.names,
+            tables: &[],
         };
         let opts = vg_xlsx::WriteOptions {
             full_calc_on_load: true,

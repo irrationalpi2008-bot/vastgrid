@@ -15,8 +15,9 @@ use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use vg_core::{
-    Cancel, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign, OutCell, Raw, Result, SheetFeed,
-    StyleId, StyleSheet, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
+    Cancel, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign, ListObject, OutCell, Raw,
+    Result, SheetFeed, StyleId, StyleSheet, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX,
+    MAX_ROWS_XLSX,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -458,6 +459,12 @@ struct Writer<'a> {
     total_rows: u64,
     /// Some cell carries `cm="1"`: `xl/metadata.xml` must be written.
     uses_dynamic: bool,
+    /// Excel tables of the current feed (validated; header names fixed as the rows go by).
+    feed_tables: Vec<ListObject>,
+    /// Table names written so far (upper-case; unique in a workbook).
+    table_names: FxHashSet<String>,
+    /// Table parts to write: (sheet part number, table id, XML).
+    table_parts: Vec<(usize, usize, Vec<u8>)>,
 }
 
 fn opts_for(est_bytes: u64) -> SimpleFileOptions {
@@ -603,9 +610,124 @@ impl Writer<'_> {
 
     fn end_part(&mut self) -> Result<()> {
         self.buf.extend_from_slice(
-            b"</sheetData><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/></worksheet>",
+            b"</sheetData><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>",
         );
+        if self.part_no == 1 && !self.feed_tables.is_empty() {
+            // `tableParts` comes after the page setup, drawings and controls (none here).
+            let n = self.feed_tables.len();
+            self.buf
+                .extend_from_slice(format!("<tableParts count=\"{n}\">").as_bytes());
+            let part = self.sheets.len();
+            for (k, t) in std::mem::take(&mut self.feed_tables).iter().enumerate() {
+                self.buf
+                    .extend_from_slice(format!("<tablePart r:id=\"rId{}\"/>", k + 1).as_bytes());
+                let id = self.table_parts.len() + 1;
+                self.table_parts
+                    .push((part, id, crate::tables::table_xml(t, id)));
+            }
+            self.buf.extend_from_slice(b"</tableParts>");
+        }
+        self.buf.extend_from_slice(b"</worksheet>");
         self.flush()
+    }
+
+    /// Picks the tables of the current feed that can be written (see `WriteBook::tables`).
+    fn take_tables(&mut self, all: &[ListObject]) {
+        self.feed_tables.clear();
+        let feed = self.feed_idx;
+        for t in all.iter().filter(|t| t.sheet.0 as usize == feed) {
+            let r = t.range;
+            let key = t.name.to_uppercase();
+            let why = if self.header.is_some() {
+                Some("the sheet is written with a header row")
+            } else if t.name.is_empty()
+                || t.name.chars().any(|c| c.is_whitespace())
+                || self.table_names.contains(&key)
+            {
+                Some("its name is empty, invalid or not unique")
+            } else if t.columns.len() as u64 != r.cols() as u64
+                || r.c1 >= MAX_COLS_XLSX
+                || r.r1 >= self.cap()
+                || (t.header_rows > 0 && r.r0 >= self.feed_rows)
+                || r.rows() <= (t.header_rows + t.totals_rows) as u64
+            {
+                Some("it does not fit the sheet")
+            } else if self
+                .feed_tables
+                .iter()
+                .any(|o| crate::tables_overlap(o.range, r))
+            {
+                Some("it overlaps another table")
+            } else {
+                None
+            };
+            match why {
+                Some(w) => self.warn(format!(
+                    "{}: Excel table '{}' dropped: {w}",
+                    self.base_name, t.name
+                )),
+                None => {
+                    self.table_names.insert(key);
+                    self.feed_tables.push(t.clone());
+                }
+            }
+        }
+    }
+
+    /// The name of the table of the current feed holding the cell (`row` 0-based).
+    fn table_at(&self, row: u64, col: Col) -> Option<String> {
+        if self.part_no != 1 {
+            return None;
+        }
+        self.feed_tables
+            .iter()
+            .find(|t| t.range.contains(vg_core::CellRef { row, col }))
+            .map(|t| t.name.clone())
+    }
+
+    /// `cells` of sheet row `row` with the header cells of the tables starting on it turned
+    /// into the texts Excel requires (an empty one gets its column's name; numbers and
+    /// booleans their text), each table's column names updated to them (unique per table).
+    fn table_headers(&mut self, row: u64, cells: &[OutCell<'_>]) -> Vec<OutCell<'static>> {
+        let mut out: Vec<OutCell<'static>> = cells.iter().map(owned_cell).collect();
+        for t in self
+            .feed_tables
+            .iter_mut()
+            .filter(|t| t.header_rows > 0 && t.range.r0 == row)
+        {
+            let need = t.range.c1 as usize + 1;
+            if out.len() < need {
+                out.resize_with(need, || OutCell::new(Raw::Empty, None, 0));
+            }
+            let mut seen: FxHashSet<String> = FxHashSet::default();
+            for (i, col) in t.columns.iter_mut().enumerate() {
+                let Some(cell) = out.get_mut(t.range.c0 as usize + i) else {
+                    continue;
+                };
+                let mut name = match &cell.value {
+                    Raw::Text(s) if !s.is_empty() => s.to_string(),
+                    Raw::Number(x) => {
+                        let mut b = Vec::new();
+                        push_number(&mut b, *x);
+                        String::from_utf8(b).unwrap_or_default()
+                    }
+                    Raw::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
+                    _ => col.name.clone(),
+                };
+                if name.is_empty() {
+                    name = format!("Column{}", i + 1);
+                }
+                let base = name.clone();
+                let mut k = 2;
+                while !seen.insert(name.to_uppercase()) {
+                    name = format!("{base}{k}");
+                    k += 1;
+                }
+                col.name = name.clone();
+                *cell = OutCell::new(Raw::Text(Cow::Owned(name)), None, cell.style);
+            }
+        }
+        out
     }
 
     fn limit_text<'s>(&mut self, s: &'s str, row: u64, col: Col) -> Cow<'s, str> {
@@ -660,6 +782,18 @@ impl Writer<'_> {
         }
         self.part_rows += 1;
         let row1 = self.part_rows + self.header_rows();
+        let fixed;
+        let cells = if self.part_no == 1
+            && self
+                .feed_tables
+                .iter()
+                .any(|t| t.header_rows > 0 && t.range.r0 == row1 - 1)
+        {
+            fixed = self.table_headers(row1 - 1, cells);
+            &fixed[..]
+        } else {
+            cells
+        };
         let start = self.buf.len();
         self.buf.extend_from_slice(b"<row r=\"");
         self.buf
@@ -750,7 +884,14 @@ impl Writer<'_> {
                 }
                 None => self.buf.extend_from_slice(b"<f>"),
             }
-            let f = restore_xlfn(&strip_xlfn(f));
+            let mut f = restore_xlfn(&strip_xlfn(f));
+            if f.contains('[') {
+                // Structured references in the form Excel reads from files.
+                let table = self.table_at(row1 - 1, c);
+                if let Cow::Owned(g) = crate::tables::file_structured(&f, table.as_deref()) {
+                    f = g;
+                }
+            }
             push_ooxml_text(&mut self.buf, &f);
             self.buf.extend_from_slice(b"</f>");
             match &value {
@@ -824,6 +965,22 @@ impl Writer<'_> {
         self.zip.start_file(name, opts_for(0)).map_err(zip_err)?;
         self.zip.write_all(data)?;
         Ok(())
+    }
+}
+
+/// `c` with its text owned.
+fn owned_cell(c: &OutCell<'_>) -> OutCell<'static> {
+    OutCell {
+        value: match &c.value {
+            Raw::Empty => Raw::Empty,
+            Raw::Text(s) => Raw::Text(Cow::Owned(s.to_string())),
+            Raw::Number(x) => Raw::Number(*x),
+            Raw::Bool(b) => Raw::Bool(*b),
+            Raw::Error(e) => Raw::Error(*e),
+        },
+        formula: c.formula.as_ref().map(|f| Cow::Owned(f.to_string())),
+        style: c.style,
+        array: c.array,
     }
 }
 
@@ -926,6 +1083,9 @@ fn write_inner(
         done_rows: 0,
         total_rows,
         uses_dynamic: false,
+        feed_tables: Vec::new(),
+        table_names: FxHashSet::default(),
+        table_parts: Vec::new(),
     };
     let feeds: &[&dyn SheetFeed] = book.sheets;
     for (fi, feed) in feeds.iter().enumerate() {
@@ -940,6 +1100,7 @@ fn write_inner(
         w.widths = (0..w.feed_cols.min(MAX_COLS_XLSX))
             .map(|c| feed.col_width(c))
             .collect();
+        w.take_tables(book.tables);
         w.begin_part()?;
         let mut err: Option<CoreError> = None;
         let res = feed.for_each_row(cancel, &mut |_, cells| {
@@ -976,6 +1137,7 @@ fn write_inner(
         w.feed_rows = 0;
         w.feed_cols = 0;
         w.widths.clear();
+        w.feed_tables.clear();
         w.part_no = 1;
         w.begin_part()?;
         w.end_part()?;
@@ -1089,6 +1251,33 @@ fn write_inner(
     if w.uses_dynamic {
         w.small("xl/metadata.xml", METADATA_XML.as_bytes())?;
     }
+    // Table parts and the relationships of the sheets that have them.
+    let parts = std::mem::take(&mut w.table_parts);
+    for (_, id, xml) in &parts {
+        w.small(&format!("xl/tables/table{id}.xml"), xml)?;
+    }
+    let mut k = 0;
+    while k < parts.len() {
+        let sheet = parts[k].0;
+        let mut r = String::from(XML_DECL);
+        r.push_str(
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+        );
+        let mut rid = 1;
+        while k < parts.len() && parts[k].0 == sheet {
+            r.push_str(&format!(
+                "<Relationship Id=\"rId{rid}\" Type=\"{NS_R}/table\" Target=\"../tables/table{}.xml\"/>",
+                parts[k].1
+            ));
+            rid += 1;
+            k += 1;
+        }
+        r.push_str("</Relationships>");
+        w.small(
+            &format!("xl/worksheets/_rels/sheet{sheet}.xml.rels"),
+            r.as_bytes(),
+        )?;
+    }
     let mut rels = String::with_capacity(512);
     rels.push_str(XML_DECL);
     rels.push_str(
@@ -1127,6 +1316,9 @@ fn write_inner(
     ct.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>");
     if w.uses_dynamic {
         ct.push_str("<Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/>");
+    }
+    for (_, id, _) in &parts {
+        ct.push_str(&format!("<Override PartName=\"/xl/tables/table{id}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"));
     }
     ct.push_str("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>");
     ct.push_str("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>");
