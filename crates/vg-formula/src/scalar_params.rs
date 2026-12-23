@@ -439,7 +439,9 @@ pub(crate) fn array_params(name: &str) -> u64 {
 
 /// Whether argument `i` of `name` is listed in [`ARRAY_PARAMS`]. Past the 64 bits of the mask
 /// the pattern of its top two bits repeats, so the alternating criteria of the `*IFS` functions
-/// (up to 255 arguments) are covered; other masks have those bits clear.
+/// (up to 255 arguments) are covered; other masks have those bits clear. This is the rule of
+/// vg-fn's `util::mask_bit` (vg-formula does not depend on vg-fn); the
+/// `array_param_matches_vg_fn_mask_bit` test in `eval.rs` checks they agree.
 pub(crate) fn array_param(name: &str, i: usize) -> bool {
     let bit = if i < 64 { i } else { 62 + i % 2 };
     array_params(name) & (1 << bit) != 0
