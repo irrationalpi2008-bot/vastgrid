@@ -28,8 +28,8 @@ use vg_core::{
 
 use crate::try_v;
 use crate::util::{
-    arg_bool, arg_num, arg_text, cmp_text_ci, eq_text_ci, err, has_wildcards, opt_num, opt_text,
-    scalar, text, wildcard_match, Area, R,
+    arg_bool, arg_num, arg_text, cmp_text_ci, eq_text_ci, err, has_wildcards, lift_arrays, opt_num,
+    opt_text, scalar, text, wildcard_match, Area, R,
 };
 
 /// Results taken from a reference with more rows than this are truncated to the used range.
@@ -81,37 +81,23 @@ pub fn register(r: &mut Registry) {
 // Shared helpers
 // ---------------------------------------------------------------------------------------------
 
-/// Calls `f` with the lookup value (argument 0). An inline/computed array lookup value is lifted:
-/// `f` runs once per element and the results form an array of the same shape; an element whose
-/// result is itself an array (XLOOKUP with a 2-D return_array) keeps its top-left value, as
-/// Excel does for nested arrays (unverified). A multi-cell *reference* lookup value is
-/// implicitly intersected (legacy semantics): this function cannot tell a spilling formula from
-/// a legacy one, so lifting `XLOOKUP(D1:D2,..)` in a spilling formula needs the evaluator to pass
-/// such references as arrays.
+/// Calls `f` with the lookup value (argument 0). Inline/computed arrays in the positions of
+/// `mask` (bit 0 = the lookup value; VLOOKUP/HLOOKUP also lift their index, bit 2) are lifted
+/// with [`lift_arrays`]: `f` runs once per element and the results form an array; an element
+/// whose result is itself an array (XLOOKUP with a 2-D return_array) keeps its top-left value
+/// (unverified). A multi-cell *reference* lookup value is implicitly intersected (legacy
+/// semantics): this function cannot tell a spilling formula from a legacy one, so the
+/// evaluator passes such references as arrays in spilling formulas.
 fn lift_first(
     c: &CallCtx<'_>,
     args: &[Arg],
+    mask: u64,
     f: fn(&CallCtx<'_>, &Value, &[Arg]) -> Value,
 ) -> Value {
-    match args.first() {
-        Some(Arg::Val(Value::Array(a))) => {
-            let data = a
-                .data
-                .iter()
-                .map(|v| match f(c, v, args) {
-                    Value::Array(r) => r.data.first().cloned().unwrap_or(Value::Empty),
-                    other => other,
-                })
-                .collect();
-            Value::Array(Arc::new(ArrayVal {
-                rows: a.rows,
-                cols: a.cols,
-                data,
-            }))
-        }
-        Some(a) => f(c, &scalar(c, a), args),
-        None => err(ErrorKind::Value),
+    if args.is_empty() {
+        return err(ErrorKind::Value);
     }
+    lift_arrays(c, args, mask, &|c, a| f(c, &scalar(c, &a[0]), a))
 }
 
 /// Normalises a lookup value: errors propagate, Empty becomes 0.
@@ -405,11 +391,11 @@ fn arg_value(c: &CallCtx<'_>, a: &Arg) -> Value {
 // ---------------------------------------------------------------------------------------------
 
 fn vlookup(c: &CallCtx<'_>, args: &[Arg]) -> Value {
-    lift_first(c, args, |c, lv, args| vh_lookup(c, lv, args, false))
+    lift_first(c, args, 0b101, |c, lv, args| vh_lookup(c, lv, args, false))
 }
 
 fn hlookup(c: &CallCtx<'_>, args: &[Arg]) -> Value {
-    lift_first(c, args, |c, lv, args| vh_lookup(c, lv, args, true))
+    lift_first(c, args, 0b101, |c, lv, args| vh_lookup(c, lv, args, true))
 }
 
 /// VLOOKUP (`horiz` false) and HLOOKUP (`horiz` true).
@@ -447,7 +433,7 @@ fn vh_lookup(c: &CallCtx<'_>, lv: &Value, args: &[Arg], horiz: bool) -> Value {
 }
 
 fn match_fn(c: &CallCtx<'_>, args: &[Arg]) -> Value {
-    lift_first(c, args, match_one)
+    lift_first(c, args, 0b1, match_one)
 }
 
 fn match_one(c: &CallCtx<'_>, lv: &Value, args: &[Arg]) -> Value {
@@ -478,7 +464,7 @@ fn match_one(c: &CallCtx<'_>, lv: &Value, args: &[Arg]) -> Value {
 }
 
 fn lookup(c: &CallCtx<'_>, args: &[Arg]) -> Value {
-    lift_first(c, args, lookup_one)
+    lift_first(c, args, 0b1, lookup_one)
 }
 
 /// LOOKUP: vector form (3 args) and array form (2 args), always approximate (binary search).
@@ -641,7 +627,7 @@ fn x_search(c: &CallCtx<'_>, line: &Line<'_, '_>, lv: &Value, mm: i8, sm: i8) ->
 }
 
 fn xlookup(c: &CallCtx<'_>, args: &[Arg]) -> Value {
-    lift_first(c, args, xlookup_one)
+    lift_first(c, args, 0b1, xlookup_one)
 }
 
 fn xlookup_one(c: &CallCtx<'_>, lv: &Value, args: &[Arg]) -> Value {
@@ -674,7 +660,7 @@ fn xlookup_one(c: &CallCtx<'_>, lv: &Value, args: &[Arg]) -> Value {
 }
 
 fn xmatch(c: &CallCtx<'_>, args: &[Arg]) -> Value {
-    lift_first(c, args, xmatch_one)
+    lift_first(c, args, 0b1, xmatch_one)
 }
 
 fn xmatch_one(c: &CallCtx<'_>, lv: &Value, args: &[Arg]) -> Value {

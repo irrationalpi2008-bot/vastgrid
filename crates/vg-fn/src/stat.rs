@@ -14,7 +14,8 @@
 //! used-range box is walked and the empty remainder of the logical range is counted in bulk.
 use crate::try_v;
 use crate::util::{
-    fold_numbers, intersect, num, num_r, scalar, spec, to_num, visit, Area, Criteria, Item, R,
+    fold_numbers, intersect, lift_arrays, num, num_r, scalar, spec, to_num, visit, Area, Criteria,
+    Item, R,
 };
 use std::sync::Arc;
 use vg_core::{Arg, ArrayVal, CallCtx, ErrorKind, FnSpec, Registry, SheetRange, Value};
@@ -529,14 +530,21 @@ fn rank_counts(c: &CallCtx<'_>, a: &[Arg]) -> R<(f64, f64)> {
     Ok((better as f64, equal as f64))
 }
 
+/// RANK / RANK.EQ / RANK.AVG lift their number and order arguments over arrays.
+const RANK_LIFT: u64 = 0b101;
+
 fn f_rank_eq(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    let (b, _) = try_v!(rank_counts(c, a));
-    num(b + 1.0)
+    lift_arrays(c, a, RANK_LIFT, &|c, a| {
+        let (b, _) = try_v!(rank_counts(c, a));
+        num(b + 1.0)
+    })
 }
 
 fn f_rank_avg(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    let (b, e) = try_v!(rank_counts(c, a));
-    num(b + (e + 1.0) / 2.0)
+    lift_arrays(c, a, RANK_LIFT, &|c, a| {
+        let (b, e) = try_v!(rank_counts(c, a));
+        num(b + (e + 1.0) / 2.0)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -811,11 +819,23 @@ pub(crate) fn fold_matching(set: &CritSet<'_>, vals: &Area<'_>, f: &mut dyn FnMu
     .map(|_| ())
 }
 
+/// Criteria argument of COUNTIF / SUMIF / AVERAGEIF (lifted over arrays).
+pub(crate) const IF_CRIT: u64 = 0b10;
+/// Criteria arguments of COUNTIFS: (range1, crit1, range2, crit2, ...) => odd positions.
+pub(crate) const COUNTIFS_CRIT: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+/// Criteria arguments of SUMIFS / AVERAGEIFS / MINIFS / MAXIFS: (values, range1, crit1, ...)
+/// => even positions from 2.
+pub(crate) const IFS_CRIT: u64 = 0x5555_5555_5555_5554;
+
 fn f_countif(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    f_countifs(c, a)
+    lift_arrays(c, a, IF_CRIT, &countifs)
 }
 
 fn f_countifs(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    lift_arrays(c, a, COUNTIFS_CRIT, &countifs)
+}
+
+fn countifs(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     let set = try_v!(CritSet::new(c, a));
     let mut n = 0u64;
     let rest = try_v!(set.for_each(None, &mut |_, _| {
@@ -827,15 +847,17 @@ fn f_countifs(c: &CallCtx<'_>, a: &[Arg]) -> Value {
 
 /// AVERAGEIF(range, criteria, [average_range]).
 fn f_averageif(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    let set = try_v!(CritSet::new(c, &a[..2]));
-    let (rows, cols) = set.shape();
-    let vals = match a.get(2) {
-        Some(Arg::Missing) | None => Area::of(c, &a[0]),
-        Some(v) => resized(c, v, rows, cols),
-    };
-    let mut v = Vec::new();
-    try_v!(fold_matching(&set, &vals, &mut |x| v.push(x)));
-    r2v(mean(&v))
+    lift_arrays(c, a, IF_CRIT, &|c, a| {
+        let set = try_v!(CritSet::new(c, &a[..2]));
+        let (rows, cols) = set.shape();
+        let vals = match a.get(2) {
+            Some(Arg::Missing) | None => Area::of(c, &a[0]),
+            Some(v) => resized(c, v, rows, cols),
+        };
+        let mut v = Vec::new();
+        try_v!(fold_matching(&set, &vals, &mut |x| v.push(x)));
+        r2v(mean(&v))
+    })
 }
 
 /// Splits `(value_range, range1, crit1, ...)` and checks the value range's shape.
@@ -849,25 +871,26 @@ fn ifs_setup<'a>(c: &'a CallCtx<'a>, a: &[Arg]) -> R<(CritSet<'a>, Area<'a>)> {
     Ok((set, vals))
 }
 
+/// Shared body of AVERAGEIFS / MINIFS / MAXIFS: `agg` of the matching numbers.
+fn ifs_agg(c: &CallCtx<'_>, a: &[Arg], agg: fn(&[f64]) -> Value) -> Value {
+    lift_arrays(c, a, IFS_CRIT, &|c, a| {
+        let (set, vals) = try_v!(ifs_setup(c, a));
+        let mut v = Vec::new();
+        try_v!(fold_matching(&set, &vals, &mut |x| v.push(x)));
+        agg(&v)
+    })
+}
+
 fn f_averageifs(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    let (set, vals) = try_v!(ifs_setup(c, a));
-    let mut v = Vec::new();
-    try_v!(fold_matching(&set, &vals, &mut |x| v.push(x)));
-    r2v(mean(&v))
+    ifs_agg(c, a, |v| r2v(mean(v)))
 }
 
 fn f_minifs(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    let (set, vals) = try_v!(ifs_setup(c, a));
-    let mut v = Vec::new();
-    try_v!(fold_matching(&set, &vals, &mut |x| v.push(x)));
-    num(min(&v))
+    ifs_agg(c, a, |v| num(min(v)))
 }
 
 fn f_maxifs(c: &CallCtx<'_>, a: &[Arg]) -> Value {
-    let (set, vals) = try_v!(ifs_setup(c, a));
-    let mut v = Vec::new();
-    try_v!(fold_matching(&set, &vals, &mut |x| v.push(x)));
-    num(max(&v))
+    ifs_agg(c, a, |v| num(max(v)))
 }
 
 /// SUMIF(range, criteria, [sum_range]) for math.rs.

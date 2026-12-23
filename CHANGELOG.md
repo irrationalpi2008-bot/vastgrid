@@ -15,6 +15,13 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 - Data > Edit Links: list the links with their status, update their values from the linked
   XLSX/CSV (on request only), change a link's source, or break a link (one undo step).
 
+### Fixed
+- Functions now lift a single-value parameter that receives an array, as Excel 365 does:
+  `SUM(COUNTIF(A1:A3,D1:D3))`, `SUMIFS`/`MAXIFS`/`MINIFS`/`AVERAGEIF(S)`/`SUMIF`/`COUNTIFS`
+  criteria, the `VLOOKUP`/`HLOOKUP` index (`VLOOKUP(1,A1:C3,{2,3},0)`), `RANK`/`RANK.EQ`/
+  `RANK.AVG` numbers, and a cell range as the k of `LARGE`/`SMALL`/`PERCENTILE`/`QUARTILE` in
+  spilling formulas.
+
 ## [0.1.0]
 
 First public version: all v1 engines integrated into the desktop app.
