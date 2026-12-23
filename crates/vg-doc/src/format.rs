@@ -8,7 +8,7 @@
 //! grid and the XLSX writer read them like source formats.
 //!
 //! Number formats are separate (`Document::set_numfmt`, `Overlay::fmt`).
-use crate::overlay::{Key, LineStyle, LogicalTable, MergeSet, StyleLayer};
+use crate::overlay::{Key, LineKind, LineOp, LineStyle, LogicalTable, MergeSet, StyleLayer};
 use crate::undo::{Change, Command};
 use crate::{poisoned, DocError, Document, MAX_CELL_OP};
 use rustc_hash::FxHashMap;
@@ -280,8 +280,9 @@ impl Document {
         sheet: SheetId,
         range: CellRange,
         earlier: &[StyleChange],
-        f: &dyn Fn(&CellXf) -> CellXf,
+        kind: &LineKind,
     ) -> Result<StyleChange, DocError> {
+        let f = |xf: &CellXf| kind.apply(xf);
         let mut ctx = self.style_ctx(sheet, range)?;
         let target = self.target_of(&ctx, range)?;
         if !earlier.is_empty() {
@@ -305,12 +306,6 @@ impl Document {
         };
         let layer = ctx.data.overlay.style.clone();
         let mut ch = StyleChange::default();
-        // How every format in the style sheet changes: shared by all the lines of one
-        // operation (source cells under a whole-column or row format change only by it).
-        let mut remap = || -> Arc<Vec<StyleId>> {
-            let n = shared.style_sheet().xfs.len().max(1);
-            Arc::new((0..n as StyleId).map(&mut apply).collect())
-        };
         match target {
             Target::Cells(rows, c0, c1) => {
                 for &r in &rows {
@@ -325,47 +320,29 @@ impl Document {
                 }
             }
             Target::Cols(c0, c1) => {
-                let remap = remap();
+                let op = LineOp::new(kind.clone(), &self.shared);
                 for c in c0..=c1 {
                     let old = layer.cols.get(&c).cloned();
-                    let base = old
-                        .as_ref()
-                        .map_or_else(|| ctx.src_defaults.col(c), |l| l.id);
-                    let mut chain = old.as_ref().map_or_else(Vec::new, |l| (*l.chain).clone());
-                    chain.push(remap.clone());
-                    let new = LineStyle {
-                        id: remap.get(base as usize).copied().unwrap_or(base),
-                        chain: Arc::new(chain),
-                    };
+                    let new = old.clone().unwrap_or_default().then(op.clone());
                     ch.cols.push((c, old, Some(new)));
                 }
                 // Cells the user formatted individually change too.
                 for (&(r, c), &s) in &layer.cells {
                     if (c0..=c1).contains(&c) {
-                        ch.cells
-                            .push(((r, c), Some(s), remap.get(s as usize).copied()));
+                        ch.cells.push(((r, c), Some(s), Some(op.resolve(s))));
                     }
                 }
             }
             Target::Rows(r0, r1) => {
-                let remap = remap();
+                let op = LineOp::new(kind.clone(), &self.shared);
                 for r in r0..=r1 {
                     let old = layer.rows.get(&r).cloned();
-                    let base = old
-                        .as_ref()
-                        .map_or_else(|| ctx.src_defaults.row(r), |l| l.id);
-                    let mut chain = old.as_ref().map_or_else(Vec::new, |l| (*l.chain).clone());
-                    chain.push(remap.clone());
-                    let new = LineStyle {
-                        id: remap.get(base as usize).copied().unwrap_or(base),
-                        chain: Arc::new(chain),
-                    };
+                    let new = old.clone().unwrap_or_default().then(op.clone());
                     ch.rows.push((r, old, Some(new)));
                 }
                 for (&(r, c), &s) in &layer.cells {
                     if (r0..=r1).contains(&r) {
-                        ch.cells
-                            .push(((r, c), Some(s), remap.get(s as usize).copied()));
+                        ch.cells.push(((r, c), Some(s), Some(op.resolve(s))));
                     }
                 }
             }
@@ -463,8 +440,7 @@ impl Document {
         ranges: &[CellRange],
         patch: &StylePatch,
     ) -> Result<(), DocError> {
-        let p = patch.clone();
-        self.map_ranges(sheet, ranges, &move |xf| p.apply(xf))
+        self.map_ranges(sheet, ranges, &LineKind::Patch(patch.clone()))
     }
 
     /// Gives every cell of `range` the format `xf` as a whole (format painter, clear formats).
@@ -485,19 +461,18 @@ impl Document {
         ranges: &[CellRange],
         xf: &CellXf,
     ) -> Result<(), DocError> {
-        let xf = xf.clone();
-        self.map_ranges(sheet, ranges, &move |_| xf.clone())
+        self.map_ranges(sheet, ranges, &LineKind::Replace(xf.clone()))
     }
 
     fn map_ranges(
         &mut self,
         sheet: SheetId,
         ranges: &[CellRange],
-        f: &dyn Fn(&CellXf) -> CellXf,
+        kind: &LineKind,
     ) -> Result<(), DocError> {
         let mut changes: Vec<StyleChange> = Vec::new();
         for &range in ranges {
-            let ch = self.style_change(sheet, range, &changes, f)?;
+            let ch = self.style_change(sheet, range, &changes, kind)?;
             changes.push(ch);
         }
         self.commit_style(sheet, changes);
@@ -634,7 +609,7 @@ impl Document {
         }
         let mut changes: Vec<StyleChange> = Vec::new();
         for (rg, p) in pieces {
-            let ch = self.style_change(sheet, rg, &changes, &move |xf| p.apply(xf))?;
+            let ch = self.style_change(sheet, rg, &changes, &LineKind::Patch(p))?;
             changes.push(ch);
         }
         self.commit_style(sheet, changes);
@@ -833,7 +808,7 @@ impl Document {
                     c0: p.c0,
                     c1: p.c0,
                 };
-                let ch = self.style_change(sheet, one, &style_ch, &move |xf| patch.apply(xf))?;
+                let ch = self.style_change(sheet, one, &style_ch, &LineKind::Patch(patch))?;
                 style_ch.push(ch);
             }
         }

@@ -776,21 +776,109 @@ fn file_column_defaults_apply_to_empty_cells_only() {
 }
 
 #[test]
-fn a_row_format_wins_over_a_column_format_where_they_meet() {
-    // Excel's rule for a cell with no format of its own: the row's.
-    let mut d = doc(30, 3);
+fn row_and_column_formats_stack_where_they_meet() {
     let fill = |c| StylePatch {
         fill: Some(Some(c)),
         ..StylePatch::default()
     };
-    d.set_style(S0, rng(7, 0, 7, MAX_SHEET_COL), &fill([2, 2, 2]))
+    let italic = StylePatch {
+        italic: Some(true),
+        ..StylePatch::default()
+    };
+    // Bold column B, then italic row 8: B8 is both; and the other way round.
+    for col_first in [true, false] {
+        let mut d = doc(300_000, 3);
+        let col = rng(0, 1, MAX_SHEET_ROW, 1);
+        let row = rng(7, 0, 7, MAX_SHEET_COL);
+        if col_first {
+            d.set_style(S0, col, &bold()).unwrap();
+            d.set_style(S0, row, &italic).unwrap();
+        } else {
+            d.set_style(S0, row, &italic).unwrap();
+            d.set_style(S0, col, &bold()).unwrap();
+        }
+        let x = d.cell_xf(S0, 7, 1);
+        assert!(x.bold && x.italic, "col first: {col_first}");
+        assert!(d.cell_xf(S0, 7, 0).italic && !d.cell_xf(S0, 7, 0).bold);
+        assert!(d.cell_xf(S0, 8, 1).bold && !d.cell_xf(S0, 8, 1).italic);
+        // Past the data too.
+        let x = d.cell_xf(S0, 7, 9);
+        assert!(x.italic && !x.bold);
+        // Both undo, one at a time.
+        assert!(d.undo());
+        let x = d.cell_xf(S0, 7, 1);
+        assert_eq!(x.bold, col_first);
+        assert_eq!(x.italic, !col_first);
+    }
+    // The same attribute: the operation made last wins.
+    let mut d = doc(30, 3);
+    d.set_style(S0, rng(7, 0, 7, MAX_SHEET_COL), &fill([2, 2, 2])).unwrap();
+    d.set_style(S0, rng(0, 1, MAX_SHEET_ROW, 1), &fill([1, 1, 1])).unwrap();
+    assert_eq!(d.cell_xf(S0, 7, 1).fill, Some([1, 1, 1]));
+    assert_eq!(d.cell_xf(S0, 7, 2).fill, Some([2, 2, 2]));
+}
+
+#[test]
+fn stacked_line_formats_keep_source_cell_formats() {
+    // A 120k-row source with yellow dates in column A: bold column A, italic row 6.
+    let rows = 120_000;
+    let src = StyledSrc {
+        inner: MemTable::synthetic(rows, 2),
+        style: 0,
+    };
+    let probe = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
+    let yellow = probe.shared.intern_xf(CellXf {
+        numfmt_id: 14,
+        fill: Some([255, 255, 0]),
+        ..CellXf::default()
+    });
+    let src = StyledSrc {
+        inner: MemTable::synthetic(rows, 2),
+        style: yellow,
+    };
+    let mut d = mock_from_table(Arc::new(src), Arc::new(NoopNotifier));
+    assert_eq!(d.shared.intern_xf(probe.shared.xf(yellow)), yellow);
+    d.set_style(S0, rng(0, 0, MAX_SHEET_ROW, 0), &bold()).unwrap();
+    d.set_style(
+        S0,
+        rng(5, 0, 5, MAX_SHEET_COL),
+        &StylePatch {
+            italic: Some(true),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    let x = d.cell_xf(S0, 5, 0);
+    assert!(x.bold && x.italic && x.fill == Some([255, 255, 0]) && x.numfmt_id == 14);
+    let x = d.cell_xf(S0, 6, 0);
+    assert!(x.bold && !x.italic && x.fill == Some([255, 255, 0]));
+}
+
+#[test]
+fn whole_axis_operations_add_only_the_formats_cells_use() {
+    // Twelve column fills over a style sheet of thousands of formats add a few entries, not
+    // twelve copies of the sheet.
+    let mut d = doc(1000, 20);
+    for i in 0..3000u32 {
+        d.shared.intern_xf(CellXf {
+            font_size: 10 + (i % 500) as u16,
+            font_color: Some([(i % 256) as u8, (i / 256) as u8, 7]),
+            ..CellXf::default()
+        });
+    }
+    let before = d.shared.style_sheet().xfs.len();
+    for c in 0..12 {
+        d.set_style(
+            S0,
+            rng(0, c, MAX_SHEET_ROW, c),
+            &StylePatch {
+                fill: Some(Some([c as u8 + 1, 0, 0])),
+                ..StylePatch::default()
+            },
+        )
         .unwrap();
-    d.set_style(S0, rng(0, 1, MAX_SHEET_ROW, 1), &fill([1, 1, 1]))
-        .unwrap();
-    assert_eq!(
-        d.cell_xf(S0, 7, 1).fill,
-        Some([2, 2, 2]),
-        "row 8 wins at B8"
-    );
-    assert_eq!(d.cell_xf(S0, 8, 1).fill, Some([1, 1, 1]));
+    }
+    let _ = d.cell_xf(S0, 3, 3);
+    let after = d.shared.style_sheet().xfs.len();
+    assert!(after - before <= 40, "{before} -> {after}");
 }

@@ -2300,6 +2300,18 @@ fn save_job(
         }
     }
     let backend = &*shared.backend;
+    // Whole-column and whole-row formats resolve (and intern) the formats of the cells under
+    // them lazily: do that now, before the style sheet is copied for the writer.
+    for s in &shared.sheet_list() {
+        if csv_sheet.is_some_and(|c| c != s.id) {
+            continue;
+        }
+        let data = s.data();
+        let l = &data.overlay.style;
+        if !l.rows.is_empty() || !l.cols.is_empty() {
+            feed::resolve_line_formats(s.id, data.clone(), backend, ctl.cancel_token())?;
+        }
+    }
     let styles = shared.style_sheet();
     let mut out_styles = feed::OutStyles::new(&styles);
     let sheets = shared.sheet_list();
@@ -2334,7 +2346,7 @@ fn save_job(
                 }
             }
             if let Some(l) = st.data.overlay.style.cols.get(c) {
-                out_styles.add_over(l.id, code, backend);
+                out_styles.add_over(l.apply(0), code, backend);
             }
         }
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));

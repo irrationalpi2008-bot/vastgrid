@@ -356,6 +356,11 @@ impl SaveFeed<'_> {
             rows = rows.max(r + 1);
             cols = cols.max(c + 1);
         }
+        // A row format and a column format meet in cells (past the data too) that carry both.
+        if !o.style.rows.is_empty() && !o.style.cols.is_empty() {
+            rows = rows.max(o.style.rows.keys().max().map_or(0, |r| r + 1));
+            cols = cols.max(o.style.cols.keys().max().map_or(0, |c| c + 1));
+        }
         (
             rows.min(vg_formula::MAX_ROW + 1),
             cols.min(vg_formula::MAX_COL as Col + 1),
@@ -406,7 +411,8 @@ impl SheetFeed for SaveFeed<'_> {
             }
         }
         for (&c, l) in &self.data.overlay.style.cols {
-            by_col.insert(c, l.id);
+            let base = by_col.get(&c).copied().unwrap_or(0);
+            by_col.insert(c, l.apply(base));
         }
         let mut runs: Vec<(Col, Col, StyleId)> = Vec::new();
         for (c, s) in by_col {
@@ -431,7 +437,8 @@ impl SheetFeed for SaveFeed<'_> {
             }
         }
         for (&r, l) in &self.data.overlay.style.rows {
-            by_row.insert(r, l.id);
+            let base = by_row.get(&r).copied().unwrap_or(0);
+            by_row.insert(r, l.apply(base));
         }
         by_row.into_iter().filter(|r| r.1 != 0).collect()
     }
@@ -481,4 +488,35 @@ impl SheetFeed for SaveFeed<'_> {
         }
         Ok(())
     }
+}
+
+/// Looks up the format of every cell of `data` once, so that the formats the whole-column and
+/// whole-row operations give cells with formats of their own are in the style sheet before a
+/// save snapshots it (they are interned on first use). Only needed for sheets with such
+/// operations.
+pub fn resolve_line_formats(
+    sheet: SheetId,
+    data: Arc<LogicalTable>,
+    backend: &dyn Backend,
+    cancel: &Cancel,
+) -> Result<()> {
+    let feed = SaveFeed {
+        name: String::new(),
+        sheet,
+        data,
+        order: Order::All,
+        blocks: Vec::new(),
+        calc: None,
+        provider: None,
+        styles: None,
+        backend,
+        with_header: false,
+        values_for_tables: None,
+        table_text: Arc::default(),
+        ctx: vg_formula::ParseCtx {
+            sheet,
+            sheet_names: Vec::new(),
+        },
+    };
+    feed.for_each_row(cancel, &mut |_, _| {})
 }
