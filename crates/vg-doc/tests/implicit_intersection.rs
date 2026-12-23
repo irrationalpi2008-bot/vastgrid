@@ -104,6 +104,7 @@ fn source(path: &Path) {
         filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
+        dxfs: Default::default(),
     }];
     let feed = Feed(cells);
     let refs: Vec<&dyn SheetFeed> = vec![&feed];
