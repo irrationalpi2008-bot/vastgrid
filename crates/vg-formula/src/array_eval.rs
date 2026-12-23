@@ -365,71 +365,112 @@ fn may_return_range(e: &Expr) -> bool {
     }
 }
 
-/// `e` with the implicit intersection legacy Excel applies made explicit: `SINGLE(x)` (shown
-/// as `@x`) wherever a multi-cell reference, a name or a range-returning call reaches a place
-/// that takes one value (an operator operand, a scalar parameter, the formula's result).
-/// `want` is true in such a place.
-fn intersect_into(e: &Expr, want: bool) -> Expr {
+/// Whether the value expected at `e`'s place (one value or not) can change `e`: it is a
+/// reference, a name, a reference operator, or a call that passes that expectation on.
+fn place_matters(e: &Expr) -> bool {
     match e {
-        Expr::Ref(_) | Expr::Table(_) | Expr::Name(_) | Expr::External(_) => {
+        Expr::Ref(_) | Expr::Table(_) | Expr::Name(_) | Expr::External(_) => true,
+        Expr::Binary(BinOp::Range | BinOp::Intersect | BinOp::Union, ..) => true,
+        Expr::Call { name, .. } => {
+            LEGACY_REF_FUNCS.contains(&name.as_str())
+                || matches!(
+                    name.as_str(),
+                    "IF" | "IFS" | "CHOOSE" | "SWITCH" | "IFERROR" | "IFNA"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// `e` with the implicit intersection legacy Excel applies made explicit: `SINGLE(x)` (shown
+/// as `@x`) wherever a multi-cell reference, a range name or a range-returning call reaches a
+/// place that takes one value (an operator operand, a scalar parameter, the formula's
+/// result). `want` is true in such a place. None when nothing changes (no allocation: most
+/// formulas have nothing to intersect).
+fn intersect_into(e: &Expr, want: bool, range_name: &dyn Fn(&str) -> bool) -> Option<Expr> {
+    let wrap = |e: &Expr| Some(single(e.clone()));
+    match e {
+        Expr::Name(n) => (want && range_name(n)).then(|| single(e.clone())),
+        Expr::Ref(_) | Expr::Table(_) | Expr::External(_) => {
             if want && multi(e) {
-                single(e.clone())
+                wrap(e)
             } else {
-                e.clone()
+                None
             }
         }
         // Reference operators build a reference: intersected as a whole.
         Expr::Binary(BinOp::Range | BinOp::Intersect | BinOp::Union, ..) => {
             if want && multi(e) {
-                single(e.clone())
+                wrap(e)
             } else {
-                e.clone()
+                None
             }
         }
-        Expr::Binary(op, a, b) => Expr::Binary(
-            *op,
-            Box::new(intersect_into(a, true)),
-            Box::new(intersect_into(b, true)),
-        ),
-        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(intersect_into(x, true))),
-        Expr::Percent(x) => Expr::Percent(Box::new(intersect_into(x, true))),
+        Expr::Binary(op, a, b) => {
+            let (x, y) = (
+                intersect_into(a, true, range_name),
+                intersect_into(b, true, range_name),
+            );
+            if x.is_none() && y.is_none() {
+                return None;
+            }
+            Some(Expr::Binary(
+                *op,
+                Box::new(x.unwrap_or_else(|| (**a).clone())),
+                Box::new(y.unwrap_or_else(|| (**b).clone())),
+            ))
+        }
+        Expr::Unary(op, x) => {
+            intersect_into(x, true, range_name).map(|x| Expr::Unary(*op, Box::new(x)))
+        }
+        Expr::Percent(x) => intersect_into(x, true, range_name).map(|x| Expr::Percent(Box::new(x))),
         // Already explicit.
-        Expr::Call { name, .. } if name == "SINGLE" => e.clone(),
+        Expr::Call { name, .. } if name == "SINGLE" => None,
         Expr::Call { name, args } => {
             let n = name.as_str();
-            let args = args
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    if legacy_array_param(n, i) {
-                        a.clone()
-                    } else if matches!(n, "IF" | "IFS" | "CHOOSE" | "SWITCH" | "IFERROR" | "IFNA") {
-                        // Conditions / selectors take one value; the other arguments are
-                        // passed through to the caller, which decides.
-                        let selector = match n {
-                            "IF" | "CHOOSE" | "SWITCH" => i == 0,
-                            "IFS" => i % 2 == 0,
-                            _ => false,
-                        };
-                        intersect_into(a, want || selector)
-                    } else {
-                        intersect_into(a, lifted(n, i))
-                    }
-                })
-                .collect();
+            let mut out: Option<Vec<Expr>> = None;
+            for (i, a) in args.iter().enumerate() {
+                if legacy_array_param(n, i) {
+                    continue;
+                }
+                let want_i = if !place_matters(a) {
+                    // Only the operands inside matter (they take one value anyway).
+                    false
+                } else if matches!(n, "IF" | "IFS" | "CHOOSE" | "SWITCH" | "IFERROR" | "IFNA") {
+                    // Conditions / selectors take one value; the other arguments are passed
+                    // through to the caller, which decides.
+                    let selector = match n {
+                        "IF" | "CHOOSE" | "SWITCH" => i == 0,
+                        "IFS" => i % 2 == 0,
+                        _ => false,
+                    };
+                    want || selector
+                } else {
+                    lifted(n, i)
+                };
+                if let Some(x) = intersect_into(a, want_i, range_name) {
+                    out.get_or_insert_with(|| args.clone())[i] = x;
+                }
+            }
+            let is_ref_fn = want && LEGACY_REF_FUNCS.contains(&n);
+            if out.is_none() && !is_ref_fn {
+                return None;
+            }
             let call = Expr::Call {
                 name: name.clone(),
-                args,
+                args: out.unwrap_or_else(|| args.clone()),
             };
-            if want && LEGACY_REF_FUNCS.contains(&n) && may_return_range(&call) {
-                single(call)
+            if is_ref_fn && may_return_range(&call) {
+                Some(single(call))
+            } else if call == *e {
+                None
             } else {
-                call
+                Some(call)
             }
         }
         // Array constants are arrays in legacy formulas too; lambdas do not occur in them.
-        Expr::Array(_) | Expr::Invoke(..) => e.clone(),
-        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Err(_) | Expr::Missing => e.clone(),
+        Expr::Array(_) | Expr::Invoke(..) => None,
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Err(_) | Expr::Missing => None,
     }
 }
 
@@ -440,15 +481,19 @@ fn intersect_into(e: &Expr, want: bool) -> Expr {
 /// to the cell in the formula's row or column (`#VALUE!` when there is none). The result
 /// wraps each such operand in `SINGLE` (printed `@` by [`crate::print_display`] and
 /// [`crate::print_with_at`]), so evaluating it with dynamic-array semantics gives the
-/// legacy result: `SUM(H1:H3*2)` becomes `SUM(@H1:H3*2)`.
+/// legacy result: `SUM(H1:H3*2)` becomes `SUM(@H1:H3*2)`. None when the formula has
+/// nothing to intersect (it is returned unchanged then, without being copied).
 ///
 /// References given to parameters that take ranges (`SUM(H1:H3)`, `COUNTIF(A:A,1)`) are left
 /// alone, and so is everything inside parameters that legacy Excel evaluates as arrays
 /// (`SUMPRODUCT`, the array of `INDEX`, `LOOKUP`'s vectors, `MMULT`, ...). Array constants
-/// are not intersected (legacy formulas compute them element-wise). Names are treated as
-/// ranges: `@` before a name of a single value changes nothing.
-pub fn implicit_intersection(e: &Expr) -> Expr {
-    intersect_into(e, true)
+/// are not intersected (legacy formulas compute them element-wise).
+///
+/// `range_name(name)` says whether a name can stand for more than one cell; a name for which
+/// it is false (a defined name of a constant or one cell) gets no `@`, as in Excel. Passing
+/// `|_| true` is always safe for evaluation: `@` of a single value is that value.
+pub fn implicit_intersection(e: &Expr, range_name: &dyn Fn(&str) -> bool) -> Option<Expr> {
+    intersect_into(e, true, range_name)
 }
 
 /// `e` without any `SINGLE` (`@`) call.
@@ -493,12 +538,14 @@ fn has_single(e: &Expr) -> bool {
 /// without them, that formula without them; else None (no `@`, or one that legacy
 /// semantics would not apply and must be kept). Writing the result as a plain `<f>` keeps
 /// the meaning of `e` and round-trips a legacy formula read with [`implicit_intersection`].
-pub fn legacy_form(e: &Expr) -> Option<Expr> {
+///
+/// `range_name` is as for [`implicit_intersection`].
+pub fn legacy_form(e: &Expr, range_name: &dyn Fn(&str) -> bool) -> Option<Expr> {
     if !has_single(e) {
         return None;
     }
     let plain = strip_single(e);
-    (implicit_intersection(&plain) == *e).then_some(plain)
+    (implicit_intersection(&plain, range_name).as_ref() == Some(e)).then_some(plain)
 }
 
 #[cfg(test)]
@@ -627,7 +674,10 @@ mod tests {
             sheet: SheetId(0),
             sheet_names: vec!["S".into()],
         };
-        crate::print_with_at(&implicit_intersection(&parse(src, &ctx).unwrap()))
+        {
+            let e = parse(src, &ctx).unwrap();
+            crate::print_with_at(&implicit_intersection(&e, &|_| true).unwrap_or(e))
+        }
     }
 
     #[test]
@@ -706,12 +756,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn names_of_single_values_get_no_at() {
+        let ctx = ParseCtx {
+            sheet: SheetId(0),
+            sheet_names: vec![],
+        };
+        let range = |n: &str| n.eq_ignore_ascii_case("Rng");
+        let at = |src: &str| {
+            let e = parse(src, &ctx).unwrap();
+            crate::print_with_at(&implicit_intersection(&e, &range).unwrap_or(e))
+        };
+        assert_eq!(at("Rate*2"), "Rate*2");
+        assert_eq!(at("One*2+Rng"), "One*2+@Rng");
+        assert_eq!(at("SUM(Rng*Rate)"), "SUM(@Rng*Rate)");
+        let e = parse("@One*2", &ctx).unwrap();
+        assert_eq!(
+            legacy_form(&e, &range),
+            None,
+            "an @ Excel would not show is kept"
+        );
+    }
+
+    #[test]
+    fn unchanged_formulas_are_not_copied() {
+        let ctx = ParseCtx {
+            sheet: SheetId(0),
+            sheet_names: vec![],
+        };
+        for f in [
+            "A1*2",
+            "B1+A1",
+            "SUM(A1:A3)",
+            "IF(A1>0,SUM(B:B),0)",
+            "SUMPRODUCT(A1:A3*2)",
+        ] {
+            let e = parse(f, &ctx).unwrap();
+            assert_eq!(implicit_intersection(&e, &|_| true), None, "{f}");
+        }
+    }
+
     fn legacy(src: &str) -> Option<String> {
         let ctx = ParseCtx {
             sheet: SheetId(0),
             sheet_names: vec!["S".into()],
         };
-        legacy_form(&parse(src, &ctx).unwrap()).map(|e| crate::print(&e))
+        legacy_form(&parse(src, &ctx).unwrap(), &|_| true).map(|e| crate::print(&e))
     }
 
     #[test]
@@ -740,9 +830,10 @@ mod tests {
                 sheet_names: vec![],
             };
             let e = parse(f, &ctx).unwrap();
-            let shown = implicit_intersection(&e);
-            let back = legacy_form(&shown).unwrap_or(shown.clone());
-            assert_eq!(implicit_intersection(&back), shown, "{f}");
+            let ii = |e: &Expr| implicit_intersection(e, &|_| true).unwrap_or_else(|| e.clone());
+            let shown = ii(&e);
+            let back = legacy_form(&shown, &|_| true).unwrap_or(shown.clone());
+            assert_eq!(ii(&back), shown, "{f}");
         }
     }
 

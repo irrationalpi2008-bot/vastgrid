@@ -306,17 +306,19 @@ fn array_parameters_evaluate_in_array_context() {
         ("SUMPRODUCT(VLOOKUP(D1:D2,A1:C3,2,0))", 30.0),
         ("INDEX(COUNTIF(A1:A3,D1:D3),2)", 1.0),
     ] {
-        let shown = vg_formula::print_with_at(&vg_formula::implicit_intersection(
-            &vg_formula::parse(
-                src,
-                &vg_formula::ParseCtx {
-                    sheet: S,
-                    sheet_names: Vec::new(),
-                },
-            )
-            .unwrap(),
-        ));
-        assert_eq!(shown, src, "no @ inside array parameters");
+        let e = vg_formula::parse(
+            src,
+            &vg_formula::ParseCtx {
+                sheet: S,
+                sheet_names: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            vg_formula::implicit_intersection(&e, &|_| true),
+            None,
+            "no @ inside array parameters: {src}"
+        );
         let (old, new) = both(&p, "J100", src);
         assert_eq!(old, n(want), "{src} (legacy)");
         assert_eq!(new, n(want), "{src} (dynamic)");

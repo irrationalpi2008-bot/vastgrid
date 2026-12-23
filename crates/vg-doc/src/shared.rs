@@ -183,6 +183,8 @@ pub struct DocShared {
     pub array_scans: Mutex<crate::arrays::ScanCache>,
     pub sheets: RwLock<Vec<Arc<Sheet>>>,
     pub names: RwLock<Vec<String>>,
+    /// Which workbook defined names stand for ranges (`@` in the formula bar).
+    pub range_names: RwLock<Arc<crate::source::RangeNames>>,
     pub calc: Mutex<Calc>,
     pub backend: Arc<dyn Backend>,
     pub styles: RwLock<Arc<StyleSheet>>,
@@ -209,6 +211,21 @@ pub struct DocShared {
 }
 
 impl DocShared {
+    /// Updates [`Self::range_names`] to the defined names `names`.
+    pub fn set_range_names(&self, names: &[vg_core::DefinedName]) {
+        if let Ok(mut r) = self.range_names.write() {
+            *r = Arc::new(crate::source::RangeNames::new(names));
+        }
+    }
+
+    /// The current [`Self::range_names`].
+    pub fn range_names(&self) -> Arc<crate::source::RangeNames> {
+        self.range_names
+            .read()
+            .map(|r| r.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
     /// How formula text of `sheet` reads now (see [`TableText`]), with the context to parse
     /// it; None when it reads as written.
     pub fn table_text_of(&self, sheet: SheetId) -> Option<(Arc<TableText>, vg_formula::ParseCtx)> {

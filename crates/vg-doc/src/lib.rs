@@ -427,6 +427,7 @@ impl Document {
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
                 calc_epoch: std::sync::atomic::AtomicU64::new(0),
                 table_text: RwLock::new(Arc::new(shared::TableText::new(&opened.tables))),
+                range_names: RwLock::new(Arc::new(source::RangeNames::new(&opened.names))),
                 link_dirty: RwLock::new(vec![false; externals.len()]),
                 externals: RwLock::new(Arc::new(externals)),
             }
@@ -998,7 +999,9 @@ impl Document {
                                 c as i64 - b.range.c0 as i64,
                             )
                             .ok(),
-                        None => data.formula_shown(top, c).map(|f| f.into_owned()),
+                        None => data
+                            .formula_shown(top, c, sheet, &self.shared.range_names())
+                            .map(|f| f.into_owned()),
                     },
                 };
                 let input = match data.edit(top, c) {
@@ -1923,6 +1926,7 @@ impl Document {
         self.kind = opened.kind;
         self.props = opened.props;
         self.names = opened.names;
+        self.shared.set_range_names(&self.names);
         self.tables = opened.tables;
         self.tables_changed();
         self.dropped = opened.dropped;
@@ -2424,6 +2428,7 @@ fn save_job(
         .sum::<u64>()
         .max(1);
     ctl.set_total(total);
+    let range_names = Arc::new(source::RangeNames::new(defined));
     let feeds: Vec<feed::SaveFeed<'_>> = parts
         .into_iter()
         .map(|(id, data, order, blocks)| {
@@ -2448,6 +2453,7 @@ fn save_job(
                 with_header,
                 values_for_tables,
                 table_text: table_text.clone(),
+                range_names: range_names.clone(),
                 ctx: vg_formula::ParseCtx {
                     sheet: id,
                     sheet_names: names.to_vec(),

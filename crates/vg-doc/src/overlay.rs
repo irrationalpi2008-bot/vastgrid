@@ -831,7 +831,13 @@ impl LogicalTable {
     /// (stored without an array flag, so written for legacy implicit intersection) shows that
     /// intersection with the `@` operator, as Excel 365 does (`SUM(@H1:H3*2)`; see
     /// [`crate::source::legacy_shown`]). The save writes the source text unchanged.
-    pub fn formula_shown(&self, row: Row, col: Col) -> Option<Cow<'_, str>> {
+    pub fn formula_shown(
+        &self,
+        row: Row,
+        col: Col,
+        sheet: vg_core::SheetId,
+        names: &crate::source::RangeNames,
+    ) -> Option<Cow<'_, str>> {
         let src_rows = self.src_rows();
         if self.edit(row, col).is_some() || row >= src_rows {
             return self.formula_in(src_rows, row, col);
@@ -839,7 +845,7 @@ impl LogicalTable {
         let (sr, sc) = self.src_cell_in(src_rows, row, col)?;
         let text = self.src.formula(sr, sc)?;
         if self.src.array_formula(sr, sc).is_none() {
-            if let Some(t) = crate::source::legacy_shown(&text) {
+            if let Some(t) = crate::source::legacy_shown(&text, sheet, names) {
                 return Some(Cow::Owned(t));
             }
         }

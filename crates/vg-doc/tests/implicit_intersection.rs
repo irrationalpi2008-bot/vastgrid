@@ -72,11 +72,16 @@ fn source(path: &Path) {
     for &(r, c, f, _, _) in FORMULAS {
         cells.push((r, c, C::F(f)));
     }
-    let names = [DefinedName {
-        name: "Rng".into(),
-        refers_to: "S!$H$1:$H$3".into(),
+    let name = |n: &str, r: &str| DefinedName {
+        name: n.into(),
+        refers_to: r.into(),
         ..DefinedName::default()
-    }];
+    };
+    let names = [
+        name("Rng", "S!$H$1:$H$3"),
+        name("Rate", "0.5"),
+        name("One", "S!$H$1"),
+    ];
     let tables = [ListObject {
         name: "T".into(),
         sheet: S0,
@@ -136,6 +141,9 @@ const FORMULAS: &[(Row, Col, &str, &str, &str)] = &[
     (2, 9, "Rng+1", "4", "=@Rng+1"),
     (6, 9, "Rng*2", "#VALUE!", "=@Rng*2"),
     (9, 9, "SUM(Rng)", "6", "=SUM(Rng)"),
+    // Names of a constant or of one cell get no `@`, as in Excel.
+    (10, 9, "Rate*2", "1", "=Rate*2"),
+    (0, 10, "One*2+Rng", "3", "=One*2+@Rng"),
     // Nested.
     (
         7,
@@ -372,6 +380,13 @@ fn a_structural_edit_keeps_legacy_semantics_and_the_plain_form() {
     );
     assert_eq!(f_of(&out, "J3").split(" | ").nth(1), Some("<f>H2:H4*2</f>"));
     assert!(!f_of(&out, "H8").contains("cm="));
+    // Rewritten formulas with names of single values stay plain too.
+    assert_eq!(f_of(&out, "J12").split(" | ").nth(1), Some("<f>Rate*2</f>"));
+    assert_eq!(
+        f_of(&out, "K2").split(" | ").nth(1),
+        Some("<f>One*2+Rng</f>")
+    );
+    assert_eq!(doc.grid(S0).edit_text(1, 10), "=One*2+@Rng");
     let mut again = open_ready(&out);
     expect(&mut again, 7, 7, "#VALUE!");
     expect(&mut again, 2, 9, "10");
@@ -452,4 +467,29 @@ fn fill_and_copy_keep_legacy_semantics() {
         f_of(&out, "K3").split(" | ").nth(1),
         Some("<f>SUM(H2:H4*2)</f>")
     );
+}
+
+#[test]
+fn large_fills_lift_array_parameters() {
+    // A fill of more than 10k rows becomes a formula block; its template is evaluated with
+    // array arguments lifted like any formula (pre-existing: #DIV/0! past row 9000).
+    let mut doc = Document::new_empty(Arc::new(NoopNotifier));
+    for r in 0..3 {
+        doc.set_cell(S0, r, 7, &(r + 1).to_string()).unwrap();
+    }
+    doc.set_cell(S0, 0, 9, "=SUMPRODUCT(1/COUNTIF($H$1:$H$3,$H$1:$H$3))")
+        .unwrap();
+    doc.fill_down(
+        S0,
+        CellRange {
+            r0: 0,
+            c0: 9,
+            r1: 11_999,
+            c1: 9,
+        },
+    )
+    .unwrap();
+    for r in [0, 1, 9_000, 9_001, 11_999] {
+        expect(&mut doc, r, 9, "3");
+    }
 }

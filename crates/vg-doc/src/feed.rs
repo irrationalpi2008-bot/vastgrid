@@ -99,6 +99,8 @@ pub struct SaveFeed<'a> {
     pub values_for_tables: Option<&'a TableReaders>,
     /// Rewrites formula text for renamed and deleted table columns.
     pub table_text: Arc<TableText>,
+    /// Which defined names stand for ranges (how a legacy formula is written back).
+    pub range_names: Arc<crate::source::RangeNames>,
     /// This sheet and the workbook's sheet names (to parse formula text).
     pub ctx: vg_formula::ParseCtx,
 }
@@ -205,10 +207,12 @@ impl SaveFeed<'_> {
         let Ok(e) = vg_formula::parse(text, &self.ctx) else {
             return (None, None);
         };
-        if let Some(plain) = vg_formula::legacy_form(&e) {
+        let range_name = |n: &str| self.range_names.is_range(self.sheet, n);
+        if let Some(plain) = vg_formula::legacy_form(&e, &range_name) {
             return (Some(vg_formula::print(&plain)), None);
         }
-        let array = vg_formula::needs_array_eval(&e).then_some(ArrayFormula {
+        // Names of single cells or constants are single values (`Rate*2` stays plain).
+        let array = needs_array_eval_names(&e, &range_name).then_some(ArrayFormula {
             first_row: r,
             first_col: c,
             last_row: r,
@@ -439,5 +443,51 @@ fn typed_operators(e: &vg_formula::Expr) -> bool {
         Expr::Array(rows) => rows.iter().flatten().any(typed_operators),
         Expr::Invoke(f, args) => typed_operators(f) || args.iter().any(typed_operators),
         _ => false,
+    }
+}
+
+/// [`vg_formula::needs_array_eval`] with the names for which `range_name` is false (defined
+/// names of single cells or constants) read as the single values they are.
+fn needs_array_eval_names(e: &vg_formula::Expr, range_name: &dyn Fn(&str) -> bool) -> bool {
+    fn scalar_names(
+        e: &vg_formula::Expr,
+        range_name: &dyn Fn(&str) -> bool,
+    ) -> Option<vg_formula::Expr> {
+        use vg_formula::Expr;
+        let map = |xs: &[Expr]| -> Option<Vec<Expr>> {
+            let mut out: Option<Vec<Expr>> = None;
+            for (i, x) in xs.iter().enumerate() {
+                if let Some(y) = scalar_names(x, range_name) {
+                    out.get_or_insert_with(|| xs.to_vec())[i] = y;
+                }
+            }
+            out
+        };
+        match e {
+            Expr::Name(n) if !range_name(n) => Some(Expr::Num(0.0)),
+            Expr::Call { name, args } => map(args).map(|args| Expr::Call {
+                name: name.clone(),
+                args,
+            }),
+            Expr::Binary(op, a, b) => {
+                let (x, y) = (scalar_names(a, range_name), scalar_names(b, range_name));
+                (x.is_some() || y.is_some()).then(|| {
+                    Expr::Binary(
+                        *op,
+                        Box::new(x.unwrap_or_else(|| (**a).clone())),
+                        Box::new(y.unwrap_or_else(|| (**b).clone())),
+                    )
+                })
+            }
+            Expr::Unary(op, x) => {
+                scalar_names(x, range_name).map(|x| Expr::Unary(*op, Box::new(x)))
+            }
+            Expr::Percent(x) => scalar_names(x, range_name).map(|x| Expr::Percent(Box::new(x))),
+            _ => None,
+        }
+    }
+    match scalar_names(e, range_name) {
+        Some(x) => vg_formula::needs_array_eval(&x),
+        None => vg_formula::needs_array_eval(e),
     }
 }

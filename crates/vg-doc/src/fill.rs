@@ -176,6 +176,7 @@ impl Document {
 
     fn read_seed(
         &self,
+        sheet: SheetId,
         data: &LogicalTable,
         blocks: &[Block],
         (r, c): (Row, Col),
@@ -207,7 +208,8 @@ impl Document {
                             .map_err(DocError::Parse)?,
                     );
                     value = Value::Empty;
-                } else if let Some(f) = data.formula_shown(r, c) {
+                } else if let Some(f) = data.formula_shown(r, c, sheet, &self.shared.range_names())
+                {
                     formula = Some(f.into_owned());
                 } else if let Value::Text(s) = &value {
                     // Untyped source text (CSV): numbers and dates count as what they look like.
@@ -311,14 +313,14 @@ impl Document {
             for c in seed.c0..=seed.c1 {
                 let line = rows
                     .iter()
-                    .map(|&r| self.read_seed(&data, &blocks, (r, c), &styles, &mut kinds))
+                    .map(|&r| self.read_seed(sheet, &data, &blocks, (r, c), &styles, &mut kinds))
                     .collect::<Result<Vec<_>, _>>()?;
                 seeds.push(line);
             }
         } else {
             for &r in &rows {
                 let line = (seed.c0..=seed.c1)
-                    .map(|c| self.read_seed(&data, &blocks, (r, c), &styles, &mut kinds))
+                    .map(|c| self.read_seed(sheet, &data, &blocks, (r, c), &styles, &mut kinds))
                     .collect::<Result<Vec<_>, _>>()?;
                 seeds.push(line);
             }

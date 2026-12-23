@@ -116,11 +116,12 @@ pub(crate) struct Ev<'a> {
     /// Dynamic-array (Excel 365) semantics: the formula's root is evaluated in array context and
     /// a multi-cell result is returned whole (to be spilled) instead of implicitly intersected.
     pub dynamic: bool,
-    /// The formula's implicit intersection is explicit (`SINGLE`, inserted for a legacy formula
-    /// by [`crate::implicit_intersection`]): arguments are lifted in array context as in a
-    /// dynamic-array formula (`SUMPRODUCT(COUNTIF(A1:A3,D1:D3))`), only its result is not
-    /// spilled.
-    pub explicit_ii: bool,
+    /// Arguments are lifted in array context as in a dynamic-array formula
+    /// (`SUMPRODUCT(COUNTIF(A1:A3,D1:D3))`) although the result is not spilled. Set for every
+    /// formula the engine evaluates: a legacy cell formula has its implicit intersection
+    /// explicit (`SINGLE`, see [`crate::implicit_intersection`]) and a formula block's
+    /// template was typed with dynamic-array semantics. Off for [`crate::eval_with`].
+    pub array_args: bool,
     /// LET / LAMBDA parameter bindings in scope (innermost last); see `lambda.rs`.
     pub(crate) scope: RefCell<Vec<crate::lambda::Binding>>,
     /// Workbook defined names visible to the formula (None: no names, `#NAME?`).
@@ -467,7 +468,7 @@ impl<'a> Ev<'a> {
             volatile: Cell::new(false),
             shift: (0, 0),
             dynamic: false,
-            explicit_ii: false,
+            array_args: false,
             scope: RefCell::new(Vec::new()),
             names: None,
             tables: None,
@@ -1161,7 +1162,7 @@ impl<'a> Ev<'a> {
         if self.aborted.get() {
             return R::V(verr(ErrorKind::Calc));
         }
-        if (self.dynamic || self.explicit_ii) && !sc {
+        if (self.dynamic || self.array_args) && !sc {
             // Array context of a spilling formula: a multi-cell reference in a parameter that
             // lifts arrays (lookup value, *IF(S) criteria, RANK number, LARGE k, ...) is lifted
             // (one result per cell) instead of read as a range or intersected, so pass it as an
