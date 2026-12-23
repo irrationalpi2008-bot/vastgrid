@@ -7,7 +7,7 @@ Inventory of the Excel 365 worksheet functions (by category of the Excel functio
 * **missing**: not implemented yet; see the note for what is needed.
 * **unsupported by design**: needs a service, add-in, data type or feature vastgrid does not have (network, OLAP cubes, pivot tables, ...); the formula parses and evaluates to `#NAME?`.
 
-Totals: 469 implemented, 15 evaluator special forms, 17 missing, 21 unsupported by design (522 functions).
+Totals: 477 implemented, 15 evaluator special forms, 9 missing, 21 unsupported by design (522 functions).
 
 ## Newer-function prefix in XLSX
 
@@ -182,7 +182,7 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 |---|---|---|
 | `ACCRINT` | implemented |  |
 | `ACCRINTM` | implemented |  |
-| `AMORDEGRC` | **missing** | Excel's own documentation example (775) differs from the published algorithm (776); not shipped until verified. |
+| `AMORDEGRC` | **missing** | Not shipped: the published algorithm (coefficient 1.5/2/2.5, per-period rounding to integers) gives 776 for the Excel documentation example, which says 775, and no rounding variant that reproduces 775 could be checked against another documented case. |
 | `AMORLINC` | implemented |  |
 | `COUPDAYBS` | implemented |  |
 | `COUPDAYS` | implemented |  |
@@ -210,8 +210,8 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 | `NOMINAL` | implemented |  |
 | `NPER` | implemented |  |
 | `NPV` | implemented |  |
-| `ODDFPRICE` | **missing** | Follow-up: long/short first-coupon logic. |
-| `ODDFYIELD` | **missing** | Follow-up: needs ODDFPRICE. |
+| `ODDFPRICE` | implemented |  |
+| `ODDFYIELD` | implemented |  |
 | `ODDLPRICE` | implemented |  |
 | `ODDLYIELD` | implemented |  |
 | `PDURATION` | implemented |  |
@@ -247,7 +247,7 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 | `ISERR` | implemented |  |
 | `ISERROR` | implemented |  |
 | `ISEVEN` | implemented |  |
-| `ISFORMULA` | **missing** | Follow-up: needs a formula lookup in the evaluation context (vg-core EvalCtx / vg-formula). |
+| `ISFORMULA` | implemented |  |
 | `ISLOGICAL` | implemented |  |
 | `ISNA` | implemented |  |
 | `ISNONTEXT` | implemented |  |
@@ -300,7 +300,7 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 | `DROP` | implemented |  |
 | `EXPAND` | implemented |  |
 | `FILTER` | implemented |  |
-| `FORMULATEXT` | **missing** | Follow-up: same as ISFORMULA. |
+| `FORMULATEXT` | implemented |  |
 | `GETPIVOTDATA` | unsupported by design | needs pivot tables |
 | `GROUPBY` | **missing** | Follow-up: needs lambda arguments (evaluator). |
 | `HLOOKUP` | implemented |  |
@@ -321,7 +321,7 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 | `TOCOL` | implemented |  |
 | `TOROW` | implemented |  |
 | `TRANSPOSE` | implemented |  |
-| `TRIMRANGE` | **missing** | Follow-up: parser (`.:.` operators) and evaluator. |
+| `TRIMRANGE` | implemented |  |
 | `UNIQUE` | implemented |  |
 | `VLOOKUP` | implemented |  |
 | `VSTACK` | implemented |  |
@@ -560,9 +560,9 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 | `NUMBERVALUE` | implemented |  |
 | `PHONETIC` | **missing** | Follow-up: needs furigana metadata, which vastgrid does not store. |
 | `PROPER` | implemented |  |
-| `REGEXEXTRACT` | **missing** | Follow-up: as REGEXTEST. |
-| `REGEXREPLACE` | **missing** | Follow-up: as REGEXTEST. |
-| `REGEXTEST` | **missing** | Follow-up: needs a regex engine (no `regex` in the workspace dependencies; API-change issue). |
+| `REGEXEXTRACT` | implemented |  |
+| `REGEXREPLACE` | implemented |  |
+| `REGEXTEST` | implemented |  |
 | `REPLACE` | implemented |  |
 | `REPLACEB` | implemented |  |
 | `REPT` | implemented |  |
@@ -609,4 +609,12 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 
 ### Not in the Excel reference
 
-Registered names that are not worksheet functions of the current reference (internal operators): `ANCHORARRAY`, `SINGLE`.
+`ANCHORARRAY` (the spill reference `A1#`) and `SINGLE` (the `@` operator) are forms of the parser and evaluator, not registered functions and not worksheet functions in the Excel reference; they are only listed in the `_xlfn.` prefix table for round-tripping.
+
+## Notes on newer functions
+
+* **REGEXTEST / REGEXEXTRACT / REGEXREPLACE** use the Rust `regex` crate, not PCRE2. Backreferences, lookahead/lookbehind, atomic groups and possessive quantifiers are unsupported and give `#VALUE!`; so do patterns over 4096 characters or too large to compile. `\d \w \s \b` are Unicode-aware, and `$` matches only at the very end of the text. Matching is linear-time, so pathological patterns cannot hang a recalculation. Replacement text understands `$0`..`$99` and `$$`. `REGEXEXTRACT` mode 1 returns a column and mode 2 a row (both unverified against Excel).
+* **ISFORMULA / FORMULATEXT** read formulas through `EvalCtx::formula_text` (default `None`; `vg-formula` implements it for engine cells).
+* **TRIMRANGE** returns the trimmed values as an array; the `.:.` reference operators are not supported.
+* **ODDLPRICE / ODDLYIELD / ODDFPRICE / ODDFYIELD** follow the quasi-coupon formulas of the Excel documentation (checked against its examples for bases 0 and 1; other bases are round-trip tested only).
+* **IMPOWER** uses the polar form for every exponent, so results carry the same last-digit noise as Excel (`IMPOWER("2+3i",3)` = `-46+9.00000000000001i`).

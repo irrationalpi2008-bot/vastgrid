@@ -1198,6 +1198,141 @@ fn oddl_terms(c: &CallCtx<'_>, v: &[Value]) -> R<(f64, f64, f64, f64)> {
     Ok((dc, dsc, a, fq as f64))
 }
 
+/// Cash-flow facts of a security with an odd first coupon period (ODDFPRICE / ODDFYIELD).
+struct OddF {
+    freq: f64,
+    /// Σ DCi/NLi: the odd first period in quasi-coupon periods.
+    dc: f64,
+    /// Σ Ai/NLi: accrued part of it at settlement.
+    a: f64,
+    /// Whole quasi-coupon periods between the settlement's one and the first coupon, plus the
+    /// remaining fraction of the settlement's own period (DSC/E).
+    t0: f64,
+    /// Regular coupon periods from the first coupon to maturity.
+    m: f64,
+}
+
+/// Quasi-coupon periods are counted back from `first_coupon` in steps of `12/freq` months;
+/// `NLi` is the normal length of period `i` (actual days for basis 1, else 360/freq, or 365/freq
+/// for basis 3), as in Excel's documentation of ODDFPRICE.
+fn oddf_terms(c: &CallCtx<'_>, v: &[Value]) -> R<OddF> {
+    let settle = date(c, &v[0])?;
+    let mat = date(c, &v[1])?;
+    let issue = date(c, &v[2])?;
+    let first = date(c, &v[3])?;
+    let fq = freq_check(nv(v, 7)?)?;
+    let basis = basis_check(if v.len() > 8 { nv(v, 8)? } else { 0.0 })?;
+    guard(issue < settle && settle < first && first < mat, Num)?;
+    let anchor = day_to_civil(first).ok_or(Num)?;
+    let eom = anchor.d == days_in_month(anchor.y, anchor.m);
+    let step = 12 / fq;
+    let nl = |lo: i64, hi: i64| match basis {
+        1 => (hi - lo) as f64,
+        3 => 365.0 / fq as f64,
+        _ => 360.0 / fq as f64,
+    };
+    // Quasi-coupon boundaries going back from the first coupon until one reaches the issue date.
+    let mut bounds = vec![first];
+    while *bounds.last().unwrap_or(&first) > issue {
+        let k = bounds.len() as i64;
+        guard(k <= 100_000, Num)?;
+        bounds.push(shift_months(anchor, -k * step, eom));
+    }
+    bounds.reverse(); // ascending: bounds[0] <= issue, last = first
+    let (mut dc, mut a) = (0.0, 0.0);
+    let (mut nq, mut frac) = (0.0, 0.0);
+    for w in bounds.windows(2) {
+        let (s0, e0) = (w[0], w[1]);
+        let n = nl(s0, e0);
+        let lo = issue.max(s0);
+        dc += days_between(lo, e0, basis)? / n;
+        if settle > lo {
+            a += days_between(lo, settle.min(e0), basis)? / n;
+        }
+        if s0 <= settle && settle < e0 {
+            frac = days_between(settle, e0, basis)? / n;
+        } else if s0 >= settle {
+            nq += 1.0;
+        }
+    }
+    let first_civil = anchor;
+    let mut m = 0.0;
+    loop {
+        let d = shift_months(first_civil, m as i64 * step, eom);
+        if d >= mat {
+            break;
+        }
+        m += 1.0;
+        guard(m <= 100_000.0, Num)?;
+    }
+    Ok(OddF {
+        freq: fq as f64,
+        dc,
+        a,
+        t0: nq + frac,
+        m,
+    })
+}
+
+fn oddf_price(t: &OddF, rate: f64, yld: f64, red: f64) -> f64 {
+    let c = 100.0 * rate / t.freq;
+    let g = 1.0 + yld / t.freq;
+    let mut p = red / pow(g, t.m + t.t0) + c * t.dc / pow(g, t.t0);
+    let mut k = 1.0;
+    while k <= t.m {
+        p += c / pow(g, k + t.t0);
+        k += 1.0;
+    }
+    p - c * t.a
+}
+
+/// ODDFPRICE(settlement, maturity, issue, first_coupon, rate, yld, redemption, frequency,
+/// [basis]).
+fn f_oddfprice(c: &CallCtx<'_>, args: &[Arg]) -> Value {
+    lift_all(c, args, &|v| {
+        let t = oddf_terms(c, v)?;
+        let (rate, yld, red) = (nv(v, 4)?, nv(v, 5)?, nv(v, 6)?);
+        guard(rate >= 0.0 && yld >= 0.0 && red > 0.0, Num)?;
+        Ok(oddf_price(&t, rate, yld, red))
+    })
+}
+
+/// ODDFYIELD(settlement, maturity, issue, first_coupon, rate, pr, redemption, frequency,
+/// [basis]): the yield at which ODDFPRICE equals `pr` (the price falls strictly with the yield).
+fn f_oddfyield(c: &CallCtx<'_>, args: &[Arg]) -> Value {
+    lift_all(c, args, &|v| {
+        let t = oddf_terms(c, v)?;
+        let (rate, pr, red) = (nv(v, 4)?, nv(v, 5)?, nv(v, 6)?);
+        guard(rate >= 0.0 && pr > 0.0 && red > 0.0, Num)?;
+        let f = |y: f64| oddf_price(&t, rate, y, red) - pr;
+        let (mut lo, mut hi) = (0.0, 1.0);
+        let mut i = 0;
+        while f(lo) < 0.0 && i < 200 {
+            hi = lo;
+            lo = (lo - t.freq) / 2.0;
+            i += 1;
+        }
+        while f(hi) > 0.0 && i < 400 {
+            lo = hi;
+            hi *= 2.0;
+            i += 1;
+        }
+        guard(f(lo) >= 0.0 && f(hi) <= 0.0, Num)?;
+        for _ in 0..200 {
+            let mid = (lo + hi) / 2.0;
+            if mid == lo || mid == hi {
+                break;
+            }
+            if f(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok((lo + hi) / 2.0)
+    })
+}
+
 /// ODDLPRICE(settlement, maturity, last_interest, rate, yld, redemption, frequency, [basis]).
 fn f_oddlprice(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     let has_basis = present(args, 7);
@@ -1413,6 +1548,8 @@ pub fn register(r: &mut Registry) {
     r.register(spec("ACCRINT", 6, 8, f_accrint));
     r.register(spec("ACCRINTM", 3, 5, f_accrintm));
     r.register(spec("AMORLINC", 6, 7, f_amorlinc));
+    r.register(spec("ODDFPRICE", 8, 9, f_oddfprice));
+    r.register(spec("ODDFYIELD", 8, 9, f_oddfyield));
     r.register(spec("ODDLPRICE", 7, 8, f_oddlprice));
     r.register(spec("ODDLYIELD", 7, 8, f_oddlyield));
     r.register(spec("PRICE", 6, 7, f_price));
@@ -1957,6 +2094,74 @@ mod tests {
             assert!(hi < p);
         }
         assert_eq!(oddl_b("ODDLPRICE", 0.0405, 5.0), ve(ErrorKind::Num));
+        // Excel docs, ODDFPRICE: settlement 11/11/2008, maturity 3/1/2021, issue 10/15/2008,
+        // first coupon 3/1/2009, rate 7.85%, yield 6.25%, redemption 100, semi-annual, basis 1
+        // => 113.597717.
+        let oddf = |f: &str, rate: f64, x: f64, basis: f64| {
+            m.call(
+                f,
+                &[
+                    d(2008, 11, 11),
+                    d(2021, 3, 1),
+                    d(2008, 10, 15),
+                    d(2009, 3, 1),
+                    n(rate),
+                    n(x),
+                    n(100.0),
+                    n(2.0),
+                    n(basis),
+                ],
+            )
+        };
+        close(oddf("ODDFPRICE", 0.0785, 0.0625, 1.0), 113.597717, 1e-6);
+        // Excel docs, ODDFYIELD: same dates, rate 5.75%, price 84.5, basis 0 => 0.0772.
+        close(oddf("ODDFYIELD", 0.0575, 84.5, 0.0), 0.0772, 5e-5);
+        for basis in 0..=4 {
+            let basis = f64::from(basis);
+            let Value::Number(p) = oddf("ODDFPRICE", 0.0575, 0.07, basis) else {
+                panic!("basis {basis}")
+            };
+            close(oddf("ODDFYIELD", 0.0575, p, basis), 0.07, 1e-9);
+        }
+        // A long first coupon (issue more than one coupon period before the first coupon).
+        let long = |f: &str, x: f64| {
+            m.call(
+                f,
+                &[
+                    d(2008, 12, 11),
+                    d(2021, 3, 1),
+                    d(2008, 4, 15),
+                    d(2009, 3, 1),
+                    n(0.0575),
+                    n(x),
+                    n(100.0),
+                    n(2.0),
+                    n(1.0),
+                ],
+            )
+        };
+        let Value::Number(p) = long("ODDFPRICE", 0.07) else {
+            panic!()
+        };
+        assert!(p > 80.0 && p < 100.0, "{p}");
+        close(long("ODDFYIELD", p), 0.07, 1e-9);
+        // Dates out of order.
+        assert_eq!(
+            m.call(
+                "ODDFPRICE",
+                &[
+                    d(2008, 11, 11),
+                    d(2021, 3, 1),
+                    d(2008, 12, 15),
+                    d(2009, 3, 1),
+                    n(0.05),
+                    n(0.06),
+                    n(100.0),
+                    n(2.0)
+                ]
+            ),
+            ve(ErrorKind::Num)
+        );
         assert_eq!(
             m.call(
                 "ODDLPRICE",
