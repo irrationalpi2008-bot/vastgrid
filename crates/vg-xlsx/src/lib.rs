@@ -27,12 +27,12 @@
 //! Cell comments (legacy comments part + VML drawing), conditional formatting (+ the `dxf`
 //! styles it uses), data validation and hyperlinks (external targets as relationships) are
 //! collected by [`XlsxBook::kept_parts`] and re-emitted by the writer when given through
-//! [`WriteBook::keep`]; they are tied to cell addresses. Comments and conditional formats are
-//! carried over verbatim, so the caller must drop them for sheets whose rows or columns moved
-//! ([`KeptParts::retain_sheets`]); validations and hyperlinks are structured and can follow the
-//! move ([`KeptParts::remap_sheet`]).
+//! [`WriteBook::keep`]; they are tied to cell addresses. For sheets whose rows or columns moved
+//! the caller moves them with [`KeptParts::remap_sheet`] (or drops comments and conditional
+//! formats with [`KeptParts::retain_sheets`]). Threaded comments (with the workbook's persons
+//! part) travel with the legacy comments they shadow.
 //! [`XlsxBook::dropped_on_save`] assumes they are carried over and lists only what is lost anyway
-//! (threaded comments, extended conditional-format and validation rules, charts, ...).
+//! (extended conditional-format and validation rules, charts, ...).
 //!
 //! # Writer
 //! [`write_workbook`] streams `SheetFeed`s into `<out>.tmp` and renames it over `out`. Memory is
@@ -52,6 +52,7 @@
 use std::path::{Path, PathBuf};
 use vg_core::{Cancel, DateSystem, DefinedName, ListObject, Result, SheetFeed, StyleSheet};
 
+mod anchored;
 mod book;
 mod budget;
 mod datefmt;
@@ -74,7 +75,7 @@ mod zipout;
 pub use budget::BudgetStop;
 pub use external::{write_link, KeptExternalLink};
 pub use keep::{
-    AxisRemap, KeptComments, KeptHyperlink, KeptParts, KeptSheet, KeptValidation, Rect,
+    AxisRemap, FormulaEdit, KeptComments, KeptHyperlink, KeptParts, KeptSheet, KeptValidation, Rect,
 };
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;

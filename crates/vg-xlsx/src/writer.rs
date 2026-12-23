@@ -55,6 +55,12 @@ const SST_DEDUPE_BYTES: usize = 192 << 20;
 /// Estimated per-entry cost of the dedupe map beyond the text itself (box, index, table slot).
 const SST_ENTRY_OVERHEAD: usize = 40;
 const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+/// Relationship types and content types of threaded comments and their persons part.
+const NS_THREADED_REL: &str =
+    "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment";
+const NS_PERSON_REL: &str = "http://schemas.microsoft.com/office/2017/10/relationships/person";
+const CT_THREADED: &str = "application/vnd.ms-excel.threadedcomments+xml";
+const CT_PERSON: &str = "application/vnd.ms-excel.person+xml";
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 /// `xl/metadata.xml` exactly as Excel writes it for dynamic arrays: one `XLDAPR` metadata type,
 /// one future-metadata record (`fDynamic="1"`) and one cell-metadata record pointing at it
@@ -706,6 +712,8 @@ struct Writer<'a> {
     keep: Option<&'a KeptParts>,
     /// Output sheet numbers (1-based) written with legacy comments.
     commented: Vec<(usize, usize)>,
+    /// Sheet part numbers that got a threaded-comments part.
+    threaded: Vec<usize>,
     /// The feed being written when it may hold rich text, and the feed's number of the row
     /// being written (None: write plain text, e.g. for a table header row).
     rich_feed: Option<&'a dyn SheetFeed>,
@@ -1012,7 +1020,16 @@ impl Writer<'_> {
         // one per external hyperlink and per table part (`write_inner` writes them as one rels
         // part).
         let commented = kept.as_ref().is_some_and(|k| k.comments.is_some());
-        let mut next_rid = if commented { 3 } else { 1 };
+        // A threaded-comments relationship follows as rId3.
+        let threaded = kept
+            .as_ref()
+            .and_then(|k| k.comments.as_ref())
+            .is_some_and(|c| c.threaded.is_some());
+        let mut next_rid = match (commented, threaded) {
+            (false, _) => 1,
+            (true, false) => 3,
+            (true, true) => 4,
+        };
         if let Some(k) = kept.as_ref() {
             self.write_validations(&k.validations);
             self.write_hyperlinks(&k.hyperlinks, &mut next_rid);
@@ -1631,6 +1648,7 @@ fn write_inner(
         link_rels: Vec::new(),
         keep: book.keep,
         commented: Vec::new(),
+        threaded: Vec::new(),
         rich_feed: None,
         rich_row: None,
     };
@@ -1765,6 +1783,13 @@ fn write_inner(
             "<Relationship Id=\"rId1\" Type=\"{NS_R}/vmlDrawing\" Target=\"../drawings/vmlDrawing{n}.vml\"/>\
 <Relationship Id=\"rId2\" Type=\"{NS_R}/comments\" Target=\"../comments{n}.xml\"/>"
         ));
+        if let Some(t) = &c.threaded {
+            w.small(&format!("xl/threadedComments/threadedComment{n}.xml"), t)?;
+            sheet_rels.entry(n).or_default().push_str(&format!(
+                "<Relationship Id=\"rId3\" Type=\"{NS_THREADED_REL}\" Target=\"../threadedComments/threadedComment{n}.xml\"/>"
+            ));
+            w.threaded.push(n);
+        }
         w.commented.push((n, feed));
     }
 
@@ -1953,6 +1978,18 @@ fn write_inner(
             i + 1
         ));
     }
+    // The persons part the threaded comments refer to.
+    let persons = book
+        .keep
+        .and_then(|k| k.persons.as_ref())
+        .filter(|_| !w.threaded.is_empty());
+    if let Some(p) = persons {
+        w.small("xl/persons/person.xml", p)?;
+        rels.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"{NS_PERSON_REL}\" Target=\"persons/person.xml\"/>",
+            link_base + links.len()
+        ));
+    }
     rels.push_str("</Relationships>");
     w.small("xl/_rels/workbook.xml.rels", rels.as_bytes())?;
 
@@ -1970,6 +2007,14 @@ fn write_inner(
     }
     for (n, _) in &w.commented {
         ct.push_str(&format!("<Override PartName=\"/xl/comments{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/>"));
+    }
+    for n in &w.threaded {
+        ct.push_str(&format!("<Override PartName=\"/xl/threadedComments/threadedComment{n}.xml\" ContentType=\"{CT_THREADED}\"/>"));
+    }
+    if persons.is_some() {
+        ct.push_str(&format!(
+            "<Override PartName=\"/xl/persons/person.xml\" ContentType=\"{CT_PERSON}\"/>"
+        ));
     }
     ct.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
     ct.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>");
