@@ -953,6 +953,53 @@ fn copy_and_cut_paste_of_a_whole_legacy_array_keep_its_kind() {
 }
 
 #[test]
+fn the_array_guard_holds_right_after_a_structural_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guard-after-insert.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    doc.insert_rows(S0, 0, 2).unwrap();
+    // No poll yet: the published spill anchors are stale. B2 of the array is now B4.
+    assert!(is_part_of_array(doc.set_cell(S0, 3, 1, "5")));
+    assert!(is_part_of_array(doc.clear_range(S0, range(4, 1, 4, 1))));
+    doc.insert_cols(S0, 0, 1).unwrap();
+    assert!(
+        is_part_of_array(doc.set_cell(S0, 3, 2, "5")),
+        "after a column insert too"
+    );
+    assert!(is_part_of_array(doc.delete_rows(S0, 3, 1)));
+    // Outside the array nothing is blocked.
+    doc.set_cell(S0, 0, 0, "1").unwrap();
+}
+
+#[test]
+fn paste_values_of_a_copied_array_keeps_every_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("values.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    // {=A1:A3*10} (B1:B3), pasted as values at F1: three constants, no formula.
+    let clip = doc.copy(S0, range(0, 1, 2, 1)).unwrap();
+    doc.paste(S0, range(0, 5, 0, 5), &clip, vg_doc::PasteMode::Values)
+        .unwrap();
+    wait(&mut doc, "pasted", |_| true);
+    for (r, want) in [(0, "10"), (1, "20"), (2, "30")] {
+        assert_eq!(text(&doc, S0, r, 5), want);
+        assert_eq!(formula_text(&doc, r, 5), want, "a constant, not a formula");
+    }
+    // Values of a dynamic spill: the same.
+    set(&mut doc, S0, 0, 8, "=SEQUENCE(3)");
+    wait(&mut doc, "spilled", |_| true);
+    let clip = doc.copy(S0, range(0, 8, 2, 8)).unwrap();
+    doc.paste(S0, range(0, 10, 0, 10), &clip, vg_doc::PasteMode::Values)
+        .unwrap();
+    wait(&mut doc, "pasted", |_| true);
+    for (r, want) in [(0, "1"), (1, "2"), (2, "3")] {
+        assert_eq!(text(&doc, S0, r, 10), want);
+    }
+}
+
+#[test]
 fn single_cell_dynamic_array_from_a_file_stays_an_array_on_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dyn-in.xlsx");
