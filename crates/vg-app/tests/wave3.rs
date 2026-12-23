@@ -49,6 +49,15 @@ fn text(h: &Harness<'static, VastgridApp>, r: u64, c: u32) -> String {
     h.state().service().unwrap().model().edit_text(r, c)
 }
 
+/// Ctrl+Alt+V; on macOS the app (like Excel for Mac) uses Control+Cmd+V.
+fn paste_special_mods() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::MAC_CMD | Modifiers::CTRL
+    } else {
+        Modifiers::COMMAND | Modifiers::ALT
+    }
+}
+
 #[test]
 fn ctrl_alt_v_opens_paste_special_and_values_pastes() {
     let (_d, mut h) = open("a,b\n1,2\n3,4\n");
@@ -61,7 +70,7 @@ fn ctrl_alt_v_opens_paste_special_and_values_pastes() {
     h.run_steps(2);
     h.state_mut().grid.sel = Selection::cell(1, 0);
     h.run_steps(2);
-    h.press_key_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::V);
+    h.press_key_modifiers(paste_special_mods(), Key::V);
     h.run_steps(4);
     h.get_by_label("Paste Special");
     h.get_by_label("Formats");
@@ -71,7 +80,7 @@ fn ctrl_alt_v_opens_paste_special_and_values_pastes() {
     assert!(h.query_by_label("Formats").is_none());
 
     h.run_steps(2);
-    h.press_key_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::V);
+    h.press_key_modifiers(paste_special_mods(), Key::V);
     h.run_steps(4);
     h.get_by_label("Values").click();
     h.run_steps(2);
