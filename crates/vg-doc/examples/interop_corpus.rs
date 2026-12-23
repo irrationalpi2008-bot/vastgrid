@@ -808,7 +808,7 @@ fn implicit_intersection(dir: &Path) -> Case {
         &[],
     );
     let mut doc = open_ready(&src);
-    let list: [(&str, &str, f64); 7] = [
+    let list: [(&str, &str, f64); 12] = [
         ("C1", "SUM(A1:A3*B1:B3)", 140.0),
         ("C2", "SUMPRODUCT(A1:A3,B1:B3)", 140.0),
         ("C3", "SUM(A1:A3*2)", 12.0),
@@ -816,6 +816,11 @@ fn implicit_intersection(dir: &Path) -> Case {
         ("C5", "SUM(A1:A3)", 6.0),
         ("C6", "SUM(--(B1:B3>10))", 2.0),
         ("C7", "A1*B1", 10.0),
+        ("C8", "SUM(OFFSET(A1,0,0,3,1)*2)", 12.0),
+        ("C9", "SUM(INDIRECT(\"A1:A3\")*2)", 12.0),
+        ("C10", "SUM(INDEX(A1:B3,0,1)*2)", 12.0),
+        ("C11", "SUM(IF(A1>0,A1:A3)*2)", 12.0),
+        ("C12", "SUM(CHOOSE(1,A1:A3)*2)", 12.0),
     ];
     let mut c = case("implicit_intersection.xlsx", &["II"]);
     for (a, f, _) in list {

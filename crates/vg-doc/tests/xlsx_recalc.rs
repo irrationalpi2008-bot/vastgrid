@@ -607,6 +607,34 @@ fn typed_formulas_that_need_array_evaluation_save_as_single_cell_dynamic_arrays(
 }
 
 #[test]
+fn range_returning_functions_in_scalar_position_save_as_arrays() {
+    // Implicit intersection would turn each of these into #VALUE! (or A1*2) elsewhere.
+    let dir = tempfile::tempdir().unwrap();
+    let formulas = [
+        "=SUM(OFFSET(A1,0,0,3,1)*2)",
+        "=SUM(INDIRECT(\"A1:A3\")*2)",
+        "=SUM(INDEX(A1:B3,0,1)*2)",
+        "=SUM(IF(A1>0,A1:A3)*2)",
+        "=SUM(CHOOSE(1,A1:A3)*2)",
+        "=SUM(IFERROR(A1:A3,0)*2)",
+    ];
+    let mut cells = vec![(0, 0, "1"), (1, 0, "2"), (2, 0, "3")];
+    for (i, f) in formulas.iter().enumerate() {
+        cells.push((i as u64, 3, f));
+    }
+    cells.push((7, 3, "=SUM(IF(A1>0,1,2)*2)"));
+    let path = book(dir.path(), "ranges.xlsx", &cells);
+    for i in 0..formulas.len() {
+        assert!(
+            array_in(&path, i as u64, 3).is_some_and(|a| a.dynamic),
+            "{} must be stored as an array formula",
+            formulas[i]
+        );
+    }
+    assert!(array_in(&path, 7, 3).is_none(), "scalar IF stays plain");
+}
+
+#[test]
 fn single_cell_dynamic_array_from_a_file_stays_an_array_on_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dyn-in.xlsx");
