@@ -6,6 +6,7 @@ use crate::datefmt::iso8601_to_serial;
 use crate::opc::{xml_err, xml_reader, Package};
 use crate::reader::BookShared;
 use crate::shift::{shared_formula_shift, strip_xlfn};
+use crate::sst::Lookup;
 use crate::store::{unkey, Cell, FormulaRef, SheetData, StringPool, CHUNK, EMPTY};
 use crate::util::{decode_text, parse_cell_ref, utf16_len};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -41,7 +42,7 @@ pub(crate) enum LoadErr {
 }
 
 impl LoadErr {
-    fn from_core(e: &CoreError) -> LoadErr {
+    pub(crate) fn from_core(e: &CoreError) -> LoadErr {
         match e {
             CoreError::Cancelled => LoadErr::Cancelled,
             CoreError::Unsupported(s) => LoadErr::Unsupported(s.clone()),
@@ -617,6 +618,8 @@ struct Parser<'a> {
     too_long: u64,
     truncated: u64,
     bad_sst: u64,
+    /// This loader's copy of the published shared-string blocks (lock-free lookups).
+    sst_cache: Vec<Arc<[u32]>>,
     /// Cells skipped because their reference or row was malformed or outside the grid.
     bad_cells: u64,
     /// Set by `begin_row` when the row element itself is unusable; its cells without an explicit
@@ -703,6 +706,7 @@ impl<'a> Parser<'a> {
             too_long: 0,
             truncated: 0,
             bad_sst: 0,
+            sst_cache: Vec::new(),
             bad_cells: 0,
             skip_row: false,
             pending_deps: Vec::new(),
@@ -862,7 +866,7 @@ impl<'a> Parser<'a> {
             ));
         }
         // With an incomplete shared-string table (budget) the missing ids are expected.
-        if self.bad_sst > 0 && self.book.sst_complete {
+        if self.bad_sst > 0 && !self.book.sst.budget_stopped() {
             w.push(format!(
                 "sheet '{}': {} cells reference missing shared strings",
                 self.sheet.name, self.bad_sst
@@ -1135,9 +1139,21 @@ impl<'a> Parser<'a> {
             CellT::N => Cell::Empty,
             CellT::S if self.has_v => {
                 let idx = attr_u32(self.v.trim_ascii());
-                match idx.and_then(|i| self.book.sst.get(i as usize)) {
-                    Some(&id) => Cell::Text(id),
-                    None => {
+                let hit = idx.map(|i| {
+                    self.book
+                        .sst
+                        .get(i as usize, &mut self.sst_cache, &self.cancel)
+                });
+                match hit {
+                    Some(Lookup::Id(id)) => Cell::Text(id),
+                    // The shared strings are cut short (still parsing, then ended) by the
+                    // memory budget: the rest of the sheet cannot be shown, as if the budget
+                    // had refused this row.
+                    Some(Lookup::Missing) if self.book.sst.budget_stopped() => {
+                        return Err(Stop::Budget)
+                    }
+                    Some(Lookup::Failed(e)) => return Err(Stop::Core(e.to_core())),
+                    Some(Lookup::Missing) | None => {
                         self.bad_sst += 1;
                         Cell::Empty
                     }
