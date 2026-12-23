@@ -3417,6 +3417,125 @@ fn only_an_empty_column_is_converted() {
     assert_eq!(text(&doc, S0, 1, 2), "");
 }
 
+/// Formulas are recognised as the entry rules do (a leading `=`; `+A3*B3` and a leading
+/// space are not formulas in this app, so they only grow the table), and the typed cell is
+/// rewritten with the same canonical text as the filled rows.
+#[test]
+fn calculated_column_uses_entry_rules_and_canonical_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_ready(&qty_price_book(dir.path(), None));
+    set(&mut doc, S0, 2, 2, "=a3*b3");
+    let t = doc.tables()[0].clone();
+    assert_eq!(t.columns[2].formula.as_deref(), Some("A2*B2"));
+    for (i, want) in ["=A2*B2", "=A3*B3", "=A4*B4"].iter().enumerate() {
+        assert_eq!(formula_text(&doc, 1 + i as u64, 2), *want);
+    }
+    // Still one undo step, typed cell included.
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].columns.len(), 2);
+    for row in 0..4 {
+        assert_eq!(text(&doc, S0, row, 2), "", "row {row}");
+    }
+    for typed in ["+A3*B3", " =A3*B3"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = open_ready(&qty_price_book(dir.path(), None));
+        set(&mut doc, S0, 2, 2, typed);
+        let t = doc.tables()[0].clone();
+        assert_eq!(t.columns.len(), 3, "{typed}");
+        assert_eq!(t.columns[2].formula, None, "{typed}");
+        assert_eq!(text(&doc, S0, 1, 2), "", "{typed}");
+    }
+}
+
+/// A long table is filled as calculated blocks, not one edit per row; the values are right,
+/// the typed cell keeps its own edit, and one undo takes it all back.
+#[test]
+fn long_calculated_column_is_filled_in_bulk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.xlsx");
+    let n = 10_050u64;
+    let t = lt((0, 0, n, 1), &[("Qty", None), ("Price", None)], 0);
+    let mut rows: Vec<Vec<Option<C>>> = vec![vec![None]];
+    rows.extend((1..=n).map(|i| vec![Some(C::Num(i as f64)), Some(C::Num(2.0))]));
+    write_book(&path, vec![("S", rows)], &[], std::slice::from_ref(&t));
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 5, 2, "=A6*B6");
+    assert_eq!(doc.tables()[0].columns[2].formula.as_deref(), Some("A2*B2"));
+    for row in [1, 5, 6, n] {
+        expect(&mut doc, S0, row, 2, &(2 * (row as u32)).to_string());
+    }
+    assert_eq!(formula_text(&doc, 1, 2), "=A2*B2");
+    assert_eq!(formula_text(&doc, n, 2), format!("=A{}*B{}", n + 1, n + 1));
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].columns.len(), 2);
+    for row in [1, 5, 6, n] {
+        assert_eq!(text(&doc, S0, row, 2), "");
+    }
+}
+
+/// Rows inserted inside a table get the calculated column's formula (also at the first data
+/// row), as one undo step with the insert; outside the data rows nothing is filled.
+#[test]
+fn inserted_table_rows_get_the_calculated_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let t = lt(
+        (0, 0, 3, 2),
+        &[("Qty", None), ("Price", None), ("Total", Some("A2*B2"))],
+        0,
+    );
+    let row = |q: f64, p: f64, f: &'static str, v: f64| {
+        vec![Some(C::Num(q)), Some(C::Num(p)), Some(C::F(f, Some(v)))]
+    };
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None],
+                row(1.0, 10.0, "A2*B2", 10.0),
+                row(2.0, 20.0, "A3*B3", 40.0),
+                row(3.0, 30.0, "A4*B4", 90.0),
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    // In the middle.
+    doc.insert_rows(S0, 2, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    assert_eq!(formula_text(&doc, 2, 2), "=A3*B3");
+    assert_eq!(formula_text(&doc, 3, 2), "=A4*B4"); // the old row 3, moved down
+    set(&mut doc, S0, 2, 0, "4");
+    set(&mut doc, S0, 2, 1, "5");
+    expect(&mut doc, S0, 2, 2, "20");
+    assert!(doc.undo());
+    assert!(doc.undo());
+    assert!(doc.undo()); // the insert, as one step with the fill
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    assert_eq!(text(&doc, S0, 2, 2), "40");
+    // At the first data row.
+    doc.insert_rows(S0, 1, 2).unwrap();
+    settle(&mut doc);
+    for r in [1, 2] {
+        assert_eq!(formula_text(&doc, r, 2), format!("=A{}*B{}", r + 1, r + 1));
+    }
+    assert_eq!(doc.tables()[0].columns[2].formula.as_deref(), Some("A2*B2"));
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    assert_eq!(formula_text(&doc, 1, 2), "=A2*B2");
+    // Below the table: not a table row, nothing is filled.
+    doc.insert_rows(S0, 4, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 4, 2), "");
+}
+
 // ---------------------------------------------------------------- paste and fill grow tables
 
 const CALC: &str = "Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]";

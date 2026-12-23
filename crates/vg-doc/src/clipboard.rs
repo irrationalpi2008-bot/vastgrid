@@ -794,6 +794,9 @@ impl Document {
                 "pasting {n} cells (limit {MAX_CELL_OP})"
             )));
         }
+        for cell in &clip.cells {
+            crate::check_cell_text(&cell.input)?;
+        }
         let dest = dest_range(target, pr, pc)?;
         // A paste next to a table grows it (not "Formats": nothing new is written).
         let growth = (mode != PasteMode::Formats)

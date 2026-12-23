@@ -161,6 +161,13 @@ pub struct XlsxSheet {
     /// Merged ranges and whole-column / whole-row styles, stored when the load ends.
     layout: Mutex<Layout>,
     truncated: OnceLock<BudgetStop>,
+    /// Cells holding rich text: [`rich_key`] -> entry of `book.sst.rich`.
+    rich: Mutex<rustc_hash::FxHashMap<u64, u32>>,
+}
+
+#[inline]
+fn rich_key(row: u32, col: u32) -> u64 {
+    ((row as u64) << 32) | col as u64
 }
 
 impl XlsxSheet {
@@ -179,6 +186,7 @@ impl XlsxSheet {
             kept: Mutex::new(SheetKeep::default()),
             layout: Mutex::new(Layout::default()),
             truncated: OnceLock::new(),
+            rich: Mutex::new(Default::default()),
         }
     }
 
@@ -344,6 +352,21 @@ fn to_raw<'p>(v: u64, pool: &'p StringPool) -> Raw<'p> {
 }
 
 impl TableSource for XlsxSheet {
+    fn has_rich_text(&self) -> bool {
+        self.book.sst.rich.any()
+    }
+
+    fn rich_text(&self, row: Row, col: Col) -> Option<Arc<str>> {
+        if !self.book.sst.rich.any() {
+            return None;
+        }
+        let id = *self
+            .rich
+            .lock()
+            .get(&rich_key(u32::try_from(row).ok()?, col))?;
+        self.book.sst.rich.get(id)
+    }
+
     fn info(&self) -> TableInfo {
         // A load that ended in an error is incomplete: rows stay inexact for good, so consumers
         // never mistake a truncated sheet for the whole one (the error is in `load_error`,
@@ -788,6 +811,8 @@ struct Parser<'a> {
     batch_reserved: usize,
     /// The budget refused a new string while parsing the current cell.
     pool_refused: bool,
+    /// Formatted runs of the current inline string.
+    runs: crate::rich::RunCollector,
 }
 
 /// What loading a sheet found that the writer can carry over.
@@ -912,6 +937,7 @@ impl<'a> Parser<'a> {
             dim_rows: None,
             batch_bytes: 0,
             batch_reserved: 0,
+            runs: Default::default(),
             pool_refused: false,
         }
     }
@@ -1001,6 +1027,10 @@ impl<'a> Parser<'a> {
                 // Character data is used as is (entities are resolved later, per cell), so no
                 // reader is needed; a reader would also strip a leading byte order mark.
                 Kind::Text => {
+                    if self.runs.capturing() {
+                        let t = BytesText::from_escaped(String::from_utf8_lossy(bytes));
+                        self.runs.feed(&Event::Text(t));
+                    }
                     if self.cf_cap.is_some() {
                         let t = BytesText::from_escaped(String::from_utf8_lossy(bytes));
                         self.event(Event::Text(t))?;
@@ -1009,6 +1039,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Kind::CData => {
+                    if self.runs.capturing() {
+                        let t = BytesCData::new(String::from_utf8_lossy(bytes));
+                        self.runs.feed(&Event::CData(t));
+                    }
                     if self.cf_cap.is_some() {
                         let t = BytesCData::new(String::from_utf8_lossy(bytes));
                         self.event(Event::CData(t))?;
@@ -1053,6 +1087,9 @@ impl<'a> Parser<'a> {
 
     /// Handles one XML event.
     fn event(&mut self, ev: Event<'_>) -> PResult {
+        if self.in_cell && self.has_is && self.rph == 0 {
+            self.runs.feed(&ev);
+        }
         if self.cf_cap.is_some() {
             // An abandoned capture (malformed or truncated input) falls through: the event
             // that ended it is handled like any other, so nothing after it is missed.
@@ -1298,6 +1335,7 @@ impl<'a> Parser<'a> {
             b"is" if self.in_cell => {
                 self.has_is = true;
                 self.is.clear();
+                self.runs.reset();
             }
             b"t" if self.in_cell && self.has_is && !empty => self.cap = Cap::IsT,
             b"rPh" if !empty => self.rph += 1,
@@ -1588,6 +1626,13 @@ impl<'a> Parser<'a> {
 
     /// Interns a cell's text within the memory budget. When the budget refuses it, the cell is
     /// left empty and `end_cell` stops the load (the batch is discarded).
+    /// Remembers that the text cell at (`row`, `col`) holds rich-text entry `rid`.
+    fn keep_rich(&mut self, row: u32, col: u32, rid: u32) {
+        if self.book.sst.rich.admit_cell() {
+            self.sheet.rich.lock().insert(rich_key(row, col), rid);
+        }
+    }
+
     fn text_cell(&mut self, s: String) -> Cell {
         let id = self.book.budget.intern(&mut self.book.pool.write(), &s);
         match id {
@@ -1633,7 +1678,16 @@ impl<'a> Parser<'a> {
                         .get(i as usize, &mut self.sst_cache, &self.cancel)
                 });
                 match hit {
-                    Some(Lookup::Id(id)) => Cell::Text(id),
+                    Some(Lookup::Id(id)) => {
+                        if self.book.sst.rich.any() {
+                            match idx.and_then(|i| self.book.sst.rich.for_sst(i)) {
+                                Some(crate::rich::NOT_KEPT) => self.book.sst.rich.note_dropped(),
+                                Some(rid) => self.keep_rich(row, col, rid),
+                                None => {}
+                            }
+                        }
+                        Cell::Text(id)
+                    }
                     // The shared strings are cut short (still parsing, then ended) by the
                     // memory budget: the rest of the sheet cannot be shown, as if the budget
                     // had refused this row.
@@ -1674,7 +1728,14 @@ impl<'a> Parser<'a> {
             CellT::E => Cell::Empty,
             CellT::Inline if self.has_is => {
                 let s = decode_text(&self.is);
-                self.text_cell(s)
+                let cell = self.text_cell(s);
+                if matches!(cell, Cell::Text(_)) && self.runs.formatted {
+                    match self.runs.runs().and_then(|r| self.book.sst.rich.add(r)) {
+                        Some(rid) => self.keep_rich(row, col, rid),
+                        None => self.book.sst.rich.note_dropped(),
+                    }
+                }
+                cell
             }
             CellT::Inline if self.has_v => {
                 let s = decode_text(&self.v);

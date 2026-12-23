@@ -112,7 +112,14 @@ impl Document {
                 };
                 if empty(area) && free(area) {
                     let in_data = r >= tr.r0 + t.header_rows as u64;
-                    let calc = in_data && input.trim_start().starts_with('=');
+                    // A formula as the entry rules see it (`+A3*B3` and `-A3` are formulas too).
+                    let calc = in_data
+                        && matches!(
+                            self.shared
+                                .backend
+                                .parse_entry(input, self.shared.date_system()),
+                            vg_numfmt::Entry::Formula(_)
+                        );
                     return Some(Growth::Col { table: i, calc });
                 }
             }
@@ -183,7 +190,11 @@ impl Document {
         // A formula typed right of the table makes the new column a calculated column: the
         // formula, shifted to every data row as Fill Down does (plain references stay
         // plain). Skipped as a whole when a row's shifted formula is not valid.
+        // Long tables are filled as calculated blocks (two, around the typed cell) instead
+        // of one edit per row.
         let mut calc_fill: Vec<(Row, String)> = Vec::new();
+        let mut calc_blocks: Vec<crate::shared::Block> = Vec::new();
+        let mut typed_canonical: Option<String> = None;
         if calc_col {
             let typed = self
                 .shared
@@ -200,15 +211,44 @@ impl Document {
                         .backend
                         .shift_formula(&body, row as i64 - at.0 as i64, 0)
                 };
-                let rows: Result<Vec<(Row, String)>, String> = (first..=last)
-                    .filter(|&row| row != at.0)
-                    .map(|row| shift(row).map(|f| (row, f)))
-                    .collect();
-                if let (Ok(rows), Ok(stored)) = (rows, shift(first)) {
-                    if let Some(c) = nt.columns.last_mut() {
-                        c.formula = Some(stored);
+                if let (Ok(stored), Ok(canon)) = (shift(first), shift(at.0)) {
+                    let bulk = last - first >= crate::BLOCK_MIN_ROWS;
+                    let spans = [(first, at.0.saturating_sub(1)), (at.0 + 1, last)];
+                    let mut ok = true;
+                    for &(r0, r1) in spans.iter().filter(|(r0, r1)| r0 <= r1 && *r0 != at.0) {
+                        if bulk {
+                            match shift(r0) {
+                                Ok(anchor) => calc_blocks.push(crate::shared::Block {
+                                    range: CellRange {
+                                        r0,
+                                        c0: at.1,
+                                        r1,
+                                        c1: at.1,
+                                    },
+                                    anchor,
+                                }),
+                                Err(_) => ok = false,
+                            }
+                        } else {
+                            for row in r0..=r1 {
+                                match shift(row) {
+                                    Ok(f) => calc_fill.push((row, f)),
+                                    Err(_) => ok = false,
+                                }
+                            }
+                        }
                     }
-                    calc_fill = rows;
+                    if ok {
+                        if let Some(c) = nt.columns.last_mut() {
+                            c.formula = Some(stored);
+                        }
+                        if canon != body {
+                            typed_canonical = Some(canon);
+                        }
+                    } else {
+                        calc_fill.clear();
+                        calc_blocks.clear();
+                    }
                 }
             }
         }
@@ -223,6 +263,16 @@ impl Document {
             }));
             self.apply(&cmd, true);
             self.after_apply(&cmd, true);
+            out.push(cmd);
+        }
+        for block in calc_blocks {
+            let cmd = Command::Block {
+                sheet,
+                block,
+                removed: Vec::new(),
+                add: true,
+            };
+            self.apply(&cmd, true);
             out.push(cmd);
         }
         // Cells: the calculated columns of a new row, the header name of a new column.
@@ -297,6 +347,17 @@ impl Document {
                 },
             );
         }
+        if let Some(f) = typed_canonical {
+            put(
+                at,
+                CellEdit {
+                    input: format!("={f}").into(),
+                    value: Value::Empty,
+                    formula: true,
+                    array: None,
+                },
+            );
+        }
         if let Some((cell, name)) = header_text {
             let plain = matches!(
                 self.shared.backend.parse_entry(&name, self.shared.date_system()),
@@ -326,6 +387,106 @@ impl Document {
             out.push(cmd);
         }
         Ok(out)
+    }
+}
+
+impl Document {
+    /// After rows `at..at + n` were inserted (the structure change is applied): fills the
+    /// calculated columns of every table that grew by them, as Excel does. The cells are
+    /// written from the column's stored formula (for the table's first data row), shifted
+    /// per row; tables over [`BLOCK_MIN_ROWS`] inserted rows get a calculated block instead.
+    /// The applied commands are returned to be recorded with the structure change.
+    pub(crate) fn fill_inserted_table_rows(
+        &mut self,
+        sheet: SheetId,
+        before: &[ListObject],
+        at: Row,
+        n: u64,
+    ) -> Vec<Command> {
+        let mut out = Vec::new();
+        let Some(grid) = self.shared.sheet(sheet) else {
+            return out;
+        };
+        let last = at + n - 1;
+        let tables = self.tables.clone();
+        for (t, old) in tables
+            .iter()
+            .zip(before)
+            .filter(|(t, o)| t.sheet == sheet && o.sheet == sheet)
+        {
+            // Grown by the insert, with every new row a data row.
+            let Some((first, last_data)) = t.data_rows() else {
+                continue;
+            };
+            if t.range.r1 != old.range.r1 + n || at < first || last > last_data {
+                continue;
+            }
+            for (i, c) in t.columns.iter().enumerate() {
+                let Some(f) = c
+                    .formula
+                    .as_deref()
+                    .map(str::trim)
+                    .map(|f| f.strip_prefix('=').unwrap_or(f))
+                    .filter(|f| !f.is_empty())
+                else {
+                    continue;
+                };
+                let col = t.range.c0 + i as Col;
+                let shift = |row: Row| {
+                    self.shared
+                        .backend
+                        .shift_formula(f, row as i64 - first as i64, 0)
+                };
+                if n > crate::BLOCK_MIN_ROWS {
+                    if let Ok(anchor) = shift(at) {
+                        let cmd = Command::Block {
+                            sheet,
+                            block: crate::shared::Block {
+                                range: CellRange {
+                                    r0: at,
+                                    c0: col,
+                                    r1: last,
+                                    c1: col,
+                                },
+                                anchor,
+                            },
+                            removed: Vec::new(),
+                            add: true,
+                        };
+                        self.apply(&cmd, true);
+                        out.push(cmd);
+                    }
+                    continue;
+                }
+                let data = grid.data();
+                let rows: Result<Vec<Change>, String> = (at..=last)
+                    .map(|row| {
+                        shift(row).map(|f| Change {
+                            key: (row, col),
+                            old: data.edit(row, col).cloned(),
+                            new: Some(CellEdit {
+                                input: format!("={f}").into(),
+                                value: Value::Empty,
+                                formula: true,
+                                array: None,
+                            }),
+                            old_fmt: data.overlay.fmt.get(&(row, col)).cloned(),
+                            new_fmt: data.overlay.fmt.get(&(row, col)).cloned(),
+                        })
+                    })
+                    .collect();
+                if let Ok(changes) = rows {
+                    let cmd = Command::Cells {
+                        sheet,
+                        changes,
+                        appended: (data.overlay.appended, data.overlay.appended),
+                    };
+                    self.apply(&cmd, true);
+                    out.push(cmd);
+                }
+            }
+        }
+        out
     }
 }
 

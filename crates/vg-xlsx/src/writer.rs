@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vg_core::{
     BorderStyle, Borders, Cancel, CellRange, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign,
-    ListObject, OutCell, Raw, Result, Row, SheetFeed, StyleId, StyleSheet, TableSource, Underline,
-    VAlign, DEFAULT_FONT_HALF_PTS, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
+    ListObject, OutCell, Raw, Result, Row, SheetFeed, SheetState, StyleId, StyleSheet, TableSource,
+    Underline, VAlign, DEFAULT_FONT_HALF_PTS, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
 };
 
 /// What a successful write produced.
@@ -567,6 +567,9 @@ struct Sst {
     map: FxHashMap<Box<str>, u32>,
     /// Approximate heap bytes held by `map`; deduplication stops past [`SST_DEDUPE_BYTES`].
     map_bytes: usize,
+    /// Rich-text items (inner XML of the `<si>`) -> index, kept in full (the number of rich
+    /// items is bounded at read time, see `crate::rich`).
+    rich: FxHashMap<Box<str>, u32>,
     unique: u32,
     count: u64,
 }
@@ -581,9 +584,27 @@ impl Sst {
             file: BufWriter::with_capacity(1 << 16, f),
             map: FxHashMap::default(),
             map_bytes: 0,
+            rich: FxHashMap::default(),
             unique: 0,
             count: 0,
         })
+    }
+
+    /// Adds the shared-string item made of the formatted runs `runs` (inner XML of `<si>`).
+    fn add_rich(&mut self, runs: &str) -> io::Result<u32> {
+        self.count += 1;
+        if let Some(&i) = self.rich.get(runs) {
+            return Ok(i);
+        }
+        let id = self.unique;
+        self.unique += 1;
+        if self.rich.len() < crate::rich::MAX_ENTRIES {
+            self.rich.insert(runs.into(), id);
+        }
+        self.file.write_all(b"<si>")?;
+        self.file.write_all(runs.as_bytes())?;
+        self.file.write_all(b"</si>")?;
+        Ok(id)
     }
 
     fn add(&mut self, s: &str) -> io::Result<u32> {
@@ -674,6 +695,10 @@ struct Writer<'a> {
     keep: Option<&'a KeptParts>,
     /// Output sheet numbers (1-based) written with legacy comments.
     commented: Vec<(usize, usize)>,
+    /// The feed being written when it may hold rich text, and the feed's number of the row
+    /// being written (None: write plain text, e.g. for a table header row).
+    rich_feed: Option<&'a dyn SheetFeed>,
+    rich_row: Option<u64>,
 }
 
 /// Entry options: `est_bytes` is the expected uncompressed size (ZIP64 fields and parallel
@@ -1179,6 +1204,8 @@ impl Writer<'_> {
                 .any(|t| t.header_rows > 0 && t.range.r0 == row1 - 1)
         {
             fixed = self.table_headers(row1 - 1, cells);
+            // A table header is written as its column name: no rich text there.
+            self.rich_row = None;
             &fixed[..]
         } else {
             cells
@@ -1320,8 +1347,17 @@ impl Writer<'_> {
                 return Ok(());
             }
             Raw::Text(s) => {
-                let s = self.limit_text(s, row1 - 1, c);
-                let idx = self.sst.add(&s)?;
+                let rich = match (self.rich_feed, self.rich_row) {
+                    (Some(f), Some(r)) if s.len() <= MAX_CELL_CHARS => f.rich_text(r, c),
+                    _ => None,
+                };
+                let idx = match rich {
+                    Some(runs) => self.sst.add_rich(&runs)?,
+                    None => {
+                        let s = self.limit_text(s, row1 - 1, c);
+                        self.sst.add(&s)?
+                    }
+                };
                 self.cell_open(row1, c, style, Some("s"));
                 self.buf.extend_from_slice(b"<v>");
                 self.buf
@@ -1495,6 +1531,8 @@ fn write_inner(
         table_parts: Vec::new(),
         keep: book.keep,
         commented: Vec::new(),
+        rich_feed: None,
+        rich_row: None,
     };
     w.styles.dxfs = match book.keep {
         Some(k) if k.any_cond_formats() || book.tables.iter().any(ListObject::uses_dxfs) => {
@@ -1526,10 +1564,12 @@ fn write_inner(
         w.load_layout(*feed);
         w.begin_part()?;
         let mut err: Option<CoreError> = None;
-        let res = feed.for_each_row(cancel, &mut |_, cells| {
+        w.rich_feed = feed.has_rich_text().then_some(*feed);
+        let res = feed.for_each_row(cancel, &mut |feed_row, cells| {
             if err.is_some() {
                 return;
             }
+            w.rich_row = Some(feed_row);
             if w.done_rows % 4096 == 0 {
                 if cancel.is_cancelled() {
                     err = Some(CoreError::Cancelled);
@@ -1637,13 +1677,40 @@ fn write_inner(
     } else {
         wb.extend_from_slice(b"<workbookPr/>");
     }
-    wb.extend_from_slice(b"<bookViews><workbookView activeTab=\"0\"/></bookViews><sheets>");
+    // Split parts of one feed share its state. The active tab must be a visible sheet.
+    let state_of = |s: &SheetOut| {
+        book.sheets
+            .get(s.feed)
+            .map_or(SheetState::Visible, |f| f.state())
+    };
+    let first_visible = w
+        .sheets
+        .iter()
+        .position(|s| state_of(s) == SheetState::Visible);
+    // Excel needs one visible sheet (it repairs the file otherwise): when every sheet is
+    // hidden, the first is written visible.
+    let active = first_visible.unwrap_or(0);
+    let force_visible = first_visible.is_none() && !w.sheets.is_empty();
+    if force_visible {
+        let name = w.sheets[0].name.clone();
+        w.warn(format!(
+            "every sheet was hidden; '{name}' is saved visible (Excel needs one visible sheet)"
+        ));
+    }
+    wb.extend_from_slice(
+        format!("<bookViews><workbookView activeTab=\"{active}\"/></bookViews><sheets>").as_bytes(),
+    );
     for (i, s) in w.sheets.iter().enumerate() {
         wb.extend_from_slice(b"<sheet name=\"");
         push_xml_attr(&mut wb, &s.name);
-        wb.extend_from_slice(
-            format!("\" sheetId=\"{}\" r:id=\"rId{}\"/>", i + 1, i + 1).as_bytes(),
-        );
+        wb.extend_from_slice(format!("\" sheetId=\"{}\"", i + 1).as_bytes());
+        match state_of(s) {
+            _ if force_visible && i == 0 => {}
+            SheetState::Visible => {}
+            SheetState::Hidden => wb.extend_from_slice(b" state=\"hidden\""),
+            SheetState::VeryHidden => wb.extend_from_slice(b" state=\"veryHidden\""),
+        }
+        wb.extend_from_slice(format!(" r:id=\"rId{}\"/>", i + 1).as_bytes());
     }
     wb.extend_from_slice(b"</sheets>");
     // External links of the opened file, parts verbatim: formulas keep their `[n]`.

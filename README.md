@@ -161,6 +161,20 @@ shaping of complex scripts).
 - The XLSX memory budget (`ReadOptions::memory_budget`) is on by default at 2 GiB for the whole
   workbook: a sheet that does not fit is truncated at a row boundary and a warning says so (the
   truncated rows are also listed as lost when saving). `ReadOptions` can raise it or turn it off.
+- A cell holds at most 32,767 characters, counted in UTF-16 units as Excel does. Typing, pasting
+  or replacing text beyond that is refused with an error and changes nothing. A CSV field that
+  long is cut to the limit on load, as Excel does on import, and the cut is listed in the
+  warnings. XLSX text is never cut silently on save.
+- Sheets hidden or "very hidden" in an opened XLSX keep that state on save. Neither has a tab and
+  there is no Unhide command yet, so a hidden sheet stays out of reach (but is saved); the app
+  opens on the first sheet that has a tab.
+- Rich text (bold, colour, font runs inside a cell) is kept for cells you do not edit, in
+  shared and inline strings; an edited cell becomes plain text. At most 50,000 distinct rich
+  strings (16 MiB of formatting, 500,000 cells) are kept per workbook, and runs over 8 KiB each
+  or 64 KiB per string are not; whatever does not fit is saved as plain text and the save warning
+  counts it. Phonetic (furigana) runs are not kept.
+- LET and LAMBDA parameter names are shown as typed and written with Excel's `_xlpm.` prefix on
+  save (including inside MAP, REDUCE, SCAN, BYROW, BYCOL and MAKEARRAY lambdas).
 - Copy and cut of up to 100,000 cells are built on the UI thread (so formulas and formats can be
   pasted back); larger copies are built on a worker as plain text.
 - The first rows of a big XLSX appear without waiting for all of its shared strings: a sheet waits

@@ -93,6 +93,27 @@ struct Index {
     stray: AtomicBool,
     /// First invalid UTF-8 byte seen while indexing a file guessed to be UTF-8 (`u64::MAX` = none).
     bad_utf8: AtomicU64,
+    /// A field longer than a cell holds was cut when read (set once, with its warning).
+    cut_field: AtomicBool,
+}
+
+/// Longest text a cell holds, in UTF-16 units (Excel truncates longer CSV fields on import).
+const MAX_FIELD_UNITS: usize = vg_core::MAX_CELL_CHARS;
+
+/// `s` cut to at most [`MAX_FIELD_UNITS`] UTF-16 units, at a character boundary; None when it
+/// fits. Strings of at most that many bytes cannot exceed it, so the common case is O(1).
+fn clip_units(s: &str) -> Option<&str> {
+    if s.len() <= MAX_FIELD_UNITS {
+        return None;
+    }
+    let mut units = 0usize;
+    for (i, c) in s.char_indices() {
+        units += c.len_utf16();
+        if units > MAX_FIELD_UNITS {
+            return Some(&s[..i]);
+        }
+    }
+    None
 }
 
 impl Index {
@@ -109,6 +130,16 @@ impl Index {
             warnings: Mutex::new(Vec::new()),
             stray: AtomicBool::new(false),
             bad_utf8: AtomicU64::new(u64::MAX),
+            cut_field: AtomicBool::new(false),
+        }
+    }
+    /// Notes the first cut field (a warning for the user, once).
+    fn note_cut(&self) {
+        if !self.cut_field.swap(true, Ordering::AcqRel) {
+            self.warn(format!(
+                "text longer than {MAX_FIELD_UNITS} characters was cut to that length, as Excel \
+                 does when it imports a CSV file"
+            ));
         }
     }
     /// Records run-state facts readers need while indexing continues.
@@ -415,7 +446,27 @@ fn valid_byte(b: u8) -> bool {
 
 /// Converts raw field bytes into a cell: empty = Raw::Empty, else UTF-8 text (lossy repair).
 #[inline]
-pub(crate) fn to_raw(raw: &[u8], quote: u8) -> Raw<'_> {
+fn to_raw<'b>(raw: &'b [u8], quote: u8, idx: &Index) -> Raw<'b> {
+    match to_raw_uncut(raw, quote) {
+        Raw::Text(Cow::Borrowed(s)) => match clip_units(s) {
+            Some(cut) => {
+                idx.note_cut();
+                Raw::Text(Cow::Borrowed(cut))
+            }
+            None => Raw::Text(Cow::Borrowed(s)),
+        },
+        Raw::Text(Cow::Owned(mut s)) => {
+            if let Some(n) = clip_units(&s).map(str::len) {
+                idx.note_cut();
+                s.truncate(n);
+            }
+            Raw::Text(Cow::Owned(s))
+        }
+        other => other,
+    }
+}
+
+fn to_raw_uncut(raw: &[u8], quote: u8) -> Raw<'_> {
     if raw.is_empty() {
         return Raw::Empty;
     }
@@ -1075,6 +1126,20 @@ impl Inner {
 }
 
 impl TableSource for CsvTable {
+    fn read_notes(&self) -> Vec<String> {
+        self.inner
+            .idx
+            .cut_field
+            .load(Ordering::Acquire)
+            .then(|| {
+                format!(
+                    "text longer than {MAX_FIELD_UNITS} characters (cut to that length, as \
+                     Excel does when it imports a CSV file)"
+                )
+            })
+            .into_iter()
+            .collect()
+    }
     fn info(&self) -> TableInfo {
         let i = &self.inner;
         let done = i.idx.is_done();
@@ -1147,7 +1212,7 @@ impl TableSource for CsvTable {
             cells.resize(width, Raw::Empty);
             let (next, nf) = for_each_field(buf, pos, d, |i, raw| {
                 if i >= cols.start && i < cols.end {
-                    cells[(i - cols.start) as usize] = to_raw(raw, d.quote);
+                    cells[(i - cols.start) as usize] = to_raw(raw, d.quote, &inner.idx);
                 }
                 true
             });
@@ -1181,7 +1246,7 @@ impl TableSource for CsvTable {
             let mut cell = Raw::Empty;
             let (next, _) = for_each_field(buf, pos, d, |i, raw| {
                 if i == col {
-                    cell = to_raw(raw, d.quote);
+                    cell = to_raw(raw, d.quote, &inner.idx);
                     false
                 } else {
                     true
