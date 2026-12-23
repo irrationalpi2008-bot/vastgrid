@@ -710,6 +710,72 @@ fn csv_formatted_budgets() {
     dir.close();
 }
 
+/// Scrolling a sheet with 300,000 merged cells (an XLSX written with that many `<mergeCell>`s)
+/// stays within the frame budget: merges are looked up by index, not scanned per frame.
+#[test]
+fn xlsx_many_merges_budgets() {
+    use vg_core::{CellRange, SheetId};
+    use vg_doc::{DocEvent, Document, JobResult, SaveFormat, SaveScope};
+    let _serial = serial();
+    let n: u64 = env_u64("VG_BUDGET_MERGES", 300_000);
+    let frames = env_u64("VG_BUDGET_FRAMES", 300) as usize;
+    let dir = ScratchDir::new();
+    let path = dir.path().join("merges.xlsx");
+    {
+        let mut doc = Document::new_empty(std::sync::Arc::new(vg_core::NoopNotifier));
+        let tsv: String = (0..n).map(|i| format!("row {i}\n")).collect();
+        doc.paste_tsv(SheetId(0), (0, 0), &tsv).expect("paste");
+        vg_doc::testkit::set_merges(
+            &doc,
+            SheetId(0),
+            (0..n)
+                .map(|i| CellRange {
+                    r0: i,
+                    c0: 0,
+                    r1: i,
+                    c1: 1,
+                })
+                .collect(),
+        );
+        let id = doc.save(&path, SaveFormat::Xlsx, SaveScope::WholeSheet);
+        let t = Instant::now();
+        'wait: loop {
+            for e in doc.poll() {
+                if let DocEvent::JobDone { id: i, result } = e {
+                    if i == id {
+                        assert!(matches!(result, JobResult::Saved(_)), "{result:?}");
+                        break 'wait;
+                    }
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(120), "save timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let (mut b, _s) = start(
+        Args {
+            file: Some(PathBuf::from(&path)),
+            demo: None,
+        },
+        "xlsx merges",
+    );
+    let wait = Instant::now();
+    while b.indexing() && wait.elapsed() < Duration::from_secs(120) {
+        b.frame();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    // Let the sheet finish loading (merges are read after the cells).
+    for _ in 0..50 {
+        b.frame();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let run = scroll_workload(&mut b, frames, 0x5eed_0005);
+    run.print("xlsx merges");
+    run.check("xlsx merges scrolling");
+    drop(b);
+    dir.close();
+}
+
 /// A temporary directory removed on drop (including during a panic) with retries: on Windows
 /// a file stays undeletable while a detached worker still maps it, and a 1 GB CSV must not
 /// be leaked silently nor turn a passing run into a failure.
