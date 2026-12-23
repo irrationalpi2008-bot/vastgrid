@@ -351,20 +351,6 @@ impl SaveFeed<'_> {
 }
 
 impl SaveFeed<'_> {
-    /// The column format of a sheet-wide column format (Select All): when every column, A to
-    /// XFD, has the same operations, a row's `<row s>` can include them (a reader applies it to
-    /// every empty cell of the row) and no cell is needed where a row and a column meet. With
-    /// fewer columns formatted, folding would format the row's other cells too.
-    fn common_col(&self) -> Option<&crate::overlay::LineStyle> {
-        let cols = &self.data.overlay.style.cols;
-        if cols.len() != vg_formula::MAX_COL as usize + 1 {
-            return None;
-        }
-        let mut it = cols.values();
-        let first = it.next()?;
-        it.all(|l| l.ops == first.ops).then_some(first)
-    }
-
     /// Rows and columns the user's cell formats and number formats reach (past the data they
     /// are written as empty cells; whole-column and whole-row formats are not cells). Like
     /// Excel's used range this is deliberate, and a CSV save writes the empty rows and columns
@@ -381,7 +367,7 @@ impl SaveFeed<'_> {
             cols = cols.max(c + 1);
         }
         // A row format and a column format meet in cells (past the data too) that carry both.
-        if !o.style.rows.is_empty() && !o.style.cols.is_empty() && self.common_col().is_none() {
+        if !o.style.rows.is_empty() && !o.style.cols.is_empty() {
             rows = rows.max(o.style.rows.keys().max().map_or(0, |r| r + 1));
             cols = cols.max(o.style.cols.keys().max().map_or(0, |c| c + 1));
         }
@@ -434,9 +420,21 @@ impl SheetFeed for SaveFeed<'_> {
                 }
             }
         }
-        for (&c, l) in &self.data.overlay.style.cols {
-            let base = by_col.get(&c).copied().unwrap_or(0);
-            by_col.insert(c, l.apply(base));
+        let layer = &self.data.overlay.style;
+        if let Some(all) = &layer.all {
+            // The whole sheet: a style on every column.
+            for c in 0..=vg_formula::MAX_COL as Col {
+                let base = by_col.get(&c).copied().unwrap_or(0);
+                by_col.insert(
+                    c,
+                    crate::overlay::apply_lines(None, layer.cols.get(&c), Some(all), base),
+                );
+            }
+        } else {
+            for (&c, l) in &layer.cols {
+                let base = by_col.get(&c).copied().unwrap_or(0);
+                by_col.insert(c, l.apply(base));
+            }
         }
         let mut runs: Vec<(Col, Col, StyleId)> = Vec::new();
         for (c, s) in by_col {
@@ -460,10 +458,12 @@ impl SheetFeed for SaveFeed<'_> {
                 by_row.insert(r, s);
             }
         }
-        let common = self.common_col();
+        // A row's `s` holds the sheet-wide operations too (a reader applies it to every empty
+        // cell of the row), but not the columns': those are written where they meet the row.
+        let all = self.data.overlay.style.all.as_ref();
         for (&r, l) in &self.data.overlay.style.rows {
             let base = by_row.get(&r).copied().unwrap_or(0);
-            by_row.insert(r, crate::overlay::apply_lines(Some(l), common, base));
+            by_row.insert(r, crate::overlay::apply_lines(Some(l), None, all, base));
         }
         by_row.into_iter().filter(|r| r.1 != 0).collect()
     }

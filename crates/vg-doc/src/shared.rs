@@ -239,8 +239,9 @@ impl DocShared {
             idx.indexed = 0;
             idx.ids.clear();
         }
-        for i in idx.indexed..sheet.xfs.len() {
-            idx.ids.entry(sheet.xfs[i].clone()).or_insert(i as StyleId);
+        let from = idx.indexed;
+        for (i, xf) in sheet.xfs.iter().enumerate().skip(from) {
+            idx.ids.entry(xf.clone()).or_insert(i as StyleId);
         }
         idx.indexed = sheet.xfs.len();
         if let Some(&id) = idx.ids.get(&xf) {

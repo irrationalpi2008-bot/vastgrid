@@ -150,6 +150,8 @@ pub struct StyleChange {
     pub cells: Vec<CellStyleChange>,
     pub cols: Vec<LineStyleChange<Col>>,
     pub rows: Vec<LineStyleChange<Row>>,
+    /// The sheet-wide operations (before, after).
+    pub all: Option<(Option<LineStyle>, Option<LineStyle>)>,
     pub merges: Option<MergeChange>,
 }
 
@@ -158,6 +160,7 @@ impl StyleChange {
         self.cells.is_empty()
             && self.cols.is_empty()
             && self.rows.is_empty()
+            && self.all.is_none()
             && self.merges.is_none()
     }
 }
@@ -190,6 +193,9 @@ pub fn apply_style_change(l: &mut StyleLayer, ch: &StyleChange, forward: bool) {
             None => l.rows.remove(r),
         };
     }
+    if let Some((old, new)) = &ch.all {
+        l.all = if forward { new.clone() } else { old.clone() };
+    }
     if let Some((old, new)) = &ch.merges {
         l.merges = if forward { new.clone() } else { old.clone() };
     }
@@ -218,6 +224,8 @@ enum Target {
     Cols(Col, Col),
     /// Whole rows `r0..=r1` (every column), view-independent (no view active).
     Rows(Row, Row),
+    /// The whole sheet (Select All): one entry.
+    All,
     /// Cells, by logical row.
     Cells(Vec<Row>, Col, Col),
 }
@@ -253,6 +261,14 @@ impl Document {
     fn target_of(&self, ctx: &Ctx, range: CellRange) -> Result<Target, DocError> {
         // Only a range that reaches the end of the sheet is a whole column / row; one that
         // just covers all the data (A1:C3 of a 3 x 3 sheet) is a plain range.
+        if range.r0 == 0
+            && range.r1 >= MAX_SHEET_ROW
+            && range.c0 == 0
+            && range.c1 >= MAX_SHEET_COL
+            && !ctx.has_view
+        {
+            return Ok(Target::All);
+        }
         if range.r0 == 0 && range.r1 >= MAX_SHEET_ROW {
             return Ok(Target::Cols(range.c0, range.c1));
         }
@@ -331,6 +347,15 @@ impl Document {
                     if (c0..=c1).contains(&c) {
                         ch.cells.push(((r, c), Some(s), Some(op.resolve(s))));
                     }
+                }
+            }
+            Target::All => {
+                let op = LineOp::new(kind.clone(), &self.shared);
+                let old = layer.all.clone();
+                let new = old.clone().unwrap_or_default().then(op.clone());
+                ch.all = Some((old, Some(new)));
+                for (&k, &s) in &layer.cells {
+                    ch.cells.push((k, Some(s), Some(op.resolve(s))));
                 }
             }
             Target::Rows(r0, r1) => {
@@ -498,6 +523,7 @@ impl Document {
                     || l.cells.values().any(|&id| id != 0)
                     || !l.cols.is_empty()
                     || !l.rows.is_empty()
+                    || l.all.is_some()
                     || !st.data.merges().is_empty()
             })
         })

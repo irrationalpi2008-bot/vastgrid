@@ -972,3 +972,58 @@ fn select_all_and_a_bold_row_make_no_per_cell_entries_in_the_save_feed() {
     assert_eq!(row, 0);
     assert!(x.bold && x.font_size == 24, "{x:?}");
 }
+
+#[test]
+fn many_select_all_operations_stay_one_entry_each() {
+    let mut d = doc(50, 20);
+    let t = Instant::now();
+    for i in 0..100u16 {
+        d.set_style(
+            S0,
+            rng(0, 0, MAX_SHEET_ROW, MAX_SHEET_COL),
+            &StylePatch {
+                font_size: Some(20 + i),
+                bold: Some(i % 2 == 0),
+                ..StylePatch::default()
+            },
+        )
+        .unwrap();
+    }
+    assert!(t.elapsed().as_millis() < 500, "{:?}", t.elapsed());
+    let l = layer(&d);
+    assert!(l.cols.is_empty() && l.rows.is_empty() && l.cells.is_empty());
+    assert_eq!(l.all.as_ref().map(|a| a.ops.len()), Some(100));
+    // Every undo step holds the sheet-wide entry, not one per column.
+    let held: usize = d
+        .undo
+        .iter()
+        .map(|c| match c {
+            Command::Style { change, .. } => change.cols.len() + change.rows.len(),
+            _ => usize::MAX / 4,
+        })
+        .sum();
+    assert_eq!(held, 0);
+    let x = d.cell_xf(S0, 3, 3);
+    assert_eq!(x.font_size, 119);
+    assert!(!x.bold);
+    assert_eq!(d.cell_xf(S0, 900, 300).font_size, 119, "empty cells too");
+    for _ in 0..100 {
+        assert!(d.undo());
+    }
+    assert!(layer(&d).all.as_ref().is_none_or(|a| a.ops.is_empty()));
+    assert_eq!(d.cell_xf(S0, 3, 3), CellXf::default());
+    // Sheet-wide operations stack with a row's and a column's, in order.
+    d.set_style(S0, rng(0, 0, MAX_SHEET_ROW, MAX_SHEET_COL), &bold())
+        .unwrap();
+    d.set_style(
+        S0,
+        rng(4, 0, 4, MAX_SHEET_COL),
+        &StylePatch {
+            italic: Some(true),
+            ..StylePatch::default()
+        },
+    )
+    .unwrap();
+    let x = d.cell_xf(S0, 4, 9);
+    assert!(x.bold && x.italic);
+}

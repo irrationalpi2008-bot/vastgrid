@@ -445,32 +445,38 @@ impl LineStyle {
     }
 }
 
-/// A cell's format `s` after the operations of its row and its column, in the order they were
-/// applied (Excel gives such a cell both).
-pub fn apply_lines(row: Option<&LineStyle>, col: Option<&LineStyle>, mut s: StyleId) -> StyleId {
-    match (row, col) {
-        (None, None) => s,
-        (Some(l), None) | (None, Some(l)) => l.apply(s),
-        (Some(r), Some(c)) => {
-            let (mut i, mut j) = (0, 0);
-            while i < r.ops.len() || j < c.ops.len() {
-                let take_row = match (r.ops.get(i), c.ops.get(j)) {
-                    (Some(a), Some(b)) => a.seq < b.seq,
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-                let op = if take_row {
-                    i += 1;
-                    &r.ops[i - 1]
-                } else {
-                    j += 1;
-                    &c.ops[j - 1]
-                };
+/// A cell's format `s` after the operations of its row, its column and the whole sheet
+/// (Select All), in the order they were applied (Excel gives such a cell all of them).
+pub fn apply_lines(
+    row: Option<&LineStyle>,
+    col: Option<&LineStyle>,
+    all: Option<&LineStyle>,
+    mut s: StyleId,
+) -> StyleId {
+    let lists: [&[Arc<LineOp>]; 3] = [
+        row.map_or(&[], |l| &l.ops),
+        col.map_or(&[], |l| &l.ops),
+        all.map_or(&[], |l| &l.ops),
+    ];
+    if lists.iter().filter(|l| !l.is_empty()).count() <= 1 {
+        for l in lists {
+            for op in l {
                 s = op.resolve(s);
             }
-            s
         }
+        return s;
     }
+    let mut pos = [0usize; 3];
+    loop {
+        // The oldest operation not applied yet.
+        let next = (0..3)
+            .filter(|&i| pos[i] < lists[i].len())
+            .min_by_key(|&i| lists[i][pos[i]].seq);
+        let Some(i) = next else { break };
+        s = lists[i][pos[i]].resolve(s);
+        pos[i] += 1;
+    }
+    s
 }
 
 /// What the user changed about formatting, keyed by LOGICAL coordinates. Style ids index the
@@ -490,6 +496,8 @@ pub struct StyleLayer {
     pub cols: FxHashMap<Col, LineStyle>,
     /// Whole-row formats.
     pub rows: FxHashMap<Row, LineStyle>,
+    /// Operations on the whole sheet (Select All): one entry however many were made.
+    pub all: Option<LineStyle>,
     /// Merged ranges. `None` = the source's own, unchanged (no structural edit and no merge
     /// command yet, so source and logical coordinates agree).
     pub merges: Option<Arc<MergeSet>>,
@@ -503,6 +511,7 @@ impl StyleLayer {
         self.cells.is_empty()
             && self.cols.is_empty()
             && self.rows.is_empty()
+            && self.all.is_none()
             && self.merges.is_none()
     }
 }
@@ -1103,7 +1112,7 @@ impl LogicalTable {
                 None => 0,
             }
         };
-        apply_lines(rl, cl, src)
+        apply_lines(rl, cl, layer.all.as_ref(), src)
     }
 
     /// The merged ranges, in logical coordinates: the user's, or the source's while no merge
