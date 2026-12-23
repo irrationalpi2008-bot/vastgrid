@@ -26,6 +26,11 @@ rfd.workspace = true
 directories.workspace = true
 arboard.workspace = true
 
+# The native macOS menu bar (see `native_menu`). Not in the root `[workspace.dependencies]`, so
+# the version is pinned here; it is only built for (and linked on) macOS.
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.17", default-features = false }
+
 [dev-dependencies]
 egui_kittest.workspace = true
 tempfile.workspace = true

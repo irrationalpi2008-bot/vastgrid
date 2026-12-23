@@ -8,6 +8,13 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- On macOS the menus (File, Edit, View, Insert, Format, Data, Window, Help, and an app menu with
+  About and Quit) are now the native menu bar at the top of the screen, with the usual Cmd
+  shortcuts, Open Recent, and enabled and checked marks that follow the document. Items run the
+  same code as the in-window menu, which stays on Windows and Linux. While a cell or the formula
+  bar is being edited, Cmd+C/X/V/A/Z reach that text field. Ctrl+Shift+symbol number formats stay
+  grid-only shortcuts. Not yet tried on a real Mac (`unverified`); it compiles for
+  `aarch64-apple-darwin`.
 - `GROUPBY` and `PIVOTBY` group a table by one or more key columns and aggregate its values with
   any function passed by name (`SUM`, `AVERAGE`, `PERCENTOF`, ...) or a `LAMBDA`, and spill the
   result: `field_headers` (detected when omitted), grand totals and subtotals at the bottom or top

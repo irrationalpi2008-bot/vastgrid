@@ -81,7 +81,7 @@ Still open:
 - Rejoining the worksheets of a split save when the file is reopened (each part opens as its own
   sheet); keeping formula references, defined names, comments and conditional formats correct
   across the parts of a split sheet (they are reported and left out today).
-- Native macOS menu bar; better screen-reader support; colour emoji.
+- Better screen-reader support; colour emoji.
 - Pivot table objects (kept from XLSX, editable) and charts.
 - Code-signed and notarized builds.
 
