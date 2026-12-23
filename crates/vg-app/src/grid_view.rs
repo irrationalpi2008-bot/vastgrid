@@ -14,8 +14,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use vg_core::{CellFlags, CellRange, CellRef, CellWindow, Col, Shape};
 use vg_grid::{
-    autofit_from_window, toggle_reference, Cursor, GridMetrics, Hit, NavKey, ScrollbarGeom,
-    Selection, Viewport, ViewportService,
+    autofit_from_window, fill_target, handle_bounds, handle_hit, toggle_reference, Cursor,
+    GridMetrics, Hit, NavKey, ScrollbarGeom, Selection, Viewport, ViewportService,
 };
 
 use crate::clock;
@@ -24,6 +24,9 @@ use crate::keymap::{editor_command, grid_command, Command, EditorCommand};
 
 /// Whether shortcuts follow macOS conventions (Cmd for Ctrl, Control+; for the date, ...).
 pub const MAC: bool = cfg!(target_os = "macos");
+
+/// How far the fill handle may poke past the data area before it is clipped.
+const HANDLE_OVERHANG: f32 = 4.0;
 
 /// Scrollbar thickness in points.
 pub const SCROLLBAR_W: f32 = 14.0;
@@ -71,6 +74,23 @@ pub enum GridAction {
     Command(Command),
     /// Insert or delete rows/columns (header menu).
     InsDel(InsDelOp),
+    /// A fill-handle drag finished: extend `source` to `target` (`copy`: Ctrl was held).
+    FillSeries {
+        source: CellRange,
+        target: CellRange,
+        copy: bool,
+    },
+}
+
+/// A fill-handle drag in progress.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FillDrag {
+    /// The selection the drag started on.
+    pub source: CellRange,
+    /// What the drag covers now (`source` itself while the pointer is inside it).
+    pub target: CellRange,
+    /// Ctrl is held: copy instead of continuing the series.
+    pub copy: bool,
 }
 
 /// Every range of a (possibly Ctrl+click multi-range) selection, primary range last.
@@ -129,6 +149,8 @@ enum Drag {
     Cells,
     Rows,
     Cols,
+    /// Dragging the fill handle (see `fill_drag`).
+    Fill,
     Resize {
         col: Col,
         start_x: f32,
@@ -303,6 +325,9 @@ pub struct GridView {
     pub sort_mark: Option<(Col, bool)>,
     /// Columns with an active filter, for the header funnel.
     pub filter_mark: bool,
+    /// The document can fill series: the fill handle is drawn (set by the app every frame).
+    pub fill_enabled: bool,
+    fill_drag: Option<FillDrag>,
     drag: Drag,
     menu: Option<(Col, Pos2, bool)>,
     galleys: GalleyCache,
@@ -361,6 +386,8 @@ impl GridView {
             editor: None,
             sort_mark: None,
             filter_mark: false,
+            fill_enabled: false,
+            fill_drag: None,
             drag: Drag::None,
             menu: None,
             galleys: GalleyCache::default(),
@@ -701,6 +728,40 @@ impl GridView {
         }
     }
 
+    /// The fill drag in progress, for the app's tooltip.
+    pub fn fill_drag(&self) -> Option<FillDrag> {
+        self.fill_drag
+    }
+
+    /// Screen position of the selection's bottom-right corner, where the fill handle sits;
+    /// `None` when there is no handle: filling is off, a cell is being edited, the selection
+    /// has several ranges or covers the whole table, or the corner is scrolled out of view.
+    fn fill_corner(&self, grid_rect: Rect, shape: Shape) -> Option<(f32, f32)> {
+        if !self.fill_enabled
+            || self.editor.is_some()
+            || !self.sel.extra.is_empty()
+            || shape.rows == 0
+            || shape.cols == 0
+        {
+            return None;
+        }
+        let (a, b) = self.sel.bounds();
+        let full_rows = a.col == 0 && b.col + 1 >= shape.cols;
+        let full_cols = a.row == 0 && b.row + 1 >= shape.rows;
+        if full_rows && full_cols {
+            return None; // the whole table: nothing to extend into
+        }
+        let m = &self.metrics;
+        let x = grid_rect.min.x + self.vp.col_left(m, b.col) + m.col_width(b.col);
+        let y = grid_rect.min.y + self.vp.row_top(m, b.row) + m.row_h;
+        let data_min = grid_rect.min + vec2(m.gutter_w, m.header_h);
+        let frozen_right = data_min.x + m.frozen_width();
+        let hidden_under_frozen = b.col >= m.frozen_cols && x <= frozen_right;
+        (x <= grid_rect.max.x && y <= grid_rect.max.y && x > data_min.x && y > data_min.y)
+            .then_some((x, y))
+            .filter(|_| !hidden_under_frozen)
+    }
+
     fn local(grid_rect: Rect, p: Pos2) -> (f32, f32) {
         (p.x - grid_rect.min.x, p.y - grid_rect.min.y)
     }
@@ -745,6 +806,14 @@ impl GridView {
         if matches!(self.drag, Drag::Resize { .. }) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeColumn);
         }
+        let on_handle = inside
+            && self.drag == Drag::None
+            && self
+                .fill_corner(grid_rect, shape)
+                .is_some_and(|c| handle_hit(c, (pos.x, pos.y)));
+        if on_handle || self.drag == Drag::Fill {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
 
         // Menus open on click (release), so the click does not immediately close them again.
         if in_header && (secondary || primary_click) {
@@ -759,6 +828,10 @@ impl GridView {
         }
 
         if double && inside {
+            // A double click on the fill handle would fill down to the end of the adjacent
+            // data; that needs a scan of the neighbouring column, which is not done here (it
+            // could mean walking millions of rows), so it only ends the drag the click began.
+            self.fill_drag = None;
             if let Some(c) = edge_col {
                 self.autofit(svc, c);
                 self.drag = Drag::None;
@@ -775,6 +848,16 @@ impl GridView {
         if pressed && inside {
             response.request_focus();
             self.cancel_jump = true;
+            if on_handle {
+                let source = self.sel.range();
+                self.fill_drag = Some(FillDrag {
+                    source,
+                    target: source,
+                    copy: mods.ctrl,
+                });
+                self.drag = Drag::Fill;
+                return;
+            }
             if let Some(c) = edge_col {
                 self.drag = Drag::Resize {
                     col: c,
@@ -825,7 +908,7 @@ impl GridView {
                 } => {
                     self.metrics.set_col_width(col, start_w + (pos.x - start_x));
                 }
-                Drag::Cells | Drag::Rows | Drag::Cols => {
+                Drag::Cells | Drag::Rows | Drag::Cols | Drag::Fill => {
                     // Auto-scroll when dragging past the data area.
                     let data = Rect::from_min_max(
                         grid_rect.min + vec2(self.metrics.gutter_w, self.metrics.header_h),
@@ -859,6 +942,12 @@ impl GridView {
                         let c = c.min(shape.cols.saturating_sub(1));
                         match self.drag {
                             Drag::Cells => self.sel.click(r, c, true, false),
+                            Drag::Fill => {
+                                if let Some(f) = &mut self.fill_drag {
+                                    f.target = fill_target(f.source, (r, c), shape);
+                                    f.copy = mods.ctrl;
+                                }
+                            }
                             Drag::Rows => {
                                 let r0 = self.sel.anchor.row;
                                 self.sel.select_rows(r0, r, shape);
@@ -876,6 +965,21 @@ impl GridView {
             }
         }
         if (released || !down) && !matches!(self.drag, Drag::VThumb { .. } | Drag::HThumb { .. }) {
+            if self.drag == Drag::Fill {
+                if let Some(f) = self.fill_drag.take() {
+                    if f.target != f.source && released {
+                        // Excel selects what it filled.
+                        self.sel = Selection::cell(f.target.r0, f.target.c0);
+                        self.sel.click(f.target.r1, f.target.c1, true, false);
+                        actions.push(GridAction::FillSeries {
+                            source: f.source,
+                            target: f.target,
+                            copy: f.copy,
+                        });
+                    }
+                }
+            }
+            self.fill_drag = None;
             self.drag = Drag::None;
         }
     }
@@ -1520,6 +1624,32 @@ impl GridView {
                 Stroke::new(2.0_f32, pal.accent),
                 StrokeKind::Inside,
             );
+        }
+
+        // 3b. Fill handle, and the dashed outline of a fill drag in progress.
+        if let Some(corner) = self.fill_corner(grid_rect, shape) {
+            let [x0, y0, x1, y1] = handle_bounds(corner);
+            let hp = painter.with_clip_rect(data_rect.expand(HANDLE_OVERHANG));
+            let rc = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+            hp.rect_filled(rc, 0.0, pal.accent);
+            hp.rect_stroke(rc, 0.0, Stroke::new(1.0_f32, pal.bg), StrokeKind::Outside);
+        }
+        if let Some(f) = self.fill_drag.filter(|f| f.target != f.source) {
+            let dash = Stroke::new(1.5_f32, pal.accent);
+            let t = f.target;
+            let (a, b) = (Cursor::new(t.r0, t.c0), Cursor::new(t.r1, t.c1));
+            for rc in self.range_rects(grid_rect, data_rect, a, b) {
+                let pts = [
+                    rc.left_top(),
+                    rc.right_top(),
+                    rc.right_bottom(),
+                    rc.left_bottom(),
+                    rc.left_top(),
+                ];
+                painter
+                    .with_clip_rect(data_rect)
+                    .extend(EShape::dashed_line(&pts, dash, 5.0, 3.0));
+            }
         }
 
         // 4. Column headers.
