@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use vg_core::{
-    CellRange, CellRef, Col, ColumnStats, CoreError, DefinedName, GridModel, JobHandle, MemTable,
-    Notifier, Pred, RangeSummary, Row, RowMap, SearchQuery, SheetId, SheetMeta, SortKey,
+    CellRange, CellRef, Col, ColumnStats, CoreError, DefinedName, GridModel, JobHandle, ListObject,
+    MemTable, Notifier, Pred, RangeSummary, Row, RowMap, SearchQuery, SheetId, SheetMeta, SortKey,
     TableSource, Value, WorkbookProps, WorkbookSource,
 };
 use vg_numfmt::Entry;
@@ -296,6 +296,8 @@ pub struct Document {
     meta: Vec<SheetMeta>,
     props: WorkbookProps,
     names: Vec<DefinedName>,
+    /// Excel tables (ranges follow structural edits; see `structure.rs`).
+    tables: Vec<ListObject>,
     dropped: Vec<String>,
     keep: Option<Arc<dyn WorkbookSource>>,
     undo: Vec<Command>,
@@ -352,6 +354,7 @@ impl Document {
             styles: Arc::default(),
             props: WorkbookProps::default(),
             names: Vec::new(),
+            tables: Vec::new(),
             dropped: Vec::new(),
             kind: SourceKind::New,
             keep: None,
@@ -367,6 +370,7 @@ impl Document {
     ) -> Document {
         let mut calc = Calc::new(backend.new_formulas(&opened.props));
         calc.f.set_names(&opened.names);
+        calc.f.set_tables(&opened.tables);
         let shared = Arc::new_cyclic(|weak: &Weak<DocShared>| {
             let sheets = opened
                 .sheets
@@ -404,6 +408,7 @@ impl Document {
             meta: opened.sheets.into_iter().map(|(m, _)| m).collect(),
             props: opened.props,
             names: opened.names,
+            tables: opened.tables,
             dropped: opened.dropped,
             keep: opened.keep,
             undo: Vec::new(),
@@ -431,6 +436,12 @@ impl Document {
     /// The workbook's defined names (formulas use them; they are saved with an XLSX).
     pub fn defined_names(&self) -> &[DefinedName] {
         &self.names
+    }
+
+    /// The workbook's Excel tables, in sheet coordinates (formulas reference them by name;
+    /// they are saved with an XLSX).
+    pub fn tables(&self) -> &[ListObject] {
+        &self.tables
     }
 
     pub fn grid(&self, sheet: SheetId) -> Arc<dyn GridModel> {
@@ -1389,6 +1400,13 @@ impl Document {
         let shared = self.shared.clone();
         let target = path.to_path_buf();
         let defined = self.names.clone();
+        // Tables sit at fixed sheet rows: only a save that writes every sheet's rows in place
+        // can keep them (an exported view writes other rows at those positions).
+        let tables = if scope == SaveScope::WholeSheet && csv_sheet.is_none() {
+            self.tables.clone()
+        } else {
+            Vec::new()
+        };
         let split = self.xlsx_split;
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
@@ -1401,6 +1419,7 @@ impl Document {
                 csv_sheet,
                 &names,
                 &defined,
+                &tables,
                 split,
                 allow_row_loss,
             )?;
@@ -1616,6 +1635,7 @@ impl Document {
                 Calc::new(self.shared.backend.new_formulas(&opened.props)),
             );
             calc.f.set_names(&opened.names);
+            calc.f.set_tables(&opened.tables);
             // An engine holding the formulas of a big file takes a while to free: not on the
             // UI thread.
             if old.any {
@@ -1680,6 +1700,7 @@ impl Document {
         self.kind = opened.kind;
         self.props = opened.props;
         self.names = opened.names;
+        self.tables = opened.tables;
         self.dropped = opened.dropped;
         self.keep = opened.keep;
         self.undo.clear();
@@ -2042,6 +2063,7 @@ fn save_job(
     csv_sheet: Option<SheetId>,
     names: &[String],
     defined: &[DefinedName],
+    tables: &[ListObject],
     split: bool,
     allow_row_loss: bool,
 ) -> vg_core::Result<()> {
@@ -2179,6 +2201,7 @@ fn save_job(
                 sheets: &refs,
                 styles: &out_styles.styles,
                 names: defined,
+                tables,
                 date_system: shared.date_system(),
                 split,
             };

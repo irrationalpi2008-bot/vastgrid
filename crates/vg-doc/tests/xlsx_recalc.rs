@@ -199,6 +199,16 @@ fn write_named(
     sheets: Vec<(&str, Vec<Vec<Option<C>>>)>,
     names: &[vg_core::DefinedName],
 ) {
+    write_book(path, sheets, names, &[]);
+}
+
+/// [`write_named`] with Excel tables.
+fn write_book(
+    path: &Path,
+    sheets: Vec<(&str, Vec<Vec<Option<C>>>)>,
+    names: &[vg_core::DefinedName],
+    tables: &[vg_core::ListObject],
+) {
     let feeds: Vec<Feed> = sheets
         .into_iter()
         .map(|(n, rows)| Feed {
@@ -214,7 +224,7 @@ fn write_named(
             sheets: &refs,
             styles: &styles,
             names,
-            tables: &[],
+            tables,
         },
         &vg_xlsx::WriteOptions {
             full_calc_on_load: false,
@@ -1127,4 +1137,122 @@ fn xlfn_placeholder_name_keeps_unimplemented_function_cached() {
     set(&mut doc, S0, 0, 1, "2");
     settle(&mut doc);
     assert_eq!(text(&doc, S0, 0, 0), "0.25");
+}
+
+// ------------------------------------------------------------------ Excel tables
+
+/// Edit text (`=` + formula) of a cell.
+fn formula_text(doc: &Document, row: u64, col: Col) -> String {
+    vg_core::GridModel::edit_text(&*doc.grid(S0), row, col)
+}
+
+#[test]
+fn structured_references_recalculate_follow_inserted_rows_and_survive_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tables.xlsx");
+    // Sales at A1:B4 of S: header row 1 (Qty, Price), data rows 2..4.
+    let sales = vg_core::ListObject {
+        name: "Sales".into(),
+        sheet: S0,
+        range: vg_core::CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 3,
+            c1: 1,
+        },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: ["Qty", "Price"]
+            .iter()
+            .map(|n| vg_core::ListColumn {
+                name: n.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        auto_filter: true,
+        style: None,
+    };
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                // Header cells left empty: the writer fills in the column names.
+                vec![None, None, None, Some(C::F("SUM(Sales[Qty])", Some(6.0)))],
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::Num(10.0)),
+                    None,
+                    Some(C::F(
+                        "Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]",
+                        Some(10.0),
+                    )),
+                ],
+                vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+                vec![
+                    Some(C::Num(3.0)),
+                    Some(C::Num(30.0)),
+                    None,
+                    Some(C::F("ROWS(Sales)+COUNT(Sales[#All])", Some(9.0))),
+                ],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&sales),
+    );
+    let mut doc = open_ready(&path);
+    assert!(
+        doc.formulas_not_recalculated().is_empty(),
+        "{:?}",
+        doc.formulas_not_recalculated()
+    );
+    assert_eq!(doc.tables(), std::slice::from_ref(&sales));
+    assert_eq!(text(&doc, S0, 0, 0), "Qty");
+    assert_eq!(text(&doc, S0, 0, 3), "6");
+    // Editing a cell of the table recalculates the stored structured formulas.
+    set(&mut doc, S0, 1, 0, "5");
+    expect(&mut doc, S0, 0, 3, "10");
+    expect(&mut doc, S0, 1, 3, "50");
+    // Typed formulas: Excel's `@` shorthand and an unknown column.
+    set(&mut doc, S0, 2, 3, "=Sales[@Price]+SUM(Sales[Price])");
+    expect(&mut doc, S0, 2, 3, "80");
+    set(&mut doc, S0, 4, 3, "=SUM(Sales[Nope])");
+    expect(&mut doc, S0, 4, 3, "#REF!");
+
+    // A row inserted inside the table grows it; undo and redo swap the range back and forth.
+    doc.insert_rows(S0, 2, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    set(&mut doc, S0, 2, 0, "100");
+    expect(&mut doc, S0, 0, 3, "110");
+    // 4 data rows; 7 numbers (the inserted row holds one).
+    expect(&mut doc, S0, 4, 3, "11");
+    assert!(doc.undo());
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    expect(&mut doc, S0, 0, 3, "10");
+    expect(&mut doc, S0, 3, 3, "9");
+    assert!(doc.redo());
+    assert!(doc.redo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    expect(&mut doc, S0, 0, 3, "110");
+    // Deleting the header row alone is refused.
+    assert!(doc.delete_rows(S0, 0, 1).is_err());
+
+    let out = dir.path().join("tables-saved.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut again = open_ready(&out);
+    let t = &again.tables()[0];
+    assert_eq!((t.name.as_str(), t.range.r1), ("Sales", 4));
+    // The formulas keep their structured text (`@` saved in the file's spelling).
+    assert_eq!(formula_text(&again, 0, 3), "=SUM(Sales[Qty])");
+    assert_eq!(
+        formula_text(&again, 3, 3),
+        "=Sales[[#This Row],[Price]]+SUM(Sales[Price])"
+    );
+    assert_eq!(text(&again, S0, 0, 3), "110");
+    set(&mut again, S0, 4, 0, "1000");
+    expect(&mut again, S0, 0, 3, "1107");
 }

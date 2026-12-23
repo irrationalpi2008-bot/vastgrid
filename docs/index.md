@@ -58,7 +58,7 @@ Excel's behaviour is the specification: operator precedence and coercion, error 
 15-significant-digit comparison and display, the 1900 date system with its leap-year quirk,
 ECMA-376 number formats, and about 160 functions. Cases that have not yet been confirmed against a
 real Excel are marked `unverified` in the test corpus. Not supported yet: dynamic-array spill,
-`LET`/`LAMBDA`, structured table references, external links and 3D references (they return
+`LET`/`LAMBDA`, external links and 3D references (they return
 `#NAME?` and keep the formula text).
 
 ## Roadmap
