@@ -22,6 +22,7 @@ fn write(
         styles,
         names,
         tables: &[],
+        keep: None,
     };
     write_workbook(&p, &book, opts, &Cancel::new(), &|_| {}).unwrap();
     (dir, p)
@@ -121,6 +122,7 @@ fn roundtrip_values_formulas_styles_and_props() {
             styles: &st,
             names: &names,
             tables: &[],
+            keep: None,
         },
         &opts,
         &Cancel::new(),
@@ -267,6 +269,7 @@ fn long_strings_truncated_with_warning() {
             styles: &st,
             names: &[],
             tables: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &Cancel::new(),
@@ -335,6 +338,7 @@ fn over_limit_rows_split_or_error() {
         styles: &st,
         names: &[],
         tables: &[],
+        keep: None,
     };
     // Header + 1,048,576 data rows do not fit one sheet.
     let e = write_workbook(&p, &wbk, &WriteOptions::default(), &Cancel::new(), &|_| {});
@@ -383,6 +387,7 @@ fn cancel_leaves_no_files() {
             styles: &st,
             names: &[],
             tables: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &c,
@@ -408,6 +413,7 @@ fn cancel_leaves_no_files() {
             styles: &st,
             names: &[],
             tables: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &c,
@@ -429,6 +435,7 @@ fn empty_book_and_overwrite() {
             styles: &st,
             names: &[],
             tables: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &Cancel::new(),
@@ -716,6 +723,7 @@ fn excel_tables_round_trip() {
         styles: &StyleSheet::default(),
         names: &[],
         tables: &tables,
+        keep: None,
     };
     let report =
         write_workbook_report(&p, &book, &WriteOptions::default(), &Cancel::new(), &|_| {})
@@ -806,6 +814,7 @@ fn table_headers_and_typed_references_are_written_as_excel_needs() {
         styles: &StyleSheet::default(),
         names: &[],
         tables: &tables,
+        keep: None,
     };
     let report =
         write_workbook_report(&p, &book, &WriteOptions::default(), &Cancel::new(), &|_| {})

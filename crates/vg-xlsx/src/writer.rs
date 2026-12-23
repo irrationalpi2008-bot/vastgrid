@@ -3,6 +3,7 @@
 //! Sheets are streamed from `SheetFeed::for_each_row` straight into deflated ZIP entries; shared
 //! strings go to a temp file (deduplicated by exact text up to a fixed memory budget) and are copied into `xl/sharedStrings.xml` at the end. Element order follows
 //! the ECMA-376 schema so Excel opens the file without a repair prompt.
+use crate::keep::{KeptParts, KeptSheet};
 use crate::opc::zip_err;
 use crate::shift::{restore_xlfn, strip_xlfn};
 use crate::util::{
@@ -14,6 +15,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use vg_core::{
     Cancel, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign, ListObject, OutCell, Raw,
     Result, SheetFeed, StyleId, StyleSheet, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX,
@@ -209,6 +211,8 @@ struct StyleOut {
     xfs: Vec<XfKey>,
     map: Vec<u32>,
     header_xf: u32,
+    /// Carried-over `<dxf>` elements (conditional formats refer to them by index).
+    dxfs: Arc<Vec<Vec<u8>>>,
 }
 
 impl StyleOut {
@@ -231,6 +235,7 @@ impl StyleOut {
             xfs: vec![(0, 0, 0, 0, false)],
             map: Vec::with_capacity(st.xfs.len()),
             header_xf: 0,
+            dxfs: Arc::default(),
         };
         let mut xf_index: FxHashMap<XfKey, u32> = FxHashMap::default();
         xf_index.insert(s.xfs[0], 0);
@@ -358,7 +363,16 @@ impl StyleOut {
         }
         o.extend_from_slice(b"</cellXfs>");
         o.extend_from_slice(b"<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
-        o.extend_from_slice(b"<dxfs count=\"0\"/><tableStyles count=\"0\"/></styleSheet>");
+        if self.dxfs.is_empty() {
+            o.extend_from_slice(b"<dxfs count=\"0\"/>");
+        } else {
+            o.extend_from_slice(format!("<dxfs count=\"{}\">", self.dxfs.len()).as_bytes());
+            for d in self.dxfs.iter() {
+                o.extend_from_slice(d);
+            }
+            o.extend_from_slice(b"</dxfs>");
+        }
+        o.extend_from_slice(b"<tableStyles count=\"0\"/></styleSheet>");
         o
     }
 }
@@ -463,8 +477,13 @@ struct Writer<'a> {
     feed_tables: Vec<ListObject>,
     /// Table names written so far (upper-case; unique in a workbook).
     table_names: FxHashSet<String>,
-    /// Table parts to write: (sheet part number, table id, XML).
-    table_parts: Vec<(usize, usize, Vec<u8>)>,
+    /// Table parts to write: (sheet part number, relationship number in that sheet, table
+    /// id, XML).
+    table_parts: Vec<(usize, usize, usize, Vec<u8>)>,
+    /// Comments and conditional formats to carry over (see `WriteBook::keep`).
+    keep: Option<&'a KeptParts>,
+    /// Output sheet numbers (1-based) written with legacy comments.
+    commented: Vec<(usize, usize)>,
 }
 
 fn opts_for(est_bytes: u64) -> SimpleFileOptions {
@@ -608,22 +627,49 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// What to carry over into the sheet part being finished: only the first part of a feed
+    /// without a header row (a header would shift every row, and further parts hold other rows).
+    fn kept_for_part(&self) -> Option<&KeptSheet> {
+        if self.part_no != 1 || self.header.is_some() {
+            return None;
+        }
+        self.keep?.sheets.get(self.feed_idx)
+    }
+
     fn end_part(&mut self) -> Result<()> {
+        let kept = self.kept_for_part().cloned();
+        self.buf.extend_from_slice(b"</sheetData>");
+        // CT_Worksheet order: sheetData, ..., mergeCells, phoneticPr, conditionalFormatting,
+        // dataValidations, hyperlinks, printOptions, pageMargins, pageSetup, headerFooter, ...,
+        // drawing, legacyDrawing, ..., tableParts, extLst.
+        if let Some(cf) = kept.as_ref().and_then(|k| k.cond_formats.as_ref()) {
+            self.buf.extend_from_slice(cf);
+        }
         self.buf.extend_from_slice(
-            b"</sheetData><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>",
+            b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>",
         );
+        // The sheet's relationships: rId1/rId2 for kept comments (VML drawing, comments), then
+        // one per table part (`write_inner` writes them as one rels part).
+        let mut next_rid = 1;
+        if kept.is_some_and(|k| k.comments.is_some()) {
+            self.buf
+                .extend_from_slice(b"<legacyDrawing r:id=\"rId1\"/>");
+            self.commented.push((self.sheets.len(), self.feed_idx));
+            next_rid = 3;
+        }
         if self.part_no == 1 && !self.feed_tables.is_empty() {
-            // `tableParts` comes after the page setup, drawings and controls (none here).
+            // `tableParts` comes after the page setup, drawings and controls.
             let n = self.feed_tables.len();
             self.buf
                 .extend_from_slice(format!("<tableParts count=\"{n}\">").as_bytes());
             let part = self.sheets.len();
-            for (k, t) in std::mem::take(&mut self.feed_tables).iter().enumerate() {
-                self.buf
-                    .extend_from_slice(format!("<tablePart r:id=\"rId{}\"/>", k + 1).as_bytes());
+            for t in std::mem::take(&mut self.feed_tables) {
                 let id = self.table_parts.len() + 1;
+                self.buf
+                    .extend_from_slice(format!("<tablePart r:id=\"rId{next_rid}\"/>").as_bytes());
                 self.table_parts
-                    .push((part, id, crate::tables::table_xml(t, id)));
+                    .push((part, next_rid, id, crate::tables::table_xml(&t, id)));
+                next_rid += 1;
             }
             self.buf.extend_from_slice(b"</tableParts>");
         }
@@ -1086,6 +1132,12 @@ fn write_inner(
         feed_tables: Vec::new(),
         table_names: FxHashSet::default(),
         table_parts: Vec::new(),
+        keep: book.keep,
+        commented: Vec::new(),
+    };
+    w.styles.dxfs = match book.keep {
+        Some(k) if k.any_cond_formats() => k.dxfs.clone(),
+        _ => Arc::default(),
     };
     let feeds: &[&dyn SheetFeed] = book.sheets;
     for (fi, feed) in feeds.iter().enumerate() {
@@ -1174,6 +1226,28 @@ fn write_inner(
     let styles = w.styles.xml();
     w.small("xl/styles.xml", &styles)?;
 
+    // Relationships of each sheet part (sheet number -> `<Relationship>` elements), written
+    // as one rels part per sheet once the comments and tables have added theirs.
+    let mut sheet_rels: std::collections::BTreeMap<usize, String> = Default::default();
+    // Carried-over comments: the comments part, its VML drawing and the sheet's relationships.
+    for (n, feed) in std::mem::take(&mut w.commented) {
+        let Some(c) = book
+            .keep
+            .and_then(|k| k.sheets.get(feed))
+            .and_then(|k| k.comments.as_ref())
+        else {
+            continue;
+        };
+        w.small(&format!("xl/comments{n}.xml"), &c.comments)?;
+        w.small(&format!("xl/drawings/vmlDrawing{n}.vml"), &c.vml)?;
+        // rId1/rId2 match the sheet's `legacyDrawing` (see `Writer::end_part`).
+        sheet_rels.entry(n).or_default().push_str(&format!(
+            "<Relationship Id=\"rId1\" Type=\"{NS_R}/vmlDrawing\" Target=\"../drawings/vmlDrawing{n}.vml\"/>\
+<Relationship Id=\"rId2\" Type=\"{NS_R}/comments\" Target=\"../comments{n}.xml\"/>"
+        ));
+        w.commented.push((n, feed));
+    }
+
     // Workbook.
     let mut wb = Vec::with_capacity(1024);
     wb.extend_from_slice(XML_DECL.as_bytes());
@@ -1251,28 +1325,18 @@ fn write_inner(
     if w.uses_dynamic {
         w.small("xl/metadata.xml", METADATA_XML.as_bytes())?;
     }
-    // Table parts and the relationships of the sheets that have them.
+    // Table parts and their relationships.
     let parts = std::mem::take(&mut w.table_parts);
-    for (_, id, xml) in &parts {
+    for (sheet, rid, id, xml) in &parts {
         w.small(&format!("xl/tables/table{id}.xml"), xml)?;
+        sheet_rels.entry(*sheet).or_default().push_str(&format!(
+            "<Relationship Id=\"rId{rid}\" Type=\"{NS_R}/table\" Target=\"../tables/table{id}.xml\"/>"
+        ));
     }
-    let mut k = 0;
-    while k < parts.len() {
-        let sheet = parts[k].0;
-        let mut r = String::from(XML_DECL);
-        r.push_str(
-            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    for (sheet, body) in &sheet_rels {
+        let r = format!(
+            "{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{body}</Relationships>"
         );
-        let mut rid = 1;
-        while k < parts.len() && parts[k].0 == sheet {
-            r.push_str(&format!(
-                "<Relationship Id=\"rId{rid}\" Type=\"{NS_R}/table\" Target=\"../tables/table{}.xml\"/>",
-                parts[k].1
-            ));
-            rid += 1;
-            k += 1;
-        }
-        r.push_str("</Relationships>");
         w.small(
             &format!("xl/worksheets/_rels/sheet{sheet}.xml.rels"),
             r.as_bytes(),
@@ -1308,16 +1372,22 @@ fn write_inner(
     ct.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">");
     ct.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
     ct.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+    if !w.commented.is_empty() {
+        ct.push_str("<Default Extension=\"vml\" ContentType=\"application/vnd.openxmlformats-officedocument.vmlDrawing\"/>");
+    }
     ct.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>");
     for i in 1..=n {
         ct.push_str(&format!("<Override PartName=\"/xl/worksheets/sheet{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"));
+    }
+    for (n, _) in &w.commented {
+        ct.push_str(&format!("<Override PartName=\"/xl/comments{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/>"));
     }
     ct.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
     ct.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>");
     if w.uses_dynamic {
         ct.push_str("<Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/>");
     }
-    for (_, id, _) in &parts {
+    for (_, _, id, _) in &parts {
         ct.push_str(&format!("<Override PartName=\"/xl/tables/table{id}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"));
     }
     ct.push_str("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>");

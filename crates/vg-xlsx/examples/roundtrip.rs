@@ -55,6 +55,7 @@ fn run(input: &str, output: &str) -> vg_core::Result<()> {
         date_system: props.date_system,
         ..WriteOptions::default()
     };
+    let kept = book.kept_parts();
     let t1 = Instant::now();
     let report = write_workbook_report(
         output.as_ref(),
@@ -63,6 +64,7 @@ fn run(input: &str, output: &str) -> vg_core::Result<()> {
             styles: &styles,
             names: &names,
             tables: &list_objects,
+            keep: Some(&kept),
         },
         &opts,
         &cancel,

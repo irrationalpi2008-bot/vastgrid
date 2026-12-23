@@ -62,6 +62,7 @@ fn main() -> Result<()> {
             styles: &st,
             names: &[],
             tables: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &Cancel::new(),

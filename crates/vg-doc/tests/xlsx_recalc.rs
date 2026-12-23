@@ -225,6 +225,7 @@ fn write_book(
             styles: &styles,
             names,
             tables,
+            keep: None,
         },
         &vg_xlsx::WriteOptions {
             full_calc_on_load: false,

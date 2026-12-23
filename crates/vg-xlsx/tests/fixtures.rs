@@ -135,7 +135,6 @@ fn dropped_fixture() {
         "1 pivot table",
         "comments on Report",
         "merged cells on Report",
-        "conditional formatting on Report",
         "data validation on Report",
         "hyperlinks on Report",
         "autofilter on Report",
@@ -144,6 +143,9 @@ fn dropped_fixture() {
     ] {
         assert!(d.iter().any(|f| f == want), "missing {want:?} in {d:?}");
     }
+    // Conditional formatting is carried over by the writer, so it is not reported as lost.
+    assert!(!d.iter().any(|f| f.starts_with("conditional formatting")));
+    assert!(b.kept_parts().has_cond_formats(0));
 }
 
 #[test]
@@ -197,6 +199,7 @@ fn roundtrip(b: &XlsxBook) -> XlsxBook {
             styles: &st,
             names: &names,
             tables: &[],
+            keep: None,
         },
         &opts,
         &Cancel::new(),

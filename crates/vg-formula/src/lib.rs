@@ -18,6 +18,7 @@ mod names;
 mod parse;
 mod scalar_params;
 mod shift;
+mod spill_index;
 mod tables;
 
 pub use adjust::{adjust_name_refs, adjust_refs, RefEdit};

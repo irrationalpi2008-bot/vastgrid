@@ -55,6 +55,7 @@ fn write_to(p: &std::path::Path) {
             styles: &st,
             names: &[],
             tables: &[],
+            keep: None,
         },
         &WriteOptions::default(),
         &Cancel::new(),

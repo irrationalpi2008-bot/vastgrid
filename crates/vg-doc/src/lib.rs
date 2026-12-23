@@ -300,6 +300,8 @@ pub struct Document {
     tables: Vec<ListObject>,
     dropped: Vec<String>,
     keep: Option<Arc<dyn WorkbookSource>>,
+    /// The opened XLSX reader (same object as `keep`), for the parts a save carries over.
+    xlsx: Option<Arc<vg_xlsx::XlsxBook>>,
     undo: Vec<Command>,
     redo: Vec<Command>,
     /// Undo depth at the last save/open; None = the clean state is unreachable.
@@ -358,6 +360,7 @@ impl Document {
             dropped: Vec::new(),
             kind: SourceKind::New,
             keep: None,
+            xlsx: None,
         };
         Self::build(backend, notify, opened, (100, 26))
     }
@@ -411,6 +414,10 @@ impl Document {
             tables: opened.tables,
             dropped: opened.dropped,
             keep: opened.keep,
+            xlsx: {
+                warm_kept(&opened.xlsx);
+                opened.xlsx
+            },
             undo: Vec::new(),
             redo: Vec::new(),
             clean: Some(0),
@@ -451,7 +458,15 @@ impl Document {
         }
     }
 
+    /// Whether the carried-over parts of the opened XLSX were collected in the background, so
+    /// that `dropped_on_save` does not wait for them (always true for other sources).
+    pub fn dropped_on_save_ready(&self) -> bool {
+        self.xlsx.as_ref().is_none_or(|x| x.kept_ready())
+    }
+
     /// Features the file has that this version will drop when saving as XLSX (show before save).
+    /// Cell comments and conditional formatting are carried over, and listed only for sheets
+    /// whose rows or columns were inserted or deleted.
     ///
     /// For an XLSX source this waits until every sheet has finished loading (sheet-level
     /// features are only known then), so call it when the user saves, not while opening.
@@ -459,6 +474,40 @@ impl Document {
         let mut v = self.dropped.clone();
         if let Some(book) = &self.keep {
             v.extend(book.dropped_on_save());
+        }
+        // The reader assumes comments and conditional formats are carried over. They are tied
+        // to cell addresses, so what `save_job` drops is listed here.
+        if let Some(book) = &self.xlsx {
+            let kept = book.kept_parts();
+            let mut edited = vec![false; kept.sheets.len()];
+            for sh in self.shared.sheet_list() {
+                let i = sh.id.0 as usize;
+                let e = sh
+                    .state
+                    .read()
+                    .is_ok_and(|st| st.data.overlay.structurally_edited());
+                if let Some(slot) = edited.get_mut(i) {
+                    *slot = e;
+                }
+            }
+            let left = filter_kept(&kept, &edited);
+            for (i, m) in self.meta.iter().enumerate().take(kept.sheets.len()) {
+                let name = m.name.as_str();
+                const WHY: &str = "rows or columns were inserted or deleted";
+                if kept.has_comments(i) && !left.has_comments(i) {
+                    v.push(format!("comments on {name} ({WHY})"));
+                }
+                if kept.has_cond_formats(i) && !left.has_cond_formats(i) {
+                    if edited[i] {
+                        v.push(format!("conditional formatting on {name} ({WHY})"));
+                    } else {
+                        v.push(format!(
+                            "conditional formatting on {name} (it refers to another sheet, \
+                             and rows or columns were inserted or deleted in the workbook)"
+                        ));
+                    }
+                }
+            }
         }
         // Sheets that stopped loading short of their file lose the missing rows on save,
         // whether or not the source's own warnings say so.
@@ -1408,6 +1457,7 @@ impl Document {
             Vec::new()
         };
         let split = self.xlsx_split;
+        let xlsx = self.xlsx.clone();
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
             save_job(
@@ -1422,6 +1472,7 @@ impl Document {
                 &tables,
                 split,
                 allow_row_loss,
+                xlsx.as_deref(),
             )?;
             Ok(SaveDone {
                 target,
@@ -1581,6 +1632,7 @@ impl Document {
             rows,
             jobs,
             keep: self.keep.take(),
+            xlsx: self.xlsx.take(),
         }
     }
 
@@ -1607,6 +1659,8 @@ impl Document {
             s.bump();
         }
         self.keep = opened.keep.or(p.keep);
+        warm_kept(&opened.xlsx);
+        self.xlsx = opened.xlsx.or(p.xlsx);
         for (id, sheet) in p.jobs {
             self.launch_view(sheet, id);
         }
@@ -1703,6 +1757,8 @@ impl Document {
         self.tables = opened.tables;
         self.dropped = opened.dropped;
         self.keep = opened.keep;
+        warm_kept(&opened.xlsx);
+        self.xlsx = opened.xlsx;
         self.undo.clear();
         self.redo.clear();
         self.clean = Some(0);
@@ -1976,6 +2032,32 @@ struct Parked {
     rows: Vec<u64>,
     jobs: Vec<(JobId, SheetId)>,
     keep: Option<Arc<dyn WorkbookSource>>,
+    xlsx: Option<Arc<vg_xlsx::XlsxBook>>,
+}
+
+/// What of the opened file's comments and conditional formats a save may carry over, given per
+/// sheet whether its rows or columns were inserted/deleted. A conditional format of an
+/// untouched sheet can still mention a moved sheet (`=A!$B$5>0`), so once any sheet moved those
+/// that mention another sheet go too.
+fn filter_kept(kept: &vg_xlsx::KeptParts, edited: &[bool]) -> vg_xlsx::KeptParts {
+    let k = kept.retain_sheets(|i| edited.get(i).is_some_and(|e| !e));
+    if edited.iter().any(|e| *e) {
+        k.without_cross_sheet_cond_formats()
+    } else {
+        k
+    }
+}
+
+/// Collects the carried-over parts of a freshly opened XLSX on a background thread, so that
+/// asking what a save drops (on the UI thread) finds them ready.
+fn warm_kept(xlsx: &Option<Arc<vg_xlsx::XlsxBook>>) {
+    if let Some(x) = xlsx.clone() {
+        let _ = std::thread::Builder::new()
+            .name("vg-keep".into())
+            .spawn(move || {
+                let _ = x.kept_parts();
+            });
+    }
 }
 
 /// Position of a source row in a view (identity views accept every row).
@@ -2066,6 +2148,7 @@ fn save_job(
     tables: &[ListObject],
     split: bool,
     allow_row_loss: bool,
+    xlsx: Option<&vg_xlsx::XlsxBook>,
 ) -> vg_core::Result<()> {
     // A whole-sheet save of a file that is still indexing waits for the rest of its rows
     // (the feeds read the row count once; writing early would truncate the file).
@@ -2113,6 +2196,8 @@ fn save_job(
     let mut out_styles = feed::OutStyles::new(&styles);
     let sheets = shared.sheet_list();
     let mut parts = Vec::new();
+    // Per sheet: rows or columns were inserted/deleted, so addresses of the file moved.
+    let mut moved = Vec::new();
     for s in &sheets {
         if csv_sheet.is_some_and(|c| c != s.id) {
             continue;
@@ -2121,6 +2206,7 @@ fn save_job(
             .state
             .read()
             .map_err(|_| CoreError::Unsupported("poisoned".into()))?;
+        moved.push(st.data.overlay.structurally_edited());
         let order = match (scope, &st.view) {
             (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
             _ => feed::Order::All,
@@ -2136,6 +2222,15 @@ fn save_job(
         }
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));
     }
+    // Comments and conditional formats are tied to cell addresses: carried over only for a
+    // whole-sheet save, and only for sheets whose rows and columns did not move (and, for
+    // conditional formats, only while no sheet's did, if they mention another sheet).
+    let kept = match (format, xlsx, scope) {
+        (SaveFormat::Xlsx, Some(book), SaveScope::WholeSheet) => {
+            Some(filter_kept(&book.kept_parts(), &moved))
+        }
+        _ => None,
+    };
     let any_blocks = parts.iter().any(|p| !p.3.is_empty());
     let provider = any_blocks.then(|| shared.provider());
     let total: u64 = parts
@@ -2204,6 +2299,7 @@ fn save_job(
                 tables,
                 date_system: shared.date_system(),
                 split,
+                keep: kept.as_ref(),
             };
             backend.write_xlsx(out, &book, ctl.cancel_token(), &progress)
         }

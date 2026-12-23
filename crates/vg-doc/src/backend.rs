@@ -35,6 +35,9 @@ pub struct Opened {
     pub kind: SourceKind,
     /// Keeps a workbook reader alive while its sheets are in use.
     pub keep: Option<Arc<dyn WorkbookSource>>,
+    /// The same reader, typed, when the file is an XLSX: its comments and conditional formats
+    /// are carried over by XLSX saves.
+    pub xlsx: Option<Arc<vg_xlsx::XlsxBook>>,
 }
 
 /// Formula layer as used by the document (wraps `vg_formula::Engine`).
@@ -168,6 +171,9 @@ pub struct XlsxWrite<'a> {
     pub tables: &'a [ListObject],
     pub date_system: DateSystem,
     pub split: bool,
+    /// Comments and conditional formats of the opened file to carry over, already limited to
+    /// the sheets whose cell addresses did not move.
+    pub keep: Option<&'a vg_xlsx::KeptParts>,
 }
 
 pub trait Backend: Send + Sync {
@@ -318,7 +324,8 @@ impl Backend for RealBackend {
                 &Cancel::new(),
                 notify,
             )?;
-            let book: Arc<dyn WorkbookSource> = Arc::new(book);
+            let xlsx = Arc::new(book);
+            let book: Arc<dyn WorkbookSource> = xlsx.clone();
             let metas = book.sheets();
             let sheets = metas
                 .iter()
@@ -336,6 +343,7 @@ impl Backend for RealBackend {
                 dropped: Vec::new(),
                 kind: SourceKind::Xlsx,
                 keep: Some(book),
+                xlsx: Some(xlsx),
             });
         }
         if !matches!(ext.as_str(), "csv" | "tsv" | "txt" | "tab") {
@@ -375,6 +383,7 @@ impl Backend for RealBackend {
                 eol: sn.eol,
             },
             keep: None,
+            xlsx: None,
         })
     }
     fn write_csv(
@@ -407,6 +416,7 @@ impl Backend for RealBackend {
             styles: book.styles,
             names: book.names,
             tables: book.tables,
+            keep: book.keep,
         };
         let opts = vg_xlsx::WriteOptions {
             full_calc_on_load: true,

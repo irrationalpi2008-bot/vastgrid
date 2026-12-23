@@ -832,6 +832,13 @@ fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
     };
     o.rows_map = pick(&d.rows_map);
     o.cols_map = pick(&d.cols_map);
+    if d.shift.is_some() {
+        o.structural = if forward {
+            o.structural.saturating_add(1)
+        } else {
+            o.structural.saturating_sub(1)
+        };
+    }
     o.appended = if forward { d.appended.1 } else { d.appended.0 };
     // Spill cells are derived and keyed by the old coordinates: drop them; the recalculation
     // that follows rebuilds them. Recalculated source values move with their cells, and the

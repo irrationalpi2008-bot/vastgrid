@@ -370,13 +370,19 @@ fn dropped_features_are_reported() {
         "query table 'Q' on Data",
         "comments on Data",
         "merged cells on Data",
-        "conditional formatting on Data",
         "data validation on Data",
         "hidden rows on Data",
     ] {
         assert!(d.iter().any(|f| f == want), "missing {want:?} in {d:?}");
     }
     assert!(!d.iter().any(|f| f.ends_with("on Clean")), "{d:?}");
+    // Conditional formatting is carried over by the writer, so it is not reported as lost.
+    assert!(
+        !d.iter().any(|f| f.starts_with("conditional formatting")),
+        "{d:?}"
+    );
+    assert!(b.kept_parts().has_cond_formats(0));
+    assert!(!b.kept_parts().has_cond_formats(1));
     assert!(
         !d.iter().any(|f| f.contains("drawing")),
         "drawing counted via charts: {d:?}"

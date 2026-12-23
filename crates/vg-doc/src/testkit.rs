@@ -83,6 +83,7 @@ fn from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>, kind: Source
         dropped: Vec::new(),
         kind,
         keep: None,
+        xlsx: None,
     };
     Document::build(Arc::new(MockBackend::default()), notify, opened, (0, 0))
 }
@@ -234,6 +235,7 @@ impl Backend for MockBackend {
                 eol: Eol::Lf,
             },
             keep: None,
+            xlsx: None,
         })
     }
     fn write_csv(
@@ -391,6 +393,7 @@ fn open_mock_xlsx(text: &str) -> std::result::Result<Opened, DocError> {
         dropped: vec!["charts".into()],
         kind: SourceKind::Xlsx,
         keep: None,
+        xlsx: None,
     })
 }
 
