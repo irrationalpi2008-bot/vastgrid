@@ -1,5 +1,5 @@
 //! The seam between file formats and everything else.
-use crate::addr::{Col, Row, SheetId};
+use crate::addr::{CellRange, Col, Row, SheetId};
 use crate::error::Result;
 use crate::job::{Cancel, Progress};
 use crate::query::SearchQuery;
@@ -166,6 +166,136 @@ pub struct DefinedName {
     pub hidden: bool,
 }
 
+/// One column of an Excel table ([`ListObject`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListColumn {
+    /// Column name: the text of its header cell, what structured references use (`Tbl[Name]`).
+    pub name: String,
+    /// `calculatedColumnFormula`: the formula Excel fills new rows of a calculated column
+    /// with (file dialect, without '='). The cells themselves store their own formulas.
+    pub formula: Option<String>,
+    /// `totalsRowFunction` as in the file (`sum`, `average`, `count`, `custom`, ...).
+    pub totals_function: Option<String>,
+    /// `totalsRowLabel`.
+    pub totals_label: Option<String>,
+    /// `totalsRowFormula` (with `totals_function == "custom"`), without '='.
+    pub totals_formula: Option<String>,
+    /// Earlier names of the column (renamed while editing): references written with them
+    /// still mean this column, and are rewritten to `name` when saved. Never read from or
+    /// written to a file.
+    pub aliases: Vec<String>,
+}
+
+/// Table style of an Excel table (`<tableStyleInfo>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListStyle {
+    pub name: Option<String>,
+    pub first_column: bool,
+    pub last_column: bool,
+    pub row_stripes: bool,
+    pub column_stripes: bool,
+}
+
+/// An Excel table (a ListObject, `xl/tables/tableN.xml`): a named range of a sheet with an
+/// optional header row and totals row whose columns have names. Formulas refer to its parts
+/// with structured references (`Sales[Amount]`, `Sales[@Amount]`, `Sales[#Totals]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListObject {
+    /// The name formulas use (`displayName` in the file).
+    pub name: String,
+    /// Sheet (index into `WorkbookSource::sheets`).
+    pub sheet: SheetId,
+    /// The whole table, header and totals rows included, in sheet coordinates (row 0 is the
+    /// sheet's first row, as in formulas).
+    pub range: CellRange,
+    /// Header rows at the top of `range` (0 or 1).
+    pub header_rows: u32,
+    /// Totals rows at the bottom of `range` (0 or 1).
+    pub totals_rows: u32,
+    /// One entry per column of `range`, left to right.
+    pub columns: Vec<ListColumn>,
+    /// The table has an AutoFilter (filter buttons in its header row).
+    pub auto_filter: bool,
+    pub style: Option<ListStyle>,
+    /// Names of columns deleted while editing: references to them are `#REF!` (and are
+    /// saved as `#REF!`). Never read from or written to a file.
+    pub removed_columns: Vec<String>,
+}
+
+impl ListObject {
+    /// The data rows (between the header and totals rows), None when there are none.
+    pub fn data_rows(&self) -> Option<(Row, Row)> {
+        let r0 = self.range.r0.checked_add(self.header_rows as u64)?;
+        let r1 = self.range.r1.checked_sub(self.totals_rows as u64)?;
+        (r0 <= r1).then_some((r0, r1))
+    }
+
+    /// The column names the header row's cells give the table, as Excel names them.
+    /// `cells[i]` is the text of column `i`'s header cell (None: empty); `edited[i]` says the
+    /// cell was just typed over. Columns not edited keep their cell's text (an empty one
+    /// its current name) and claim their names first; an edited column takes its text, or
+    /// `ColumnN` when emptied, and yields to the others: a duplicate gets a numeric suffix
+    /// (`Price2`), ignoring case, and so does a name another column has before this edit
+    /// (even one it gives up in the same edit), had before it was renamed
+    /// ([`ListColumn::aliases`]), or a deleted column had ([`ListObject::removed_columns`]):
+    /// formulas written with it keep meaning what they did. A name moves to another column
+    /// only once the file is saved (and reopened without aliases). Writers and editors use the
+    /// same rule, so a saved table matches the document's.
+    pub fn header_names(&self, cells: &[Option<String>], edited: &[bool]) -> Vec<String> {
+        let n = self.columns.len();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = vec![String::new(); n];
+        let is_edited = |i: usize| edited.get(i).copied().unwrap_or(false);
+        let text = |i: usize| {
+            cells
+                .get(i)
+                .and_then(|c| c.as_ref())
+                .filter(|t| !t.is_empty())
+        };
+        for pass in [false, true] {
+            for (i, col) in self.columns.iter().enumerate() {
+                if is_edited(i) != pass {
+                    continue;
+                }
+                let base = match (text(i), pass) {
+                    (Some(t), _) => t.clone(),
+                    (None, false) if !col.name.is_empty() => col.name.clone(),
+                    (None, _) => format!("Column{}", i + 1),
+                };
+                // An edited column does not take a name that still means another column (its
+                // name before this edit, even one it gives up now, or an earlier one) or a
+                // deleted one: references written with it would silently change meaning.
+                let held = |n: &str| {
+                    pass && (self
+                        .removed_columns
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(n))
+                        || self.columns.iter().enumerate().any(|(j, c)| {
+                            j != i
+                                && std::iter::once(&c.name)
+                                    .chain(&c.aliases)
+                                    .any(|a| a.eq_ignore_ascii_case(n))
+                        }))
+                };
+                let mut name = base.clone();
+                let mut k = 2;
+                while held(&name) || !seen.insert(name.to_uppercase()) {
+                    name = format!("{base}{k}");
+                    k += 1;
+                }
+                out[i] = name;
+            }
+        }
+        out
+    }
+}
+
+/// The text a header cell holding a number gives its table column (shortest round-trip
+/// decimal, as [`ListObject::header_names`] expects).
+pub fn header_number_text(x: f64) -> String {
+    format!("{x}")
+}
+
 /// A multi-sheet source (XLSX). CSV/TSV are a one-sheet workbook created by vg-doc.
 pub trait WorkbookSource: Send + Sync {
     fn sheets(&self) -> Vec<SheetMeta>;
@@ -173,6 +303,10 @@ pub trait WorkbookSource: Send + Sync {
     fn styles(&self) -> Arc<StyleSheet>;
     fn props(&self) -> WorkbookProps;
     fn defined_names(&self) -> Vec<DefinedName>;
+    /// The workbook's Excel tables (none for sources without them).
+    fn tables(&self) -> Vec<ListObject> {
+        Vec::new()
+    }
     /// Human-readable list of features present in the file that v1 will drop on save
     /// (charts, pivots, images, conditional formats, macros ...). Empty = lossless.
     fn dropped_on_save(&self) -> Vec<String>;

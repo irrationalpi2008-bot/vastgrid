@@ -7,9 +7,15 @@ pub(crate) enum Tok {
     Num(f64),
     Str(String),
     Err(ErrorKind),
-    /// Identifier-like run: cell refs, names, function names, TRUE/FALSE, `$A`, `$1`, and a
-    /// bracketed optional LAMBDA parameter `[name]` (brackets included).
+    /// Identifier-like run: cell refs, names, function names, TRUE/FALSE, `$A`, `$1`.
     Word(String),
+    /// A structured (table) reference: `Table1[...]` (the table name immediately followed by a
+    /// bracket group) or an unqualified `[...]` (also an optional LAMBDA parameter `[name]`).
+    /// `body` is the text between the outer brackets, escapes (`'`) kept.
+    Struct {
+        table: Option<String>,
+        body: String,
+    },
     /// Sheet prefix (`Sheet1!` or `'My Sheet'!`), unquoted/unescaped name.
     Sheet(String),
     /// Single punctuation / operator: one of `+ - * / ^ & = < > % : , ; ( ) { } @`
@@ -32,7 +38,7 @@ fn is_word_start(c: char) -> bool {
     c.is_alphabetic() || c == '_' || c == '\\' || c == '$'
 }
 
-fn is_word_char(c: char) -> bool {
+pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '\\' || c == '?'
 }
 
@@ -142,20 +148,12 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                 }
             }
         } else if c == '[' {
-            // `[name]`: an optional LAMBDA parameter (`LAMBDA(x,[y],...)`).
-            let mut j = i + 1;
-            while let Some(ch) = src[j..].chars().next() {
-                if is_word_char(ch) && ch != '$' && ch != '?' {
-                    j += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            if j == i + 1 || b.get(j) != Some(&b']') {
-                return Err(err("expected a name in brackets", start));
-            }
-            i = j + 1;
-            Tok::Word(src[start..i].to_string())
+            // Unqualified structured reference `[Col]`, `[@Col]`, `[[#Headers],[Col]]`, or an
+            // optional LAMBDA parameter `[name]` (told apart by the parser).
+            let end = bracket_end(src, i).ok_or_else(|| err("unclosed '['", start))?;
+            let body = src[i + 1..end - 1].to_string();
+            i = end;
+            Tok::Struct { table: None, body }
         } else if is_word_start(c) {
             let mut j = i;
             while let Some(ch) = src[j..].chars().next() {
@@ -167,7 +165,20 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             }
             let w = &src[i..j];
             i = j;
-            if b.get(i) == Some(&b'!') {
+            if b.get(i) == Some(&b'[') {
+                // `Table1[...]`: a structured reference. Excel refuses table names that read
+                // as references (`R`, `C`, `RC`, `R2C3`, `A1`): `RC[2]` is R1C1 notation.
+                if ref_like(w) {
+                    return Err(err("a table name cannot look like a cell reference", start));
+                }
+                let end = bracket_end(src, i).ok_or_else(|| err("unclosed '['", i))?;
+                let body = src[i + 1..end - 1].to_string();
+                i = end;
+                Tok::Struct {
+                    table: Some(w.to_string()),
+                    body,
+                }
+            } else if b.get(i) == Some(&b'!') {
                 i += 1;
                 Tok::Sheet(w.to_string())
             } else {
@@ -211,6 +222,29 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
         ws,
     });
     Ok(out)
+}
+
+/// End (exclusive) of the bracket group starting with the `[` at `i`, nested groups included;
+/// `'` escapes the character after it (`[Price '[USD']]`). None when it is not closed.
+pub(crate) fn bracket_end(src: &str, i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut it = src[i..].char_indices();
+    while let Some((k, ch)) = it.next() {
+        match ch {
+            '\'' => {
+                it.next()?;
+            }
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + k + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(crate) const ALL_ERRORS: [ErrorKind; 14] = [
@@ -261,4 +295,47 @@ fn lex_number(src: &str, start: usize) -> Result<(f64, usize), ParseError> {
         return Err(err("number out of range", start));
     }
     Ok((n, i))
+}
+
+/// Whether `w` reads as a reference within Excel's grid (columns up to `XFD` = 16384, rows
+/// up to 1048576): A1 (`B12`, `XFD1`, but not `XYZ1` or `A9999999`) or R1C1 (`R`, `C`,
+/// `RC`, `R2`, `C3`, `R2C3`): not a valid table name.
+fn ref_like(w: &str) -> bool {
+    const ROWS: u64 = 1 << 20;
+    const COLS: u64 = 1 << 14;
+    let u = w.to_ascii_uppercase();
+    let b = u.as_bytes();
+    // The number `s` spells (all digits, at most `max`); empty is `Some(None)`.
+    let num = |s: &[u8], max: u64| -> Option<Option<u64>> {
+        if s.is_empty() {
+            return Some(None);
+        }
+        if !s.iter().all(u8::is_ascii_digit) || s.len() > 8 {
+            return None;
+        }
+        let n = std::str::from_utf8(s).ok()?.parse::<u64>().ok()?;
+        (1..=max).contains(&n).then_some(Some(n))
+    };
+    let letters = b.iter().take_while(|c| c.is_ascii_uppercase()).count();
+    let col = b[..letters]
+        .iter()
+        .fold(0u64, |n, c| n * 26 + u64::from(c - b'A' + 1));
+    let a1 = (1..=3).contains(&letters)
+        && col <= COLS
+        && matches!(num(&b[letters..], ROWS), Some(Some(_)));
+    let r1c1 = match b.first() {
+        Some(b'R') => {
+            let rest = &b[1..];
+            let n = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+            num(&rest[..n], ROWS).is_some()
+                && match rest.get(n) {
+                    None => true,
+                    Some(b'C') => num(&rest[n + 1..], COLS).is_some(),
+                    Some(_) => false,
+                }
+        }
+        Some(b'C') => num(&b[1..], COLS).is_some(),
+        _ => false,
+    };
+    a1 || r1c1
 }

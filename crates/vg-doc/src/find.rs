@@ -381,6 +381,9 @@ struct CellCtx<'a> {
     look_in: LookIn,
     edits: bool,
     fmts: bool,
+    /// Formula text reads with renamed table columns' current names (as the formula bar
+    /// shows it); None when it reads as written.
+    tables: Option<(Arc<crate::shared::TableText>, vg_formula::ParseCtx)>,
 }
 
 impl<'a> CellCtx<'a> {
@@ -392,6 +395,16 @@ impl<'a> CellCtx<'a> {
             .iter()
             .rev()
             .find(|b| b.range.contains(CellRef { row: r, col: c }))
+    }
+
+    /// `buf` (`=` + formula text of logical cell (r, c)) as the formula bar shows it.
+    fn shown(&self, r: Row, c: Col, buf: &mut String) {
+        if let Some((tt, ctx)) = &self.tables {
+            if let Some(t) = tt.rewrite(&buf[1..], ctx, CellRef { row: r, col: c }) {
+                buf.truncate(1);
+                buf.push_str(&t);
+            }
+        }
     }
 
     fn show<'s>(&self, v: &Value, code: Option<&str>, buf: &'s mut String) -> Txt<'s> {
@@ -418,6 +431,9 @@ impl<'a> CellCtx<'a> {
                     }
                     buf.clear();
                     buf.push_str(&e.input);
+                    if e.formula {
+                        self.shown(r, c, buf);
+                    }
                     return Txt::Text(buf, false);
                 }
                 // Excel's Formulas look-in does not find spilled values (and replacing one
@@ -437,6 +453,7 @@ impl<'a> CellCtx<'a> {
                         Ok(f) => buf.push_str(f),
                         Err(_) => buf.push_str(&b.anchor),
                     }
+                    self.shown(r, c, buf);
                     return Txt::Text(buf, true);
                 }
                 if let Some(f) = self.data.formula(r, c) {
@@ -444,6 +461,7 @@ impl<'a> CellCtx<'a> {
                     s.push('=');
                     s.push_str(&f);
                     *buf = s;
+                    self.shown(r, c, buf);
                     return Txt::Text(buf, false);
                 }
                 match raw {
@@ -956,6 +974,11 @@ impl Scanner {
             look_in: self.look_in,
             edits: data.has_cell_edits(),
             fmts: !(data.overlay.fmt.is_empty() && data.overlay.col_fmt.is_empty()),
+            tables: if self.look_in == LookIn::Formulas {
+                self.shared.table_text_of(plan.sheet.id)
+            } else {
+                None
+            },
         };
         let piece = (self.chunk_rows(cols.len()) / (self.threads as u64 * 2)).max(64);
         let pieces = split_units(units, piece);
@@ -1401,7 +1424,7 @@ impl Document {
             (st.data.clone(), st.blocks.clone(), r)
         };
         let pat = q.pattern();
-        let Some((text, virt)) = self.formulas_text(&data, &blocks, r, col) else {
+        let Some((text, virt)) = self.formulas_text(sheet, &data, &blocks, r, col) else {
             return Ok(false);
         };
         let Some(new_text) = pat.replace(&text, replacement) else {
@@ -1444,6 +1467,7 @@ impl Document {
     /// Formula-bar text of logical cell (r, c) and whether it is a virtual block cell.
     fn formulas_text(
         &self,
+        data_sheet: SheetId,
         data: &LogicalTable,
         blocks: &[Block],
         r: Row,
@@ -1459,6 +1483,7 @@ impl Document {
             look_in: LookIn::Formulas,
             edits: true,
             fmts: true,
+            tables: self.shared.table_text_of(data_sheet),
         };
         let mut out = None;
         let _ = data.read(r..r + 1, c..c + 1, &mut |_, cells| {

@@ -1213,6 +1213,7 @@ fn spill_over_a_loading_source_is_clipped_then_blocked_by_late_rows() {
         styles: Arc::default(),
         props: Default::default(),
         names: Vec::new(),
+        tables: Vec::new(),
         dropped: Vec::new(),
         kind: SourceKind::New,
         keep: None,
@@ -1363,6 +1364,7 @@ fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
         styles: Arc::default(),
         props: Default::default(),
         names: Vec::new(),
+        tables: Vec::new(),
         dropped: Vec::new(),
         kind: SourceKind::New,
         keep: None,
@@ -1390,6 +1392,12 @@ fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
         styles: None,
         backend: &*backend,
         with_header: false,
+        values_for_tables: None,
+        table_text: Default::default(),
+        ctx: vg_formula::ParseCtx {
+            sheet: S0,
+            sheet_names: vec!["s".into()],
+        },
     };
     let mut seen: Vec<(u64, u32, bool, Option<vg_core::ArrayFormula>)> = Vec::new();
     feed.for_each_row(&Cancel::new(), &mut |r, cells: &[OutCell<'_>]| {

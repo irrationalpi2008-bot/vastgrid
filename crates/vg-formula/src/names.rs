@@ -31,6 +31,7 @@
 //! replacing the name table dirties every formula that mentions a name.
 use crate::eval::Ev;
 use crate::lambda::{Bound, DepthGuard};
+use crate::tables::{TableRef, TableReg};
 use crate::{Axis, Expr, ParseCtx, RefKind, Unsupported};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -259,6 +260,7 @@ impl<'a> Ev<'a> {
         sub.cancel = self.cancel;
         sub.dynamic = self.dynamic;
         sub.names = self.names;
+        sub.tables = self.tables;
         sub.shift = home.shift;
         sub.wrap = home.wrap;
         sub.name_chain = self.name_chain.clone();
@@ -335,6 +337,9 @@ pub(crate) struct NameFacts {
     /// Every reference it may read, at most [`MAX_NAME_REFS`] (beyond that they are merged into
     /// one bounding range per sheet, relative axes widened to the whole grid: a superset).
     pub refs: Arc<Vec<NameRef>>,
+    /// The structured references it may read, bare table names as `Table[]` (resolved by the
+    /// caller for the cell using the name, against the engine's tables).
+    pub tables: Arc<Vec<TableRef>>,
 }
 
 /// (sheet the definition is evaluated on, name id).
@@ -413,19 +418,21 @@ struct Frame {
     ok: Result<(), Unsupported>,
     volatile: bool,
     refs: Vec<NameRef>,
+    tables: Vec<TableRef>,
     children: Vec<FactsKey>,
     next: usize,
     /// Met a name still being explored: defined through itself.
     cycle: bool,
 }
 
-fn frame(t: &NameTable, reg: &Registry, key: FactsKey) -> Frame {
+fn frame(t: &NameTable, reg: &Registry, tables: &TableReg, key: FactsKey) -> Frame {
     let (eff, id) = key;
     let mut f = Frame {
         key,
         ok: Ok(()),
         volatile: false,
         refs: Vec::new(),
+        tables: Vec::new(),
         children: Vec::new(),
         next: 0,
         cycle: false,
@@ -438,10 +445,22 @@ fn frame(t: &NameTable, reg: &Registry, key: FactsKey) -> Frame {
         f.ok = Err(Unsupported::Syntax);
         return f;
     };
-    // The names it uses are explored as children.
-    let defined = |n: &str| t.lookup(eff, n).map(|_| Ok(()));
+    // The names it uses are explored as children; a bare table name reads the table.
+    let defined = |n: &str| {
+        t.lookup(eff, n)
+            .map(|_| Ok(()))
+            .or_else(|| tables.lookup(n).map(|_| Ok(())))
+    };
     if let Some(u) = crate::lambda::unsupported_in(e, reg, &defined) {
         f.ok = Err(u);
+    }
+    for tr in crate::tables::table_refs(e) {
+        if tr.table.is_some() && tables.unknown(tr, eff, None) && f.ok.is_ok() {
+            f.ok = Err(Unsupported::Table);
+        }
+        if !f.tables.contains(tr) {
+            f.tables.push(tr.clone());
+        }
     }
     f.volatile = def.volatile;
     f.refs = crate::shift::precedents(e)
@@ -461,6 +480,11 @@ fn frame(t: &NameTable, reg: &Registry, key: FactsKey) -> Frame {
             if !f.children.contains(&c) {
                 f.children.push(c);
             }
+        } else if tables.lookup(n).is_some() {
+            let tr = TableRef::bare(n);
+            if !f.tables.contains(&tr) {
+                f.tables.push(tr);
+            }
         }
     }
     f
@@ -473,6 +497,7 @@ fn frame(t: &NameTable, reg: &Registry, key: FactsKey) -> Frame {
 pub(crate) fn name_facts(
     t: &NameTable,
     reg: &Registry,
+    tables: &TableReg,
     memo: &mut FxHashMap<FactsKey, Arc<NameFacts>>,
     root: FactsKey,
 ) -> Arc<NameFacts> {
@@ -481,7 +506,7 @@ pub(crate) fn name_facts(
     }
     let mut active: rustc_hash::FxHashSet<FactsKey> = rustc_hash::FxHashSet::default();
     active.insert(root);
-    let mut stack = vec![frame(t, reg, root)];
+    let mut stack = vec![frame(t, reg, tables, root)];
     while let Some(top) = stack.last_mut() {
         if let Some(&c) = top.children.get(top.next) {
             top.next += 1;
@@ -493,7 +518,7 @@ pub(crate) fn name_facts(
                 continue;
             }
             active.insert(c);
-            stack.push(frame(t, reg, c));
+            stack.push(frame(t, reg, tables, c));
             continue;
         }
         let Some(f) = stack.pop() else { break };
@@ -502,9 +527,15 @@ pub(crate) fn name_facts(
         let mut volatile = f.volatile;
         let mut cycle = f.cycle;
         let mut kids: Vec<Arc<Vec<NameRef>>> = Vec::new();
+        let mut trefs = f.tables;
         for c in &f.children {
             match memo.get(c) {
                 Some(cf) => {
+                    for tr in cf.tables.iter() {
+                        if !trefs.contains(tr) {
+                            trefs.push(tr.clone());
+                        }
+                    }
                     if ok.is_ok() {
                         ok = cf.ok;
                     }
@@ -535,13 +566,22 @@ pub(crate) fn name_facts(
             };
             Arc::new(v)
         };
-        memo.insert(f.key, Arc::new(NameFacts { ok, volatile, refs }));
+        memo.insert(
+            f.key,
+            Arc::new(NameFacts {
+                ok,
+                volatile,
+                refs,
+                tables: Arc::new(trefs),
+            }),
+        );
     }
     memo.get(&root).cloned().unwrap_or_else(|| {
         Arc::new(NameFacts {
             ok: Err(Unsupported::DefinedName),
             volatile: false,
             refs: Arc::default(),
+            tables: Arc::default(),
         })
     })
 }

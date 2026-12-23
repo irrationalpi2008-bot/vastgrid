@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use vg_core::{
-    CellRange, CellRef, Col, ColumnStats, CoreError, DefinedName, GridModel, JobHandle, MemTable,
-    Notifier, Pred, RangeSummary, Row, RowMap, SearchQuery, SheetId, SheetMeta, SortKey,
+    CellRange, CellRef, Col, ColumnStats, CoreError, DefinedName, GridModel, JobHandle, ListObject,
+    MemTable, Notifier, Pred, RangeSummary, Row, RowMap, SearchQuery, SheetId, SheetMeta, SortKey,
     TableSource, Value, WorkbookProps, WorkbookSource,
 };
 use vg_numfmt::Entry;
@@ -296,6 +296,8 @@ pub struct Document {
     meta: Vec<SheetMeta>,
     props: WorkbookProps,
     names: Vec<DefinedName>,
+    /// Excel tables (ranges follow structural edits; see `structure.rs`).
+    tables: Vec<ListObject>,
     dropped: Vec<String>,
     keep: Option<Arc<dyn WorkbookSource>>,
     /// The opened XLSX reader (same object as `keep`), for the parts a save carries over.
@@ -354,6 +356,7 @@ impl Document {
             styles: Arc::default(),
             props: WorkbookProps::default(),
             names: Vec::new(),
+            tables: Vec::new(),
             dropped: Vec::new(),
             kind: SourceKind::New,
             keep: None,
@@ -370,6 +373,7 @@ impl Document {
     ) -> Document {
         let mut calc = Calc::new(backend.new_formulas(&opened.props));
         calc.f.set_names(&opened.names);
+        calc.f.set_tables(&opened.tables);
         let shared = Arc::new_cyclic(|weak: &Weak<DocShared>| {
             let sheets = opened
                 .sheets
@@ -395,6 +399,7 @@ impl Document {
                 notify,
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
                 calc_epoch: std::sync::atomic::AtomicU64::new(0),
+                table_text: RwLock::new(Arc::new(shared::TableText::new(&opened.tables))),
             }
         });
         let n = opened.sheets.len();
@@ -407,6 +412,7 @@ impl Document {
             meta: opened.sheets.into_iter().map(|(m, _)| m).collect(),
             props: opened.props,
             names: opened.names,
+            tables: opened.tables,
             dropped: opened.dropped,
             keep: opened.keep,
             xlsx: {
@@ -436,8 +442,35 @@ impl Document {
     }
 
     /// The workbook's defined names (formulas use them; they are saved with an XLSX).
-    pub fn defined_names(&self) -> &[DefinedName] {
-        &self.names
+    /// References to renamed table columns read with their current names, to deleted ones
+    /// `#REF!` (as saved).
+    pub fn defined_names(&self) -> std::borrow::Cow<'_, [DefinedName]> {
+        let edits = vg_formula::column_edits(&self.tables);
+        if edits.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.names);
+        }
+        let mut names = self.names.clone();
+        let sheets = self
+            .shared
+            .names
+            .read()
+            .map(|n| n.clone())
+            .unwrap_or_default();
+        structure::rewrite_name_columns(&mut names, &sheets, &edits);
+        std::borrow::Cow::Owned(names)
+    }
+
+    /// The workbook's Excel tables, in sheet coordinates (formulas reference them by name;
+    /// they are saved with an XLSX).
+    pub fn tables(&self) -> &[ListObject] {
+        &self.tables
+    }
+
+    /// Publishes how formula text reads with the current tables (`shared::TableText`).
+    pub(crate) fn tables_changed(&self) {
+        if let Ok(mut t) = self.shared.table_text.write() {
+            *t = Arc::new(shared::TableText::new(&self.tables));
+        }
     }
 
     pub fn grid(&self, sheet: SheetId) -> Arc<dyn GridModel> {
@@ -592,6 +625,11 @@ impl Document {
     }
 
     fn record(&mut self, cmd: Command) {
+        // An edit of a table's header cells renames its columns (one undo step with it).
+        let cmd = match self.header_followup(&cmd) {
+            Some(follow) => Command::Group(vec![cmd, follow]),
+            None => cmd,
+        };
         if let Some(c) = self.clean {
             if c > self.undo.len() {
                 self.clean = None;
@@ -1300,6 +1338,12 @@ impl Document {
     /// loading short of its file (`done && !rows_exact`: a read error, or the XLSX memory
     /// budget): the saved file would silently lack those rows. See
     /// [`Self::save_allowing_row_loss`] for the explicit "save anyway".
+    ///
+    /// Excel tables are written by a whole-workbook XLSX save only; an exported view writes
+    /// none, the formulas reading them (directly or through a defined name) as their values
+    /// (their references would dangle), and not the defined names reading them. Formulas and
+    /// defined names are saved with renamed table columns by their current names and deleted
+    /// ones as `#REF!`.
     pub fn save(&mut self, path: &Path, format: SaveFormat, scope: SaveScope) -> JobId {
         self.save_with(path, format, scope, false)
     }
@@ -1437,7 +1481,32 @@ impl Document {
             && (same_path || csv_sheet.is_none() || sheets.len() == 1);
         let shared = self.shared.clone();
         let target = path.to_path_buf();
-        let defined = self.names.clone();
+        let mut defined = self.names.clone();
+        // Tables sit at fixed sheet rows: only a save that writes every sheet's rows in place
+        // can keep them (an exported view writes other rows at those positions).
+        let mut tables = if scope == SaveScope::WholeSheet && csv_sheet.is_none() {
+            self.tables.clone()
+        } else {
+            Vec::new()
+        };
+        // Formulas name renamed table columns by their current names, deleted ones `#REF!`.
+        let table_text = self
+            .shared
+            .table_text
+            .read()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        let edits = vg_formula::column_edits(&self.tables);
+        structure::rewrite_name_columns(&mut defined, &names, &edits);
+        structure::rewrite_table_formulas(&mut tables, &names, &edits);
+        // Without its tables, a file keeps the results of formulas reading them, not the
+        // formulas (whose references would dangle), and loses the defined names that read
+        // them.
+        let values_for_tables = (tables.is_empty() && !self.tables.is_empty())
+            .then(|| feed::TableReaders::new(&self.tables, &self.names, &names));
+        if let Some(r) = &values_for_tables {
+            defined.retain(|d| !r.name_reads(&d.name));
+        }
         let split = self.xlsx_split;
         let xlsx = self.xlsx.clone();
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
@@ -1451,6 +1520,9 @@ impl Document {
                 csv_sheet,
                 &names,
                 &defined,
+                &tables,
+                values_for_tables.as_ref(),
+                table_text,
                 split,
                 allow_row_loss,
                 xlsx.as_deref(),
@@ -1670,6 +1742,7 @@ impl Document {
                 Calc::new(self.shared.backend.new_formulas(&opened.props)),
             );
             calc.f.set_names(&opened.names);
+            calc.f.set_tables(&opened.tables);
             // An engine holding the formulas of a big file takes a while to free: not on the
             // UI thread.
             if old.any {
@@ -1734,6 +1807,8 @@ impl Document {
         self.kind = opened.kind;
         self.props = opened.props;
         self.names = opened.names;
+        self.tables = opened.tables;
+        self.tables_changed();
         self.dropped = opened.dropped;
         self.keep = opened.keep;
         warm_kept(&opened.xlsx);
@@ -2124,6 +2199,9 @@ fn save_job(
     csv_sheet: Option<SheetId>,
     names: &[String],
     defined: &[DefinedName],
+    tables: &[ListObject],
+    values_for_tables: Option<&feed::TableReaders>,
+    table_text: Arc<shared::TableText>,
     split: bool,
     allow_row_loss: bool,
     xlsx: Option<&vg_xlsx::XlsxBook>,
@@ -2242,6 +2320,12 @@ fn save_job(
                 styles: Some(&out_styles),
                 backend,
                 with_header,
+                values_for_tables,
+                table_text: table_text.clone(),
+                ctx: vg_formula::ParseCtx {
+                    sheet: id,
+                    sheet_names: names.to_vec(),
+                },
             }
         })
         .collect();
@@ -2274,6 +2358,7 @@ fn save_job(
                 sheets: &refs,
                 styles: &out_styles.styles,
                 names: defined,
+                tables,
                 date_system: shared.date_system(),
                 split,
                 keep: kept.as_ref(),
