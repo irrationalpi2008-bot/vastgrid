@@ -193,6 +193,21 @@ impl SaveFeed<'_> {
         })
     }
 
+    /// Array info of a typed (or filled) formula that spills nothing: the document evaluates
+    /// those with Excel 365 array semantics, so one that needs them (range arithmetic, ...)
+    /// is saved as a single-cell dynamic array (`cm="1"`); written as a plain formula, other
+    /// engines would apply implicit intersection and change its result.
+    fn one_cell_array(&self, text: &str, r: Row, c: Col) -> Option<ArrayFormula> {
+        let e = vg_formula::parse(text, &self.ctx).ok()?;
+        vg_formula::needs_array_eval(&e).then_some(ArrayFormula {
+            first_row: r,
+            first_col: c,
+            last_row: r,
+            last_col: c,
+            dynamic: true,
+        })
+    }
+
     /// What to write for formula `text` (without '=') of logical cell `at`: None to write
     /// the value only, `Some(None)` the text as it is, `Some(Some(t))` the text `t`.
     fn formula_out(&self, text: &str, at: CellRef) -> Option<Option<String>> {
@@ -266,10 +281,26 @@ impl SaveFeed<'_> {
                 },
                 None => None,
             };
-            let array = if formula.is_some() {
-                self.spill_array(r, c)
-            } else {
-                None
+            let array = match &formula {
+                Some(f) => self.spill_array(r, c).or_else(|| {
+                    // Typed formulas only: those stored in the source keep their own
+                    // (legacy, implicit intersection) semantics.
+                    match self.data.edit(r, c) {
+                        Some(e) if e.formula => match e.array {
+                            // A rewritten single-cell array of the file keeps its kind.
+                            Some(a) if (a.rows, a.cols) == (0, 0) => Some(ArrayFormula {
+                                first_row: r,
+                                first_col: c,
+                                last_row: r,
+                                last_col: c,
+                                dynamic: a.dynamic,
+                            }),
+                            _ => self.one_cell_array(f, r, c),
+                        },
+                        _ => None,
+                    }
+                }),
+                None => None,
             };
             row.push(OutCell {
                 value: raw.clone(),
@@ -291,11 +322,15 @@ impl SaveFeed<'_> {
                 Some(None) => Some(Cow::Borrowed(text.as_str())),
                 Some(Some(t)) => Some(Cow::Owned(t)),
             };
+            let array = match &formula {
+                Some(f) => self.one_cell_array(f, r, *k as Col),
+                None => None,
+            };
             row[*k] = OutCell {
                 value: Raw::from(v),
                 formula,
                 style: row[*k].style,
-                array: None,
+                array,
             };
         }
         f(out_row, &row);

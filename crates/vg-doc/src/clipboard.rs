@@ -518,6 +518,8 @@ impl Document {
             (st.data.clone(), rows, st.blocks.clone(), st.view.is_some())
         };
         if cut {
+            // Excel: "You can't change part of an array."
+            crate::arrays::guard(&data, self.array_scan(), &logical, range.c0..=range.c1)?;
             if has_view {
                 return Err(DocError::Unsupported(
                     "cut is not available while the sheet is sorted or filtered (copy instead, \
@@ -727,6 +729,9 @@ impl Document {
             let rows: Vec<Row> = (dest.r0..=dest.r1).map(|r| st.logical_row(r)).collect();
             (st.data.clone(), rows, st.blocks.clone())
         };
+        if mode != PasteMode::Formats {
+            crate::arrays::guard(&data, self.array_scan(), &rows, dest.c0..=dest.c1)?;
+        }
         let mut appended = data.overlay.appended;
         for &r in &rows {
             appended = appended.max(self.appended_for(&data, r)?);
@@ -779,6 +784,7 @@ impl Document {
                                     input,
                                     value: Value::Empty,
                                     formula: true,
+                                    array: None,
                                 }
                             } else {
                                 // Unparseable here: kept as text, like paste_tsv.
@@ -786,6 +792,7 @@ impl Document {
                                     value: Value::Text(input.clone()),
                                     input,
                                     formula: false,
+                                    array: None,
                                 }
                             };
                             (Some(e), None)
@@ -795,6 +802,7 @@ impl Document {
                                 input: input.into(),
                                 value,
                                 formula: false,
+                                array: None,
                             }),
                             None,
                         ),
@@ -881,6 +889,14 @@ impl Document {
         if has_view {
             return refuse("cut cells cannot be pasted while the sheet is sorted or filtered");
         }
+        let dest_rows: Vec<Row> = (dest.r0..=dest.r1).collect();
+        crate::arrays::guard_except(
+            &data,
+            self.array_scan(),
+            &dest_rows,
+            dest.c0..=dest.c1,
+            Some(from),
+        )?;
         let appended = self.appended_for(&data, dest.r1)?;
         let names: Vec<String> = self
             .shared
@@ -937,6 +953,7 @@ impl Document {
                         input: format!("={f}").into(),
                         value: cell.value.clone(),
                         formula: true,
+                        array: None,
                     })
                 } else if cell.value == Value::Empty {
                     src_nonempty(r, c).then(CellEdit::cleared)
@@ -948,6 +965,7 @@ impl Document {
                         },
                         value: cell.value.clone(),
                         formula: false,
+                        array: None,
                     })
                 };
                 let fmt = cell
@@ -994,6 +1012,7 @@ impl Document {
                             input: format!("={f}").into(),
                             value: e.value.clone(),
                             formula: true,
+                            array: None,
                         }),
                         old_fmt: fmt.clone(),
                         new_fmt: fmt,

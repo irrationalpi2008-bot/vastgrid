@@ -545,10 +545,367 @@ fn legacy_array_formula_recalculates_over_its_range() {
     save_xlsx(&mut doc, &out);
     let a = array_in(&out, 0, 1).expect("still an array formula");
     assert!(!a.dynamic && (a.last_row, a.last_col) == (2, 1), "{a:?}");
+    // The single-cell {=SUM(A1:A3*A1:A3)} stays an array formula too: written as a plain
+    // formula it would be evaluated with implicit intersection by Excel (found by the
+    // LibreOffice interop harness, scripts/interop).
+    let single = array_in(&out, 0, 2).expect("single-cell array formula kept");
+    assert!(
+        !single.dynamic && (single.last_row, single.last_col) == (0, 2),
+        "{single:?}"
+    );
     let mut doc2 = open_ready(&out);
     assert_eq!(text(&doc2, S0, 1, 1), "50");
     set(&mut doc2, S0, 2, 0, "4");
     expect(&mut doc2, S0, 2, 1, "40");
+}
+
+#[test]
+fn typed_formulas_that_need_array_evaluation_save_as_single_cell_dynamic_arrays() {
+    // Excel 365 stores `=SUM(A1:A3*B1:B3)` as a dynamic array (`cm="1"`); as a plain formula
+    // Excel and LibreOffice would apply implicit intersection (A1*B1). Found by the interop
+    // harness (scripts/interop).
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(
+        dir.path(),
+        "dyn1.xlsx",
+        &[
+            (0, 0, "1"),
+            (1, 0, "2"),
+            (2, 0, "3"),
+            (0, 1, "10"),
+            (1, 1, "20"),
+            (2, 1, "30"),
+            (0, 2, "=SUM(A1:A3*B1:B3)"),
+            (1, 2, "=SUM(A1:A3)"),
+            (2, 2, "=A1*B1"),
+            (3, 2, "=SUMPRODUCT(A1:A3,B1:B3)"),
+            (4, 2, "=MAX(IF(A1:A3>1,B1:B3))"),
+        ],
+    );
+    let mut doc = open_ready(&path);
+    expect(&mut doc, S0, 0, 2, "140");
+    expect(&mut doc, S0, 4, 2, "30");
+    let a = array_in(&path, 0, 2).expect("range arithmetic is stored as an array formula");
+    assert!(a.dynamic && (a.last_row, a.last_col) == (0, 2), "{a:?}");
+    assert!(
+        array_in(&path, 4, 2).is_some(),
+        "array evaluation inside IF"
+    );
+    for row in [1, 2, 3] {
+        assert!(
+            array_in(&path, row, 2).is_none(),
+            "row {row} is a plain formula"
+        );
+    }
+    // Round trip: still an array after loading and saving again, still 140 after an edit.
+    set(&mut doc, S0, 0, 0, "4");
+    expect(&mut doc, S0, 0, 2, "170");
+    let out = dir.path().join("dyn2.xlsx");
+    save_xlsx(&mut doc, &out);
+    assert!(array_in(&out, 0, 2).is_some_and(|a| a.dynamic));
+    assert!(array_in(&out, 1, 2).is_none());
+}
+
+#[test]
+fn range_returning_functions_in_scalar_position_save_as_arrays() {
+    // Implicit intersection would turn each of these into #VALUE! (or A1*2) elsewhere.
+    let dir = tempfile::tempdir().unwrap();
+    let formulas = [
+        "=SUM(OFFSET(A1,0,0,3,1)*2)",
+        "=SUM(INDIRECT(\"A1:A3\")*2)",
+        "=SUM(INDEX(A1:B3,0,1)*2)",
+        "=SUM(IF(A1>0,A1:A3)*2)",
+        "=SUM(CHOOSE(1,A1:A3)*2)",
+        "=SUM(IFERROR(A1:A3,0)*2)",
+    ];
+    let mut cells = vec![(0, 0, "1"), (1, 0, "2"), (2, 0, "3")];
+    for (i, f) in formulas.iter().enumerate() {
+        cells.push((i as u64, 3, f));
+    }
+    cells.push((7, 3, "=SUM(IF(A1>0,1,2)*2)"));
+    let path = book(dir.path(), "ranges.xlsx", &cells);
+    for (i, f) in formulas.iter().enumerate() {
+        assert!(
+            array_in(&path, i as u64, 3).is_some_and(|a| a.dynamic),
+            "{f} must be stored as an array formula"
+        );
+    }
+    assert!(array_in(&path, 7, 3).is_none(), "scalar IF stays plain");
+}
+
+/// {=A1:A3*10} over B1:B3, single-cell legacy {=SUM(A1:A3*A1:A3)} in C1 and a single-cell
+/// dynamic array SUM(A1:A3) in D1 (with the legacy-array kinds the file carries).
+fn array_kinds_source(path: &Path) {
+    write(
+        path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::A("A1:A3*10", 10.0, (2, 1), false)),
+                    Some(C::A("SUM(A1:A3*A1:A3)", 14.0, (0, 2), false)),
+                    Some(C::A("SUM(A1:A3)", 6.0, (0, 3), true)),
+                ],
+                vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+                vec![Some(C::Num(3.0)), Some(C::Num(30.0))],
+            ],
+        )],
+    );
+}
+
+/// Array info of the three arrays of [`array_kinds_source`] at their (row, col) shifted by
+/// (dr, dc): (multi-cell legacy, single legacy, single dynamic).
+fn assert_array_kinds(path: &Path, dr: u64, dc: Col) {
+    let a = array_in(path, dr, 1 + dc).expect("multi-cell legacy array kept");
+    assert!(
+        !a.dynamic && (a.last_row, a.last_col) == (2 + dr, 1 + dc),
+        "{a:?}"
+    );
+    let b = array_in(path, dr, 2 + dc).expect("single-cell legacy array kept");
+    assert!(
+        !b.dynamic && (b.last_row, b.last_col) == (dr, 2 + dc),
+        "{b:?}"
+    );
+    let c = array_in(path, dr, 3 + dc).expect("single-cell dynamic array kept");
+    assert!(
+        c.dynamic && (c.last_row, c.last_col) == (dr, 3 + dc),
+        "{c:?}"
+    );
+}
+
+#[test]
+fn array_kinds_survive_row_and_column_inserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kinds.xlsx");
+    array_kinds_source(&path);
+    let plain = dir.path().join("kinds0.xlsx");
+    let mut doc = open_ready(&path);
+    save_xlsx(&mut doc, &plain);
+    assert_array_kinds(&plain, 0, 0);
+    // Rows inserted above: everything moves down.
+    doc.insert_rows(S0, 0, 2).unwrap();
+    wait(&mut doc, "recalculated", |_| true);
+    let out = dir.path().join("kinds-rows.xlsx");
+    save_xlsx(&mut doc, &out);
+    assert_array_kinds(&out, 2, 0);
+    // Columns inserted to the left: everything moves right.
+    doc.insert_cols(S0, 0, 1).unwrap();
+    wait(&mut doc, "recalculated", |_| true);
+    let out = dir.path().join("kinds-cols.xlsx");
+    save_xlsx(&mut doc, &out);
+    assert_array_kinds(&out, 2, 1);
+    // Undo restores the file's own arrays.
+    let mut fresh = open_ready(&path);
+    fresh.insert_rows(S0, 0, 2).unwrap();
+    wait(&mut fresh, "recalculated", |_| true);
+    assert!(fresh.undo());
+    wait(&mut fresh, "recalculated", |_| true);
+    let out = dir.path().join("kinds-undo.xlsx");
+    save_xlsx(&mut fresh, &out);
+    assert_array_kinds(&out, 0, 0);
+}
+
+#[test]
+fn part_of_a_multi_cell_legacy_array_cannot_be_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    let one = |r, c| vg_core::CellRange {
+        r0: r,
+        c0: c,
+        r1: r,
+        c1: c,
+    };
+    // Typing into, clearing or pasting over a member is refused with Excel's message.
+    let err = doc.set_cell(S0, 1, 1, "5").unwrap_err();
+    assert!(matches!(err, vg_doc::DocError::PartOfArray), "{err:?}");
+    assert_eq!(err.to_string(), "You can't change part of an array.");
+    assert!(
+        doc.set_cell(S0, 0, 1, "5").is_err(),
+        "the anchor is part of it too"
+    );
+    assert!(doc.clear_range(S0, one(2, 1)).is_err());
+    assert!(doc.paste_tsv(S0, (1, 1), "7\n8").is_err());
+    assert!(
+        doc.paste_tsv(S0, (0, 0), "1\t2\n3\t4").is_err(),
+        "a paste that covers only part of the array"
+    );
+    assert_eq!(text(&doc, S0, 1, 1), "20", "nothing was changed");
+    assert!(!doc.is_dirty());
+    // Single-cell arrays (legacy or dynamic) can be typed over.
+    doc.set_cell(S0, 0, 2, "9").unwrap();
+    doc.set_cell(S0, 0, 3, "8").unwrap();
+    // The whole array can be cleared or overwritten.
+    doc.clear_range(
+        S0,
+        vg_core::CellRange {
+            r0: 0,
+            c0: 1,
+            r1: 2,
+            c1: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(text(&doc, S0, 1, 1), "");
+    let mut doc2 = open_ready(&path);
+    doc2.paste_tsv(S0, (0, 1), "1\n2\n3").unwrap();
+    assert_eq!(text(&doc2, S0, 1, 1), "2");
+}
+
+fn range(r0: u64, c0: Col, r1: u64, c1: Col) -> vg_core::CellRange {
+    vg_core::CellRange { r0, c0, r1, c1 }
+}
+
+fn is_part_of_array<T: std::fmt::Debug>(r: Result<T, vg_doc::DocError>) -> bool {
+    matches!(r, Err(vg_doc::DocError::PartOfArray))
+}
+
+#[test]
+fn filling_into_part_of_a_legacy_array_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fill.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    // Ctrl+D / Ctrl+R / the fill handle write into B2 (and C-column cells) of {=A1:A3*10}.
+    assert!(is_part_of_array(doc.fill_down(S0, range(0, 1, 1, 1))));
+    assert!(is_part_of_array(doc.fill_copy(
+        S0,
+        range(1, 1, 1, 1),
+        vg_doc::FillDir::Down
+    )));
+    assert!(is_part_of_array(doc.fill_right(S0, range(0, 0, 0, 1))));
+    assert!(is_part_of_array(doc.fill_series(
+        S0,
+        range(1, 0, 1, 0),
+        range(1, 0, 1, 2),
+        vg_doc::FillMode::Copy
+    )));
+    assert!(!doc.is_dirty(), "nothing was written");
+    // Filling over the whole array (column B of rows 1..3) is allowed.
+    doc.fill_right(S0, range(0, 0, 2, 1)).unwrap();
+}
+
+#[test]
+fn cutting_or_pasting_over_part_of_a_legacy_array_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cut.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    assert!(is_part_of_array(doc.cut(S0, range(1, 1, 1, 1))), "a member");
+    assert!(
+        is_part_of_array(doc.cut(S0, range(0, 0, 1, 1))),
+        "half of it"
+    );
+    // Pasting a copy over a member.
+    let clip = doc.copy(S0, range(0, 0, 0, 0)).unwrap();
+    assert!(is_part_of_array(doc.paste(
+        S0,
+        range(1, 1, 1, 1),
+        &clip,
+        vg_doc::PasteMode::All
+    )));
+    // Moving cells over a member.
+    let cut = doc.cut(S0, range(1, 0, 1, 0)).unwrap();
+    assert!(is_part_of_array(doc.paste(
+        S0,
+        range(2, 1, 2, 1),
+        &cut,
+        vg_doc::PasteMode::All
+    )));
+    // The whole array can be cut.
+    doc.cut(S0, range(0, 1, 2, 1)).unwrap();
+}
+
+#[test]
+fn inserting_or_deleting_through_a_legacy_array_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.xlsx");
+    // {=A1:B2*10} over C1:D2 (rows 0..1, columns 2..3) and a cell below it.
+    write(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::Num(2.0)),
+                    Some(C::A("A1:B2*10", 10.0, (1, 3), false)),
+                    Some(C::Num(20.0)),
+                ],
+                vec![
+                    Some(C::Num(3.0)),
+                    Some(C::Num(4.0)),
+                    Some(C::Num(30.0)),
+                    Some(C::Num(40.0)),
+                ],
+                vec![Some(C::Num(5.0))],
+            ],
+        )],
+    );
+    let mut doc = open_ready(&path);
+    // Inside the array: one row / column in the middle.
+    assert!(is_part_of_array(doc.insert_rows(S0, 1, 1)));
+    assert!(is_part_of_array(doc.insert_cols(S0, 3, 1)));
+    // Through part of it.
+    assert!(is_part_of_array(doc.delete_rows(S0, 1, 1)));
+    assert!(is_part_of_array(doc.delete_rows(S0, 1, 2)));
+    assert!(is_part_of_array(doc.delete_cols(S0, 3, 1)));
+    assert!(is_part_of_array(doc.delete_cols(S0, 0, 3)));
+    assert!(!doc.is_dirty(), "nothing changed");
+    // Beside it, and around it, everything is allowed.
+    doc.insert_rows(S0, 0, 1).unwrap(); // above
+    doc.insert_rows(S0, 3, 1).unwrap(); // between the array's last row and the next
+    doc.insert_cols(S0, 2, 1).unwrap(); // left of it
+    doc.delete_rows(S0, 4, 1).unwrap(); // a row below it
+                                        // Deleting all of it (its rows) is allowed.
+    doc.delete_rows(S0, 1, 2).unwrap();
+}
+
+#[test]
+fn edits_before_the_formulas_are_registered_are_guarded_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("early-array.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open(&path);
+    // Loaded, but not polled: the file's arrays have not been registered or published.
+    wait_loaded(&doc);
+    assert!(!doc.source_formulas_ready());
+    assert!(is_part_of_array(doc.set_cell(S0, 1, 1, "5")));
+    assert!(is_part_of_array(doc.insert_rows(S0, 1, 1)));
+    assert!(is_part_of_array(doc.clear_range(S0, range(2, 1, 2, 1))));
+    assert!(is_part_of_array(doc.paste_tsv(S0, (1, 1), "7")));
+    assert!(!doc.is_dirty());
+    // And a cell outside the array is not blocked.
+    doc.set_cell(S0, 5, 5, "1").unwrap();
+}
+
+#[test]
+fn single_cell_dynamic_array_from_a_file_stays_an_array_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dyn-in.xlsx");
+    write(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::A("SUM(A1:A3*2)", 12.0, (0, 1), true)),
+                ],
+                vec![Some(C::Num(2.0))],
+                vec![Some(C::Num(3.0))],
+            ],
+        )],
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 1, 0, "5");
+    expect(&mut doc, S0, 0, 1, "18");
+    let out = dir.path().join("dyn-out.xlsx");
+    save_xlsx(&mut doc, &out);
+    let a = array_in(&out, 0, 1).expect("still an array formula");
+    assert!(a.dynamic && (a.last_row, a.last_col) == (0, 1), "{a:?}");
 }
 
 #[test]
@@ -2092,10 +2449,6 @@ fn find_in_formulas(doc: &mut Document, text: &str) -> Vec<(u64, Col)> {
         .iter()
         .map(|h| (h.row, h.col))
         .collect()
-}
-
-fn range(r0: u64, c0: Col, r1: u64, c1: Col) -> vg_core::CellRange {
-    vg_core::CellRange { r0, c0, r1, c1 }
 }
 
 /// Copying a formula after a rename copies what the formula bar shows: pasted after the
