@@ -75,8 +75,8 @@ What works today on `main`:
   top N, bottom N. Sort and filter combine; *Clear sort & filter* restores the file order.
 - Find (`Ctrl+F`) and Replace (`Ctrl+H`) with Excel wildcards (`*`, `?`, `~` escapes), *Match case*
   and *Whole cell*, next/previous hit, Replace all. The search runs in the background over the
-  current sheet and also covers formulas; the document layer additionally supports Values/Formulas
-  look-in and Sheet/Workbook scope, which the find panel does not expose yet.
+  sheet or the whole workbook (*Within*), looking in formulas or values (*Look in*); hits on
+  other sheets switch the sheet tab.
 - Column statistics panel: type, count, blanks, distinct count, min, max, mean, standard deviation,
   quantiles, top values and a histogram.
 - Go To a cell (`Ctrl+G`, or type a reference such as `B12` or `A1:C10` in the name box).
@@ -87,10 +87,11 @@ What works today on `main`:
 - Undo/redo, clear contents.
 - Cut/copy/paste through the system clipboard as tab-separated text plus an HTML table
   (interoperates with Excel and Google Sheets); formulas keep working when pasted inside vastgrid
-  (references are adjusted). The document layer has paste modes (All, Values, Formulas, Formats);
-  the app currently always pastes everything.
-- Fill down (`Ctrl+D`) and fill right (`Ctrl+R`). Fill series (numbers, dates, text with numbers)
-  is implemented in the document layer; there is no fill handle to drag in the grid yet.
+  (references are adjusted). Paste Special (`Ctrl+Alt+V`) pastes only values, formulas or
+  formats.
+- Fill down (`Ctrl+D`) and fill right (`Ctrl+R`). Drag the fill handle (bottom-right corner of the
+  selection) to fill a series (numbers, dates, text with numbers), with a preview of the last value;
+  hold `Ctrl` to copy instead. Double-click fill is not implemented yet.
 - Insert and delete rows and columns anywhere in a sheet (`Ctrl+Shift+=` / `Ctrl+-`), with
   Excel's formula reference updates (`#REF!` for deleted references) and undo.
 - Formulas with Excel semantics: operators and precedence, A1/range/whole-column references,
@@ -197,6 +198,7 @@ handy for trying the grid. Numbers accept `_`, `,` and `k`/`M` suffixes.
 | Go to cell | `Ctrl+G` |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` |
 | Cut / Copy / Paste | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
+| Paste Special | `Ctrl+Alt+V` (macOS: `Ctrl+Cmd+V`) |
 | Select all | `Ctrl+A` |
 | Move | Arrow keys, `Page Up` / `Page Down`, `Home` / `End` |
 | Jump to the edge of the data | `Ctrl+Arrow`, `Ctrl+Home`, `Ctrl+End` |

@@ -31,8 +31,12 @@ pub enum HostEvent {
     },
     Summary(RangeSummary),
     /// Search results in view coordinates; `done` is false while more may follow.
+    ///
+    /// `sheets` holds the sheet of each hit for a Workbook-scope search (parallel to `hits`);
+    /// empty means every hit is on the sheet that is active.
     SearchHits {
         hits: Vec<CellRef>,
+        sheets: Vec<u32>,
         done: bool,
     },
     /// Clipboard text for a copy request, built off the UI thread (shared so a pending cut can
@@ -57,6 +61,13 @@ pub enum HostEvent {
     /// tables, ...). Computed only once the save finished (it has loaded every sheet by then),
     /// never on the UI thread before or while saving.
     Dropped(Vec<String>),
+    /// Reported once the whole file has loaded, for a dismissible info bar: features this
+    /// version cannot keep when saving (charts, pivot tables, ...) and formulas it cannot
+    /// recalculate. At least one list is non-empty.
+    Warnings {
+        dropped: Vec<String>,
+        not_recalculated: Vec<String>,
+    },
     /// Background indexing progress (0..=1) of a file still being opened.
     IndexProgress(f32),
     Error(String),
@@ -70,6 +81,10 @@ pub enum EditOp {
     FillRight,
     /// Insert/delete entire rows and columns.
     InsertDelete,
+    /// Fill-handle drags (series fill).
+    FillSeries,
+    /// Paste Special (values / formulas / formats only).
+    PasteSpecial,
 }
 
 impl EditOp {
@@ -80,6 +95,8 @@ impl EditOp {
             EditOp::FillDown => "Fill down",
             EditOp::FillRight => "Fill right",
             EditOp::InsertDelete => "Insert/delete rows and columns",
+            EditOp::FillSeries => "Fill series",
+            EditOp::PasteSpecial => "Paste Special",
         }
     }
 }
@@ -87,6 +104,73 @@ impl EditOp {
 /// The error for an operation this document does not support (yet).
 pub fn unsupported(op: EditOp) -> String {
     format!("{} is not available for this document yet", op.label())
+}
+
+/// What Paste Special pastes (Excel's "Paste" radio group).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PasteKind {
+    /// Everything (plain Ctrl+V).
+    #[default]
+    All,
+    /// Computed values only; formats untouched.
+    Values,
+    /// Formulas and constants; formats untouched.
+    Formulas,
+    /// Number formats only; contents untouched.
+    Formats,
+}
+
+impl PasteKind {
+    /// The choices in dialog order.
+    pub const CHOICES: [PasteKind; 4] = [
+        PasteKind::All,
+        PasteKind::Values,
+        PasteKind::Formulas,
+        PasteKind::Formats,
+    ];
+
+    /// Radio-button label.
+    pub fn label(self) -> &'static str {
+        match self {
+            PasteKind::All => "All",
+            PasteKind::Values => "Values",
+            PasteKind::Formulas => "Formulas",
+            PasteKind::Formats => "Formats",
+        }
+    }
+}
+
+/// Find's "Within" option.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum FindWithin {
+    #[default]
+    Sheet,
+    Workbook,
+}
+
+/// Find's "Look in" option.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum FindLookIn {
+    /// The formula-bar text (Excel's default).
+    #[default]
+    Formulas,
+    /// The displayed text.
+    Values,
+}
+
+/// Find options beyond the text and the Match case / Entire cell switches.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FindOptions {
+    pub within: FindWithin,
+    pub look_in: FindLookIn,
+}
+
+/// A visible sheet of the open document (for the tab strip).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetTab {
+    /// Sheet id, as taken by [`DocumentHost::set_active_sheet`].
+    pub id: u32,
+    pub name: String,
 }
 
 /// A running background job, for the status bar.
@@ -162,9 +246,72 @@ pub trait DocumentHost {
     fn paste(&mut self, at: (u64, Col), text: &str, _html: Option<&str>) -> Result<(), String> {
         self.paste_tsv(at, text)
     }
+    /// Paste Special: like [`DocumentHost::paste`] but writing only what `kind` selects. The
+    /// default pastes the text for `All`, `Values` and `Formulas` (a plain table has nothing
+    /// else) and refuses `Formats`.
+    fn paste_with(
+        &mut self,
+        at: (u64, Col),
+        text: &str,
+        html: Option<&str>,
+        kind: PasteKind,
+    ) -> Result<(), String> {
+        match kind {
+            PasteKind::Formats => Err(unsupported(EditOp::PasteSpecial)),
+            _ => self.paste(at, text, html),
+        }
+    }
     /// A formula recalculation is running in the background (status bar "Calculating…").
     fn calculating(&self) -> bool {
         false
+    }
+    /// Whether [`DocumentHost::set_find_options`] does anything (the Find panel hides its
+    /// "Within" and "Look in" options otherwise).
+    fn supports_find_options(&self) -> bool {
+        false
+    }
+    /// Sets the options of the next searches and replacements.
+    fn set_find_options(&mut self, _opts: FindOptions) {}
+    /// The visible sheets, in tab order; empty for single-sheet documents.
+    fn sheets(&self) -> Vec<SheetTab> {
+        Vec::new()
+    }
+    /// The sheet the grid shows.
+    fn active_sheet(&self) -> u32 {
+        0
+    }
+    /// Switches the sheet the grid, edits, sort, filter and Find act on; the app re-reads
+    /// [`DocumentHost::grid`] afterwards. `false` for an unknown sheet.
+    fn set_active_sheet(&mut self, _id: u32) -> bool {
+        false
+    }
+    /// Fill-handle drag: extends `source` to `target` (see `vg_grid::fill_target`) following
+    /// Excel's AutoFill rules, or by plain copying when `copy` (Ctrl held). One undo step.
+    fn fill_series(
+        &mut self,
+        _source: CellRange,
+        _target: CellRange,
+        _copy: bool,
+    ) -> Result<(), String> {
+        Err(unsupported(EditOp::FillSeries))
+    }
+    /// The value the drag would write into the last cell of `target`, for the tooltip next to
+    /// the pointer; `None` when it cannot be told cheaply. Never blocks.
+    fn fill_preview(&self, _source: CellRange, _target: CellRange, _copy: bool) -> Option<String> {
+        None
+    }
+    /// What a save of `kind` would drop or lose (features, missing rows), when that is known
+    /// without waiting for the file to finish loading, so the app can ask before saving;
+    /// `None` when not known yet (an XLSX save then reports afterwards, as
+    /// `HostEvent::Dropped`). For CSV only lost rows count.
+    fn dropped_before_save(&self, _kind: SaveKind) -> Option<Vec<String>> {
+        None
+    }
+    /// [`DocumentHost::save`] after the user accepted that rows the file has but that were
+    /// not loaded will be missing from the saved file. Writing over the open file is still
+    /// refused (the caller must pick another name). Defaults to a plain save.
+    fn save_allowing_row_loss(&mut self, path: &Path, kind: SaveKind) {
+        self.save(path, kind);
     }
     fn save(&mut self, path: &Path, kind: SaveKind);
     /// A fast model-specific Ctrl+Arrow search for `vg_grid::EdgeSeeker` (run on its thread);
@@ -797,8 +944,8 @@ impl DocumentHost for DemoHost {
         }))
     }
 
-    fn supports(&self, _op: EditOp) -> bool {
-        true
+    fn supports(&self, op: EditOp) -> bool {
+        !matches!(op, EditOp::FillSeries | EditOp::PasteSpecial)
     }
 
     fn replace_in_cell(
@@ -931,9 +1078,11 @@ impl DocumentHost for DemoHost {
                                 skipped: 0,
                             });
                         }
-                        Ok(JobOut::Hits(hits)) => {
-                            events.push(HostEvent::SearchHits { hits, done: true })
-                        }
+                        Ok(JobOut::Hits(hits)) => events.push(HostEvent::SearchHits {
+                            hits,
+                            sheets: Vec::new(),
+                            done: true,
+                        }),
                         Ok(JobOut::Stats(stats)) => {
                             if let JobKind::Stats(col) = job.kind {
                                 events.push(HostEvent::Stats { col, stats });
@@ -1041,10 +1190,112 @@ pub mod doc {
     use super::*;
     use std::collections::{HashMap, HashSet};
     use vg_core::SheetId;
+    use vg_core::Value;
     use vg_doc::{
-        Clipboard, DocEvent, Document, FindQuery, FindScope, JobId, JobResult, LookIn, PasteMode,
-        SaveFormat, SaveScope,
+        Clipboard, DocEvent, Document, FillMode, FillSeed, FindQuery, FindScope, JobId, JobResult,
+        LookIn, NumKind, PasteMode, SaveFormat, SaveScope,
     };
+
+    /// Most rows or columns a fill-handle tooltip looks at, and the most cells it previews.
+    const PREVIEW_SEEDS: u64 = 200;
+    const PREVIEW_CELLS: u64 = 100_000;
+
+    /// The vg-doc paste mode for a Paste Special choice.
+    pub fn paste_mode(kind: PasteKind) -> PasteMode {
+        match kind {
+            PasteKind::All => PasteMode::All,
+            PasteKind::Values => PasteMode::Values,
+            PasteKind::Formulas => PasteMode::Formulas,
+            PasteKind::Formats => PasteMode::Formats,
+        }
+    }
+
+    /// The vg-doc query for an app search: `sheet` (or the whole workbook, per `opts.within`),
+    /// `q.col` as a one-column range over `rows` rows. Excel wildcards (`*`, `?`, `~`) are
+    /// always on in vg-doc.
+    pub fn build_find_query(
+        q: &SearchQuery,
+        opts: FindOptions,
+        sheet: SheetId,
+        rows: u64,
+    ) -> FindQuery {
+        let scope = match opts.within {
+            FindWithin::Sheet => FindScope::Sheet(sheet),
+            FindWithin::Workbook => FindScope::Workbook,
+        };
+        let mut fq = FindQuery::new(q.needle.clone(), scope);
+        fq.match_case = q.case_sensitive;
+        fq.entire_cell = q.whole_cell;
+        // Replace always looks in formulas, so it ignores this.
+        fq.look_in = match opts.look_in {
+            FindLookIn::Formulas => LookIn::Formulas,
+            FindLookIn::Values => LookIn::Values,
+        };
+        fq.within = q.col.map(|c| CellRange {
+            r0: 0,
+            c0: c,
+            r1: rows.saturating_sub(1),
+            c1: c,
+        });
+        fq
+    }
+
+    /// Fill seed for a cell's edit text; `None` for a formula (its preview would need the
+    /// shifted formula's value).
+    fn seed_of(text: &str) -> Option<FillSeed> {
+        if text.starts_with('=') {
+            return None;
+        }
+        let t = text.trim();
+        let value = if t.is_empty() {
+            Value::Empty
+        } else if let Ok(n) = t.parse::<f64>() {
+            Value::Number(n)
+        } else if t.eq_ignore_ascii_case("true") {
+            Value::Bool(true)
+        } else if t.eq_ignore_ascii_case("false") {
+            Value::Bool(false)
+        } else {
+            Value::Text(text.into())
+        };
+        Some(FillSeed::new(value, NumKind::Plain))
+    }
+
+    fn value_text(v: &Value) -> String {
+        match v {
+            Value::Empty => String::new(),
+            Value::Number(n) if n.fract() == 0.0 && n.abs() < 1e15 => format!("{}", *n as i64),
+            Value::Number(n) => {
+                let t = format!("{n:.10}");
+                t.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+            Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+            Value::Text(t) => t.to_string(),
+            _ => "#VALUE!".to_string(),
+        }
+    }
+
+    /// The text of the last cell a fill of `added` cells would write after (before, when
+    /// `backward`) the seeds, from the seeds' edit texts; `None` for formula seeds, no seeds,
+    /// nothing added or a huge fill.
+    pub fn fill_preview_text(
+        seed_texts: &[String],
+        added: u64,
+        copy: bool,
+        backward: bool,
+    ) -> Option<String> {
+        if added == 0 || added > PREVIEW_CELLS || seed_texts.is_empty() {
+            return None;
+        }
+        let seeds: Vec<FillSeed> = seed_texts
+            .iter()
+            .map(|t| seed_of(t))
+            .collect::<Option<_>>()?;
+        let mode = if copy { FillMode::Copy } else { FillMode::Auto };
+        let sys = vg_core::DateSystem::default();
+        let out = vg_doc::series_preview(&seeds, added as usize, mode, backward, sys);
+        out.last().map(value_text)
+    }
 
     /// Part of vg-doc's refusal to paste a cut that a later edit cancelled.
     const STALE_CUT: &str = "cancelled by a later edit";
@@ -1096,6 +1347,15 @@ pub mod doc {
         search_hits: usize,
         /// Outstanding per-range summary jobs and the merged result so far.
         summary_parts: (usize, Option<RangeSummary>),
+        /// Find options of the next search / replace.
+        find_opts: FindOptions,
+        /// Hits of the running Workbook-scope search already reported (index into
+        /// `Document::find_hits`).
+        reported: usize,
+        /// Sort/filter state of the sheets that are not active (`view_active` is the active one's).
+        other_views: HashMap<u32, bool>,
+        /// The open-time feature check has not run yet (it waits for every sheet to load).
+        warn_pending: bool,
     }
 
     impl DocHost {
@@ -1117,25 +1377,70 @@ pub mod doc {
                 pending: Vec::new(),
                 search_hits: 0,
                 summary_parts: (0, None),
+                find_opts: FindOptions::default(),
+                reported: 0,
+                other_views: HashMap::new(),
+                warn_pending: true,
             })
         }
 
-        /// The `vg-doc` query for an app search (Sheet scope; `col` becomes a one-column range).
-        /// Excel wildcards (`*`, `?`, `~`) are always on in vg-doc.
+        /// Every sheet has finished loading, so `Document::dropped_on_save` returns at once
+        /// (it otherwise waits for the sheets, which must never happen on the UI thread).
+        fn all_loaded(&self) -> bool {
+            (0..self.doc.sheets().len())
+                .all(|i| self.doc.grid(SheetId(i as u32)).shape().rows_exact)
+        }
+
+        /// Reports the hits of the running Workbook-scope search `id` that were not reported
+        /// yet, with their sheets (`find_hits` is authoritative; the streamed
+        /// `DocEvent::SearchHits` carry no sheet).
+        fn drain_workbook_hits(&mut self, id: JobId, out: &mut Vec<HostEvent>, done: bool) {
+            let fresh = self.doc.find_hits(id, self.reported);
+            self.reported += fresh.len();
+            let room = DEMO_SEARCH_LIMIT.saturating_sub(self.search_hits);
+            let fresh: Vec<_> = fresh.into_iter().take(room).collect();
+            self.search_hits += fresh.len();
+            if self.search_hits >= DEMO_SEARCH_LIMIT {
+                self.doc.cancel(id);
+            }
+            if !fresh.is_empty() || done {
+                out.push(HostEvent::SearchHits {
+                    hits: fresh
+                        .iter()
+                        .map(|h| CellRef {
+                            row: h.row,
+                            col: h.col,
+                        })
+                        .collect(),
+                    sheets: fresh.iter().map(|h| h.sheet.0).collect(),
+                    done,
+                });
+            }
+        }
+
+        /// The `vg-doc` query for an app search with the current find options.
         fn find_query(&self, q: &SearchQuery) -> FindQuery {
-            let mut fq = FindQuery::new(q.needle.clone(), FindScope::Sheet(self.sheet));
-            fq.match_case = q.case_sensitive;
-            fq.entire_cell = q.whole_cell;
-            // Replace always looks in formulas (Excel's default for Find too), so Find must,
-            // or a found cell could fail to match when replaced.
-            fq.look_in = LookIn::Formulas;
-            fq.within = q.col.map(|c| CellRange {
-                r0: 0,
-                c0: c,
-                r1: self.grid().shape().rows.saturating_sub(1),
-                c1: c,
-            });
-            fq
+            build_find_query(q, self.find_opts, self.sheet, self.grid().shape().rows)
+        }
+
+        fn start_save(&mut self, path: &Path, kind: SaveKind, allow_row_loss: bool) {
+            let format = match kind {
+                SaveKind::Csv => SaveFormat::Csv {
+                    delimiter: b',',
+                    bom: false,
+                },
+                SaveKind::Xlsx => SaveFormat::Xlsx,
+            };
+            let id = if allow_row_loss {
+                self.doc
+                    .save_allowing_row_loss(path, format, SaveScope::WholeSheet)
+            } else {
+                self.doc.save(path, format, SaveScope::WholeSheet)
+            };
+            if kind == SaveKind::Xlsx {
+                self.xlsx_saves.insert(id);
+            }
+            self.track(id, JobKind::Save);
         }
 
         fn fail(&mut self, msg: String) {
@@ -1306,10 +1611,12 @@ pub mod doc {
             // A new search replaces the running one (its late hits are ignored in `poll`).
             self.cancel_kind(JobKind::Search);
             self.search_hits = 0;
+            self.reported = 0;
             if needs_exact_rows(&q, self.grid().shape().rows_exact) {
                 self.fail(STILL_LOADING.into());
                 self.pending.push(HostEvent::SearchHits {
                     hits: Vec::new(),
+                    sheets: Vec::new(),
                     done: true,
                 });
                 return;
@@ -1349,6 +1656,16 @@ pub mod doc {
             true
         }
         fn paste(&mut self, at: (u64, Col), text: &str, html: Option<&str>) -> Result<(), String> {
+            self.paste_with(at, text, html, PasteKind::All)
+        }
+        fn paste_with(
+            &mut self,
+            at: (u64, Col),
+            text: &str,
+            html: Option<&str>,
+            kind: PasteKind,
+        ) -> Result<(), String> {
+            let mode = paste_mode(kind);
             let target = CellRange {
                 r0: at.0,
                 c0: at.1,
@@ -1363,7 +1680,7 @@ pub mod doc {
                 .as_ref()
                 .filter(|(clip, ours)| !clip.cut_consumed() && same_clipboard(ours, text));
             if let Some((clip, _)) = internal {
-                match self.doc.paste(self.sheet, target, clip, PasteMode::All) {
+                match self.doc.paste(self.sheet, target, clip, mode) {
                     Err(e) if e.to_string().contains(STALE_CUT) => {
                         // A later edit cancelled the cut: what is left is its text.
                         self.last_clip = None;
@@ -1372,26 +1689,104 @@ pub mod doc {
                 }
             }
             self.doc
-                .paste_external(self.sheet, target, Some(text), html, PasteMode::All)
+                .paste_external(self.sheet, target, Some(text), html, mode)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
         fn calculating(&self) -> bool {
             self.doc.is_recalculating()
         }
-        fn save(&mut self, path: &Path, kind: SaveKind) {
-            let format = match kind {
-                SaveKind::Csv => SaveFormat::Csv {
-                    delimiter: b',',
-                    bom: false,
-                },
-                SaveKind::Xlsx => SaveFormat::Xlsx,
-            };
-            let id = self.doc.save(path, format, SaveScope::WholeSheet);
-            if kind == SaveKind::Xlsx {
-                self.xlsx_saves.insert(id);
+        fn supports_find_options(&self) -> bool {
+            true
+        }
+        fn set_find_options(&mut self, opts: FindOptions) {
+            self.find_opts = opts;
+        }
+        fn sheets(&self) -> Vec<SheetTab> {
+            self.doc
+                .sheets()
+                .into_iter()
+                .enumerate()
+                .filter(|(_, m)| !m.hidden)
+                .map(|(i, m)| SheetTab {
+                    id: i as u32,
+                    name: m.name,
+                })
+                .collect()
+        }
+        fn active_sheet(&self) -> u32 {
+            self.sheet.0
+        }
+        fn set_active_sheet(&mut self, id: u32) -> bool {
+            let metas = self.doc.sheets();
+            if metas.get(id as usize).is_none_or(|m| m.hidden) {
+                return false;
             }
-            self.track(id, JobKind::Save);
+            if id == self.sheet.0 {
+                return true;
+            }
+            // Hits of a one-sheet search belong to the sheet that is left.
+            if self.find_opts.within == FindWithin::Sheet {
+                self.cancel_kind(JobKind::Search);
+            }
+            self.other_views.insert(self.sheet.0, self.view_active);
+            self.view_active = self.other_views.remove(&id).unwrap_or(false);
+            self.sheet = SheetId(id);
+            self.doc.set_active_sheet(self.sheet);
+            true
+        }
+        fn fill_series(
+            &mut self,
+            source: CellRange,
+            target: CellRange,
+            copy: bool,
+        ) -> Result<(), String> {
+            let mode = if copy { FillMode::Copy } else { FillMode::Auto };
+            self.doc
+                .fill_series(self.sheet, source, target, mode)
+                .map_err(|e| e.to_string())
+        }
+        fn fill_preview(&self, source: CellRange, target: CellRange, copy: bool) -> Option<String> {
+            let dir = vg_grid::fill_dir(source, target)?;
+            let grid = self.grid();
+            let texts: Vec<String> = if dir.vertical() {
+                if source.rows() > PREVIEW_SEEDS {
+                    return None;
+                }
+                (source.r0..=source.r1)
+                    .map(|r| grid.edit_text(r, source.c0))
+                    .collect()
+            } else {
+                if source.cols() as u64 > PREVIEW_SEEDS {
+                    return None;
+                }
+                (source.c0..=source.c1)
+                    .map(|c| grid.edit_text(source.r0, c))
+                    .collect()
+            };
+            fill_preview_text(
+                &texts,
+                vg_grid::fill_added(source, target),
+                copy,
+                dir.backward(),
+            )
+        }
+        fn dropped_before_save(&self, kind: SaveKind) -> Option<Vec<String>> {
+            if !self.all_loaded() {
+                return None;
+            }
+            let mut d = self.doc.dropped_on_save();
+            if kind == SaveKind::Csv {
+                // Charts and the like are not a CSV's business; lost rows are.
+                d.retain(|e| crate::save_guard::is_row_loss(e));
+            }
+            Some(d)
+        }
+        fn save(&mut self, path: &Path, kind: SaveKind) {
+            self.start_save(path, kind, false);
+        }
+        fn save_allowing_row_loss(&mut self, path: &Path, kind: SaveKind) {
+            self.start_save(path, kind, true);
         }
         // `edge_fn` stays `None`: the generic `vg_grid::scan_edge` over the grid model is used.
         fn supports(&self, _op: EditOp) -> bool {
@@ -1504,7 +1899,21 @@ pub mod doc {
                     Err(e) => out.push(HostEvent::Error(format!("Copy failed: {e}"))),
                 }
             }
-            for ev in self.doc.poll() {
+            let events = self.doc.poll();
+            // Once every sheet has loaded and its formulas are registered, so neither list
+            // waits for the file (both would otherwise block the UI thread).
+            if self.warn_pending && self.all_loaded() && self.doc.source_formulas_ready() {
+                self.warn_pending = false;
+                let dropped = self.doc.dropped_on_save();
+                let not_recalculated = self.doc.formulas_not_recalculated();
+                if !dropped.is_empty() || !not_recalculated.is_empty() {
+                    out.push(HostEvent::Warnings {
+                        dropped,
+                        not_recalculated,
+                    });
+                }
+            }
+            for ev in events {
                 match ev {
                     DocEvent::IndexProgress { fraction, .. } => {
                         self.indexing = (fraction < 1.0).then_some(fraction);
@@ -1516,6 +1925,12 @@ pub mod doc {
                             j.1 = fraction;
                         }
                     }
+                    DocEvent::SearchHits { id, .. }
+                        if self.jobs.get(&id).is_some_and(|j| j.0 == JobKind::Search)
+                            && self.find_opts.within == FindWithin::Workbook =>
+                    {
+                        self.drain_workbook_hits(id, &mut out, false);
+                    }
                     DocEvent::SearchHits { id, hits } => {
                         if self.jobs.get(&id).is_some_and(|j| j.0 == JobKind::Search) {
                             // Display cap: stop the scan once enough hits were reported.
@@ -1526,7 +1941,11 @@ pub mod doc {
                                 self.doc.cancel(id);
                             }
                             if !hits.is_empty() {
-                                out.push(HostEvent::SearchHits { hits, done: false })
+                                out.push(HostEvent::SearchHits {
+                                    hits,
+                                    sheets: Vec::new(),
+                                    done: false,
+                                })
                             }
                         }
                     }
@@ -1584,10 +2003,15 @@ pub mod doc {
                             JobResult::Cancelled => self.summary_part_lost(kind),
                         }
                         if kind == Some(JobKind::Search) {
-                            out.push(HostEvent::SearchHits {
-                                hits: Vec::new(),
-                                done: true,
-                            });
+                            if self.find_opts.within == FindWithin::Workbook {
+                                self.drain_workbook_hits(id, &mut out, true);
+                            } else {
+                                out.push(HostEvent::SearchHits {
+                                    hits: Vec::new(),
+                                    sheets: Vec::new(),
+                                    done: true,
+                                });
+                            }
                         }
                     }
                 }
@@ -1636,6 +2060,127 @@ pub mod doc {
         fn find_row(h: &DocHost, col: Col, text: &str) -> Option<u64> {
             let g = h.grid();
             (0..g.shape().rows).find(|&r| g.edit_text(r, col) == text)
+        }
+
+        #[test]
+        fn paste_special_kinds_map_to_vg_doc_modes() {
+            assert_eq!(paste_mode(PasteKind::All), PasteMode::All);
+            assert_eq!(paste_mode(PasteKind::Values), PasteMode::Values);
+            assert_eq!(paste_mode(PasteKind::Formulas), PasteMode::Formulas);
+            assert_eq!(paste_mode(PasteKind::Formats), PasteMode::Formats);
+        }
+
+        #[test]
+        fn find_options_become_the_find_query() {
+            let q = SearchQuery {
+                needle: "x*".into(),
+                case_sensitive: true,
+                whole_cell: true,
+                col: Some(3),
+            };
+            let sheet = SheetId(2);
+            let sheet_formulas = FindOptions::default();
+            let fq = build_find_query(&q, sheet_formulas, sheet, 50);
+            assert_eq!(fq.text, "x*");
+            assert!(fq.match_case && fq.entire_cell);
+            assert!(matches!(fq.scope, FindScope::Sheet(s) if s == sheet));
+            assert!(matches!(fq.look_in, LookIn::Formulas));
+            let w = fq.within.unwrap();
+            assert_eq!((w.r0, w.r1, w.c0, w.c1), (0, 49, 3, 3));
+
+            let wb_values = FindOptions {
+                within: FindWithin::Workbook,
+                look_in: FindLookIn::Values,
+            };
+            let q = SearchQuery {
+                needle: "a".into(),
+                case_sensitive: false,
+                whole_cell: false,
+                col: None,
+            };
+            let fq = build_find_query(&q, wb_values, sheet, 50);
+            assert!(matches!(fq.scope, FindScope::Workbook));
+            assert!(matches!(fq.look_in, LookIn::Values));
+            assert!(!fq.match_case && !fq.entire_cell && fq.within.is_none());
+        }
+
+        #[test]
+        fn fill_preview_shows_the_last_value_of_the_series() {
+            let t = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+            assert_eq!(
+                fill_preview_text(&t(&["1", "2"]), 3, false, false),
+                Some("5".into())
+            );
+            // Ctrl held: copies repeat the seeds.
+            assert_eq!(
+                fill_preview_text(&t(&["1", "2"]), 3, true, false),
+                Some("1".into())
+            );
+            // Filling up continues the series backwards.
+            assert_eq!(
+                fill_preview_text(&t(&["3", "4"]), 2, false, true),
+                Some("1".into())
+            );
+            // Formulas, nothing to add and huge fills have no cheap preview.
+            assert_eq!(fill_preview_text(&t(&["=A1+1"]), 3, false, false), None);
+            assert_eq!(fill_preview_text(&t(&["1"]), 0, false, false), None);
+            assert_eq!(fill_preview_text(&t(&["1"]), 1_000_000, false, false), None);
+            assert_eq!(fill_preview_text(&[], 3, false, false), None);
+        }
+
+        #[test]
+        fn fill_handle_fill_and_paste_special_values() {
+            let (_dir, mut h) = open_csv("f.csv", "a\n1\n2\n\n\n\n");
+            let src = CellRange {
+                r0: 0,
+                c0: 0,
+                r1: 1,
+                c1: 0,
+            };
+            let target = CellRange {
+                r0: 0,
+                c0: 0,
+                r1: 4,
+                c1: 0,
+            };
+            assert_eq!(h.fill_preview(src, target, false), Some("5".into()));
+            h.fill_series(src, target, false).unwrap();
+            assert_eq!(h.grid().edit_text(4, 0), "5");
+            // Ctrl held copies the two seeds over and over: 1, 2, 1, 2, 1.
+            h.fill_series(src, target, true).unwrap();
+            assert_eq!(h.grid().edit_text(4, 0), "1");
+            // Paste Special > Values writes the text, formats untouched.
+            h.paste_with((0, 0), "9", None, PasteKind::Values).unwrap();
+            assert_eq!(h.grid().edit_text(0, 0), "9");
+        }
+
+        #[test]
+        fn opened_file_reports_what_it_cannot_keep_once_loaded() {
+            let src =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/dropped.xlsx");
+            let mut h = DocHost::open(&src, Arc::new(NoopNotifier)).unwrap();
+            let mut ev = wait(&mut h);
+            // Formula registration finishes a little after loading does.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !ev.iter().any(|e| matches!(e, HostEvent::Warnings { .. }))
+                && Instant::now() < deadline
+            {
+                ev.extend(h.poll());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let warn = ev.iter().find_map(|e| match e {
+                HostEvent::Warnings { dropped, .. } => Some(dropped.clone()),
+                _ => None,
+            });
+            assert!(
+                warn.is_some_and(|d| d.iter().any(|f| f == "1 chart")),
+                "{ev:?}"
+            );
+            // Known without waiting, for the pre-save dialog; CSV does not care about charts.
+            assert!(h
+                .dropped_before_save(SaveKind::Xlsx)
+                .is_some_and(|d| d.iter().any(|f| f == "1 chart")));
+            assert_eq!(h.dropped_before_save(SaveKind::Csv), Some(Vec::new()));
         }
 
         #[test]
@@ -2212,9 +2757,9 @@ mod tests {
         ]);
         h.copy(&Selection::cell(1, 3));
         let ev = wait(&mut h);
-        assert!(ev
-            .iter()
-            .any(|e| matches!(e, HostEvent::SearchHits { hits, done: true } if hits.len() == 1)));
+        assert!(ev.iter().any(
+            |e| matches!(e, HostEvent::SearchHits { hits, done: true, .. } if hits.len() == 1)
+        ));
         assert!(ev
             .iter()
             .any(|e| matches!(e, HostEvent::Stats { col: 0, .. })));

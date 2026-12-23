@@ -949,7 +949,7 @@ fn edit_menu_shows_shortcuts_and_runs_commands() {
         "Redo",
         "Cut",
         "Copy",
-        "Paste",
+        "Paste Special",
         "Fill Down",
         "Fill Right",
         "Find…",

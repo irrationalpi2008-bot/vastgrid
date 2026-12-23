@@ -7,10 +7,12 @@
 //! - [`ViewportService`]: the only caller of `GridModel::fetch`, on its own thread.
 //! - [`DemoModel`]: a procedural `GridModel` used by the app's `--demo` mode, tests and benches.
 //! - [`EdgeSeeker`] / [`scan_edge`]: Ctrl+Arrow data-edge jumps on a background thread.
+//! - [`fill_target`] / [`handle_hit`]: fill-handle hit testing and drag-to-target-range math.
 //! - [`toggle_reference`]: F4 reference anchoring while editing a formula.
 //! - [`selection_to_tsv`] / [`parse_tsv`] / [`autofit_width`]: clipboard and auto-fit helpers.
 mod demo;
 mod edge;
+mod fill;
 mod refs;
 mod selection;
 mod service;
@@ -19,6 +21,9 @@ mod viewport;
 
 pub use demo::{format_number, parse_input, wildcard_match, DemoModel, DEMO_QUERY_MAX_ROWS};
 pub use edge::{scan_edge, EdgeFn, EdgeMove, EdgeSeeker};
+pub use fill::{
+    fill_added, fill_dir, fill_target, handle_bounds, handle_hit, FillDir, HANDLE_SIZE, HANDLE_SLOP,
+};
 pub use refs::toggle_reference;
 pub use selection::{Cursor, NavKey, Selection};
 pub use service::{widen, ViewportService};

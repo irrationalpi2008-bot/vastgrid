@@ -56,6 +56,8 @@ pub enum Command {
     GoTo,
     /// Ctrl+Shift+L.
     ToggleFilter,
+    /// Ctrl+Alt+V (Ctrl+Cmd+V on macOS): Paste Special.
+    PasteSpecial,
     /// Ctrl+O.
     Open,
     /// Ctrl+S.
@@ -225,6 +227,9 @@ pub fn grid_command(key: Key, mods: Modifiers, mac: bool) -> Option<Command> {
         Key::L if cmd_shift => ToggleFilter,
         Key::O if cmd => Open,
         Key::S if cmd => Save,
+        // Excel: Ctrl+Alt+V; Excel for Mac: Control+Cmd+V.
+        Key::V if !mac && c.cmd && c.alt && !c.shift => PasteSpecial,
+        Key::V if mac && c.cmd && c.mac_ctrl && !c.alt && !c.shift => PasteSpecial,
         _ => return None,
     })
 }
@@ -311,6 +316,7 @@ pub fn shortcut_label(cmd: Command, mac: bool) -> Option<&'static str> {
         Replace => ("Ctrl+H", "Cmd+Shift+H"),
         GoTo => ("Ctrl+G", "Ctrl+G"),
         ToggleFilter => ("Ctrl+Shift+L", "Cmd+Shift+L"),
+        PasteSpecial => ("Ctrl+Alt+V", "Ctrl+Cmd+V"),
         Open => ("Ctrl+O", "Cmd+O"),
         Save => ("Ctrl+S", "Cmd+S"),
     };
@@ -455,6 +461,10 @@ mod tests {
             (Key::Colon, CTRL | SHIFT, Some(InsertTime)),
             (Key::Semicolon, CTRL | ALT, None),
             (Key::Semicolon, NONE, None),
+            (Key::V, CTRL | ALT, Some(PasteSpecial)),
+            (Key::V, CTRL | ALT | SHIFT, None),
+            (Key::V, CTRL, None),
+            (Key::V, ALT, None),
         ];
         for &(key, bits, want) in table {
             assert_eq!(
@@ -489,6 +499,9 @@ mod tests {
             (Key::Colon, CMD, Some(InsertTime)),
             (Key::Semicolon, CTRL | CMD, None),
             (Key::Semicolon, CTRL | SHIFT, None),
+            (Key::V, CTRL | CMD, Some(PasteSpecial)),
+            (Key::V, CMD, None),
+            (Key::V, CMD | ALT, None),
             (Key::D, CTRL, None),
             (Key::ArrowUp, CTRL, None),
             (Key::Z, CTRL, None),
@@ -598,7 +611,8 @@ mod tests {
         }
     }
 
-    /// Exhaustive sweep: Alt never combines with a grid shortcut, and every result is stable
+    /// Exhaustive sweep: Alt never combines with a grid shortcut (Paste Special's Ctrl+Alt+V
+    /// is the one exception), and every result is stable
     /// whether `ctrl` arrives as `Modifiers::CTRL` or `Modifiers::COMMAND` off macOS.
     #[test]
     fn exhaustive_modifier_sweep() {
@@ -608,7 +622,11 @@ mod tests {
                     let md = mods(mac, bits);
                     let got = grid_command(key, md, mac);
                     if bits & ALT != 0 {
-                        assert_eq!(got, None, "mac={mac} {key:?} bits={bits}");
+                        let paste_special = key == Key::V && got == Some(Command::PasteSpecial);
+                        assert!(
+                            got.is_none() || paste_special,
+                            "mac={mac} {key:?} bits={bits}"
+                        );
                     }
                     let _ = editor_command(key, md, mac, true);
                     let _ = editor_command(key, md, mac, false);

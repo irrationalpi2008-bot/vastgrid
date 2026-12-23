@@ -53,6 +53,8 @@ pub mod host;
 pub mod insert_delete;
 pub mod keymap;
 pub mod notifier;
+pub mod paste_special;
+pub mod save_guard;
 pub mod settings;
 pub mod sort_dialog;
 pub mod stats_panel;
