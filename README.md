@@ -260,7 +260,7 @@ Cells: time of the measured operation · peak RSS of its process (decimal MB/GB;
 | first-rows | csv | 2 ms · 58 MB | 4 ms · 59 MB | 8 ms · 59 MB |
 | first-rows | xlsx | 809 ms · 133 MB[^2] | 50 ms · 13 MB | skipped[^1] |
 | load | csv | 20 ms · 107 MB | 201 ms · 1.01 GB | 1.2 s · 5.01 GB |
-| load | xlsx | 4.7 s · 234 MB | 49.1 s · 2.09 GB | skipped[^1] |
+| load | xlsx | 1.6 s · 235 MB[^3] | 15.0 s · 2.09 GB[^3] | skipped[^1] |
 | sort | csv | 95 ms · 145 MB | 1.6 s · 1.14 GB | 8.8 s · 5.14 GB |
 | sort | xlsx | 87 ms · 299 MB | 72 ms · 2.15 GB | skipped[^1] |
 | filter | csv | 55 ms · 107 MB | 421 ms · 1.01 GB | 2.0 s · 5.02 GB |
@@ -268,11 +268,13 @@ Cells: time of the measured operation · peak RSS of its process (decimal MB/GB;
 | stats | csv | 81 ms · 135 MB | 471 ms · 1.03 GB | 2.6 s · 5.03 GB |
 | stats | xlsx | 72 ms · 267 MB | 53 ms · 2.12 GB | skipped[^1] |
 | save | csv | 658 ms · 110 MB | 6.7 s · 1.01 GB | 32.3 s · 5.02 GB |
-| save | xlsx | 9.6 s · 371 MB | 101 s · 3.16 GB | skipped[^1] |
+| save | xlsx | 4.0 s · 346 MB[^3] | 33.1 s · 2.52 GB[^3] | skipped[^1] |
 
 [^1]: 5G as XLSX = 1048575 rows x 596 cols = 625M cells (the row limit forces width); the reader keeps every cell in RAM (~16 B/cell => ~10.0 GB) which exceeds the memory budget of 9.8 GB
 
 [^2]: Not re-measured after the shared-strings change (progressive parse, 1G only): it was 809 ms when sharedStrings.xml had to be parsed completely first.
+
+[^3]: Re-measured on 2026-12-23 after the XLSX load/save speed-up (threaded inflate, in-buffer fast path for plain cells, parallel-block DEFLATE with a zlib-rs backend). Before, on the same machine and data: load 4.5 s / 52.6 s, save 8.2 s / 97.7 s (100M / 1G; peak RSS 234 MB / 2.09 GB and 342 MB / 2.52 GB). Run-to-run spread at 100M is about +-15%. All other rows are not re-measured and keep their earlier values.
 
 How to read it:
 - *first-rows* is the time until the first screen of cells is ready; *load* is until the whole file

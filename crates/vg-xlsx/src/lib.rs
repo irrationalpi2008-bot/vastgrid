@@ -55,6 +55,7 @@ mod datefmt;
 mod keep;
 mod opc;
 mod reader;
+mod scan;
 mod sheet;
 mod shift;
 mod sst;
@@ -62,6 +63,7 @@ mod store;
 mod tables;
 mod util;
 mod writer;
+mod zipout;
 
 pub use budget::BudgetStop;
 pub use keep::{KeptComments, KeptParts, KeptSheet};

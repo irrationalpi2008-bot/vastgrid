@@ -3876,9 +3876,12 @@ dependencies = [
 name = "vg-xlsx"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "criterion",
  "fast-float2",
+ "flate2",
  "itoa",
+ "memchr",
  "parking_lot",
  "proptest",
  "quick-xml 0.37.5",
