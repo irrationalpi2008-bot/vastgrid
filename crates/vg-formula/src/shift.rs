@@ -189,29 +189,6 @@ pub(crate) fn precedents(e: &Expr) -> Vec<RefExpr> {
     out
 }
 
-/// Whether `e` has a 3D reference (`Sheet1:Sheet3!A1`).
-pub(crate) fn has_3d(e: &Expr) -> bool {
-    let mut st = vec![e];
-    while let Some(e) = st.pop() {
-        match e {
-            Expr::Ref(r) if r.is_3d() => return true,
-            Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
-            Expr::Binary(_, a, b) => {
-                st.push(a);
-                st.push(b);
-            }
-            Expr::Call { args, .. } => st.extend(args.iter()),
-            Expr::Invoke(f, args) => {
-                st.push(f);
-                st.extend(args.iter());
-            }
-            Expr::Array(rows) => st.extend(rows.iter().flatten()),
-            _ => {}
-        }
-    }
-    false
-}
-
 /// Names that are volatile regardless of the registry contents.
 pub(crate) const VOLATILE_NAMES: [&str; 6] =
     ["NOW", "TODAY", "RAND", "RANDBETWEEN", "OFFSET", "INDIRECT"];

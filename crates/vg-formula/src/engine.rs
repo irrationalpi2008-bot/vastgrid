@@ -252,6 +252,20 @@ impl Dependents {
 }
 
 /// Range dependencies currently registered for a node.
+/// The references a node reads: every range, and among them those read through a 3D
+/// reference (indexed as ranges even when single cells, see [`EngineImpl::register_deps`]).
+#[derive(Default)]
+struct Deps {
+    list: Vec<SheetRange>,
+    cube: Vec<SheetRange>,
+}
+
+impl Deps {
+    fn iter(&self) -> std::slice::Iter<'_, SheetRange> {
+        self.list.iter()
+    }
+}
+
 struct NodeDeps {
     epoch: u64,
     ranges: Vec<SheetRange>,
@@ -298,11 +312,6 @@ pub struct EngineImpl {
     /// Nodes whose formula mentions a name (recalculated when the names change). May hold
     /// nodes that no longer exist.
     name_users: FxHashSet<Node>,
-    /// Nodes whose formula reads a 3D reference, directly or through a defined name. A
-    /// structural edit on one sheet does not rewrite 3D references (see `adjust.rs`), so the
-    /// cells they read change under them: they are recalculated by
-    /// [`Self::mark_range_readers_changed`]. May hold nodes that no longer exist.
-    cube_users: FxHashSet<Node>,
     /// What each defined name amounts to (supported, volatile, references), by (sheet the
     /// definition is evaluated on, name id): computed on first use, cleared when the names
     /// change.
@@ -1145,7 +1154,6 @@ impl EngineImpl {
             spill_blocked: FxHashMap::default(),
             names: crate::names::NameTable::default(),
             name_users: FxHashSet::default(),
-            cube_users: FxHashSet::default(),
             name_facts: RefCell::new(FxHashMap::default()),
             tables: crate::tables::TableReg::default(),
             table_users: FxHashMap::default(),
@@ -1314,10 +1322,9 @@ impl EngineImpl {
         } else {
             self.name_users.remove(&Node::Cell(k));
         }
-        self.file_cube_user(Node::Cell(k), s, &expr);
         let keys = self.table_keys_of(s, &expr);
         self.file_table_user(Node::Cell(k), keys);
-        let mut deps = Vec::new();
+        let mut deps = Deps::default();
         let (value, spill) = match cached {
             Some((p, v)) => {
                 deps = self.static_deps(p, s, at, &expr);
@@ -1466,26 +1473,6 @@ impl EngineImpl {
     }
 
     /// Whether `expr` mentions a name that may be a defined name.
-    /// Whether `expr` on sheet `s` reads a 3D reference, in its text or through the defined
-    /// names it uses.
-    fn reads_3d(&self, s: SheetId, expr: &Expr) -> bool {
-        crate::shift::has_3d(expr)
-            || (self.mentions_names(expr)
-                && self
-                    .used_facts(s, expr)
-                    .iter()
-                    .any(|f| f.refs.iter().any(|r| r.sheet_end.is_some())))
-    }
-
-    /// Records whether node `n` (formula `expr` on sheet `s`) is in [`Self::cube_users`].
-    fn file_cube_user(&mut self, n: Node, s: SheetId, expr: &Expr) {
-        if self.reads_3d(s, expr) {
-            self.cube_users.insert(n);
-        } else {
-            self.cube_users.remove(&n);
-        }
-    }
-
     fn mentions_names(&self, expr: &Expr) -> bool {
         let mut st = vec![expr];
         while let Some(e) = st.pop() {
@@ -1606,9 +1593,7 @@ impl EngineImpl {
                     };
                     let volatile = self.is_volatile(k.0, &fc.expr);
                     let keys = self.table_keys_of(k.0, &fc.expr);
-                    let expr = fc.expr.clone();
                     self.file_table_user(n, keys);
-                    self.file_cube_user(n, k.0, &expr);
                     if let Some(fc) = self.cells.get_mut(&k) {
                         fc.volatile = volatile;
                     }
@@ -1624,9 +1609,7 @@ impl EngineImpl {
                     };
                     let volatile = self.is_volatile(b.sheet, &b.expr);
                     let keys = self.table_keys_of(b.sheet, &b.expr);
-                    let (bs, expr) = (b.sheet, b.expr.clone());
                     self.file_table_user(n, keys);
-                    self.file_cube_user(n, bs, &expr);
                     let Some(Some(b)) = self.blocks.get_mut(i as usize) else {
                         continue;
                     };
@@ -1713,25 +1696,28 @@ impl EngineImpl {
     /// evaluating: every reference in the text and in the definitions of the names it uses,
     /// whichever branch would read it (a superset of what an evaluation discovers;
     /// OFFSET/INDIRECT targets are covered by volatility instead).
-    fn static_deps(
-        &self,
-        p: &dyn CellProvider,
-        s: SheetId,
-        at: CellRef,
-        expr: &Expr,
-    ) -> Vec<SheetRange> {
+    fn static_deps(&self, p: &dyn CellProvider, s: SheetId, at: CellRef, expr: &Expr) -> Deps {
         let mut out = Vec::new();
+        let mut cube = Vec::new();
         for r in crate::shift::precedents(expr) {
-            out.extend(ref_ranges(p, s, &r.sheet, &r.sheet_end, &r.kind));
+            let rs = ref_ranges(p, s, &r.sheet, &r.sheet_end, &r.kind);
+            if r.is_3d() {
+                cube.extend(rs.iter().copied());
+            }
+            out.extend(rs);
         }
         for f in self.used_facts(s, expr) {
             for r in f.refs.iter() {
-                if r.relative {
-                    let kind = crate::names::wrap_kind(&r.kind, at);
-                    out.extend(ref_ranges(p, r.sheet, &r.sheet_name, &r.sheet_end, &kind));
+                let kind = if r.relative {
+                    crate::names::wrap_kind(&r.kind, at)
                 } else {
-                    out.extend(ref_ranges(p, r.sheet, &r.sheet_name, &r.sheet_end, &r.kind));
+                    r.kind.clone()
+                };
+                let rs = ref_ranges(p, r.sheet, &r.sheet_name, &r.sheet_end, &kind);
+                if r.sheet_end.is_some() {
+                    cube.extend(rs.iter().copied());
                 }
+                out.extend(rs);
             }
             for t in f.tables.iter() {
                 out.extend(self.tables.resolve(t, s, at, false));
@@ -1740,7 +1726,7 @@ impl EngineImpl {
         out.extend(self.table_deps(s, expr, |t| {
             self.tables.resolve(t, s, at, false).into_iter().collect()
         }));
-        out
+        Deps { list: out, cube }
     }
 
     /// The ranges the structured references of `expr` (on sheet `s`) read, each resolved by
@@ -1788,7 +1774,6 @@ impl EngineImpl {
             self.name_users
                 .insert(Node::Block(self.blocks.len() as u32));
         }
-        self.file_cube_user(Node::Block(self.blocks.len() as u32), s, &expr);
         let keys = self.table_keys_of(s, &expr);
         self.file_table_user(Node::Block(self.blocks.len() as u32), keys);
         self.blocks.push(Some(Block {
@@ -1829,7 +1814,6 @@ impl EngineImpl {
             }
             self.forget_deps(Node::Cell(k));
             self.name_users.remove(&Node::Cell(k));
-            self.cube_users.remove(&Node::Cell(k));
             self.dirty.remove(&k);
             self.volatile.remove(&k);
             self.circular.remove(&k);
@@ -1886,7 +1870,6 @@ impl EngineImpl {
                 });
             }
             let named = self.name_users.contains(&Node::Block(i as u32));
-            let cube = self.cube_users.contains(&Node::Block(i as u32));
             for p in parts {
                 add.push((
                     p,
@@ -1895,7 +1878,6 @@ impl EngineImpl {
                     b.src.clone(),
                     b.volatile,
                     named,
-                    cube,
                 ));
             }
             *slot = None;
@@ -1904,16 +1886,11 @@ impl EngineImpl {
         for n in removed {
             self.forget_deps(n);
             self.name_users.remove(&n);
-            self.cube_users.remove(&n);
         }
-        for (range, origin, expr, src, volatile, named, cube) in add {
+        for (range, origin, expr, src, volatile, named) in add {
             let gen = self.next_gen();
             if named {
                 self.name_users
-                    .insert(Node::Block(self.blocks.len() as u32));
-            }
-            if cube {
-                self.cube_users
                     .insert(Node::Block(self.blocks.len() as u32));
             }
             self.blocks.push(Some(Block {
@@ -2297,13 +2274,17 @@ impl EngineImpl {
 
     /// Records the references `n` resolved. Single cells go to the point index; ranges go to
     /// the range index, re-registered only when the set changed (old entries become
-    /// tombstones), so re-evaluating a formula never grows the index.
-    fn register_deps(&mut self, n: Node, deps: &[SheetRange]) {
+    /// tombstones), so re-evaluating a formula never grows the index. Cells read through a 3D
+    /// reference go to the range index too: a structural edit on one sheet does not rewrite
+    /// a 3D reference, so [`Self::mark_range_readers_changed`] must find their readers there
+    /// (only those whose cell on the edited sheet lies in the moved band).
+    fn register_deps(&mut self, n: Node, deps: &Deps) {
         let Some(gen) = self.node_gen(n) else { return };
+        let cube: FxHashSet<&SheetRange> = deps.cube.iter().collect();
         let mut ranges: Vec<SheetRange> = Vec::new();
-        for d in deps {
+        for d in &deps.list {
             let r = d.range;
-            if r.r0 == r.r1 && r.c0 == r.c1 {
+            if r.r0 == r.r1 && r.c0 == r.c1 && !cube.contains(d) {
                 let k = (
                     d.sheet,
                     CellRef {
@@ -2368,7 +2349,7 @@ impl EngineImpl {
         k: Key,
         visiting: &FxHashSet<Key>,
         cancel: &Cancel,
-    ) -> (Step, Vec<SheetRange>, bool) {
+    ) -> (Step, Deps, bool) {
         let host = EHost {
             e: self,
             p,
@@ -2389,14 +2370,17 @@ impl EngineImpl {
                 false,
             )
         } else {
-            return (Step::Done(p.value(k.0, k.1)), Vec::new(), false);
+            return (Step::Done(p.value(k.0, k.1)), Deps::default(), false);
         };
         let mut ev = self.make_ev(p, &host, k.0, k.1);
         ev.shift = shift;
         ev.dynamic = dynamic;
         ev.cancel = Some(cancel);
         let v = ev.eval_formula(&expr);
-        let deps = ev.deps.take();
+        let deps = Deps {
+            list: ev.deps.take(),
+            cube: ev.cube_deps.take(),
+        };
         let vol = ev.volatile.get();
         drop(ev);
         let step = if let Some(c) = host.cycle.get() {
@@ -2453,8 +2437,9 @@ impl EngineImpl {
     }
 
     /// Footprint of a block: union of its template references over all block cells.
-    fn block_footprint(&self, p: &dyn CellProvider, b: &Block) -> Vec<SheetRange> {
+    fn block_footprint(&self, p: &dyn CellProvider, b: &Block) -> Deps {
         let mut out = Vec::new();
+        let mut cube = Vec::new();
         let rows = b.range.r1 - b.range.r0;
         let cols = (b.range.c1 - b.range.c0) as u64;
         let dr0 = b.range.r0 as i64 - b.origin.row as i64;
@@ -2521,10 +2506,14 @@ impl EngineImpl {
                     }
                 }
             };
-            out.extend((lo.0..=hi.0).map(|k| SheetRange {
+            let rs = (lo.0..=hi.0).map(|k| SheetRange {
                 sheet: SheetId(k),
                 range,
-            }));
+            });
+            if r.is_3d() {
+                cube.extend(rs.clone());
+            }
+            out.extend(rs);
         }
         // Names the template uses: their references, with relative axes (offsets from the
         // cell using the name) widened to the whole grid.
@@ -2547,6 +2536,9 @@ impl EngineImpl {
                         sr.range.c0 = 0;
                         sr.range.c1 = crate::parse::MAX_COL as Col;
                     }
+                    if r.sheet_end.is_some() {
+                        cube.push(sr);
+                    }
                     out.push(sr);
                 }
             }
@@ -2557,7 +2549,7 @@ impl EngineImpl {
         out.extend(self.table_deps(b.sheet, &b.expr, |t| {
             self.tables.footprint(t, b.sheet, b.range)
         }));
-        out
+        Deps { list: out, cube }
     }
 
     fn ensure_block_deps(&mut self, p: &dyn CellProvider) {
@@ -2893,26 +2885,22 @@ impl EngineImpl {
         self.propagate(s, range);
     }
 
-    /// Dirties (transitively) the nodes with a RANGE dependency intersecting `range`; readers
-    /// of single cells there are left alone.
+    /// Dirties (transitively) the nodes with a RANGE dependency intersecting `range`, cells
+    /// read through a 3D reference included; readers of other single cells there are left
+    /// alone.
     pub(crate) fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
         let mut ranged: Vec<(Node, u64)> = Vec::new();
         if let Some(ri) = self.range_deps.get(&s) {
             ri.query_rect(range, &mut ranged);
         }
-        // Readers of 3D references: their single cells did not follow the edit either.
-        let cubes: Vec<Node> = self.cube_users.iter().copied().collect();
-        if ranged.is_empty() && cubes.is_empty() {
+        if ranged.is_empty() {
             return;
         }
         self.version += 1;
-        let live: Vec<Node> = ranged
-            .into_iter()
-            .filter(|&(n, e)| self.range_entry_live(n, e))
-            .map(|(n, _)| n)
-            .chain(cubes)
-            .collect();
-        for n in live {
+        for (n, e) in ranged {
+            if !self.range_entry_live(n, e) {
+                continue;
+            }
             match n {
                 Node::Cell(k) => {
                     let Some(fc) = self.cells.get_mut(&k) else {

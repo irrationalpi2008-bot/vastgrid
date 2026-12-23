@@ -2,7 +2,8 @@
 # My Sheet (tests/common). Expected values worked out from Excel's documented semantics:
 # the same range on every sheet between the endpoints, passed to the function as if each
 # sheet's range were its own argument. Error codes for functions and operators that do not
-# take 3D references are not checked against Excel (unverified).
+# take 3D references are not checked against Excel (unverified); one recollection is that
+# Excel shows #REF! rather than #VALUE! there.
 
 [[case]]
 formula = "SUM('Sheet1:My Sheet'!A1)"
@@ -309,3 +310,24 @@ inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20,
 expected = "#VALUE!"
 status = "unverified"
 note = "union with a 3D reference; error code not checked"
+
+[[case]]
+formula = "VSTACK('Sheet1:My Sheet'!A1:B1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+array = '{1,10;2,20;4,40}'
+status = "unverified"
+note = "Excel 365 stacks the sheets of a 3D reference in tab order"
+
+[[case]]
+formula = "HSTACK('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+array = '{1,2,4}'
+status = "unverified"
+note = "one column per sheet, in tab order"
+
+[[case]]
+formula = "VSTACK(Sheet2:Sheet1!A1,99)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+array = '{1;2;99}'
+status = "unverified"
+note = "reversed endpoints: still tab order; other arguments after it"

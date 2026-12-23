@@ -125,7 +125,9 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             if s.is_empty() {
                 return Err(err("empty sheet name", start));
             }
-            match s.split_once(':') {
+            // A ':' in a quoted name is a 3D prefix (sheet names cannot hold one), except in
+            // an external reference (`'[1]A:B'!X1`), which is left to that path whole.
+            match s.split_once(':').filter(|_| !s.contains('[')) {
                 Some((a, b)) => {
                     if a.is_empty() || b.is_empty() || b.contains(':') {
                         return Err(err("invalid 3D sheet range", start));

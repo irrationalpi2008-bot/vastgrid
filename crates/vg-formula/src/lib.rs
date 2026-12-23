@@ -78,6 +78,10 @@ pub(crate) fn sheet_span(
 }
 
 /// [`sheet_span`] of a reference given by its sheet names.
+///
+/// Relies on `SheetId` order being workbook tab order (true while sheets cannot be inserted,
+/// deleted or moved). Sheet operations must keep that, or change this lookup; see
+/// ARCHITECTURE.md §7 for how Excel adjusts 3D references when sheets change.
 pub(crate) fn sheet_span_of(
     p: &dyn CellProvider,
     own: SheetId,
@@ -557,8 +561,9 @@ impl Engine {
     }
     /// The contents of `range` moved (rows or columns were inserted or deleted there): dirty
     /// the formulas that read a RANGE intersecting it (whole columns and rows included),
-    /// transitively. Readers of single cells there are not touched: their references follow
-    /// the cells they read.
+    /// transitively, and the formulas that read a cell there through a 3D reference (a
+    /// structural edit of one sheet does not rewrite those). Readers of other single cells
+    /// there are not touched: their references follow the cells they read.
     pub fn mark_range_readers_changed(&mut self, s: SheetId, range: CellRange) {
         self.inner.mark_range_readers_changed(s, range)
     }

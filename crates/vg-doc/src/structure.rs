@@ -793,15 +793,17 @@ fn probe_source_formulas(
     Some(out)
 }
 
-/// True when formula text might refer to sheet `name` (`name!` or `'name'!`, ignoring case).
-/// A cheap filter: a false positive only costs a parse.
+/// True when formula text might refer to sheet `name` (`name!`, `'name'!`, or as the last
+/// sheet of a 3D prefix: `First:name!`, `'First:name'!`; ignoring case). A cheap filter: a
+/// false positive only costs a parse.
 fn mentions_sheet(text: &str, name: &str) -> bool {
     if !text.contains('!') {
         return false;
     }
     let t = text.to_lowercase();
     let n = name.to_lowercase();
-    t.contains(&format!("{n}!")) || t.contains(&format!("'{}'!", n.replace('\'', "''")))
+    let q = n.replace('\'', "''");
+    t.contains(&format!("{n}!")) || t.contains(&format!("{q}'!"))
 }
 
 // ------------------------------------------------------------------ the edit and its delta

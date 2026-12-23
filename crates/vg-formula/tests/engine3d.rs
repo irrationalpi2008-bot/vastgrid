@@ -2,6 +2,7 @@
 //! every covered sheet, defined names, stored (cached) formulas, formula blocks and
 //! structural edits.
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use vg_core::{
@@ -17,6 +18,8 @@ const SUMMARY: SheetId = SheetId(3);
 #[derive(Default)]
 struct Book {
     cells: RwLock<BTreeMap<(u32, u64, u32), Value>>,
+    /// Cell reads and scans served (how much evaluation happened).
+    reads: AtomicUsize,
 }
 
 impl Book {
@@ -35,6 +38,7 @@ impl Book {
 
 impl CellProvider for Book {
     fn value(&self, sheet: SheetId, at: CellRef) -> Value {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         self.cells
             .read()
             .unwrap()
@@ -49,6 +53,7 @@ impl CellProvider for Book {
         _c: &Cancel,
         f: &mut dyn FnMut(CellRef, &Value) -> bool,
     ) -> vg_core::Result<()> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let cells = self.cells.read().unwrap();
         for (&(s, row, col), v) in cells.range((sheet.0, range.r0, 0)..) {
             if s != sheet.0 || row > range.r1 {
@@ -324,4 +329,71 @@ fn rows_inserted_on_one_covered_sheet_recalculate_3d_readers() {
     recalc(&mut e, &b);
     assert_eq!(e.value(SUMMARY, at("A1")), Some(n(5.0)));
     assert_eq!(e.value(SUMMARY, at("A2")), Some(n(5.0)));
+}
+
+/// Rows (columns) from `r0` on moved on a sheet, as after an insert or delete there.
+fn band(r0: u64) -> CellRange {
+    CellRange {
+        r0,
+        c0: 0,
+        r1: u64::MAX,
+        c1: vg_formula::MAX_COL as u32,
+    }
+}
+
+#[test]
+fn structural_edits_only_dirty_3d_readers_of_the_moved_band() {
+    const N: u64 = 20_000;
+    let b = book();
+    let mut e = eng();
+    for r in 0..N {
+        e.set_formula(SUMMARY, CellRef { row: r, col: 0 }, "SUM(Sheet1:Sheet2!B2)")
+            .unwrap();
+    }
+    // Stored (statically registered) and block readers too.
+    e.set_formula_stored(
+        &b,
+        SUMMARY,
+        at("B1"),
+        "SUM(Sheet1:Sheet2!B2)",
+        ArrayMode::Scalar,
+        Some(n(3.0)),
+    )
+    .unwrap();
+    e.set_formula_block(
+        SUMMARY,
+        CellRange {
+            r0: 0,
+            c0: 2,
+            r1: N - 1,
+            c1: 2,
+        },
+        "SUM(Sheet1:Sheet2!$B$2)",
+    )
+    .unwrap();
+    recalc(&mut e, &b);
+    assert_eq!(e.ensure(&b, SUMMARY, at("C7")), n(3.0));
+    let reads = |b: &Book| b.reads.swap(0, Ordering::Relaxed);
+    reads(&b);
+    e.drain_changed();
+    // Rows inserted on the formulas' own sheet, on a sheet the span does not cover, and on
+    // a covered sheet below the cell read: nothing is recalculated.
+    for _ in 0..50 {
+        e.mark_range_readers_changed(SUMMARY, band(0));
+    }
+    e.mark_range_readers_changed(SheetId(2), band(0));
+    e.mark_range_readers_changed(SheetId(1), band(2));
+    recalc(&mut e, &b);
+    assert_eq!(e.ensure(&b, SUMMARY, at("C7")), n(3.0));
+    assert!(e.drain_changed().iter().all(|(s, _)| *s != SUMMARY));
+    assert_eq!(reads(&b), 0, "nothing was dirtied");
+    // A row inserted above B2 on a covered sheet: every reader is recalculated.
+    let v = b.take(1, "B2").unwrap();
+    b.cells.write().unwrap().insert((1, 2, 1), v);
+    e.mark_range_readers_changed(SheetId(1), band(1));
+    recalc(&mut e, &b);
+    assert!(reads(&b) >= N as usize);
+    for a in ["A1", "A20000", "B1", "C1", "C20000"] {
+        assert_eq!(e.ensure(&b, SUMMARY, at(a)), n(1.0), "{a}");
+    }
 }

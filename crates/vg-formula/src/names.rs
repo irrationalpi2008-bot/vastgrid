@@ -279,6 +279,7 @@ impl<'a> Ev<'a> {
         for d in sub.deps.take() {
             self.dep(d);
         }
+        self.cube_deps.borrow_mut().extend(sub.cube_deps.take());
     }
 
     /// What the defined name `name` evaluates to for this formula, None when no such name is

@@ -92,6 +92,10 @@ pub(crate) struct Ev<'a> {
     pub aborted: Cell<bool>,
     /// References resolved during evaluation (dynamic dependency discovery).
     pub deps: RefCell<Vec<SheetRange>>,
+    /// The ranges of `deps` read through a 3D reference (one per covered sheet). A structural
+    /// edit does not rewrite a 3D reference, so the engine indexes even their single cells as
+    /// ranges, to find their readers when the cells move.
+    pub cube_deps: RefCell<Vec<SheetRange>>,
     /// A volatile function was called.
     pub volatile: Cell<bool>,
     /// Offset applied to relative references (formula blocks evaluate one template).
@@ -121,16 +125,22 @@ pub(crate) enum R {
     /// A 3D reference: the same range on each sheet of a span, in tab order. Only the
     /// functions in [`CUBE_FUNCTIONS`] take it (one reference argument per sheet); anywhere
     /// else it is `#VALUE!`.
+    ///
+    /// Unverified: whether Excel shows `#VALUE!` or `#REF!` for a 3D reference outside those
+    /// functions (`=Sheet1:Sheet3!A1`, `=Sheet1:Sheet3!A1+1`, `=INDEX(Sheet1:Sheet3!A1:B2,1)`)
+    /// has not been checked against Excel; one recollection says `#REF!`. The golden cases
+    /// in `testdata/formula/ref3d.toml` are marked `unverified` accordingly.
     Cube(Vec<SheetRange>),
 }
 
 /// Functions that accept 3D references (Excel's documented list plus the legacy names of the
-/// same statistics): each sheet's range is passed as its own argument, which for these
-/// functions means the same as one argument over every sheet.
-pub(crate) const CUBE_FUNCTIONS: [&str; 22] = [
-    "AVERAGE", "AVERAGEA", "COUNT", "COUNTA", "MAX", "MAXA", "MIN", "MINA", "PRODUCT", "STDEV",
-    "STDEV.P", "STDEV.S", "STDEVA", "STDEVP", "STDEVPA", "SUM", "VAR", "VAR.P", "VAR.S", "VARA",
-    "VARP", "VARPA",
+/// same statistics, and Excel 365's VSTACK/HSTACK, which stack the sheets in tab order): each
+/// sheet's range is passed as its own argument, which for these functions means the same as
+/// one argument over every sheet.
+pub(crate) const CUBE_FUNCTIONS: [&str; 24] = [
+    "AVERAGE", "AVERAGEA", "COUNT", "COUNTA", "HSTACK", "MAX", "MAXA", "MIN", "MINA", "PRODUCT",
+    "STDEV", "STDEV.P", "STDEV.S", "STDEVA", "STDEVP", "STDEVPA", "SUM", "VAR", "VAR.P", "VAR.S",
+    "VARA", "VARP", "VARPA", "VSTACK",
 ];
 
 fn verr(e: ErrorKind) -> Value {
@@ -428,6 +438,7 @@ impl<'a> Ev<'a> {
             cancel: None,
             aborted: Cell::new(false),
             deps: RefCell::new(Vec::new()),
+            cube_deps: RefCell::new(Vec::new()),
             volatile: Cell::new(false),
             shift: (0, 0),
             dynamic: false,
@@ -569,9 +580,16 @@ impl<'a> Ev<'a> {
     fn resolve_3d(&self, r: &RefExpr) -> Result<Vec<SheetRange>, ErrorKind> {
         let r = self.shifted(r).ok_or(ErrorKind::Ref)?;
         let (lo, hi) = self.ref_sheets(&r)?;
-        Ok((lo.0..=hi.0)
+        let v: Vec<SheetRange> = (lo.0..=hi.0)
             .map(|s| self.resolve_on(&r, SheetId(s)))
-            .collect())
+            .collect();
+        let mut cube = self.cube_deps.borrow_mut();
+        for sr in &v {
+            if cube.len() < 4096 && !cube.contains(sr) {
+                cube.push(*sr);
+            }
+        }
+        Ok(v)
     }
 
     /// The range of `r` on `sheet` (registered as a dependency).
