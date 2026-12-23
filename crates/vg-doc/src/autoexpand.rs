@@ -12,6 +12,10 @@
 //!   `ListColumn::formula`, written for the first data row: plain cell references are
 //!   shifted to the new row, structured references are position independent). The typed column keeps what was
 //!   typed.
+//! - A formula typed in a data row of the column right of a table, when that column is empty
+//!   throughout the table, makes the new column a calculated column: `ListColumn::formula` is
+//!   set and the formula is filled down every data row (relative references shift per row, as
+//!   Fill Down does; references stay A1). A constant just grows the table.
 //! - A table with a totals row does not grow downwards: as in Excel, typing below the totals
 //!   row is just a cell edit (columns still grow).
 //! - The growth and the edit are one undo step. The engine learns the new table range at once,
@@ -26,8 +30,9 @@ use vg_core::{CellRange, CellRef, Col, GridModel, ListColumn, ListObject, Row, S
 pub(crate) enum Growth {
     /// One data row below the table (the typed cell is in it, or below the totals row).
     Row { table: usize },
-    /// One column right of the table.
-    Col { table: usize },
+    /// One column right of the table. `calc`: a formula typed in a data row of an otherwise
+    /// empty column, which becomes a calculated column.
+    Col { table: usize, calc: bool },
 }
 
 fn overlaps(a: CellRange, b: CellRange) -> bool {
@@ -99,7 +104,9 @@ impl Document {
                     ..tr
                 };
                 if empty(area) && free(area) {
-                    return Some(Growth::Col { table: i });
+                    let in_data = r >= tr.r0 + t.header_rows as u64;
+                    let calc = in_data && input.trim_start().starts_with('=');
+                    return Some(Growth::Col { table: i, calc });
                 }
             }
         }
@@ -117,8 +124,9 @@ impl Document {
         let mut out = Vec::new();
         let (table, is_row) = match g {
             Growth::Row { table } => (*table, true),
-            Growth::Col { table } => (*table, false),
+            Growth::Col { table, .. } => (*table, false),
         };
+        let calc_col = matches!(g, Growth::Col { calc: true, .. });
         let Some(t) = self.tables.get(table).cloned() else {
             return Ok(out);
         };
@@ -164,6 +172,38 @@ impl Document {
                 name,
                 ..Default::default()
             });
+        }
+        // A formula typed right of the table makes the new column a calculated column: the
+        // formula, shifted to every data row as Fill Down does (plain references stay
+        // plain). Skipped as a whole when a row's shifted formula is not valid.
+        let mut calc_fill: Vec<(Row, String)> = Vec::new();
+        if calc_col {
+            let typed = self
+                .shared
+                .sheet(sheet)
+                .ok_or_else(poisoned)?
+                .data()
+                .edit(at.0, at.1)
+                .filter(|e| e.formula)
+                .map(|e| e.input.to_string());
+            if let (Some(typed), Some((first, last))) = (typed, nt.data_rows()) {
+                let body = typed.trim_start().trim_start_matches('=').to_string();
+                let shift = |row: Row| {
+                    self.shared
+                        .backend
+                        .shift_formula(&body, row as i64 - at.0 as i64, 0)
+                };
+                let rows: Result<Vec<(Row, String)>, String> = (first..=last)
+                    .filter(|&row| row != at.0)
+                    .map(|row| shift(row).map(|f| (row, f)))
+                    .collect();
+                if let (Ok(rows), Ok(stored)) = (rows, shift(first)) {
+                    if let Some(c) = nt.columns.last_mut() {
+                        c.formula = Some(stored);
+                    }
+                    calc_fill = rows;
+                }
+            }
         }
         {
             let cmd = Command::Structure(Arc::new(crate::structure::StructureChange {
@@ -237,6 +277,16 @@ impl Document {
                     },
                 );
             }
+        }
+        for (row, f) in calc_fill {
+            put(
+                (row, at.1),
+                CellEdit {
+                    input: format!("={f}").into(),
+                    value: Value::Empty,
+                    formula: true,
+                },
+            );
         }
         if let Some((cell, name)) = header_text {
             let plain = matches!(

@@ -2814,3 +2814,128 @@ fn table_style_and_filter_survive_a_save_and_deletes_are_reported() {
         .iter()
         .any(|d| d.contains("deleted column")));
 }
+
+// ------------------------------------------- formula typed right of a table: calculated column
+
+/// Qty/Price table at A1:B4 (data rows 2-4); `extra` is another cell of the book.
+fn qty_price_book(dir: &Path, extra: Option<(usize, usize, f64)>) -> std::path::PathBuf {
+    let path = dir.join("calc.xlsx");
+    let t = lt((0, 0, 3, 1), &[("Qty", None), ("Price", None)], 0);
+    let mut rows: Vec<Vec<Option<C>>> = vec![
+        vec![None],
+        vec![Some(C::Num(1.0)), Some(C::Num(10.0))],
+        vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+        vec![Some(C::Num(3.0)), Some(C::Num(30.0))],
+    ];
+    if let Some((r, c, v)) = extra {
+        rows[r].resize_with(c + 1, || None);
+        rows[r][c] = Some(C::Num(v));
+    }
+    write_book(&path, vec![("S", rows)], &[], std::slice::from_ref(&t));
+    path
+}
+
+/// A formula typed right of the table, in a data row of an empty column, makes it a
+/// calculated column filled down every data row; one undo step takes it all back; a save and
+/// reopen keep the column formula and the cells; a row added later gets the formula too.
+#[test]
+fn formula_right_of_a_table_makes_a_calculated_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_ready(&qty_price_book(dir.path(), None));
+    set(&mut doc, S0, 2, 2, "=A3*B3"); // C3, the second data row
+    let t = doc.tables()[0].clone();
+    assert_eq!((t.range.c1, t.columns.len()), (2, 3));
+    assert_eq!(t.columns[2].name, "Column1");
+    // Stored for the first data row; every data row holds its own shifted copy.
+    assert_eq!(t.columns[2].formula.as_deref(), Some("A2*B2"));
+    for (row, want, v) in [
+        (1, "=A2*B2", "10"),
+        (2, "=A3*B3", "40"),
+        (3, "=A4*B4", "90"),
+    ] {
+        assert_eq!(formula_text(&doc, row, 2), want);
+        expect(&mut doc, S0, row, 2, v);
+    }
+    assert_eq!(text(&doc, S0, 0, 2), "Column1");
+
+    // The whole action is one undo step; redo brings it all back.
+    assert!(doc.undo());
+    settle(&mut doc);
+    let t = doc.tables()[0].clone();
+    assert_eq!((t.range.c1, t.columns.len()), (1, 2));
+    for row in 0..4 {
+        assert_eq!(text(&doc, S0, row, 2), "", "row {row}");
+    }
+    assert!(doc.redo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].columns[2].formula.as_deref(), Some("A2*B2"));
+    expect(&mut doc, S0, 3, 2, "90");
+
+    // Save, reopen: the column formula and the filled cells are there.
+    let out = dir.path().join("out.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut again = open_ready(&out);
+    let t = again.tables()[0].clone();
+    assert_eq!(t.range.c1, 2);
+    assert_eq!(t.columns[2].formula.as_deref(), Some("A2*B2"));
+    for (row, want, v) in [
+        (1, "=A2*B2", "10"),
+        (2, "=A3*B3", "40"),
+        (3, "=A4*B4", "90"),
+    ] {
+        assert_eq!(formula_text(&again, row, 2), want);
+        expect(&mut again, S0, row, 2, v);
+    }
+
+    // A row typed below the table later gets the calculated column's formula.
+    set(&mut again, S0, 4, 0, "4");
+    set(&mut again, S0, 4, 1, "5");
+    assert_eq!(again.tables()[0].range.r1, 4);
+    assert_eq!(formula_text(&again, 4, 2), "=A5*B5");
+    expect(&mut again, S0, 4, 2, "20");
+}
+
+/// Absolute references stay put while relative ones shift per row.
+#[test]
+fn calculated_column_fill_keeps_absolute_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_ready(&qty_price_book(dir.path(), None));
+    set(&mut doc, S0, 3, 2, "=A4*$B$2+1");
+    assert_eq!(
+        doc.tables()[0].columns[2].formula.as_deref(),
+        Some("A2*$B$2+1")
+    );
+    assert_eq!(formula_text(&doc, 1, 2), "=A2*$B$2+1");
+    assert_eq!(formula_text(&doc, 2, 2), "=A3*$B$2+1");
+    assert_eq!(formula_text(&doc, 3, 2), "=A4*$B$2+1");
+}
+
+/// A constant just expands the table; a formula does not convert a column that already holds
+/// values in the table's rows (it is then an ordinary edit, as growth needs an empty column).
+#[test]
+fn only_an_empty_column_is_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_ready(&qty_price_book(dir.path(), None));
+    set(&mut doc, S0, 2, 2, "7");
+    let t = doc.tables()[0].clone();
+    assert_eq!((t.range.c1, t.columns.len()), (2, 3));
+    assert_eq!(t.columns[2].formula, None);
+    assert_eq!(text(&doc, S0, 1, 2), "");
+    assert_eq!(text(&doc, S0, 3, 2), "");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_ready(&qty_price_book(dir.path(), Some((3, 2, 5.0))));
+    set(&mut doc, S0, 2, 2, "=A3*B3");
+    let t = doc.tables()[0].clone();
+    assert_eq!(t.columns.len(), 2);
+    assert!(t.columns.iter().all(|c| c.formula.is_none()));
+    assert_eq!(text(&doc, S0, 1, 2), "");
+    assert_eq!(text(&doc, S0, 3, 2), "5");
+
+    // A formula typed in the header row is a header name, not a calculated column.
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_ready(&qty_price_book(dir.path(), None));
+    set(&mut doc, S0, 0, 2, "=1+1");
+    assert!(doc.tables()[0].columns.iter().all(|c| c.formula.is_none()));
+    assert_eq!(text(&doc, S0, 1, 2), "");
+}
