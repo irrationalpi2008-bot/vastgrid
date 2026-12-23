@@ -128,7 +128,7 @@ fn conditional_formats_round_trip_with_their_dxf_styles() {
         .dropped_on_save()
         .iter()
         .any(|f| f.contains("conditional")));
-    assert_eq!(rewrite(&b2, Some(&k2)).len(), out.len());
+    assert_same_parts(&rewrite(&b2, Some(&k2)), &out);
     // Cell data is untouched.
     assert_eq!(cell(&*b2.sheet(0), 0, 0), n(7.0));
 }
