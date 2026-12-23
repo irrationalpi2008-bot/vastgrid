@@ -42,6 +42,7 @@
 //! - Find uses Excel wildcards (`*`, `?`, `~`) for documents opened through vg-doc, and
 //!   inserting or deleting rows/columns is refused (with vg-doc's message) while the sheet is
 //!   sorted or filtered, a job is running, or the file is still loading.
+pub mod a11y;
 pub mod app;
 pub mod args;
 pub mod clipboard;

@@ -630,6 +630,8 @@ pub struct GridView {
     menu: Option<(Col, Pos2, bool)>,
     galleys: GalleyCache,
     headers: Vec<Option<String>>,
+    /// Formula of the active cell for screen readers (set by the app).
+    active_formula: Option<(Cursor, String)>,
     segs: Vec<ColSeg>,
     num_buf: String,
     last_shape: Shape,
@@ -701,6 +703,7 @@ impl GridView {
             menu: None,
             galleys: GalleyCache::default(),
             headers: Vec::new(),
+            active_formula: None,
             segs: Vec::with_capacity(64),
             num_buf: String::with_capacity(32),
             last_shape: Shape::default(),
@@ -984,6 +987,7 @@ impl GridView {
 
         self.layout_cols(grid_rect, shape);
         self.paint(ui, grid_rect, &win, svc, shape, rows.clone(), pal);
+        self.publish_accessibility(ui, grid_rect, &win, svc, shape, rows.clone());
         if self.fit_rows(ui, &win, rows, win.epoch) {
             ui.ctx().request_repaint();
         }
@@ -992,6 +996,108 @@ impl GridView {
         self.show_header_menu(ui, actions);
         self.galleys.end_frame();
         response
+    }
+
+    /// Tells the app the formula of the active cell (announced by screen readers). Only
+    /// reallocates when the text changes.
+    pub fn set_active_formula(&mut self, cell: Cursor, text: &str) {
+        match &mut self.active_formula {
+            Some((c, t)) if *c == cell => {
+                if t != text {
+                    t.clear();
+                    t.push_str(text);
+                }
+            }
+            slot => *slot = Some((cell, text.to_owned())),
+        }
+    }
+
+    /// Publishes the visible cells to AccessKit: O(visible rows x columns), and only while a
+    /// screen reader is connected (see [`crate::a11y`]).
+    fn publish_accessibility(
+        &mut self,
+        ui: &Ui,
+        grid_rect: Rect,
+        win: &CellWindow,
+        svc: &ViewportService,
+        shape: Shape,
+        rows: Range<u64>,
+    ) {
+        let ctx = ui.ctx();
+        let act = self.sel.active_cell();
+        let act_visible =
+            shape.rows > 0 && rows.contains(&act.row) && self.segs.iter().any(|s| s.col == act.col);
+        let tree = crate::a11y::GridTree {
+            grid: Self::id(),
+            label: "Spreadsheet grid",
+            row_count: shape.rows,
+            col_count: shape.cols as u64,
+            active: act_visible.then_some((act.row, act.col)),
+        };
+        if !tree.open(ctx) {
+            return;
+        }
+        let m = &self.metrics;
+        let header_h = m.header_h;
+        let gutter_w = m.gutter_w;
+        let top = grid_rect.min.y;
+        let segs: Vec<ColSeg> = self.segs.clone();
+        let headers = &mut self.headers;
+        tree.within(ctx, || {
+            tree.column_headers(
+                ctx,
+                segs.iter().map(|s| {
+                    let name = Self::header_name(headers, svc, s.col).to_owned();
+                    let r = Rect::from_min_size(pos2(s.left, top), vec2(s.width, header_h));
+                    (s.col, name, r.intersect(grid_rect))
+                }),
+            );
+            let formula = self
+                .active_formula
+                .as_ref()
+                .filter(|(c, t)| *c == act && t.starts_with('='))
+                .map(|(_, t)| t.as_str());
+            let mut addr = String::new();
+            for r in rows.clone() {
+                let y = grid_rect.min.y + self.vp.row_top(m, r);
+                let h = m.row_height(r);
+                let hdr = Rect::from_min_size(pos2(grid_rect.min.x, y), vec2(gutter_w, h));
+                tree.row(ctx, r, hdr.intersect(grid_rect), || {
+                    for s in &segs {
+                        let (text, span) = match win.merge_at(r, s.col) {
+                            Some(mg) if (mg.range.r0, mg.range.c0) == (r, s.col) => (
+                                mg.text.as_str(),
+                                (
+                                    (mg.range.r1 - mg.range.r0 + 1) as usize,
+                                    (mg.range.c1 - mg.range.c0 + 1) as usize,
+                                ),
+                            ),
+                            Some(_) => continue, // covered by a merge anchored elsewhere
+                            None => (win.get(r, s.col).map_or("", |(t, _)| t), (1, 1)),
+                        };
+                        addr.clear();
+                        addr.push_str(&vg_core::a1(r, s.col));
+                        let rect = Rect::from_min_size(pos2(s.left, y), vec2(s.width, h));
+                        crate::a11y::cell(
+                            ctx,
+                            tree.grid,
+                            &crate::a11y::CellInfo {
+                                row: r,
+                                col: s.col,
+                                address: &addr,
+                                text,
+                                formula: (r == act.row && s.col == act.col)
+                                    .then_some(formula)
+                                    .flatten(),
+                                selected: self.sel.contains(r, s.col),
+                                bounds: rect.intersect(s.clip.intersect(grid_rect)),
+                                span,
+                            },
+                        );
+                    }
+                });
+            }
+        });
     }
 
     fn handle_scroll_input(&mut self, ui: &Ui, grid_rect: Rect, shape: Shape) {
