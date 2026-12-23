@@ -3468,3 +3468,64 @@ fn long_calculated_column_is_filled_in_bulk() {
         assert_eq!(text(&doc, S0, row, 2), "");
     }
 }
+
+/// Rows inserted inside a table get the calculated column's formula (also at the first data
+/// row), as one undo step with the insert; outside the data rows nothing is filled.
+#[test]
+fn inserted_table_rows_get_the_calculated_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let t = lt(
+        (0, 0, 3, 2),
+        &[("Qty", None), ("Price", None), ("Total", Some("A2*B2"))],
+        0,
+    );
+    let row = |q: f64, p: f64, f: &'static str, v: f64| {
+        vec![Some(C::Num(q)), Some(C::Num(p)), Some(C::F(f, Some(v)))]
+    };
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None],
+                row(1.0, 10.0, "A2*B2", 10.0),
+                row(2.0, 20.0, "A3*B3", 40.0),
+                row(3.0, 30.0, "A4*B4", 90.0),
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    // In the middle.
+    doc.insert_rows(S0, 2, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    assert_eq!(formula_text(&doc, 2, 2), "=A3*B3");
+    assert_eq!(formula_text(&doc, 3, 2), "=A4*B4"); // the old row 3, moved down
+    set(&mut doc, S0, 2, 0, "4");
+    set(&mut doc, S0, 2, 1, "5");
+    expect(&mut doc, S0, 2, 2, "20");
+    assert!(doc.undo());
+    assert!(doc.undo());
+    assert!(doc.undo()); // the insert, as one step with the fill
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    assert_eq!(text(&doc, S0, 2, 2), "40");
+    // At the first data row.
+    doc.insert_rows(S0, 1, 2).unwrap();
+    settle(&mut doc);
+    for r in [1, 2] {
+        assert_eq!(formula_text(&doc, r, 2), format!("=A{}*B{}", r + 1, r + 1));
+    }
+    assert_eq!(doc.tables()[0].columns[2].formula.as_deref(), Some("A2*B2"));
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    assert_eq!(formula_text(&doc, 1, 2), "=A2*B2");
+    // Below the table: not a table row, nothing is filled.
+    doc.insert_rows(S0, 4, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 4, 2), "");
+}
