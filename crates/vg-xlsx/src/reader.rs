@@ -607,7 +607,7 @@ fn read_list_object(
             for l in lost {
                 dropped.push(format!("{l} of table '{}' on {sheet_name}", table.name));
             }
-            out.push(table);
+            out.push(*table);
         }
         Ok(crate::tables::ReadTable::Dropped(what)) => {
             dropped.push(format!("{what} on {sheet_name}"))
