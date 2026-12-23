@@ -329,6 +329,10 @@ impl Ev<'_> {
             Expr::Name(n) => match self.lookup(n).or_else(|| self.defined_name(n, sc)) {
                 Some(b) => b,
                 None => {
+                    // A bare table name: its data body (`LET(x, Sales, ROWS(x))`).
+                    if let Some(r) = self.table_name(n) {
+                        return Bound::Val(r);
+                    }
                     // Eta-reduced worksheet function: `BYROW(A1:C3, SUM)`.
                     let up = bare(n).to_ascii_uppercase();
                     if self.reg.get(&up).is_some() {

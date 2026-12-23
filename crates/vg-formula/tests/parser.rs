@@ -422,6 +422,32 @@ fn optional_lambda_parameters() {
 }
 
 #[test]
+fn reference_like_table_names_are_rejected() {
+    // R1C1 notation (and A1-looking names) never parse as table names, as in Excel.
+    for bad in [
+        "RC[2]",
+        "SUM(C[1])",
+        "R2C[3]",
+        "R[1]C[1]",
+        "r[-1]",
+        "A1[x]",
+        "XFD9[Col]",
+    ] {
+        assert!(parse(bad, &ctx()).is_err(), "{bad}");
+    }
+    for ok in [
+        "Rate[x]",
+        "Col[x]",
+        "RCX[x]",
+        "Table1[x]",
+        "ABCD1[x]",
+        "R2D2[x]",
+    ] {
+        assert!(matches!(p(ok), Expr::Table(_)), "{ok}");
+    }
+}
+
+#[test]
 fn structured_references_round_trip() {
     for s in [
         "Table1[Col]",
@@ -483,4 +509,74 @@ fn structured_references_round_trip() {
     }
     // Precedents (the dependency graph's static view) hold no A1 reference for them.
     assert!(precedents(&p("SUM(Sales[Qty])+A1")).len() == 1);
+}
+
+#[test]
+fn renamed_and_deleted_table_columns_rewrite_references() {
+    let ed = |c: &str, to: Option<&str>| ColumnEdit {
+        table: "Sales".into(),
+        column: c.into(),
+        to: to.map(String::from),
+    };
+    let rename = [ed("qty", Some("Quantity")), ed("Price", Some("Unit Price"))];
+    let adj = |s: &str, home: Option<&str>, e: &[ColumnEdit]| {
+        adjust_table_columns(s, &ctx(), home, e).unwrap()
+    };
+    for (src, want) in [
+        ("SUM(Sales[Qty])", "SUM(Sales[Quantity])"),
+        ("SALES[@Qty]*2", "SALES[@Quantity]*2"),
+        (
+            "Sales[[#Headers],[Qty]:[Price]]",
+            "Sales[[#Headers],[Quantity]:[Unit Price]]",
+        ),
+        ("Sales[Price]", "Sales[Unit Price]"),
+        ("Sales[[#This Row],[Price]]", "Sales[@[Unit Price]]"),
+    ] {
+        assert_eq!(adj(src, None, &rename).as_deref(), Some(want), "{src}");
+    }
+    // Unqualified references are to the table holding the formula.
+    assert_eq!(
+        adj("[@Qty]+1", Some("Sales"), &rename).as_deref(),
+        Some("[@Quantity]+1")
+    );
+    assert_eq!(adj("[@Qty]+1", Some("Other"), &rename), None);
+    assert_eq!(adj("[@Qty]+1", None, &rename), None);
+    // Other tables, other columns and whole-table references are left alone.
+    for src in [
+        "Other[Qty]",
+        "Sales[Item]",
+        "Sales[#All]",
+        "ROWS(Sales)",
+        "\"Sales[Qty]\"",
+    ] {
+        assert_eq!(adj(src, None, &rename), None, "{src}");
+    }
+    // Names needing escapes.
+    let odd = [ed("Qty", Some("Q #1"))];
+    assert_eq!(
+        adj("Sales[@Qty]", None, &odd).as_deref(),
+        Some("Sales[@[Q '#1]]")
+    );
+    assert_eq!(
+        adj("Sales[Qty]", None, &odd).as_deref(),
+        Some("Sales[[Q '#1]]")
+    );
+    // A deleted column (either end of a range) is #REF!.
+    let del = [ed("Price", None)];
+    assert_eq!(
+        adj("SUM(Sales[Price])+1", None, &del).as_deref(),
+        Some("SUM(#REF!)+1")
+    );
+    assert_eq!(
+        adj("SUM(Sales[[Qty]:[Price]])", None, &del).as_deref(),
+        Some("SUM(#REF!)")
+    );
+    // What a rewrite produces parses back to the same reference.
+    for t in [
+        "Sales[@[Q '#1]]",
+        "Sales[[Q '#1]]",
+        "Sales[[#Headers],[Quantity]:[Unit Price]]",
+    ] {
+        assert_eq!(rt(t), t);
+    }
 }

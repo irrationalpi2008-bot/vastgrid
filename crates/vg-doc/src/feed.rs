@@ -94,6 +94,22 @@ pub struct SaveFeed<'a> {
     pub styles: Option<&'a OutStyles>,
     pub backend: &'a dyn Backend,
     pub with_header: bool,
+    /// Write formulas with structured references as their values: the rows are written in
+    /// another order (an exported view) and the workbook's tables are not.
+    pub values_for_tables: bool,
+}
+
+/// Whether formula text has a structured reference.
+fn structured(text: &str, sheet: SheetId) -> bool {
+    text.contains('[')
+        && vg_formula::parse(
+            text,
+            &vg_formula::ParseCtx {
+                sheet,
+                sheet_names: Vec::new(),
+            },
+        )
+        .is_ok_and(|e| vg_formula::has_table_refs(&e))
 }
 
 impl SaveFeed<'_> {
@@ -174,7 +190,10 @@ impl SaveFeed<'_> {
                 });
                 continue;
             }
-            let formula = self.data.formula_in(src_rows, r, c);
+            let formula = self
+                .data
+                .formula_in(src_rows, r, c)
+                .filter(|f| !(self.values_for_tables && structured(f, self.sheet)));
             let array = if formula.is_some() {
                 self.spill_array(r, c)
             } else {
@@ -188,9 +207,10 @@ impl SaveFeed<'_> {
             });
         }
         for (k, v, text) in &owned {
+            let keep = !(self.values_for_tables && structured(text, self.sheet));
             row[*k] = OutCell {
                 value: Raw::from(v),
-                formula: Some(Cow::Borrowed(text.as_str())),
+                formula: keep.then_some(Cow::Borrowed(text.as_str())),
                 style: row[*k].style,
                 array: None,
             };

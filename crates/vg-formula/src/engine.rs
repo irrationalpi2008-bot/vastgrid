@@ -1237,6 +1237,14 @@ impl EngineImpl {
         if let Some(u) = self.unsupported_expr(p, s, &expr) {
             return Err(u);
         }
+        // An unqualified `[Col]` outside every table (or naming a column the table does not
+        // have) is not something Excel would have saved: keep the cached value.
+        let stray = crate::tables::table_refs(&expr).iter().any(|t| {
+            t.table.is_none() && self.tables.resolve(t, s, at, true) == Err(ErrorKind::Ref)
+        });
+        if stray {
+            return Err(crate::Unsupported::Table);
+        }
         self.define_expr(s, at, src, expr, mode, cached.map(|v| (p, v)));
         Ok(())
     }
@@ -1267,7 +1275,7 @@ impl EngineImpl {
         } else {
             self.name_users.remove(&Node::Cell(k));
         }
-        if crate::tables::uses_tables(&expr) {
+        if self.reads_tables(s, &expr) {
             self.table_users.insert(Node::Cell(k));
         } else {
             self.table_users.remove(&Node::Cell(k));
@@ -1402,6 +1410,7 @@ impl EngineImpl {
         Some(crate::names::name_facts(
             &self.names,
             &self.reg,
+            &self.tables,
             &mut memo,
             key,
         ))
@@ -1448,6 +1457,20 @@ impl EngineImpl {
         false
     }
 
+    /// Whether the result of `expr` on sheet `s` depends on the tables: it has a structured
+    /// reference, a bare table name, or a defined name whose definition reads a table.
+    fn reads_tables(&self, s: SheetId, expr: &Expr) -> bool {
+        if !crate::tables::table_refs(expr).is_empty() {
+            return true;
+        }
+        let mut found = Vec::new();
+        crate::lambda::names_in(expr, &self.reg, &mut found);
+        found.into_iter().any(|n| match self.name_facts_of(s, n) {
+            Some(f) => !f.tables.is_empty(),
+            None => self.tables.lookup(n).is_some(),
+        })
+    }
+
     /// True when `expr` on sheet `s` calls a volatile function, itself or through the
     /// definitions of the names it uses.
     fn is_volatile(&self, s: SheetId, expr: &Expr) -> bool {
@@ -1472,6 +1495,11 @@ impl EngineImpl {
                         continue;
                     };
                     let volatile = self.is_volatile(k.0, &fc.expr);
+                    if self.reads_tables(k.0, &fc.expr) {
+                        self.table_users.insert(n);
+                    } else {
+                        self.table_users.remove(&n);
+                    }
                     if let Some(fc) = self.cells.get_mut(&k) {
                         fc.volatile = volatile;
                     }
@@ -1486,6 +1514,11 @@ impl EngineImpl {
                         continue;
                     };
                     let volatile = self.is_volatile(b.sheet, &b.expr);
+                    if self.reads_tables(b.sheet, &b.expr) {
+                        self.table_users.insert(n);
+                    } else {
+                        self.table_users.remove(&n);
+                    }
                     let Some(Some(b)) = self.blocks.get_mut(i as usize) else {
                         continue;
                     };
@@ -1501,13 +1534,38 @@ impl EngineImpl {
         }
     }
 
-    /// Replaces the tables; formulas with a structured reference or a name are recalculated.
+    /// Replaces the tables; formulas reading a table (directly or through a defined name) are
+    /// recalculated. When a table name appears that was not there before, every formula
+    /// mentioning a name is re-examined too (a name may now be that table).
     pub(crate) fn set_tables(&mut self, tables: &[vg_core::ListObject]) {
         if self.tables.same_source(tables) {
             return;
         }
-        self.tables = crate::tables::TableReg::new(tables);
+        let old = std::mem::replace(&mut self.tables, crate::tables::TableReg::new(tables));
+        let new_name = tables
+            .iter()
+            .any(|t| !t.name.is_empty() && old.lookup(&t.name).is_none());
+        self.name_facts.borrow_mut().clear();
         self.version += 1;
+        if new_name {
+            let extra: Vec<Node> = self
+                .name_users
+                .iter()
+                .copied()
+                .filter(|n| match *n {
+                    Node::Cell(k) => self
+                        .cells
+                        .get(&k)
+                        .is_some_and(|fc| self.reads_tables(k.0, &fc.expr)),
+                    Node::Block(i) => self
+                        .blocks
+                        .get(i as usize)
+                        .and_then(|b| b.as_ref())
+                        .is_some_and(|b| self.reads_tables(b.sheet, &b.expr)),
+                })
+                .collect();
+            self.table_users.extend(extra);
+        }
         let users: Vec<Node> = self.table_users.iter().copied().collect();
         for n in users {
             match n {
@@ -1557,6 +1615,9 @@ impl EngineImpl {
                 } else {
                     out.extend(ref_range(p, r.sheet, &r.sheet_name, &r.kind));
                 }
+            }
+            for t in f.tables.iter() {
+                out.extend(self.tables.resolve(t, s, at, false));
             }
         }
         out.extend(self.table_deps(s, expr, |t| {
@@ -1610,7 +1671,7 @@ impl EngineImpl {
             self.name_users
                 .insert(Node::Block(self.blocks.len() as u32));
         }
-        if crate::tables::uses_tables(&expr) {
+        if self.reads_tables(s, &expr) {
             self.table_users
                 .insert(Node::Block(self.blocks.len() as u32));
         }
@@ -2366,6 +2427,9 @@ impl EngineImpl {
                     sr.range.c1 = crate::parse::MAX_COL as Col;
                 }
                 out.push(sr);
+            }
+            for t in f.tables.iter() {
+                out.extend(self.tables.footprint(t, b.sheet, b.range));
             }
         }
         out.extend(self.table_deps(b.sheet, &b.expr, |t| {

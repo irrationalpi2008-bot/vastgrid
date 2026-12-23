@@ -248,6 +248,32 @@ pub fn r1c1_to_a1(src: &str, at: CellRef) -> Result<String, String> {
     while i < b.len() {
         let ch = b[i];
         match ch {
+            b'[' => {
+                // A structured reference's brackets (`Sales[@R]`, `[[#This Row],[C2]]`):
+                // column names are copied verbatim (`'` escapes the next character). An
+                // R1C1 coordinate's `[n]` never gets here: `part` consumes it with its tag.
+                let start = i;
+                let mut depth = 0usize;
+                while i < b.len() {
+                    match b[i] {
+                        b'\'' => i += 1,
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                let i2 = i.min(b.len());
+                out.push_str(&src[start..i2]);
+                i = i2;
+                continue;
+            }
             b'"' | b'\'' => {
                 // Copy a string literal or quoted sheet name verbatim (doubled quotes escape).
                 let start = i;
@@ -390,6 +416,27 @@ mod tests {
             let r1 = a1_to_r1c1(&f, at(r, c)).unwrap();
             let back = r1c1_to_a1(&r1, at(r, c)).unwrap();
             prop_assert_eq!(back, canonical);
+        }
+    }
+}
+
+#[cfg(test)]
+mod structured_ref_tests {
+    use super::*;
+
+    /// Structured references round-trip through the R1C1 clipboard form unchanged, even for
+    /// columns named like R1C1 tags.
+    #[test]
+    fn structured_refs_survive_r1c1_round_trip() {
+        let at = CellRef { row: 4, col: 2 };
+        for f in [
+            "SUM(Sales[Qty])",
+            "Sales[@R]*2",
+            "SUM(Sales[C])",
+            "[@[R2]]+1",
+        ] {
+            let r = a1_to_r1c1(f, at).unwrap();
+            assert_eq!(r1c1_to_a1(&r, at).unwrap(), f, "via {r}");
         }
     }
 }

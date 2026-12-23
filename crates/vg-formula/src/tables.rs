@@ -21,8 +21,12 @@
 //!
 //! Dependency tracking needs nothing special: the range a reference resolves to is recorded by
 //! the evaluation like any other reference. Formulas registered with a cached value take the
-//! ranges their references resolve to as static precedents, and replacing the tables dirties
-//! every formula that uses a structured reference or a name (a bare table name is a name).
+//! ranges their references resolve to (directly or through defined names) as static
+//! precedents, and replacing the tables dirties every formula that reads a table: through a
+//! structured reference, a bare table name, or a defined name whose definition does.
+//!
+//! Renaming or deleting a table column rewrites the references to it
+//! ([`crate::adjust_table_columns`]), as Excel does.
 use crate::eval::{Ev, R};
 use rustc_hash::FxHashMap;
 use vg_core::{CellRange, CellRef, Col, ErrorKind, ListObject, Row, SheetId, SheetRange, Value};
@@ -59,11 +63,100 @@ pub struct TableRef {
     pub text: String,
 }
 
+impl TableRef {
+    /// The reference in Excel's formula syntax (what `text` holds for a parsed one):
+    /// `T[Col]`, `T[[#Headers],[A]:[B]]`, `[@Col]`, `T[@[Unit Price]]`, `T[#All]`, `T[]`.
+    pub fn render(&self) -> String {
+        let mut out = self.table.clone().unwrap_or_default();
+        let simple = |n: &str| {
+            !n.is_empty()
+                && !n.starts_with(' ')
+                && !n.ends_with(' ')
+                && n.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == ' ')
+        };
+        let cols = self.cols.as_ref().map(|(a, b)| {
+            if a == b {
+                format!("[{}]", escape(a))
+            } else {
+                format!("[{}]:[{}]", escape(a), escape(b))
+            }
+        });
+        let area = match self.area {
+            TableArea::Data => None,
+            TableArea::All => Some("[#All]"),
+            TableArea::Headers => Some("[#Headers]"),
+            TableArea::Totals => Some("[#Totals]"),
+            TableArea::HeadersData => Some("[#Headers],[#Data]"),
+            TableArea::DataTotals => Some("[#Data],[#Totals]"),
+            TableArea::ThisRow => {
+                out.push_str("[@");
+                match (&self.cols, &cols) {
+                    (Some((a, b)), _) if a == b && simple(a) && !a.contains(' ') => out.push_str(a),
+                    (_, Some(c)) => out.push_str(c),
+                    _ => {}
+                }
+                out.push(']');
+                return out;
+            }
+        };
+        match (area, cols) {
+            (None, None) => out.push_str("[]"),
+            (None, Some(c)) => match &self.cols {
+                Some((a, b)) if a == b && simple(a) => {
+                    out.push('[');
+                    out.push_str(a);
+                    out.push(']');
+                }
+                _ => {
+                    out.push('[');
+                    out.push_str(&c);
+                    out.push(']');
+                }
+            },
+            // `T[#All]`: one specifier needs no inner brackets.
+            (Some(a), None) if !a.contains(',') => out.push_str(a),
+            (Some(a), c) => {
+                out.push('[');
+                out.push_str(a);
+                if let Some(c) = c {
+                    out.push(',');
+                    out.push_str(&c);
+                }
+                out.push(']');
+            }
+        }
+        out
+    }
+
+    /// A bare table name used as a reference: its data body (`Sales` = `Sales[]`).
+    pub(crate) fn bare(name: &str) -> TableRef {
+        TableRef {
+            table: Some(name.to_string()),
+            area: TableArea::Data,
+            cols: None,
+            text: name.to_string(),
+        }
+    }
+}
+
 fn bad<T>(msg: &str) -> Result<T, String> {
     Err(msg.to_string())
 }
 
 /// Removes the `'` escapes of a column name.
+/// Escapes a column name for brackets (`[`, `]`, `#` and `'` take a `'`).
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '[' | ']' | '#' | '\'') {
+            out.push('\'');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
@@ -463,31 +556,6 @@ pub(crate) fn table_refs(e: &crate::Expr) -> Vec<&TableRef> {
         }
     }
     out
-}
-
-/// Whether the result of `e` may depend on the table registry: it has a structured reference
-/// or a name (a bare table name reads as a name).
-pub(crate) fn uses_tables(e: &crate::Expr) -> bool {
-    use crate::Expr;
-    let mut st = vec![e];
-    while let Some(e) = st.pop() {
-        match e {
-            Expr::Table(_) | Expr::Name(_) => return true,
-            Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
-            Expr::Binary(_, a, b) => {
-                st.push(a);
-                st.push(b);
-            }
-            Expr::Call { args, .. } => st.extend(args.iter()),
-            Expr::Invoke(f, args) => {
-                st.push(f);
-                st.extend(args.iter());
-            }
-            Expr::Array(rows) => st.extend(rows.iter().flatten()),
-            _ => {}
-        }
-    }
-    false
 }
 
 impl Ev<'_> {

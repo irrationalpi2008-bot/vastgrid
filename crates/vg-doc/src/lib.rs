@@ -603,6 +603,11 @@ impl Document {
     }
 
     fn record(&mut self, cmd: Command) {
+        // An edit of a table's header cells renames its columns (one undo step with it).
+        let cmd = match self.header_followup(&cmd) {
+            Some(follow) => Command::Group(vec![cmd, follow]),
+            None => cmd,
+        };
         if let Some(c) = self.clean {
             if c > self.undo.len() {
                 self.clean = None;
@@ -1311,6 +1316,9 @@ impl Document {
     /// loading short of its file (`done && !rows_exact`: a read error, or the XLSX memory
     /// budget): the saved file would silently lack those rows. See
     /// [`Self::save_allowing_row_loss`] for the explicit "save anyway".
+    ///
+    /// Excel tables are written by a whole-workbook XLSX save only; an exported view writes
+    /// none, and the formulas reading them as their values (their references would dangle).
     pub fn save(&mut self, path: &Path, format: SaveFormat, scope: SaveScope) -> JobId {
         self.save_with(path, format, scope, false)
     }
@@ -1456,6 +1464,9 @@ impl Document {
         } else {
             Vec::new()
         };
+        // Without its tables, a file keeps the results of formulas reading them, not the
+        // formulas (whose references would dangle).
+        let values_for_tables = tables.is_empty() && !self.tables.is_empty();
         let split = self.xlsx_split;
         let xlsx = self.xlsx.clone();
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
@@ -1470,6 +1481,7 @@ impl Document {
                 &names,
                 &defined,
                 &tables,
+                values_for_tables,
                 split,
                 allow_row_loss,
                 xlsx.as_deref(),
@@ -2146,6 +2158,7 @@ fn save_job(
     names: &[String],
     defined: &[DefinedName],
     tables: &[ListObject],
+    values_for_tables: bool,
     split: bool,
     allow_row_loss: bool,
     xlsx: Option<&vg_xlsx::XlsxBook>,
@@ -2264,6 +2277,7 @@ fn save_job(
                 styles: Some(&out_styles),
                 backend,
                 with_header,
+                values_for_tables,
             }
         })
         .collect();

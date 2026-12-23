@@ -475,8 +475,10 @@ struct Writer<'a> {
     uses_dynamic: bool,
     /// Excel tables of the current feed (validated; header names fixed as the rows go by).
     feed_tables: Vec<ListObject>,
-    /// Table names written so far (upper-case; unique in a workbook).
+    /// Table names written so far, and the workbook's defined names (upper-case; a table
+    /// name must differ from both).
     table_names: FxHashSet<String>,
+    defined_names: FxHashSet<String>,
     /// Table parts to write: (sheet part number, relationship number in that sheet, table
     /// id, XML).
     table_parts: Vec<(usize, usize, usize, Vec<u8>)>,
@@ -691,6 +693,8 @@ impl Writer<'_> {
                 || self.table_names.contains(&key)
             {
                 Some("its name is empty, invalid or not unique")
+            } else if self.defined_names.contains(&key) {
+                Some("a defined name has the same name")
             } else if t.columns.len() as u64 != r.cols() as u64
                 || r.c1 >= MAX_COLS_XLSX
                 || r.r1 >= self.cap()
@@ -736,6 +740,7 @@ impl Writer<'_> {
     /// booleans their text), each table's column names updated to them (unique per table).
     fn table_headers(&mut self, row: u64, cells: &[OutCell<'_>]) -> Vec<OutCell<'static>> {
         let mut out: Vec<OutCell<'static>> = cells.iter().map(owned_cell).collect();
+        let mut changed = Vec::new();
         for t in self
             .feed_tables
             .iter_mut()
@@ -745,33 +750,34 @@ impl Writer<'_> {
             if out.len() < need {
                 out.resize_with(need, || OutCell::new(Raw::Empty, None, 0));
             }
-            let mut seen: FxHashSet<String> = FxHashSet::default();
-            for (i, col) in t.columns.iter_mut().enumerate() {
-                let Some(cell) = out.get_mut(t.range.c0 as usize + i) else {
+            let c0 = t.range.c0 as usize;
+            let texts: Vec<Option<String>> = (0..t.columns.len())
+                .map(|i| match out.get(c0 + i).map(|c| &c.value) {
+                    Some(Raw::Text(s)) if !s.is_empty() => Some(s.to_string()),
+                    Some(Raw::Number(x)) => Some(vg_core::header_number_text(*x)),
+                    Some(Raw::Bool(b)) => Some((if *b { "TRUE" } else { "FALSE" }).to_string()),
+                    _ => None,
+                })
+                .collect();
+            let names = t.header_names(&texts);
+            for (i, name) in names.into_iter().enumerate() {
+                let Some(cell) = out.get_mut(c0 + i) else {
                     continue;
                 };
-                let mut name = match &cell.value {
-                    Raw::Text(s) if !s.is_empty() => s.to_string(),
-                    Raw::Number(x) => {
-                        let mut b = Vec::new();
-                        push_number(&mut b, *x);
-                        String::from_utf8(b).unwrap_or_default()
-                    }
-                    Raw::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
-                    _ => col.name.clone(),
-                };
-                if name.is_empty() {
-                    name = format!("Column{}", i + 1);
+                // Excel requires header cells to hold their column's name as text.
+                let as_text = matches!(&cell.value, Raw::Text(s) if **s == *name);
+                if !as_text && (cell.formula.is_some() || !matches!(cell.value, Raw::Empty)) {
+                    changed.push(vg_core::a1(row, (c0 + i) as Col));
                 }
-                let base = name.clone();
-                let mut k = 2;
-                while !seen.insert(name.to_uppercase()) {
-                    name = format!("{base}{k}");
-                    k += 1;
-                }
-                col.name = name.clone();
+                t.columns[i].name = name.clone();
                 *cell = OutCell::new(Raw::Text(Cow::Owned(name)), None, cell.style);
             }
+        }
+        for at in changed {
+            self.warn(format!(
+                "{}!{at}: a table header cell is saved as its column name (text)",
+                self.base_name
+            ));
         }
         out
     }
@@ -1131,6 +1137,7 @@ fn write_inner(
         uses_dynamic: false,
         feed_tables: Vec::new(),
         table_names: FxHashSet::default(),
+        defined_names: book.names.iter().map(|n| n.name.to_uppercase()).collect(),
         table_parts: Vec::new(),
         keep: book.keep,
         commented: Vec::new(),

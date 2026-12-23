@@ -429,3 +429,119 @@ fn unsupported_reports_unknown_tables() {
         Some("SUM(Sales[[#Data],[Qty]])")
     );
 }
+
+// ---------------------------------------------------------------- regression tests
+
+/// A cached formula reading a table through a defined name (`Q` = `Sales[Qty]`) must be
+/// recalculated when a cell of that column changes (static precedents).
+#[test]
+fn cached_formula_through_a_name_to_a_table_tracks_the_table() {
+    let (mut e, p, _) = sales();
+    e.set_names(&[vg_core::DefinedName {
+        name: "Q".into(),
+        refers_to: "Sales[Qty]".into(),
+        scope: None,
+        hidden: false,
+    }]);
+    assert_eq!(eval(&mut e, &p, "H1", "SUM(Q)"), n(6.0));
+    e.set_formula_cached(&p, S, at("H5"), "SUM(Q)", ArrayMode::Scalar, n(6.0))
+        .unwrap();
+    recalc(&mut e, &p);
+    p.set("C5", n(4.0));
+    e.mark_changed(S, at("C5"));
+    recalc(&mut e, &p);
+    assert_eq!(e.value(S, at("H1")), Some(n(7.0)), "evaluated formula");
+    assert_eq!(
+        e.value(S, at("H5")),
+        Some(n(7.0)),
+        "cached formula through a name"
+    );
+    // The table grows by a row (holding 10): the cached formula sees it.
+    let (_, _, mut tables) = sales();
+    tables[0].range.r1 += 1;
+    p.set("C7", n(10.0));
+    e.set_tables(&tables);
+    recalc(&mut e, &p);
+    assert_eq!(e.value(S, at("H5")), Some(n(13.0)), "after the table grew");
+}
+
+/// A stored `[Col]` outside every table is not calculable (the cached value stays).
+#[test]
+fn stored_unqualified_reference_outside_a_table_keeps_its_cached_value() {
+    let (mut e, p, _) = sales();
+    let r = e.set_formula_stored(
+        &p,
+        S,
+        at("H9"),
+        "SUM([Qty])",
+        ArrayMode::Scalar,
+        Some(n(1.0)),
+    );
+    assert_eq!(r, Err(U::Table));
+    // Inside the table it is fine.
+    let r = e.set_formula_stored(&p, S, at("F3"), "[@Qty]*2", ArrayMode::Scalar, Some(n(2.0)));
+    assert_eq!(r, Ok(()));
+}
+
+/// A name defined through a bare table name is as calculable as one through `Sales[...]`.
+#[test]
+fn name_through_bare_table_name_is_supported() {
+    let (mut e, p, _) = sales();
+    e.set_names(&[
+        vg_core::DefinedName {
+            name: "QtyCol".into(),
+            refers_to: "Sales[Qty]".into(),
+            scope: None,
+            hidden: false,
+        },
+        vg_core::DefinedName {
+            name: "Body".into(),
+            refers_to: "Sales".into(),
+            scope: None,
+            hidden: false,
+        },
+    ]);
+    assert_eq!(e.unsupported(&p, "SUM(QtyCol)"), None);
+    assert_eq!(e.unsupported(&p, "ROWS(Body)"), None);
+    assert_eq!(eval(&mut e, &p, "H1", "ROWS(Body)"), n(3.0));
+    assert_eq!(eval(&mut e, &p, "H2", "SUM(QtyCol)"), n(6.0));
+    // A name through an unknown table cannot be calculated: kept cached, not #REF!.
+    e.set_names(&[vg_core::DefinedName {
+        name: "Gone".into(),
+        refers_to: "Nope[x]".into(),
+        scope: None,
+        hidden: false,
+    }]);
+    assert_eq!(
+        e.unsupported(&p, "SUM(Gone)"),
+        Some(vg_formula::Unsupported::Table)
+    );
+}
+
+/// Odd specifier spellings Excel accepts.
+#[test]
+fn specifier_edge_cases() {
+    let (mut e, p, _) = sales();
+    // Reversed column range.
+    assert_eq!(
+        eval(&mut e, &p, "H1", "SUM(Sales[[Unit Price]:[Qty]])"),
+        n(66.0)
+    );
+    // Case-insensitive specifier / column / table.
+    assert_eq!(eval(&mut e, &p, "H2", "SUM(SALES[[#DATA],[qty]])"), n(6.0));
+    assert_eq!(eval(&mut e, &p, "H3", "ROWS(Sales[[#all]])"), n(5.0));
+    assert_eq!(eval(&mut e, &p, "H4", "Sales[[#Totals],[Qty]]"), n(6.0));
+    assert_eq!(
+        eval(&mut e, &p, "H5", "Other[[#Totals],[V]]"),
+        err(ErrorKind::Ref)
+    );
+}
+
+/// A bare table name in a binding position (LET value, name definition) is its data body.
+#[test]
+fn bare_table_name_in_binding_positions() {
+    let (mut e, p, _) = sales();
+    assert_eq!(eval(&mut e, &p, "H1", "ROWS(Sales)"), n(3.0));
+    assert_eq!(eval(&mut e, &p, "H2", "LET(x,Sales,ROWS(x))"), n(3.0));
+    assert_eq!(eval(&mut e, &p, "H3", "SUM(LET(x,Sales[Qty],x))"), n(6.0));
+}

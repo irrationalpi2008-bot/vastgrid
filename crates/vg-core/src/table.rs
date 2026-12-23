@@ -222,6 +222,40 @@ impl ListObject {
         let r1 = self.range.r1.checked_sub(self.totals_rows as u64)?;
         (r0 <= r1).then_some((r0, r1))
     }
+
+    /// The column names the header row's cells give the table, as Excel names them: a cell's
+    /// text (`cells[i]`, None for an empty cell, which keeps the column's current name, or
+    /// `ColumnN` when it has none), made unique ignoring case by a numeric suffix (`Qty2`).
+    /// Writers and editors use the same rule so a saved table matches the document's.
+    pub fn header_names(&self, cells: &[Option<String>]) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                let mut name = match cells.get(i) {
+                    Some(Some(t)) if !t.is_empty() => t.clone(),
+                    _ => col.name.clone(),
+                };
+                if name.is_empty() {
+                    name = format!("Column{}", i + 1);
+                }
+                let base = name.clone();
+                let mut k = 2;
+                while !seen.insert(name.to_uppercase()) {
+                    name = format!("{base}{k}");
+                    k += 1;
+                }
+                name
+            })
+            .collect()
+    }
+}
+
+/// The text a header cell holding a number gives its table column (shortest round-trip
+/// decimal, as [`ListObject::header_names`] expects).
+pub fn header_number_text(x: f64) -> String {
+    format!("{x}")
 }
 
 /// A multi-sheet source (XLSX). CSV/TSV are a one-sheet workbook created by vg-doc.

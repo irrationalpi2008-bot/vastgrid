@@ -314,16 +314,38 @@ fn is_name_char(c: char) -> bool {
 /// Rewrites the structured references of `f` into the form Excel stores in files: `[@Col]`
 /// becomes `[[#This Row],[Col]]` (`[@]` is `[#This Row]`), and an unqualified reference gets
 /// the name `table` of the table holding the formula when there is one. Strings, quoted sheet
-/// names and external-workbook prefixes (`[1]Sheet1!A1`) are left alone.
+/// names, external-workbook prefixes (`[1]Sheet1!A1`) and LAMBDA optional parameters
+/// (`LAMBDA(x, [y], ...)`, `_xlpm.` names) are left alone.
 pub(crate) fn file_structured<'a>(f: &'a str, table: Option<&str>) -> std::borrow::Cow<'a, str> {
     if !f.contains('[') {
         return std::borrow::Cow::Borrowed(f);
     }
     let b = f.as_bytes();
     let mut out = String::with_capacity(f.len() + 16);
+    // Per open parenthesis: whether it is the argument list of a LAMBDA.
+    let mut calls: Vec<bool> = Vec::new();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
+            b'(' => {
+                let name: String = out
+                    .chars()
+                    .rev()
+                    .take_while(|&c| is_name_char(c))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let bare = name.rsplit('.').next().unwrap_or("");
+                calls.push(bare.eq_ignore_ascii_case("LAMBDA"));
+                out.push('(');
+                i += 1;
+            }
+            b')' => {
+                calls.pop();
+                out.push(')');
+                i += 1;
+            }
             q @ (b'"' | b'\'') => {
                 let mut j = i + 1;
                 while j < b.len() {
@@ -347,7 +369,17 @@ pub(crate) fn file_structured<'a>(f: &'a str, table: Option<&str>) -> std::borro
                 let after = f[j..].chars().next();
                 let qualified = out.chars().next_back().is_some_and(is_name_char);
                 let external = after.is_some_and(|c| is_name_char(c) || c == '!');
-                if external || !group.ends_with(']') {
+                let body = &group[1..group.len().max(2) - 1];
+                let plain = !body.is_empty() && body.chars().all(is_name_char);
+                // A LAMBDA's optional parameter: a plain `[name]` argument followed by more
+                // arguments (the last one is the body), or a `_xlpm.` name.
+                let param = !qualified
+                    && plain
+                    && (body
+                        .get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("_xlpm."))
+                        || calls.last() == Some(&true) && f[j..].trim_start().starts_with(','));
+                if external || param || !group.ends_with(']') {
                     out.push_str(group);
                     i = j;
                     continue;
@@ -357,7 +389,6 @@ pub(crate) fn file_structured<'a>(f: &'a str, table: Option<&str>) -> std::borro
                         out.push_str(t);
                     }
                 }
-                let body = &group[1..group.len() - 1];
                 match body.strip_prefix('@') {
                     Some(rest) if rest.trim().is_empty() => out.push_str("[#This Row]"),
                     Some(rest) if rest.trim_start().starts_with('[') => {
@@ -478,5 +509,30 @@ mod tests {
             read_table(no_ref.as_bytes(), SheetId(0)).unwrap(),
             ReadTable::Dropped(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod structured_ref_tests {
+    use super::*;
+
+    /// A LAMBDA optional parameter `[y]` in a formula inside a table is not a structured
+    /// reference and must not be qualified with the table name on save.
+    #[test]
+    fn lambda_optional_parameter_inside_a_table_is_left_alone() {
+        let t = Some("Sales");
+        assert_eq!(
+            file_structured("_xlfn.LAMBDA(_xlpm.x,[_xlpm.y],_xlpm.x)(1)", t),
+            "_xlfn.LAMBDA(_xlpm.x,[_xlpm.y],_xlpm.x)(1)"
+        );
+        assert_eq!(
+            file_structured("LAMBDA(x,[y],x)(1)", t),
+            "LAMBDA(x,[y],x)(1)"
+        );
+        // The body of a LAMBDA (its last argument) is a formula like any other.
+        assert_eq!(
+            file_structured("LAMBDA(x, x+[Qty])(1)+SUM([Qty])", t),
+            "LAMBDA(x, x+Sales[Qty])(1)+SUM(Sales[Qty])"
+        );
     }
 }

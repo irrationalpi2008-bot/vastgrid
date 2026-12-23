@@ -1257,3 +1257,240 @@ fn structured_references_recalculate_follow_inserted_rows_and_survive_a_save() {
     set(&mut again, S0, 4, 0, "1000");
     expect(&mut again, S0, 0, 3, "1107");
 }
+
+// ---------------------------------------------------------------- regression tests
+
+fn sales_book(path: &Path) -> vg_core::ListObject {
+    // Sales at A1:B4: header row 1 (Qty, Price), data rows 2..4; D1 = SUM(Sales[Qty]).
+    let sales = vg_core::ListObject {
+        name: "Sales".into(),
+        sheet: S0,
+        range: vg_core::CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 3,
+            c1: 1,
+        },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: ["Qty", "Price"]
+            .iter()
+            .map(|n| vg_core::ListColumn {
+                name: n.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        auto_filter: true,
+        style: None,
+    };
+    write_book(
+        path,
+        vec![(
+            "S",
+            vec![
+                vec![None, None, None, Some(C::F("SUM(Sales[Qty])", Some(6.0)))],
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::Num(10.0)),
+                    None,
+                    Some(C::F("SUM(Sales[Price])", Some(60.0))),
+                ],
+                vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+                vec![Some(C::Num(3.0)), Some(C::Num(30.0))],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&sales),
+    );
+    sales
+}
+
+/// Typing a new name over a table header cell renames the column and, as in Excel, the
+/// references to it; undo puts both back. The saved file has the new name in both places.
+#[test]
+fn header_rename_renames_references_and_survives_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    sales_book(&path);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 0, "Quantity");
+    assert_eq!(doc.tables()[0].columns[0].name, "Quantity");
+    assert_eq!(formula_text(&doc, 0, 3), "=SUM(Sales[Quantity])");
+    set(&mut doc, S0, 1, 0, "5");
+    expect(&mut doc, S0, 0, 3, "10");
+    // Typed formulas use the new name; the old one is gone.
+    set(&mut doc, S0, 5, 3, "=SUM(Sales[Qty])");
+    expect(&mut doc, S0, 5, 3, "#REF!");
+    set(&mut doc, S0, 5, 3, "=SUM(Sales[quantity])");
+    expect(&mut doc, S0, 5, 3, "10");
+    // Undo the three edits after the rename, then the rename itself.
+    for _ in 0..3 {
+        assert!(doc.undo());
+    }
+    settle(&mut doc);
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].columns[0].name, "Qty");
+    assert_eq!(formula_text(&doc, 0, 3), "=SUM(Sales[Qty])");
+    expect(&mut doc, S0, 0, 3, "6");
+    assert!(doc.redo());
+    assert!(doc.redo());
+    settle(&mut doc);
+    assert_eq!(formula_text(&doc, 0, 3), "=SUM(Sales[Quantity])");
+    expect(&mut doc, S0, 0, 3, "10");
+    let out = dir.path().join("t2.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut again = open_ready(&out);
+    assert_eq!(again.tables()[0].columns[0].name, "Quantity");
+    assert_eq!(formula_text(&again, 0, 3), "=SUM(Sales[Quantity])");
+    assert!(again.formulas_not_recalculated().is_empty());
+    set(&mut again, S0, 2, 0, "7");
+    expect(&mut again, S0, 0, 3, "15");
+}
+
+/// Deleting a table column turns the references to it into `#REF!` (as Excel does), so the
+/// saved file is consistent.
+#[test]
+fn deleting_a_referenced_table_column_rewrites_references_to_ref_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    sales_book(&path);
+    let mut doc = open_ready(&path);
+    doc.delete_cols(S0, 1, 1).unwrap();
+    settle(&mut doc);
+    // D1/D2 moved to C1/C2.
+    expect(&mut doc, S0, 1, 2, "#REF!");
+    assert_eq!(formula_text(&doc, 1, 2), "=SUM(#REF!)");
+    // Undo brings the column and the reference back; redo deletes them again.
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].columns.len(), 2);
+    assert_eq!(formula_text(&doc, 1, 3), "=SUM(Sales[Price])");
+    expect(&mut doc, S0, 1, 3, "60");
+    assert!(doc.redo());
+    settle(&mut doc);
+    assert_eq!(formula_text(&doc, 1, 2), "=SUM(#REF!)");
+    let out = dir.path().join("t2.xlsx");
+    save_xlsx(&mut doc, &out);
+    let again = open_ready(&out);
+    let cols: Vec<_> = again.tables()[0]
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert_eq!(cols, vec!["Qty".to_string()]);
+    assert_eq!(formula_text(&again, 1, 2), "=SUM(#REF!)");
+    assert_eq!(formula_text(&again, 0, 2), "=SUM(Sales[Qty])");
+}
+
+/// Growing/shrinking a table by a structural edit recalculates its users even when no cell
+/// value changes (ROWS of the table changes).
+#[test]
+fn table_growth_recalculates_rows_without_other_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    sales_book(&path);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 6, 3, "=ROWS(Sales)");
+    expect(&mut doc, S0, 6, 3, "3");
+    // A typed formula and a stored formula (row 1: SUM(Sales[Price]) moves with the insert).
+    doc.insert_rows(S0, 2, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    expect(&mut doc, S0, 7, 3, "4");
+    doc.delete_rows(S0, 2, 2).unwrap();
+    settle(&mut doc);
+    expect(&mut doc, S0, 5, 3, "2");
+}
+
+/// Same with a stored (file) formula that reads the table size.
+#[test]
+fn table_growth_recalculates_stored_rows_formula() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let sales = vg_core::ListObject {
+        name: "Sales".into(),
+        sheet: S0,
+        range: vg_core::CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 3,
+            c1: 1,
+        },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: ["Qty", "Price"]
+            .iter()
+            .map(|n| vg_core::ListColumn {
+                name: n.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        auto_filter: true,
+        style: None,
+    };
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    None,
+                    None,
+                    None,
+                    Some(C::F("ROWS(Sales)", Some(3.0))),
+                    Some(C::F("COUNTBLANK(Sales[Qty])", Some(0.0))),
+                ],
+                vec![Some(C::Num(1.0)), Some(C::Num(10.0))],
+                vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+                vec![Some(C::Num(3.0)), Some(C::Num(30.0))],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&sales),
+    );
+    let mut doc = open_ready(&path);
+    expect(&mut doc, S0, 0, 3, "3");
+    doc.insert_rows(S0, 2, 1).unwrap();
+    settle(&mut doc);
+    expect(&mut doc, S0, 0, 3, "4");
+    expect(&mut doc, S0, 0, 4, "1");
+}
+
+/// Same as the rename test, in the document that saved (it reopens the saved file).
+#[test]
+fn header_rename_then_save_same_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    sales_book(&path);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 0, "Quantity");
+    set(&mut doc, S0, 1, 0, "5");
+    expect(&mut doc, S0, 0, 3, "10");
+    save_xlsx(&mut doc, &path);
+    settle(&mut doc);
+    assert_eq!(doc.tables()[0].columns[0].name, "Quantity");
+    set(&mut doc, S0, 2, 0, "7");
+    expect(&mut doc, S0, 0, 3, "15");
+}
+
+/// Exporting the current view writes no tables, so formulas reading them are written as their
+/// values (their references would dangle in that file).
+#[test]
+fn view_export_writes_structured_formulas_as_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    sales_book(&path);
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 1, 0, "5");
+    set(&mut doc, S0, 5, 0, "=A2*2");
+    expect(&mut doc, S0, 0, 3, "10");
+    let out = dir.path().join("view.xlsx");
+    let id = doc.save(&out, SaveFormat::Xlsx, SaveScope::CurrentView);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let again = open_ready(&out);
+    assert!(again.tables().is_empty());
+    assert_eq!(formula_text(&again, 0, 3), "10");
+    // Formulas without structured references stay formulas.
+    assert_eq!(formula_text(&again, 5, 0), "=A2*2");
+}

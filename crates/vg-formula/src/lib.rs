@@ -21,9 +21,14 @@ mod shift;
 mod spill_index;
 mod tables;
 
-pub use adjust::{adjust_name_refs, adjust_refs, RefEdit};
+pub use adjust::{adjust_name_refs, adjust_refs, adjust_table_columns, ColumnEdit, RefEdit};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
 pub use tables::{TableArea, TableRef};
+
+/// Whether `e` has a structured reference (`Sales[Qty]`, `[@Qty]`).
+pub fn has_table_refs(e: &Expr) -> bool {
+    !tables::table_refs(e).is_empty()
+}
 
 /// Intersection of two ranges.
 pub(crate) fn util_intersect(a: CellRange, b: CellRange) -> Option<CellRange> {

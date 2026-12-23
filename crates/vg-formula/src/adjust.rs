@@ -521,3 +521,82 @@ mod tests {
         }
     }
 }
+
+/// A table column renamed (`to` = its new name) or deleted (`to` = None).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnEdit {
+    pub table: String,
+    pub column: String,
+    pub to: Option<String>,
+}
+
+/// Rewrites the structured references of `src` (formula text without '=') for renamed and
+/// deleted table columns, as Excel does: a reference to a renamed column names the new one, a
+/// reference with a deleted column (either end of a column range) becomes `#REF!`.
+/// Unqualified references (`[Col]`, `[@Col]`) are to `home`, the table holding the formula's
+/// cell. `Ok(None)` when nothing changes (callers keep the original text).
+pub fn adjust_table_columns(
+    src: &str,
+    ctx: &ParseCtx,
+    home: Option<&str>,
+    edits: &[ColumnEdit],
+) -> Result<Option<String>, ParseError> {
+    if edits.is_empty() || !src.contains('[') {
+        return Ok(None);
+    }
+    let e = parse(src, ctx)?;
+    let mut changed = false;
+    let out = map_tables(&e, &mut |t| {
+        let table = t.table.as_deref().or(home)?;
+        let (a, b) = t.cols.as_ref()?;
+        let find = |c: &str| {
+            edits.iter().find(|x| {
+                crate::names::name_key(&x.table) == crate::names::name_key(table)
+                    && crate::names::name_key(&x.column) == crate::names::name_key(c)
+            })
+        };
+        let (ea, eb) = (find(a), find(b));
+        if ea.is_none() && eb.is_none() {
+            return None;
+        }
+        changed = true;
+        let new = |c: &str, e: Option<&ColumnEdit>| match e {
+            None => Some(c.to_string()),
+            Some(e) => e.to.clone(),
+        };
+        let (Some(na), Some(nb)) = (new(a, ea), new(b, eb)) else {
+            return Some(Expr::Err(ErrorKind::Ref));
+        };
+        let mut t2 = t.clone();
+        t2.cols = Some((na, nb));
+        t2.text = t2.render();
+        Some(Expr::Table(Box::new(t2)))
+    });
+    Ok(changed.then(|| print(&out)))
+}
+
+/// `e` with every structured reference `f` returns a replacement for replaced.
+fn map_tables(e: &Expr, f: &mut dyn FnMut(&crate::TableRef) -> Option<Expr>) -> Expr {
+    match e {
+        Expr::Table(t) => f(t).unwrap_or_else(|| e.clone()),
+        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(map_tables(x, f))),
+        Expr::Percent(x) => Expr::Percent(Box::new(map_tables(x, f))),
+        Expr::Binary(op, a, b) => {
+            Expr::Binary(*op, Box::new(map_tables(a, f)), Box::new(map_tables(b, f)))
+        }
+        Expr::Call { name, args } => Expr::Call {
+            name: name.clone(),
+            args: args.iter().map(|a| map_tables(a, f)).collect(),
+        },
+        Expr::Array(rows) => Expr::Array(
+            rows.iter()
+                .map(|r| r.iter().map(|x| map_tables(x, f)).collect())
+                .collect(),
+        ),
+        Expr::Invoke(g, args) => Expr::Invoke(
+            Box::new(map_tables(g, f)),
+            args.iter().map(|a| map_tables(a, f)).collect(),
+        ),
+        other => other.clone(),
+    }
+}

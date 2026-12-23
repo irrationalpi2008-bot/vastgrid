@@ -819,7 +819,10 @@ fn table_headers_and_typed_references_are_written_as_excel_needs() {
     let report =
         write_workbook_report(&p, &book, &WriteOptions::default(), &Cancel::new(), &|_| {})
             .unwrap();
-    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    // The number and boolean header cells (C1, D1) are written as text: reported.
+    assert_eq!(report.warnings.len(), 4, "{:?}", report.warnings);
+    assert!(report.warnings[2].contains("S!C1: a table header cell"));
+    assert!(report.warnings[3].contains("S!D1: a table header cell"));
     assert!(
         report.warnings[0].contains("'Tbl' dropped"),
         "{:?}",
@@ -851,4 +854,50 @@ fn table_headers_and_typed_references_are_written_as_excel_needs() {
     assert_eq!(cell(&*s, 0, 1), text("B"));
     assert_eq!(cell(&*s, 0, 2), text("7"));
     assert_eq!(cell(&*s, 0, 3), text("renamed2"));
+}
+
+#[test]
+fn a_table_named_like_a_defined_name_is_dropped() {
+    let feed = MemFeed::values("S", vec![vec![text("A")], vec![n(1.0)]]);
+    let t = vg_core::ListObject {
+        name: "Rate".into(),
+        sheet: SheetId(0),
+        range: vg_core::CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 1,
+            c1: 0,
+        },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: vec![vg_core::ListColumn {
+            name: "A".into(),
+            ..Default::default()
+        }],
+        auto_filter: true,
+        style: None,
+    };
+    let names = [DefinedName {
+        name: "RATE".into(),
+        refers_to: "S!$A$2".into(),
+        scope: None,
+        hidden: false,
+    }];
+    let feeds: [&dyn SheetFeed; 1] = [&feed];
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.xlsx");
+    let book = WriteBook {
+        sheets: &feeds,
+        styles: &StyleSheet::default(),
+        names: &names,
+        tables: std::slice::from_ref(&t),
+        keep: None,
+    };
+    let report =
+        write_workbook_report(&p, &book, &WriteOptions::default(), &Cancel::new(), &|_| {})
+            .unwrap();
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("a defined name has the same name"));
+    let bytes = std::fs::read(&p).unwrap();
+    assert!(!part(&bytes, "xl/worksheets/sheet1.xml").contains("tableParts"));
 }

@@ -166,7 +166,11 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             let w = &src[i..j];
             i = j;
             if b.get(i) == Some(&b'[') {
-                // `Table1[...]`: a structured reference.
+                // `Table1[...]`: a structured reference. Excel refuses table names that read
+                // as references (`R`, `C`, `RC`, `R2C3`, `A1`): `RC[2]` is R1C1 notation.
+                if ref_like(w) {
+                    return Err(err("a table name cannot look like a cell reference", start));
+                }
                 let end = bracket_end(src, i).ok_or_else(|| err("unclosed '['", i))?;
                 let body = src[i + 1..end - 1].to_string();
                 i = end;
@@ -291,4 +295,28 @@ fn lex_number(src: &str, start: usize) -> Result<(f64, usize), ParseError> {
         return Err(err("number out of range", start));
     }
     Ok((n, i))
+}
+
+/// Whether `w` reads as an A1 (`B12`, `XFD1`) or R1C1 (`R`, `C`, `RC`, `R2`, `C3`, `R2C3`)
+/// reference: not a valid table name.
+fn ref_like(w: &str) -> bool {
+    let u = w.to_ascii_uppercase();
+    let b = u.as_bytes();
+    let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    let letters = b.iter().take_while(|c| c.is_ascii_uppercase()).count();
+    let a1 = (1..=3).contains(&letters) && letters < b.len() && digits(&b[letters..]);
+    let r1c1 = match b.first() {
+        Some(b'R') => {
+            let rest = &b[1..];
+            let n = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+            match rest.get(n) {
+                None => true,
+                Some(b'C') => digits(&rest[n + 1..]),
+                Some(_) => false,
+            }
+        }
+        Some(b'C') => digits(&b[1..]),
+        _ => false,
+    };
+    a1 || r1c1
 }
