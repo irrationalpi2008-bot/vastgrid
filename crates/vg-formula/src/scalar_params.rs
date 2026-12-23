@@ -391,3 +391,48 @@ pub(crate) fn scalar_params(name: &str) -> u64 {
         .find(|(n, _)| *n == name)
         .map_or(0, |(_, m)| *m)
 }
+
+/// Functions that lift inline arrays in some argument positions (vg-fn's `lift_arrays` and
+/// `with_k`) but read a multi-cell *reference* there as a range or intersect it: (name, mask).
+/// In the array context of a spilling formula Excel lifts such a reference too, so the
+/// evaluator passes it as an array. Checked against vg-fn by `array_params_match_vg_fn` in
+/// `eval.rs`.
+const ARRAY_PARAMS: &[(&str, u64)] = &[
+    // lookup.rs: the lookup value (and the VLOOKUP/HLOOKUP index).
+    ("VLOOKUP", 0b101),
+    ("HLOOKUP", 0b101),
+    ("LOOKUP", 0b1),
+    ("MATCH", 0b1),
+    ("XLOOKUP", 0b1),
+    ("XMATCH", 0b1),
+    // stat.rs / math.rs: *IF(S) criteria.
+    ("COUNTIF", 0b10),
+    ("SUMIF", 0b10),
+    ("AVERAGEIF", 0b10),
+    ("COUNTIFS", 0xAAAA_AAAA_AAAA_AAAA),
+    ("SUMIFS", 0x5555_5555_5555_5554),
+    ("AVERAGEIFS", 0x5555_5555_5555_5554),
+    ("MINIFS", 0x5555_5555_5555_5554),
+    ("MAXIFS", 0x5555_5555_5555_5554),
+    // stat.rs: RANK number/order, k of LARGE/SMALL/PERCENTILE/QUARTILE.
+    ("RANK", 0b101),
+    ("RANK.EQ", 0b101),
+    ("RANK.AVG", 0b101),
+    ("LARGE", 0b10),
+    ("SMALL", 0b10),
+    ("PERCENTILE", 0b10),
+    ("PERCENTILE.INC", 0b10),
+    ("PERCENTILE.EXC", 0b10),
+    ("QUARTILE", 0b10),
+    ("QUARTILE.INC", 0b10),
+    ("QUARTILE.EXC", 0b10),
+];
+
+/// Bit mask of the parameters of `name` whose multi-cell references a spilling formula passes
+/// as arrays (0 when it has none).
+pub(crate) fn array_params(name: &str) -> u64 {
+    ARRAY_PARAMS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(0, |(_, m)| *m)
+}
