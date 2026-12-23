@@ -1,0 +1,320 @@
+//! External workbook links (`xl/externalLinks/externalLinkN.xml`): the target file and the
+//! cached copy of the cells formulas such as `[1]Sheet1!A1` read.
+//!
+//! The parts are untrusted input. Reading is bounded (part size, links, sheets, names, cells)
+//! and never touches the file system: the target is only kept as text to show. Whatever the
+//! caps cut off simply is not in the cache (such cells read as empty). The raw parts and their
+//! relationships are kept byte for byte ([`KeptExternalLink`]) and written back unchanged,
+//! so the target, the cache and any attribute this reader ignores survive a save.
+use crate::opc::{attr, xml_err, xml_reader, Package};
+use crate::util::{decode_text, parse_cell_ref};
+use quick_xml::events::Event;
+use std::io::Read;
+use std::sync::Arc;
+use vg_core::{ErrorKind, ExternalBook, ExternalName, ExternalSheet, Value};
+
+/// Largest external-link part (and relationships part) read.
+pub(crate) const MAX_LINK_PART: u64 = 16 << 20;
+/// All external-link parts together.
+pub(crate) const MAX_LINK_TOTAL: u64 = 48 << 20;
+/// Links read (`[n]` beyond this is `#REF!`).
+pub(crate) const MAX_LINKS: usize = 512;
+/// Sheets, names and cached cells kept per link.
+const MAX_SHEETS: usize = 4096;
+const MAX_NAMES: usize = 16_384;
+const MAX_CELLS: usize = 4_000_000;
+/// Longest text kept for a target, name or cached string.
+const MAX_TEXT: usize = 1 << 16;
+
+/// One external link as stored: the part and its relationships, verbatim.
+#[derive(Clone, Debug)]
+pub struct KeptExternalLink {
+    /// `xl/externalLinks/externalLinkN.xml`.
+    pub part: Arc<[u8]>,
+    /// `xl/externalLinks/_rels/externalLinkN.xml.rels` (the link's target), if any.
+    pub rels: Option<Arc<[u8]>>,
+}
+
+/// What [`read_links`] found.
+#[derive(Default)]
+pub(crate) struct Links {
+    pub books: Vec<ExternalBook>,
+    pub kept: Vec<KeptExternalLink>,
+    pub warnings: Vec<String>,
+}
+
+fn read_bytes(pkg: &mut Package, part: &str, total: &mut u64) -> Option<Arc<[u8]>> {
+    let (r, size) = pkg.open_part(part, None).ok()??;
+    if size > MAX_LINK_PART || total.saturating_add(size) > MAX_LINK_TOTAL {
+        return None;
+    }
+    let mut v = Vec::with_capacity(size as usize);
+    r.take(MAX_LINK_PART + 1).read_to_end(&mut v).ok()?;
+    if v.len() as u64 > MAX_LINK_PART {
+        return None;
+    }
+    *total += v.len() as u64;
+    Some(Arc::from(v))
+}
+
+/// Reads the links listed by `<externalReferences>` of the workbook, in order (the position is
+/// the `n` of `[n]`). `parts[i]` is the part of the i-th reference (None: the relationship was
+/// missing). A link that cannot be read keeps its position as an empty book, so the numbers of
+/// the others stay right, and is not carried over.
+pub(crate) fn read_links(pkg: &mut Package, parts: &[Option<String>]) -> Links {
+    let mut out = Links::default();
+    let mut total = 0u64;
+    for (i, part) in parts.iter().enumerate() {
+        if i >= MAX_LINKS {
+            out.warnings.push(format!(
+                "external links beyond the first {MAX_LINKS} were ignored"
+            ));
+            break;
+        }
+        let loaded = part.as_deref().and_then(|p| {
+            let xml = read_bytes(pkg, p, &mut total)?;
+            let rels_name = crate::opc::rels_path(p);
+            let rels = read_bytes(pkg, &rels_name, &mut total);
+            Some((xml, rels))
+        });
+        match loaded {
+            Some((xml, rels)) => {
+                let target = rels
+                    .as_deref()
+                    .map(|r| link_target(r, &xml))
+                    .unwrap_or_default();
+                let book = parse_link(&xml, target);
+                out.books.push(book);
+                out.kept.push(KeptExternalLink { part: xml, rels });
+            }
+            None => {
+                out.warnings.push(format!(
+                    "external link {} could not be read (missing, too large or corrupt)",
+                    i + 1
+                ));
+                out.books.push(ExternalBook::default());
+                // Keep the numbering: an empty part stands in for the unreadable one.
+                out.kept.push(KeptExternalLink {
+                    part: Arc::from(EMPTY_LINK.as_bytes()),
+                    rels: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+const EMPTY_LINK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><externalBook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetNames/></externalBook></externalLink>";
+
+/// The `Target` of the relationship the link's `<externalBook r:id>` names (the first
+/// relationship when the id is missing).
+fn link_target(rels: &[u8], link: &[u8]) -> String {
+    let want = {
+        let mut x = quick_xml::Reader::from_reader(link);
+        let mut buf = Vec::new();
+        let mut id = None;
+        loop {
+            match x.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == b"externalBook" => {
+                    id = attr(&e, b"id");
+                    break;
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        id
+    };
+    let mut x = quick_xml::Reader::from_reader(rels);
+    let mut buf = Vec::new();
+    let mut first = None;
+    loop {
+        match x.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == b"Relationship" => {
+                let target = attr(&e, b"Target").unwrap_or_default();
+                if want.is_some() && attr(&e, b"Id") == want {
+                    return clip(target);
+                }
+                first.get_or_insert(target);
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    clip(first.unwrap_or_default())
+}
+
+fn clip(mut s: String) -> String {
+    if s.len() > MAX_TEXT {
+        let mut n = MAX_TEXT;
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        s.truncate(n);
+    }
+    s
+}
+
+/// Parses the cached part of a link. Never fails: unreadable XML ends the read, keeping what
+/// was found.
+pub(crate) fn parse_link(xml: &[u8], target: String) -> ExternalBook {
+    let mut book = ExternalBook {
+        target,
+        ..ExternalBook::default()
+    };
+    let mut x = xml_reader(xml);
+    let mut buf = Vec::new();
+    let mut cells = 0usize;
+    // The sheet and cell being read.
+    let mut sheet: Option<usize> = None;
+    let mut cell: Option<(u64, u32, String)> = None;
+    let mut in_v = false;
+    let mut text = Vec::new();
+    loop {
+        let ev = match x.read_event_into(&mut buf).map_err(xml_err) {
+            Ok(ev) => ev,
+            Err(_) => break,
+        };
+        match &ev {
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                b"sheetName" if book.sheets.len() < MAX_SHEETS => {
+                    book.sheets.push(ExternalSheet {
+                        name: clip(attr(e, b"val").unwrap_or_default()),
+                        cells: Vec::new(),
+                    });
+                }
+                b"definedName" if book.names.len() < MAX_NAMES => {
+                    if let Some(name) = attr(e, b"name") {
+                        book.names.push(ExternalName {
+                            name: clip(name),
+                            sheet: attr(e, b"sheetId").and_then(|v| v.parse().ok()),
+                            refers_to: clip(
+                                attr(e, b"refersTo")
+                                    .unwrap_or_default()
+                                    .trim_start_matches('=')
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                }
+                b"sheetData" => {
+                    sheet = attr(e, b"sheetId")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|&i| i < book.sheets.len());
+                }
+                b"cell" if sheet.is_some() => {
+                    let at = attr(e, b"r").and_then(|r| parse_cell_ref(r.as_bytes()));
+                    cell = at.map(|(r, c)| (r, c, attr(e, b"t").unwrap_or_default()));
+                    if matches!(ev, Event::Empty(_)) {
+                        // `<cell r="A1"/>`: cached as blank.
+                        cell = None;
+                    }
+                    text.clear();
+                }
+                b"v" if cell.is_some() => in_v = true,
+                _ => {}
+            },
+            Event::Text(t) if in_v => {
+                if text.len() < MAX_TEXT {
+                    text.extend_from_slice(t.as_ref());
+                }
+            }
+            Event::CData(t) if in_v => {
+                if text.len() < MAX_TEXT {
+                    text.extend_from_slice(t.as_ref());
+                }
+            }
+            Event::End(e) => match e.local_name().as_ref() {
+                b"v" => in_v = false,
+                b"cell" => {
+                    if let (Some((r, c, t)), Some(si)) = (cell.take(), sheet) {
+                        if cells < MAX_CELLS {
+                            if let Some(v) = cell_value(&t, &text) {
+                                book.sheets[si].cells.push((r, c, v));
+                                cells += 1;
+                            }
+                        }
+                    }
+                }
+                b"sheetData" => sheet = None,
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    book
+}
+
+fn cell_value(t: &str, raw: &[u8]) -> Option<Value> {
+    let s = decode_text(raw);
+    Some(match t {
+        "str" | "s" | "inlineStr" => Value::Text(Arc::from(s.as_str())),
+        "b" => Value::Bool(s.trim() == "1" || s.trim().eq_ignore_ascii_case("true")),
+        "e" => Value::Error(ErrorKind::parse(s.trim()).unwrap_or(ErrorKind::Value)),
+        _ => {
+            if s.trim().is_empty() {
+                return None;
+            }
+            Value::Number(s.trim().parse::<f64>().ok().filter(|n| n.is_finite())?)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINK: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<externalBook r:id="rId1"><sheetNames><sheetName val="Sheet1"/><sheetName val="My Sheet"/></sheetNames>
+<definedNames><definedName name="Rate" refersTo="=Sheet1!$A$1"/><definedName name="Loc" refersTo="Sheet1!$B$1" sheetId="0"/></definedNames>
+<sheetDataSet><sheetData sheetId="0"><row r="1"><cell r="A1"><v>10</v></cell><cell r="B1" t="str"><v>x &amp; y</v></cell><cell r="C1" t="b"><v>1</v></cell><cell r="D1" t="e"><v>#N/A</v></cell><cell r="E1"/></row></sheetData>
+<sheetData sheetId="1" refreshError="1"><row r="2"><cell r="B2"><v>2.5</v></cell></row></sheetData></sheetDataSet></externalBook></externalLink>"#;
+
+    #[test]
+    fn reads_names_sheets_and_cells() {
+        let b = parse_link(LINK.as_bytes(), "file:///C:\\d\\Book2.xlsx".into());
+        assert_eq!(b.file_name(), "Book2.xlsx");
+        assert_eq!(b.dir(), "C:\\d\\");
+        assert_eq!(b.sheets.len(), 2);
+        assert_eq!(b.sheets[0].name, "Sheet1");
+        assert_eq!(
+            b.sheets[0].cells,
+            vec![
+                (0, 0, Value::Number(10.0)),
+                (0, 1, Value::Text("x & y".into())),
+                (0, 2, Value::Bool(true)),
+                (0, 3, Value::Error(ErrorKind::NA)),
+            ]
+        );
+        assert_eq!(b.sheets[1].cells, vec![(1, 1, Value::Number(2.5))]);
+        assert_eq!(b.names.len(), 2);
+        assert_eq!(b.names[0].refers_to, "Sheet1!$A$1");
+        assert_eq!(b.names[0].sheet, None);
+        assert_eq!(b.names[1].sheet, Some(0));
+    }
+
+    #[test]
+    fn garbage_is_tolerated() {
+        for junk in [
+            "".to_string(),
+            "<externalLink><externalBook><sheetDataSet><sheetData sheetId=\"99\"><cell r=\"A1\"><v>1</v>".to_string(),
+            "\u{0}\u{1}<<<<".to_string(),
+            LINK.replace("<v>10</v>", "<v>NaN</v>").replace("r=\"B1\"", "r=\"ZZZZZ99999999999\""),
+        ] {
+            let b = parse_link(junk.as_bytes(), String::new());
+            assert!(b.sheets.iter().all(|s| s.cells.iter().all(|(_, _, v)| !matches!(v, Value::Number(n) if !n.is_finite()))));
+        }
+    }
+
+    #[test]
+    fn target_comes_from_the_relationship_the_book_names() {
+        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="x" Target="other.xlsx" TargetMode="External"/><Relationship Id="rId1" Type="x" Target="file:///C:\d\Book2.xlsx" TargetMode="External"/></Relationships>"#;
+        assert_eq!(link_target(rels, LINK.as_bytes()), "file:///C:\\d\\Book2.xlsx");
+        assert_eq!(link_target(b"", LINK.as_bytes()), "");
+    }
+}

@@ -1,6 +1,7 @@
 //! `XlsxBook`: workbook structure, lazy per-sheet loading and dropped-feature detection.
 use crate::book::{read_dynamic_cm, read_structure, read_styles, SheetEntry, SheetKind, Styles};
 use crate::budget::{Budget, BudgetStop};
+use crate::external::read_links;
 use crate::keep::{KeptComments, KeptParts, KeptSheet, MAX_KEPT_TOTAL};
 use crate::opc::{Package, Source};
 use crate::sheet::{spawn_load, LoadErr, XlsxSheet};
@@ -102,6 +103,10 @@ pub struct XlsxBook {
     pkg_features: Vec<String>,
     /// Per sheet: features known from its relationships (comments).
     rel_features: Vec<Vec<&'static str>>,
+    /// Workbooks the formulas link to (`xl/externalLinks`), in file order.
+    external: Vec<vg_core::ExternalBook>,
+    /// The link parts and their relationships, verbatim (written back on save).
+    external_kept: Arc<Vec<crate::external::KeptExternalLink>>,
     kept: OnceLock<KeptState>,
     /// Bytes of kept comment/VML/conditional-format parts, charged to the budget.
     kept_bytes: std::sync::atomic::AtomicUsize,
@@ -174,11 +179,6 @@ fn package_features(pkg: &Package) -> Vec<String> {
     // Excel tables are read and written back (`crate::tables`); what of them is lost is
     // reported per table when they are read.
     for (suffix, one, many) in [
-        (
-            "spreadsheetml.externallink+xml",
-            "external link",
-            "external links",
-        ),
         ("slicer+xml", "slicer", "slicers"),
         ("timeline+xml", "timeline", "timelines"),
         (
@@ -348,6 +348,7 @@ impl XlsxBook {
             None => Vec::new(),
         };
         let budget = Budget::new(opts.memory_budget);
+        let links = read_links(&mut pkg, &st.external_parts);
         let mut pkg_features = package_features(&pkg);
         pkg_features.extend(styles.features.iter().cloned());
         let shared = Arc::new(BookShared {
@@ -381,6 +382,7 @@ impl XlsxBook {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
+        shared.warnings.lock().extend(links.warnings.iter().cloned());
         let mut rel_features = Vec::with_capacity(st.sheets.len());
         let mut list_objects = Vec::new();
         for (i, e) in st.sheets.iter().enumerate() {
@@ -413,6 +415,8 @@ impl XlsxBook {
             list_objects,
             pkg_features,
             rel_features,
+            external: links.books,
+            external_kept: Arc::new(links.kept),
             kept: OnceLock::new(),
             kept_bytes: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -521,7 +525,11 @@ impl XlsxBook {
         let dxf_lossy =
             self.shared.styles.dxf_lossy && sheets.iter().any(|s| s.cond_formats.is_some());
         KeptState {
-            parts: Arc::new(KeptParts { sheets, dxfs }),
+            parts: Arc::new(KeptParts {
+                sheets,
+                dxfs,
+                external_links: self.external_kept.clone(),
+            }),
             dxf_lossy,
             cf_capped,
         }
@@ -692,6 +700,10 @@ impl WorkbookSource for XlsxBook {
 
     fn tables(&self) -> Vec<ListObject> {
         self.list_objects.clone()
+    }
+
+    fn external_books(&self) -> Vec<vg_core::ExternalBook> {
+        self.external.clone()
     }
 
     /// Package-level features plus per-sheet ones. Sheet-level detection needs the sheet XML, so
