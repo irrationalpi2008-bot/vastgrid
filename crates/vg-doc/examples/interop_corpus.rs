@@ -151,7 +151,8 @@ impl Case {
                     c.is_formula,
                     opt(&c.fmt),
                     c.date,
-                    c.lo
+                    // LibreOffice shows serials below 61 a day off (Excel's 1900 leap-year bug).
+                    c.lo && !(c.date && matches!(c.v, V::N(x) if x < 61.0))
                 )
             })
             .collect();
@@ -1144,6 +1145,16 @@ fn zip64_resave(dir: &Path) -> Option<Case> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--resave in.xlsx out.xlsx`: open and save through Document (validator (c)).
+    if args.first().map(String::as_str) == Some("--resave") {
+        let (Some(input), Some(output)) = (args.get(1), args.get(2)) else {
+            eprintln!("usage: interop_corpus --resave <in.xlsx> <out.xlsx>");
+            std::process::exit(2);
+        };
+        let mut doc = open_ready(Path::new(input));
+        save_doc(&mut doc, Path::new(output));
+        return;
+    }
     let Some(out) = args.first() else {
         eprintln!("usage: interop_corpus <out-dir> [--no-big]");
         std::process::exit(2);

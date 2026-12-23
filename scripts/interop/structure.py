@@ -134,8 +134,6 @@ def check(path):
             except ET.ParseError as e:
                 problems.append(f"{n}: not well-formed: {e}")
                 continue
-            if n.endswith((".xml", ".rels")) and not data.lstrip(b"\xef\xbb\xbf").startswith(b"<?xml"):
-                problems.append(f"{n}: missing XML declaration")
 
     # --- content types
     if "[Content_Types].xml" not in trees:

@@ -114,6 +114,74 @@ class Selftest(unittest.TestCase):
         # Plain values are untouched.
         self.assertIn("<v>", after)
 
+    # ---- value comparison (validator a / b / c)
+
+    def case_for(self, ref, text):
+        return {
+            "file": "m.xlsx", "big": False, "sheets": ["Orders"], "tables": [], "names": [],
+            "comments": [], "cond_formats": [], "lo_values": True,
+            "cells": [{"sheet": "Orders", "ref": ref, "exp": {"t": "s", "v": text}, "formula": None,
+                       "is_formula": False, "fmt": None, "date": False, "lo": True}],
+        }
+
+    def test_openpyxl_check_accepts_the_right_string_and_rejects_a_wrong_sst_index(self):
+        good = self.tmp / "good.xlsx"
+        mutate(self.src, good, lambda n, d: d)
+        run.findings.clear()
+        run.openpyxl_check(good, self.case_for("A2", "Apple"))
+        self.assertEqual(run.findings, [])
+        # Point A2 at another shared string: the value is wrong and no fallback may excuse it.
+        def f(n, d):
+            if n == "xl/worksheets/sheet1.xml":
+                return re.sub(rb'(<c r="A2"[^>]*t="s"[^>]*><v>)(\d+)', lambda m: m.group(1) + str((int(m.group(2)) + 1) % 4).encode(), d)
+            return d
+        bad = self.tmp / "bad.xlsx"
+        mutate(self.src, bad, f)
+        run.findings.clear()
+        run.openpyxl_check(bad, self.case_for("A2", "Apple"))
+        self.assertTrue(any("A2" in x[2] for x in run.findings), run.findings)
+        self.assertEqual(run.compare_values_only(bad, self.case_for("A2", "Apple"), "x") != [], True)
+
+    def test_raw_text_fallback_decodes_escapes_per_cell(self):
+        # `_x0001_` is U+0001 for Excel; openpyxl leaves it undecoded.
+        def f(n, d):
+            if n == "xl/sharedStrings.xml":
+                return d.replace(b"Apple", b"A_x0001_pple", 1)
+            return d
+        p = self.tmp / "esc.xlsx"
+        mutate(self.src, p, f)
+        self.assertEqual(run.raw_texts(p)[("Orders", "A2")], "A\x01pple")
+        run.findings.clear()
+        run.openpyxl_check(p, self.case_for("A2", "A\x01pple"))
+        self.assertEqual(run.findings, [])
+        run.findings.clear()
+        run.openpyxl_check(p, self.case_for("A2", "Apple"))
+        self.assertTrue(run.findings)
+
+    def test_cmp_value_rejects_mismatches(self):
+        n = {"t": "n", "v": 1.5}
+        self.assertTrue(run.cmp_value(n, 1.5))
+        self.assertFalse(run.cmp_value(n, 1.6))
+        self.assertFalse(run.cmp_value(n, True))
+        self.assertFalse(run.cmp_value(n, "1.5"))
+        self.assertFalse(run.cmp_value({"t": "b", "v": True}, 1))
+        self.assertFalse(run.cmp_value({"t": "e", "v": "#N/A"}, "#DIV/0!"))
+        self.assertFalse(run.cmp_value({"t": "s", "v": "a"}, "b"))
+        self.assertFalse(run.cmp_value({"t": "s", "v": "a"}, "b", raw="b"))
+        self.assertFalse(run.cmp_value({"t": "s", "v": "a\r\nb"}, "a\nb"))  # only LibreOffice may fold CRLF
+        self.assertTrue(run.cmp_value({"t": "s", "v": "a\r\nb"}, "a\nb", lo=True))
+
+    def test_cmp_csv_rejects_mismatches(self):
+        self.assertTrue(run.cmp_csv({"t": "n", "v": 0.5}, "50%"))
+        self.assertFalse(run.cmp_csv({"t": "n", "v": 0.5}, "51%"))
+        self.assertFalse(run.cmp_csv({"t": "b", "v": True}, "FALSE"))
+        self.assertFalse(run.cmp_csv({"t": "e", "v": "#N/A"}, "#VALUE!"))
+
+    def test_missing_xml_declaration_is_not_a_problem(self):
+        def f(n, d):
+            return d.replace(b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', b"") if n == "xl/styles.xml" else d
+        self.assertEqual(self.problems(f), [])
+
 
 if __name__ == "__main__":
     sys.argv = sys.argv[:1] + [a for a in sys.argv[2:] if a.startswith("-")] if CORPUS else sys.argv

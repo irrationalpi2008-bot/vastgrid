@@ -46,17 +46,17 @@ tests in `vg-xlsx` (`zipout.rs`).
 
 * **(a) openpyxl**: loads every file with warnings turned into findings (both `data_only` modes), then
   compares each manifest cell: value, formula text, number format, date-ness; plus tables, defined names,
-  comments and conditional formats. openpyxl does not decode `_xHHHH_` escapes correctly, so string cells
-  are also accepted when the file's own shared string table (decoded per ECMA-376 18.4.6) holds the
-  expected text.
+  comments and conditional formats. openpyxl does not decode `_xHHHH_` escapes correctly, so a string cell that differs is
+  also accepted when the text of the shared string *that cell references* (decoded per ECMA-376 18.4.6
+  by `raw_texts`) equals the expected one.
 * **(b) LibreOffice recalculation**: a copy of the file whose formula cells have their cached `<v>` removed is
   opened with a profile that always recalculates (`OOXMLRecalcMode=0`), then converted to xlsx (exact
   values, compared with the manifest) and to CSV per sheet (`soffice --convert-to csv:...,-1`; formatted
   numbers such as `50%` / dates are parsed back). Cells flagged `lo: false` in the manifest use functions
   LibreOffice lacks and are skipped.
-* **(c) reload**: the original file is re-saved by LibreOffice (`--convert-to xlsx`), loaded and re-written by
-  vastgrid (`vg-xlsx` `roundtrip` example), and both results are compared with the manifest through
-  openpyxl.
+* **(c) reload**: the original file is re-saved by LibreOffice (`--convert-to xlsx`), loaded and saved by vastgrid
+  through `Document` (`interop_corpus --resave`, the real save path), and both results are compared with the
+  manifest through openpyxl. A failed build of that tool aborts the run.
 * **(d) structure** (`structure.py`): every part is well-formed; `[Content_Types].xml` covers every part and
   points at existing ones; relationships resolve; worksheet / workbook / styleSheet / table children appear
   in ECMA-376 order; sheet names are valid and unique, `sheetId` / relationship ids / table ids / table names /

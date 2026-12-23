@@ -10,8 +10,8 @@ Pipeline (see README.md):
   (a) openpyxl    loads with warnings as errors; values / formulas / formats vs the manifest
   (b) libreoffice recalculates a copy whose cached values were stripped and exports CSV per sheet;
                   values vs the manifest
-  (c) reload      LibreOffice's re-saved xlsx is loaded and re-written by vastgrid (roundtrip
-                  example), and both are compared with the manifest through openpyxl
+  (c) reload      LibreOffice's re-saved xlsx is loaded and saved by vastgrid through Document
+                  (`interop_corpus --resave`), and both are compared with the manifest through openpyxl
 
 Exit status 1 when a finding is not listed in --known (one substring per line, '#' comments).
 """
@@ -73,25 +73,50 @@ def ooxml_unescape(s):
     return ESC.sub(lambda m: chr(int(m.group(1), 16)), s)
 
 
-def sst_texts(path):
-    """Decoded texts of the shared string table (spec-conformant, unlike openpyxl's partial decoding)."""
+def raw_texts(path):
+    """{(sheet name, ref): text} of every text cell, decoded from the package itself (shared
+    strings, formula strings, inline strings) per ECMA-376 18.4.6 -- an independent reader that
+    does not share openpyxl's partial `_xHHHH_` handling."""
     import xml.etree.ElementTree as ET
-    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    m = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rn = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    out = {}
     try:
         with zipfile.ZipFile(path) as z:
-            name = next((n for n in z.namelist() if n.endswith("sharedStrings.xml")), None)
-            if not name:
-                return set()
-            root = ET.fromstring(z.read(name))
+            names = z.namelist()
+            sst = []
+            sp = next((n for n in names if n.endswith("sharedStrings.xml")), None)
+            if sp:
+                for si in ET.fromstring(z.read(sp)):
+                    sst.append(ooxml_unescape("".join(x.text or "" for x in si.iter(m + "t"))))
+            wb = ET.fromstring(z.read("xl/workbook.xml"))
+            rels = {r.get("Id"): r.get("Target") for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))}
+            for sh in wb.iter(m + "sheet"):
+                tgt = rels.get(sh.get(rn + "id"), "")
+                part = tgt.lstrip("/") if tgt.startswith("/") else "xl/" + tgt
+                if part not in names:
+                    continue
+                for _, c in ET.iterparse(io.BytesIO(z.read(part))):
+                    if c.tag != m + "c":
+                        continue
+                    ty = c.get("t")
+                    if ty == "s":
+                        v = c.find(m + "v")
+                        if v is not None and (v.text or "").isdigit() and int(v.text) < len(sst):
+                            out[(sh.get("name"), c.get("r"))] = sst[int(v.text)]
+                    elif ty == "str":
+                        v = c.find(m + "v")
+                        out[(sh.get("name"), c.get("r"))] = ooxml_unescape(v.text or "") if v is not None else ""
+                    elif ty == "inlineStr":
+                        out[(sh.get("name"), c.get("r"))] = ooxml_unescape(
+                            "".join(x.text or "" for x in c.iter(m + "t")))
+                    c.clear()
     except Exception:  # noqa: BLE001
-        return set()
-    out = set()
-    for si in root:
-        out.add(ooxml_unescape("".join(t.text or "" for t in si.iter(ns + "t"))))
+        return out
     return out
 
 
-def cmp_value(exp, got, strict_type=True, sst=None, lo=False):
+def cmp_value(exp, got, raw=None, lo=False):
     """exp: {"t","v"}; got: python value from openpyxl (data_only) / csv string handled elsewhere."""
     t = exp["t"]
     if t == "n":
@@ -103,9 +128,9 @@ def cmp_value(exp, got, strict_type=True, sst=None, lo=False):
             return True
         if lo and isinstance(got, str) and got == exp["v"].replace("\r\n", "\n").replace("\r", "\n"):
             return True  # LibreOffice normalises line breaks to LF
-        # openpyxl does not decode `_xHHHH_` escapes (or decodes them twice): accept the
-        # expected text when the file's own string table holds exactly it.
-        return bool(sst) and isinstance(got, str) and exp["v"] in sst
+        # openpyxl does not decode `_xHHHH_` escapes (or decodes them twice): fall back to the
+        # text of the string entry THIS cell references, decoded by `raw_texts`.
+        return raw is not None and isinstance(got, str) and raw == exp["v"]
     if t == "b":
         return isinstance(got, bool) and got == exp["v"]
     if t == "e":
@@ -158,7 +183,7 @@ def openpyxl_check(path, case):
             return None
     for x in w:
         finding(name, "openpyxl", f"load warning: {x.category.__name__}: {x.message}")
-    sst = sst_texts(path)
+    raws = raw_texts(path) if not big else {}
     if case["sheets"] and wb_v.sheetnames != case["sheets"]:
         finding(name, "openpyxl", f"sheet names {wb_v.sheetnames} != expected {case['sheets']}")
     for c in case["cells"]:
@@ -174,7 +199,7 @@ def openpyxl_check(path, case):
                 got.hour * 3600 + got.minute * 60 + got.second + got.microsecond / 1e6) / 86400
         else:
             is_date = bool(cv is not None and getattr(cv, "is_date", False))
-        if not cmp_value(exp, got, sst=sst):
+        if not cmp_value(exp, got, raw=raws.get((sheet, ref))):
             finding(name, "openpyxl", f"{sheet}!{ref}: value {describe(got)} != expected {describe(exp.get('v'))}")
         if c["date"] and not is_date:
             finding(name, "openpyxl", f"{sheet}!{ref}: not recognised as a date (format {getattr(cv, 'number_format', None)!r})")
@@ -362,7 +387,7 @@ def lo_csv_check(bin_, prof, path, case, tmp, timeout):
             finding(name, "libreoffice", f"{c['sheet']}!{c['ref']}: recalculated {got!r} != expected {c['exp'].get('v')!r}")
 
 
-def lo_resave_check(bin_, prof, path, case, tmp, timeout, roundtrip_bin):
+def lo_resave_check(bin_, prof, path, case, tmp, timeout, corpus_bin):
     name = case["file"]
     out = tmp / "resave" / Path(name).stem
     out.mkdir(parents=True, exist_ok=True)
@@ -377,16 +402,16 @@ def lo_resave_check(bin_, prof, path, case, tmp, timeout, roundtrip_bin):
         return
     # (c) vastgrid loads LibreOffice's file and writes it back.
     again = out / ("vg-" + name)
-    if roundtrip_bin:
-        rr = run([str(roundtrip_bin), str(lo_xlsx), str(again)], timeout=timeout)
+    if corpus_bin:
+        # Through the real save path: Document::open + Document::save.
+        rr = run([str(corpus_bin), "--resave", str(lo_xlsx), str(again)], timeout=timeout)
         if rr.returncode != 0:
-            finding(name, "reload", f"vastgrid failed to load/re-save LibreOffice's xlsx: {rr.stderr.strip()[:300]}")
+            finding(name, "reload", f"vastgrid failed to load/save (Document) LibreOffice's xlsx: {rr.stderr.strip()[:300]}")
             again = None
     else:
         again = None
     if case["big"]:
         return
-    case_lo = dict(case)
     for label, p in (("LibreOffice re-save", lo_xlsx), ("vastgrid re-save of it", again)):
         if p is None or not Path(p).exists():
             continue
@@ -403,7 +428,7 @@ def compare_values_only(path, case, label, lo=False):
             wb = openpyxl.load_workbook(path, data_only=True)
         except Exception as e:  # noqa: BLE001
             return [f"{label}: openpyxl load failed: {e}"]
-    sst = sst_texts(path)
+    raws = raw_texts(path)
     if case["sheets"] and wb.sheetnames != case["sheets"]:
         problems.append(f"{label}: sheet names {wb.sheetnames} != {case['sheets']}")
     for c in case["cells"]:
@@ -414,7 +439,7 @@ def compare_values_only(path, case, label, lo=False):
         if isinstance(got, (datetime.datetime, datetime.date, datetime.time)):
             got = float(to_excel(got, wb.epoch)) if not isinstance(got, datetime.time) else (
                 got.hour * 3600 + got.minute * 60 + got.second) / 86400
-        if not cmp_value(c["exp"], got, sst=sst, lo=lo):
+        if not cmp_value(c["exp"], got, raw=raws.get((c["sheet"], c["ref"])), lo=lo):
             problems.append(f"{label}: {c['sheet']}!{c['ref']}: {got!r} != expected {c['exp'].get('v')!r}")
     return problems
 
@@ -445,8 +470,14 @@ def main():
     corpus = Path(args.corpus) if args.corpus else tmp / "corpus"
     corpus.mkdir(parents=True, exist_ok=True)
     prof_flag = ["--release"] if args.release else []
+    # One build of the corpus tool: it generates the corpus and, with --resave, loads and saves
+    # a file through Document (the real save path) for validator (c).
+    corpus_bin = ROOT / "target" / ("release" if args.release else "debug") / "examples" / "interop_corpus"
+    b = subprocess.run(["cargo", "build", "-q", *prof_flag, "-p", "vg-doc", "--example", "interop_corpus"], cwd=ROOT)
+    if b.returncode != 0 or not corpus_bin.exists():
+        sys.exit("cargo build of the interop_corpus example failed")
     if not args.no_generate:
-        cmd = ["cargo", "run", "-q", *prof_flag, "-p", "vg-doc", "--example", "interop_corpus", "--", str(corpus)]
+        cmd = [str(corpus_bin), str(corpus)]
         if not args.big:
             cmd.append("--no-big")
         r = subprocess.run(cmd, cwd=ROOT)
@@ -458,12 +489,6 @@ def main():
         want = set(args.only.split(","))
         cases = [c for c in cases if Path(c["file"]).stem in want]
 
-    roundtrip = None
-    if not args.no_libreoffice:
-        b = subprocess.run(["cargo", "build", "-q", *prof_flag, "-p", "vg-xlsx", "--example", "roundtrip"], cwd=ROOT)
-        target = ROOT / "target" / ("release" if args.release else "debug") / "examples" / "roundtrip"
-        if b.returncode == 0 and target.exists():
-            roundtrip = target
     lo_ok = bool(args.soffice) and not args.no_libreoffice
     prof = lo_profile(tmp) if lo_ok else None
     if not lo_ok and not args.no_libreoffice:
@@ -481,7 +506,7 @@ def main():
         openpyxl_check(path, case)
         if lo_ok and (not case["big"] or args.big):
             lo_csv_check(args.soffice, prof, path, case, tmp, args.timeout)
-            lo_resave_check(args.soffice, prof, path, case, tmp, args.timeout, roundtrip)
+            lo_resave_check(args.soffice, prof, path, case, tmp, args.timeout, corpus_bin)
         rows.append((case["file"], len(findings) - before))
 
     known = load_known(args.known)

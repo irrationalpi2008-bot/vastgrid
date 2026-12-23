@@ -10,6 +10,8 @@ on:
       - "crates/vg-xlsx/**"
       - "crates/vg-doc/**"
       - ".github/workflows/interop.yml"
+permissions:
+  contents: read
 concurrency:
   group: interop-${{ github.ref }}
   cancel-in-progress: true

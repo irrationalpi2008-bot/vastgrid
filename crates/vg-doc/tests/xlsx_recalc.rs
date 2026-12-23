@@ -624,11 +624,10 @@ fn range_returning_functions_in_scalar_position_save_as_arrays() {
     }
     cells.push((7, 3, "=SUM(IF(A1>0,1,2)*2)"));
     let path = book(dir.path(), "ranges.xlsx", &cells);
-    for i in 0..formulas.len() {
+    for (i, f) in formulas.iter().enumerate() {
         assert!(
             array_in(&path, i as u64, 3).is_some_and(|a| a.dynamic),
-            "{} must be stored as an array formula",
-            formulas[i]
+            "{f} must be stored as an array formula"
         );
     }
     assert!(array_in(&path, 7, 3).is_none(), "scalar IF stays plain");
