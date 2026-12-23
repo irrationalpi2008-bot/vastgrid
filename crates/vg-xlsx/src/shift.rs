@@ -314,6 +314,10 @@ pub(crate) fn strip_xlfn(formula: &str) -> String {
                     i += 6;
                 }
             }
+            // A worksheet function passed by name as a lambda (`_xleta.SUM`).
+            _ if (i == 0 || !is_ident_byte(b[i - 1])) && starts_with_ci(&b[i..], ETA) => {
+                i += ETA.len();
+            }
             _ => {
                 let len = formula[i..].chars().next().map_or(1, char::len_utf8);
                 out.push_str(&formula[i..i + len]);
@@ -518,12 +522,58 @@ pub(crate) fn xlfn_prefix(name: &str) -> Option<&'static str> {
         .map(|i| XLFN[i].1)
 }
 
-/// Re-adds the `_xlfn.` (and `_xlws.`) prefixes Excel requires for functions newer than 2007.
+/// Prefix Excel writes on a worksheet function passed by name as a lambda
+/// (`_xlfn.GROUPBY(A2:A9,B2:B9,_xleta.SUM)`).
+const ETA: &[u8] = b"_xleta.";
+
+/// Last non-blank byte of `b[..i]`.
+fn prev_sig(b: &[u8], i: usize) -> Option<u8> {
+    b[..i]
+        .iter()
+        .rev()
+        .find(|c| !c.is_ascii_whitespace())
+        .copied()
+}
+
+/// First non-blank byte of `b[j..]`.
+fn next_sig(b: &[u8], j: usize) -> Option<u8> {
+    b[j..].iter().find(|c| !c.is_ascii_whitespace()).copied()
+}
+
+/// Functions whose arguments may be lambdas, so a bare worksheet function name there is one
+/// passed by name (HSTACK/VSTACK only as a function argument of GROUPBY or PIVOTBY).
+const TAKES_LAMBDA: &[&str] = &[
+    "BYCOL",
+    "BYROW",
+    "GROUPBY",
+    "MAKEARRAY",
+    "MAP",
+    "PIVOTBY",
+    "REDUCE",
+    "SCAN",
+];
+
+/// Upper-case name of a call without its future-function prefixes.
+fn call_name(word: &str) -> String {
+    let mut w = word.as_bytes();
+    while starts_with_ci(w, b"_xlfn.") || starts_with_ci(w, b"_xlws.") {
+        w = &w[6..];
+    }
+    String::from_utf8_lossy(w).to_ascii_uppercase()
+}
+
+/// Re-adds the `_xlfn.` (and `_xlws.`) prefixes Excel requires for functions newer than 2007,
+/// and `_xleta.` on a worksheet function passed by name as a whole argument of a function
+/// that takes lambdas (`BYROW(A1:B2,SUM)`, `GROUPBY(A2:A9,B2:B9,HSTACK(SUM,AVERAGE))`).
 pub(crate) fn restore_xlfn(formula: &str) -> String {
     // LET names and LAMBDA parameters (and their uses) get Excel's `_xlpm.` prefix first.
     let formula = &*crate::xlpm::prefix_params(formula);
     let b = formula.as_bytes();
     let mut out = String::with_capacity(formula.len() + 8);
+    // For each open parenthesis: may a bare function name inside be a lambda?
+    let mut lambda_args: Vec<bool> = Vec::new();
+    // The call name just read (its `(` comes next).
+    let mut callee: Option<String> = None;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
@@ -531,12 +581,40 @@ pub(crate) fn restore_xlfn(formula: &str) -> String {
             b'"' => skip_delimited(b, i, b'"'),
             b'\'' => skip_delimited(b, i, b'\''),
             b'[' => skip_bracket(b, i),
+            b'(' => {
+                let name = if i > 0 && is_ident_byte(b[i - 1]) {
+                    callee.take()
+                } else {
+                    None
+                };
+                let outer = lambda_args.last() == Some(&true);
+                lambda_args.push(match name.as_deref() {
+                    Some(n) if TAKES_LAMBDA.contains(&n) => true,
+                    Some("HSTACK" | "VSTACK") => outer,
+                    _ => false,
+                });
+                i + 1
+            }
+            b')' => {
+                lambda_args.pop();
+                i + 1
+            }
             _ if is_ident_byte(c) => {
                 let j = ident_end(b, i);
+                let word = &formula[i..j];
                 if b.get(j) == Some(&b'(') {
-                    if let Some(p) = xlfn_prefix(&formula[i..j]) {
+                    if let Some(p) = xlfn_prefix(word) {
                         out.push_str(p);
                     }
+                    callee = Some(call_name(word));
+                } else if lambda_args.last() == Some(&true)
+                    && matches!(prev_sig(b, i), Some(b'(' | b','))
+                    && matches!(next_sig(b, j), Some(b')' | b','))
+                    && !word.starts_with(|c: char| c == '_' || c.is_ascii_digit())
+                    && parse_cell(word.as_bytes()).is_none()
+                    && crate::xlpm::is_worksheet_fn(&word.to_ascii_uppercase())
+                {
+                    out.push_str("_xleta.");
                 }
                 j
             }
@@ -597,6 +675,57 @@ mod tests {
         );
         assert_eq!(strip_xlfn("T[a '#1]+_xlfn.XOR(1)"), "T[a '#1]+XOR(1)");
         assert_eq!(strip_xlfn("T[it''s _xlfn.x]"), "T[it''s _xlfn.x]");
+    }
+
+    #[test]
+    fn eta_reduced_functions() {
+        let pairs = [
+            (
+                "GROUPBY(A2:A9,B2:B9,SUM)",
+                "_xlfn.GROUPBY(A2:A9,B2:B9,_xleta.SUM)",
+            ),
+            (
+                "PIVOTBY(A2:A9,B2:B9,C2:C9,PERCENTOF,0)",
+                "_xlfn.PIVOTBY(A2:A9,B2:B9,C2:C9,_xleta.PERCENTOF,0)",
+            ),
+            (
+                "GROUPBY(A2:A9,B2:B9,HSTACK(SUM, AVERAGE))",
+                "_xlfn.GROUPBY(A2:A9,B2:B9,_xlfn.HSTACK(_xleta.SUM, _xleta.AVERAGE))",
+            ),
+            ("BYROW(A1:B2,MAX)", "_xlfn.BYROW(A1:B2,_xleta.MAX)"),
+        ];
+        for (typed, file) in pairs {
+            assert_eq!(restore_xlfn(typed), file, "{typed}");
+            assert_eq!(strip_xlfn(file), typed, "{file}");
+        }
+        // Not a lambda argument: cell references named like functions, defined names, text,
+        // calls, parenthesised names, expressions, sheet names, and names outside functions
+        // that take lambdas.
+        for f in [
+            "MAP(LOG10,A1)",
+            "TEXTJOIN(\",\",TRUE,A1:A2)",
+            "SUM(SUM)",
+            "VSTACK(SUM,MAX)",
+            "MAP(A1:A2,LAMBDA(x,SUM(x,MAX)))",
+            "SUM(Sales,2)",
+            "SUM(\"SUM\")",
+            "SUM(SUM(1),2)",
+            "(SUM)",
+            "SUM(SUM+1)",
+            "Sheet1!A1",
+        ] {
+            assert!(!restore_xlfn(f).contains("_xleta"), "{f}");
+        }
+        // A LET name spelled like a function is a parameter, not a lambda.
+        assert_eq!(
+            restore_xlfn("LET(sum,1,SUM(sum,2))"),
+            "_xlfn.LET(_xlpm.sum,1,SUM(_xlpm.sum,2))"
+        );
+        // Prefixes may be upper case.
+        assert_eq!(
+            strip_xlfn("_xlfn.BYROW(A1:B2,_XLETA.SUM)"),
+            "BYROW(A1:B2,SUM)"
+        );
     }
 
     #[test]

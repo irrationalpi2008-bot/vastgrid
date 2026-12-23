@@ -325,6 +325,17 @@ fn let_and_lambda_names_are_written_and_read_with_the_xlpm_prefix() {
         .unwrap();
     doc.set_cell(s, 13, 0, "=LET(f,LAMBDA(n,n+1),f(2))")
         .unwrap();
+    doc.set_cell(s, 14, 0, "=GROUPBY(A1:A3,A1:A3,SUM,0,0)")
+        .unwrap();
+    doc.set_cell(s, 14, 2, "=PIVOTBY(A1:A3,A1:A3,A1:A3,PERCENTOF,0,0,,0)")
+        .unwrap();
+    doc.set_cell(
+        s,
+        18,
+        2,
+        "=GROUPBY(A1:A3,A1:A3,HSTACK(SUM,LAMBDA(x,MAX(x))),0,0)",
+    )
+    .unwrap();
     let out = dir.path().join("out.xlsx");
     save(&mut doc, &out);
     let sheet = part(&out, "xl/worksheets/sheet1.xml");
@@ -339,6 +350,9 @@ fn let_and_lambda_names_are_written_and_read_with_the_xlpm_prefix() {
         ">_xlfn.BYCOL(A1:A3,_xlfn.LAMBDA(_xlpm.c,SUM(_xlpm.c)))</f>",
         ">_xlfn.MAKEARRAY(2,2,_xlfn.LAMBDA(_xlpm.r,_xlpm.c,_xlpm.r*_xlpm.c))</f>",
         ">_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.n,_xlpm.n+1),_xlpm.f(2))</f>",
+        ">_xlfn.GROUPBY(A1:A3,A1:A3,_xleta.SUM,0,0)</f>",
+        ">_xlfn.PIVOTBY(A1:A3,A1:A3,A1:A3,_xleta.PERCENTOF,0,0,,0)</f>",
+        ">_xlfn.GROUPBY(A1:A3,A1:A3,_xlfn.HSTACK(_xleta.SUM,_xlfn.LAMBDA(_xlpm.x,MAX(_xlpm.x))),0,0)</f>",
     ] {
         assert!(sheet.contains(want), "missing {want} in {sheet}");
     }
@@ -347,6 +361,11 @@ fn let_and_lambda_names_are_written_and_read_with_the_xlpm_prefix() {
     wait_loaded(&again, 0);
     assert_eq!(edit_text(&again, 0, 5, 0), "=LET(x,1,x+1)");
     assert_eq!(edit_text(&again, 0, 13, 0), "=LET(f,LAMBDA(n,n+1),f(2))");
+    assert_eq!(edit_text(&again, 0, 14, 0), "=GROUPBY(A1:A3,A1:A3,SUM,0,0)");
+    assert_eq!(
+        edit_text(&again, 0, 14, 2),
+        "=PIVOTBY(A1:A3,A1:A3,A1:A3,PERCENTOF,0,0,,0)"
+    );
     again.set_cell(SheetId(0), 20, 0, "1").unwrap();
     let out2 = dir.path().join("out2.xlsx");
     save(&mut again, &out2);

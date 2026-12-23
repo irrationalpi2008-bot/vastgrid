@@ -290,6 +290,8 @@ fn lambda_forms_lose_the_xlfn_prefix() {
         "BYCOL",
         "MAKEARRAY",
         "ISOMITTED",
+        "GROUPBY",
+        "PIVOTBY",
     ] {
         assert_eq!(rt(&format!("_xlfn.{f}(1)")), format!("{f}(1)"));
         assert_eq!(

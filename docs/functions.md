@@ -7,7 +7,7 @@ Inventory of the Excel 365 worksheet functions (by category of the Excel functio
 * **missing**: not implemented yet; see the note for what is needed.
 * **unsupported by design**: needs a service, add-in, data type or feature vastgrid does not have (network, OLAP cubes, pivot tables, ...); the formula parses and evaluates to `#NAME?`.
 
-Totals: 478 implemented, 15 evaluator special forms, 8 missing, 21 unsupported by design (522 functions).
+Totals: 479 implemented, 17 evaluator special forms, 6 missing, 21 unsupported by design (523 functions).
 
 ## Newer-function prefix in XLSX
 
@@ -302,7 +302,7 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 | `FILTER` | implemented |  |
 | `FORMULATEXT` | implemented |  |
 | `GETPIVOTDATA` | unsupported by design | needs pivot tables |
-| `GROUPBY` | **missing** | Follow-up: needs lambda arguments (evaluator). |
+| `GROUPBY` | evaluator | `crates/vg-formula/src/groupby.rs`; functions passed by name are saved as `_xleta.SUM`. |
 | `HLOOKUP` | implemented |  |
 | `HSTACK` | implemented |  |
 | `HYPERLINK` | implemented |  |
@@ -311,7 +311,7 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 | `LOOKUP` | implemented |  |
 | `MATCH` | implemented |  |
 | `OFFSET` | implemented |  |
-| `PIVOTBY` | **missing** | Follow-up: needs lambda arguments (evaluator). |
+| `PIVOTBY` | evaluator | `crates/vg-formula/src/groupby.rs`; `relative_to` for `PERCENTOF`. |
 | `ROW` | implemented |  |
 | `ROWS` | implemented |  |
 | `RTD` | unsupported by design | real-time data servers |
@@ -382,6 +382,7 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 | `MULTINOMIAL` | implemented |  |
 | `MUNIT` | implemented |  |
 | `ODD` | implemented |  |
+| `PERCENTOF` | implemented |  |
 | `PI` | implemented |  |
 | `POWER` | implemented |  |
 | `PRODUCT` | implemented |  |

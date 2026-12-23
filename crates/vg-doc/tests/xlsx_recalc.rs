@@ -1741,7 +1741,7 @@ fn xlfn_placeholder_name_keeps_unimplemented_function_cached() {
     let path = dir.path().join("xlfn.xlsx");
     // Excel writes such a hidden name for every future function the workbook uses.
     let names = [vg_core::DefinedName {
-        name: "_xlfn.PERCENTOF".into(),
+        name: "_xlfn.FORECAST.ETS.STAT".into(),
         refers_to: "#NAME?".into(),
         scope: None,
         hidden: true,
@@ -1752,7 +1752,7 @@ fn xlfn_placeholder_name_keeps_unimplemented_function_cached() {
             "S",
             vec![
                 vec![
-                    Some(C::F("_xlfn.PERCENTOF(B1,B1:B2)", Some(0.25))),
+                    Some(C::F("_xlfn.FORECAST.ETS.STAT(B1:B2,B1:B2,1)", Some(0.25))),
                     Some(C::Num(1.0)),
                 ],
                 vec![None, Some(C::Num(3.0))],
@@ -1769,6 +1769,84 @@ fn xlfn_placeholder_name_keeps_unimplemented_function_cached() {
     set(&mut doc, S0, 0, 1, "2");
     settle(&mut doc);
     assert_eq!(text(&doc, S0, 0, 0), "0.25");
+}
+
+#[test]
+fn groupby_with_an_eta_reduced_function_loads_and_recalculates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("groupby.xlsx");
+    // As Excel writes it: the function passed by name carries `_xleta.`.
+    let rows = vec![
+        vec![
+            Some(C::Num(1.0)),
+            Some(C::Num(10.0)),
+            Some(C::A(
+                "_xlfn.GROUPBY(A1:A4,B1:B4,_xleta.SUM,0,0)",
+                1.0,
+                (1, 3),
+                true,
+            )),
+        ],
+        vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+        vec![Some(C::Num(1.0)), Some(C::Num(30.0))],
+        vec![Some(C::Num(2.0)), Some(C::Num(40.0))],
+    ];
+    write(&path, vec![("S", rows)]);
+    let mut doc = open_ready(&path);
+    assert_eq!(formula_text(&doc, 0, 2), "=GROUPBY(A1:A4,B1:B4,SUM,0,0)");
+    assert!(doc.formulas_not_recalculated().is_empty());
+    set(&mut doc, S0, 0, 1, "15");
+    expect(&mut doc, S0, 0, 3, "45");
+    expect(&mut doc, S0, 1, 2, "2");
+    expect(&mut doc, S0, 1, 3, "60");
+}
+
+#[test]
+fn groupby_blanks_are_blank_cells_and_are_not_saved_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two key levels (the same column twice): subtotal rows leave the second key blank.
+    let path = book(
+        dir.path(),
+        "gb.xlsx",
+        &[
+            (0, 0, "x"),
+            (1, 0, "x"),
+            (2, 0, "y"),
+            (0, 1, "1"),
+            (1, 1, "2"),
+            (2, 1, "3"),
+            (0, 2, "=GROUPBY(HSTACK(A1:A3,A1:A3),B1:B3,SUM,0,2)"),
+            (0, 6, "=ISBLANK(D2)"),
+            (1, 6, "=COUNTA(D1:D5)"),
+        ],
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 2, 1, "4");
+    // Rows: x x 3 / x _ 3 / y y 4 / y _ 4 / Total _ 7.
+    expect(&mut doc, S0, 4, 4, "7");
+    assert_eq!(text(&doc, S0, 1, 3), "");
+    expect(&mut doc, S0, 0, 6, "TRUE");
+    expect(&mut doc, S0, 1, 6, "2");
+    let out = dir.path().join("gb2.xlsx");
+    save_xlsx(&mut doc, &out);
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(
+        &mut z.by_name("xl/worksheets/sheet1.xml").unwrap(),
+        &mut xml,
+    )
+    .unwrap();
+    for blank in ["D2", "D4", "D5"] {
+        let at = format!("r=\"{blank}\"");
+        if let Some(i) = xml.find(&at) {
+            let cell = &xml[i..xml[i..].find("</c>").map_or(xml.len(), |j| i + j)];
+            let cell = &cell[..cell.find("<c ").unwrap_or(cell.len())];
+            assert!(
+                !cell.contains("t=\"str\"") && !cell.contains("<v>"),
+                "{blank}: {cell}"
+            );
+        }
+    }
 }
 
 // ------------------------------------------------------------------ Excel tables

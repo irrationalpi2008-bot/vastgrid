@@ -1,0 +1,154 @@
+# GROUPBY, PIVOTBY (special forms of the evaluator, vg-formula groupby.rs) and PERCENTOF.
+# `array` cases are evaluated with `eval_dynamic` and compared with the whole result. Blank
+# cells of a GROUPBY/PIVOTBY result (subtotal keys, empty intersections, PIVOTBY's top-left
+# corner) are truly blank, which an array constant cannot hold: the PIVOTBY cases show them as
+# "-" through IF(ISBLANK(...)). The unit tests in groupby.rs cover the full layouts.
+#
+# Layout details not taken from Microsoft's documentation are marked unverified: generated
+# header labels ("Row Field 1", "Value 1"), function-name headers for several functions,
+# and PIVOTBY's header rows.
+
+# ---------------------------------------------------------------- PERCENTOF
+
+[[case]]
+formula = "PERCENTOF({1;2}, {1;2;3;4})"
+expected = 0.3
+status = "unverified"
+note = "SUM of the subset over SUM of all"
+
+[[case]]
+formula = "PERCENTOF(A1:A2, A1:A4)"
+inputs = { A1 = 5, A2 = "x", A3 = 15, A4 = true }
+expected = 0.25
+status = "unverified"
+note = "text and logicals in ranges are ignored, as by SUM"
+
+[[case]]
+formula = "PERCENTOF(1, 0)"
+expected = "#DIV/0!"
+status = "unverified"
+note = "zero total"
+
+# ---------------------------------------------------------------- GROUPBY
+
+[[case]]
+formula = "GROUPBY(A1:A7, B1:B7, SUM)"
+inputs = { A1 = "Region", A2 = "East", A3 = "West", A4 = "East", A5 = "North", A6 = "West", A7 = "East", B1 = "Sales", B2 = 10, B3 = 20, B4 = 30, B5 = 40, B6 = 50, B7 = 60 }
+array = "{\"Region\",\"Sales\";\"East\",100;\"North\",40;\"West\",70;\"Total\",210}"
+status = "unverified"
+note = "headers detected (text above a number) and shown; groups sorted ascending; grand total"
+
+[[case]]
+formula = "GROUPBY(A2:A7, B2:B7, SUM, 0, 0)"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "North", A6 = "West", A7 = "East", B2 = 10, B3 = 20, B4 = 30, B5 = 40, B6 = 50, B7 = 60 }
+array = "{\"East\",100;\"North\",40;\"West\",70}"
+status = "unverified"
+note = "no headers, no totals"
+
+[[case]]
+formula = "GROUPBY(A2:A7, B2:B7, SUM, 0, 1, -2)"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "North", A6 = "West", A7 = "East", B2 = 10, B3 = 20, B4 = 30, B5 = 40, B6 = 50, B7 = 60 }
+array = "{\"East\",100;\"West\",70;\"North\",40;\"Total\",210}"
+status = "unverified"
+note = "sort_order -2: descending by the value column"
+
+[[case]]
+formula = "GROUPBY(A2:A7, B2:B7, SUM, 0, -1, -1)"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "North", A6 = "West", A7 = "East", B2 = 10, B3 = 20, B4 = 30, B5 = 40, B6 = 50, B7 = 60 }
+array = "{\"Total\",210;\"West\",70;\"North\",40;\"East\",100}"
+status = "unverified"
+note = "total_depth -1: grand total at the top; descending by key"
+
+[[case]]
+formula = "GROUPBY(A2:A7, B2:B7, AVERAGE, 0, 0, , A2:A7<>\"North\")"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "North", A6 = "West", A7 = "East", B2 = 10, B3 = 20, B4 = 30, B5 = 40, B6 = 50, B7 = 60 }
+array = "{\"East\",33.333333333333336;\"West\",35}"
+status = "unverified"
+note = "filter_array drops rows before grouping"
+
+[[case]]
+formula = "GROUPBY(A2:A7, B2:B7, LAMBDA(x, MAX(x) - MIN(x)), 0, 0)"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "North", A6 = "West", A7 = "East", B2 = 10, B3 = 20, B4 = 30, B5 = 40, B6 = 50, B7 = 60 }
+array = "{\"East\",50;\"North\",0;\"West\",30}"
+status = "unverified"
+note = "custom LAMBDA aggregation"
+
+[[case]]
+formula = "GROUPBY(A2:A7, B2:B7, PERCENTOF, 0, 1)"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "North", A6 = "West", A7 = "East", B2 = 10, B3 = 20, B4 = 30, B5 = 40, B6 = 50, B7 = 60 }
+array = "{\"East\",0.47619047619047616;\"North\",0.19047619047619047;\"West\",0.3333333333333333;\"Total\",1}"
+status = "unverified"
+note = "PERCENTOF gets the group's values and every kept value"
+
+[[case]]
+formula = "GROUPBY(A1:A7, B1:B7, HSTACK(SUM, COUNT), 3, 0)"
+inputs = { A1 = "Region", B1 = "Sales", A2 = "East", A3 = "West", A4 = "East", A5 = "North", A6 = "West", A7 = "East", B2 = 10, B3 = 20, B4 = 30, B5 = 40, B6 = 50, B7 = 60 }
+array = "{\"Region\",\"SUM\",\"COUNT\";\"East\",100,3;\"North\",40,1;\"West\",70,2}"
+status = "unverified"
+note = "several functions (HSTACK of lambdas), one column each headed by its name"
+
+[[case]]
+formula = "GROUPBY({\"b\";\"A\";\"a\"}, {1;2;3}, SUM, 0, 0)"
+array = "{\"A\",5;\"b\",1}"
+status = "unverified"
+note = "keys group case-insensitively; the first spelling is shown"
+
+[[case]]
+formula = "GROUPBY({1;2}, {1;2;3}, SUM)"
+expected = "#VALUE!"
+status = "unverified"
+note = "row_fields and values of different heights"
+
+[[case]]
+formula = "GROUPBY({1;2}, {1;2}, 5)"
+expected = "#VALUE!"
+status = "unverified"
+note = "function is not a lambda"
+
+[[case]]
+formula = "GROUPBY({1;2}, {1;2}, SUM, 0, 1, , {FALSE;FALSE})"
+expected = "#CALC!"
+status = "unverified"
+note = "the filter keeps no row"
+
+[[case]]
+formula = "GROUPBY({1;2}, {1;2}, SUM, 5)"
+expected = "#VALUE!"
+status = "unverified"
+note = "field_headers out of range"
+
+# ---------------------------------------------------------------- PIVOTBY
+
+[[case]]
+formula = "LET(p, PIVOTBY(A2:A5, B2:B5, C2:C5, SUM, 0, 1, , 1), IF(ISBLANK(p), \"-\", p))"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "West", B2 = 2023, B3 = 2023, B4 = 2024, B5 = 2024, C2 = 10, C3 = 20, C4 = 30, C5 = 40 }
+array = "{\"-\",2023,2024,\"Total\";\"East\",10,30,40;\"West\",20,40,60;\"Total\",30,70,100}"
+status = "unverified"
+note = "cross table with row and column totals; the top-left cell is blank"
+
+[[case]]
+formula = "LET(p, PIVOTBY(A2:A5, B2:B5, C2:C5, SUM, 0, -1, -2, 0, -1), IF(ISBLANK(p), \"-\", p))"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "West", B2 = 2023, B3 = 2023, B4 = 2024, B5 = 2024, C2 = 10, C3 = 20, C4 = 30, C5 = 40 }
+array = "{\"-\",2024,2023;\"Total\",70,30;\"West\",40,20;\"East\",30,10}"
+status = "unverified"
+note = "grand total row at the top, rows descending by their totals, columns descending"
+
+[[case]]
+formula = "LET(p, PIVOTBY(A2:A5, B2:B5, C2:C5, PERCENTOF, 0, 0, , 0, , , 1), IF(ISBLANK(p), \"-\", p))"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "West", B2 = 2023, B3 = 2023, B4 = 2024, B5 = 2024, C2 = 10, C3 = 20, C4 = 30, C5 = 40 }
+array = "{\"-\",2023,2024;\"East\",0.25,0.75;\"West\",0.3333333333333333,0.6666666666666666}"
+status = "unverified"
+note = "relative_to 1: percent of the row total"
+
+[[case]]
+formula = "LET(p, PIVOTBY(A2:A5, B2:B5, C2:C5, PERCENTOF, 0, 0, , 0, , , 2), IF(ISBLANK(p), \"-\", p))"
+inputs = { A2 = "East", A3 = "West", A4 = "East", A5 = "West", B2 = 2023, B3 = 2023, B4 = 2024, B5 = 2024, C2 = 10, C3 = 20, C4 = 30, C5 = 40 }
+array = "{\"-\",2023,2024;\"East\",0.1,0.3;\"West\",0.2,0.4}"
+status = "unverified"
+note = "relative_to 2: percent of the grand total"
+
+[[case]]
+formula = "PIVOTBY({1;2}, {1;2}, {1;2}, SUM, , , , , , , 7)"
+expected = "#VALUE!"
+status = "unverified"
+note = "relative_to out of range"
