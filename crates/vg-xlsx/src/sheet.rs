@@ -3,7 +3,10 @@
 use crate::book::MAX_TEXT_BYTES;
 use crate::budget::{BudgetStop, ESTIMATE_PER_CELL, ESTIMATE_PER_FORMULA, RESERVE_STEP};
 use crate::datefmt::iso8601_to_serial;
-use crate::keep::{Capture, RawCapture, CF_STOP, MAX_CF_BYTES};
+use crate::keep::{
+    parse_validation, Capture, KeptHyperlink, KeptValidation, RawCapture, CF_STOP, DV_STOP,
+    MAX_CF_BYTES, MAX_DV_BYTES, MAX_LINK_BYTES,
+};
 use crate::opc::{xml_err, Package};
 use crate::reader::BookShared;
 use crate::scan::{Kind, Pipe, ScanError, Scanner};
@@ -310,6 +313,11 @@ impl XlsxSheet {
             cond_formats: k.cond_formats.take(),
             cf_overflow: k.cf_overflow,
             legacy_rid: k.legacy_rid.clone(),
+            validations: std::mem::take(&mut k.validations),
+            dv_lost: k.dv_lost,
+            links: std::mem::take(&mut k.links),
+            link_rids: std::mem::take(&mut k.link_rids),
+            link_lost: k.link_lost,
         }
     }
 
@@ -799,6 +807,11 @@ struct Parser<'a> {
     ext_depth: u32,
     /// Capture of the `<conditionalFormatting>` element being read.
     cf_cap: Option<RawCapture>,
+    /// Capture of the `<dataValidation>` element being read.
+    dv_cap: Option<RawCapture>,
+    /// Bytes held by `keep.validations` / `keep.links` so far.
+    dv_bytes: usize,
+    link_bytes: usize,
     keep: SheetKeep,
     /// Conditional formats captured so far (becomes `keep.cond_formats` when the sheet ends).
     cf_bytes: Vec<u8>,
@@ -824,6 +837,16 @@ pub(crate) struct SheetKeep {
     pub cf_overflow: bool,
     /// `r:id` of the sheet's `<legacyDrawing>` (the comments' VML drawing).
     pub legacy_rid: Option<String>,
+    /// The sheet's `<dataValidation>` elements.
+    pub validations: Vec<KeptValidation>,
+    /// Some validations were too large to keep or could not be read.
+    pub dv_lost: bool,
+    /// The sheet's `<hyperlink>` elements; an external one still carries its `r:id` in
+    /// `link_rids` (same index) until the sheet's relationships resolve it.
+    pub links: Vec<KeptHyperlink>,
+    pub link_rids: Vec<Option<String>>,
+    /// Some hyperlinks were too large to keep or could not be read.
+    pub link_lost: bool,
 }
 
 /// `A1:B3` or `A1` -> (first row, first col, last row, last col), 0-based.
@@ -932,6 +955,9 @@ impl<'a> Parser<'a> {
             row_styles: Vec::new(),
             ext_depth: 0,
             cf_cap: None,
+            dv_cap: None,
+            dv_bytes: 0,
+            link_bytes: 0,
             keep: SheetKeep::default(),
             cf_bytes: Vec::new(),
             dim_rows: None,
@@ -1010,7 +1036,12 @@ impl<'a> Parser<'a> {
         let mut depth = 0usize;
         loop {
             // Fast path: the common cell element is recognised directly in the buffer.
-            if self.cf_cap.is_none() && !self.in_cell && self.cap == Cap::None && !sc.in_cdata() {
+            if self.cf_cap.is_none()
+                && self.dv_cap.is_none()
+                && !self.in_cell
+                && self.cap == Cap::None
+                && !sc.in_cdata()
+            {
                 let w = sc.window().map_err(io_err)?;
                 if w.starts_with(b"<c ") {
                     if let Some(n) = self.fast_cell(w)? {
@@ -1031,7 +1062,7 @@ impl<'a> Parser<'a> {
                         let t = BytesText::from_escaped(String::from_utf8_lossy(bytes));
                         self.runs.feed(&Event::Text(t));
                     }
-                    if self.cf_cap.is_some() {
+                    if self.cf_cap.is_some() || self.dv_cap.is_some() {
                         let t = BytesText::from_escaped(String::from_utf8_lossy(bytes));
                         self.event(Event::Text(t))?;
                     } else if self.cap != Cap::None {
@@ -1043,7 +1074,7 @@ impl<'a> Parser<'a> {
                         let t = BytesCData::new(String::from_utf8_lossy(bytes));
                         self.runs.feed(&Event::CData(t));
                     }
-                    if self.cf_cap.is_some() {
+                    if self.cf_cap.is_some() || self.dv_cap.is_some() {
                         let t = BytesCData::new(String::from_utf8_lossy(bytes));
                         self.event(Event::CData(t))?;
                     } else if self.cap != Cap::None {
@@ -1094,6 +1125,21 @@ impl<'a> Parser<'a> {
             // An abandoned capture (malformed or truncated input) falls through: the event
             // that ended it is handled like any other, so nothing after it is missed.
             if self.cf_event(&ev) != Capture::Abort {
+                return Ok(());
+            }
+        }
+        if self.dv_cap.is_some() && self.dv_event(&ev) != Capture::Abort {
+            return Ok(());
+        }
+        if let Event::Start(ref e) | Event::Empty(ref e) = ev {
+            if self.ext_depth == 0 && e.local_name().as_ref() == b"dataValidation" {
+                let mut c = RawCapture::new(MAX_DV_BYTES, DV_STOP);
+                if c.feed(&ev) == Capture::Done {
+                    self.dv_cap = Some(c);
+                    self.dv_done();
+                } else {
+                    self.dv_cap = Some(c);
+                }
                 return Ok(());
             }
         }
@@ -1443,8 +1489,12 @@ impl<'a> Parser<'a> {
                     .find(|a| a.key.local_name().as_ref() == b"id")
                     .map(|a| String::from_utf8_lossy(&a.value).into_owned());
             }
-            b"dataValidations" => self.feature("data validation"),
-            b"hyperlinks" => self.feature("hyperlinks"),
+            // Plain validations and hyperlinks are carried over; extended (x14) validations,
+            // which can refer to other sheets, are not.
+            b"dataValidations" | b"dataValidation" if self.ext_depth > 0 => {
+                self.feature("data validation (extended rules)")
+            }
+            b"hyperlink" if self.ext_depth == 0 => self.read_hyperlink(e),
             b"autoFilter" => self.feature("autofilter"),
             b"sheetProtection" | b"protectedRanges" => self.feature("sheet protection"),
             b"sparklineGroups" => self.feature("sparklines"),
@@ -1452,6 +1502,84 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Feeds one event to the running `<dataValidation>` capture; stores it when done.
+    fn dv_event(&mut self, ev: &Event<'_>) -> Capture {
+        let Some(cap) = self.dv_cap.as_mut() else {
+            return Capture::Abort;
+        };
+        let res = cap.feed(ev);
+        match res {
+            Capture::More => {}
+            Capture::Abort => {
+                self.dv_cap = None;
+                self.keep.dv_lost = true;
+            }
+            Capture::Done => self.dv_done(),
+        }
+        res
+    }
+
+    /// The captured `<dataValidation>` is complete: parse and keep it.
+    fn dv_done(&mut self) {
+        let Some(cap) = self.dv_cap.take() else {
+            return;
+        };
+        if cap.overflow {
+            self.keep.dv_lost = true;
+            return;
+        }
+        match parse_validation(&cap.out) {
+            Some(v) => {
+                self.dv_bytes += v.size();
+                if self.dv_bytes > MAX_DV_BYTES {
+                    self.keep.dv_lost = true;
+                } else {
+                    self.keep.validations.push(v);
+                }
+            }
+            // No readable range: nothing it applies to.
+            None => self.keep.dv_lost = true,
+        }
+    }
+
+    /// Reads one `<hyperlink>` (attributes only).
+    fn read_hyperlink(&mut self, e: &BytesStart<'_>) {
+        let (mut range, mut rid) = (None, None);
+        let (mut location, mut display, mut tooltip) = (None, None, None);
+        for a in e.attributes().with_checks(false).flatten() {
+            let Ok(v) = a.unescape_value() else {
+                continue;
+            };
+            let v = v.into_owned();
+            match a.key.local_name().as_ref() {
+                b"ref" => range = crate::util::parse_rect(v.as_bytes()),
+                b"id" => rid = Some(v),
+                b"location" => location = Some(v),
+                b"display" => display = Some(v),
+                b"tooltip" => tooltip = Some(v),
+                _ => {}
+            }
+        }
+        let Some(range) = range else {
+            self.keep.link_lost = true;
+            return;
+        };
+        let link = KeptHyperlink {
+            range,
+            target: None,
+            location,
+            display,
+            tooltip,
+        };
+        self.link_bytes += link.size();
+        if self.link_bytes > MAX_LINK_BYTES {
+            self.keep.link_lost = true;
+            return;
+        }
+        self.keep.links.push(link);
+        self.keep.link_rids.push(rid);
     }
 
     /// Feeds one event to the running `<conditionalFormatting>` capture; stores it when done.
