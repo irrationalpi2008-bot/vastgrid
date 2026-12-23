@@ -62,6 +62,7 @@ pub fn register(r: &mut Registry) {
     r.register(x("NUMBERVALUE", 1, 3, numbervalue, "_xlfn.NUMBERVALUE"));
     r.register(spec("FIXED", 1, 3, fixed));
     r.register(spec("DOLLAR", 1, 2, dollar));
+    r.register(spec("BAHTTEXT", 1, 1, bahttext));
     r.register(spec("EXACT", 2, 2, exact));
     r.register(spec("HYPERLINK", 1, 2, hyperlink));
     r.register(spec("CHAR", 1, 1, char_fn));
@@ -366,6 +367,93 @@ fn encodeurl(c: &CallCtx<'_>, a: &[Arg]) -> Value {
             }
             out
         }))
+    })
+}
+
+const THAI_DIGITS: [&str; 10] = [
+    "ศูนย์",
+    "หนึ่ง",
+    "สอง",
+    "สาม",
+    "สี่",
+    "ห้า",
+    "หก",
+    "เจ็ด",
+    "แปด",
+    "เก้า",
+];
+const THAI_PLACES: [&str; 6] = ["", "สิบ", "ร้อย", "พัน", "หมื่น", "แสน"];
+
+/// Thai reading of `0 < n < 1,000,000`; `more` is true when a higher group precedes it (so a final
+/// 1 is read `เอ็ด`, as in 1,000,001).
+fn thai_group(n: u64, more: bool) -> String {
+    let mut out = String::new();
+    for p in (0..6).rev() {
+        let d = (n / 10u64.pow(p as u32)) % 10;
+        if d == 0 {
+            continue;
+        }
+        let d = d as usize;
+        match p {
+            1 if d == 1 => {}
+            1 if d == 2 => out.push_str("ยี่"),
+            0 if d == 1 && (n > 1 || more) => {
+                out.push_str("เอ็ด");
+                continue;
+            }
+            _ => out.push_str(THAI_DIGITS[d]),
+        }
+        out.push_str(THAI_PLACES[p]);
+    }
+    out
+}
+
+/// Thai reading of any `n >= 0`: groups of six digits joined by `ล้าน`.
+fn thai_number(n: u64) -> String {
+    if n == 0 {
+        return THAI_DIGITS[0].to_string();
+    }
+    if n < 1_000_000 {
+        return thai_group(n, false);
+    }
+    let (hi, lo) = (n / 1_000_000, n % 1_000_000);
+    let mut s = thai_number(hi);
+    s.push_str("ล้าน");
+    if lo > 0 {
+        s.push_str(&thai_group(lo, true));
+    }
+    s
+}
+
+/// BAHTTEXT(number): the amount in Thai words with `บาท` (baht) and `สตางค์` (satang), rounded to
+/// whole satang; `ถ้วน` when there are no satang; `ลบ` prefixes negatives; zero is
+/// `ศูนย์บาทถ้วน`. Unverified: magnitudes of 1E15 and above give #VALUE!.
+fn bahttext(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    lift(c, a, 1, &|v| {
+        let go = || -> R<Value> {
+            let x = to_num(&v[0])?;
+            if x.abs() >= 1e15 {
+                return Err(ErrorKind::Value);
+            }
+            let total = (x.abs() * 100.0).round() as u64;
+            let (baht, satang) = (total / 100, total % 100);
+            let mut out = String::new();
+            if x < 0.0 && total > 0 {
+                out.push_str("ลบ");
+            }
+            if baht > 0 || satang == 0 {
+                out.push_str(&thai_number(baht));
+                out.push_str("บาท");
+            }
+            if satang == 0 {
+                out.push_str("ถ้วน");
+            } else {
+                out.push_str(&thai_group(satang, false));
+                out.push_str("สตางค์");
+            }
+            Ok(text(out))
+        };
+        go().unwrap_or_else(Value::Error)
     })
 }
 
@@ -1828,6 +1916,42 @@ mod tests {
         );
         assert_eq!(s(m.call("TRIM", &[t("a\u{a0} b")])), "a\u{a0} b");
         assert_eq!(s(m.call("CLEAN", &[t("a\u{9}b\u{7}c\u{7f}")])), "abc\u{7f}");
+        // Excel docs, BAHTTEXT: BAHTTEXT(1234) = "หนึ่งพันสองร้อยสามสิบสี่บาทถ้วน".
+        assert_eq!(
+            s(m.call("BAHTTEXT", &[n(1234.0)])),
+            "หนึ่งพันสองร้อยสามสิบสี่บาทถ้วน"
+        );
+        let bt = |x: f64| s(m.call("BAHTTEXT", &[n(x)]));
+        assert_eq!(bt(0.0), "ศูนย์บาทถ้วน");
+        assert_eq!(bt(1.0), "หนึ่งบาทถ้วน");
+        assert_eq!(bt(11.0), "สิบเอ็ดบาทถ้วน");
+        assert_eq!(bt(21.0), "ยี่สิบเอ็ดบาทถ้วน");
+        assert_eq!(bt(10.0), "สิบบาทถ้วน");
+        assert_eq!(bt(20.0), "ยี่สิบบาทถ้วน");
+        assert_eq!(bt(101.0), "หนึ่งร้อยเอ็ดบาทถ้วน");
+        assert_eq!(bt(1.5), "หนึ่งบาทห้าสิบสตางค์");
+        assert_eq!(bt(0.5), "ห้าสิบสตางค์");
+        assert_eq!(bt(0.01), "หนึ่งสตางค์");
+        assert_eq!(bt(0.21), "ยี่สิบเอ็ดสตางค์");
+        assert_eq!(bt(-5.0), "ลบห้าบาทถ้วน");
+        assert_eq!(bt(2.005), "สองบาทหนึ่งสตางค์");
+        assert_eq!(bt(1_000_000.0), "หนึ่งล้านบาทถ้วน");
+        assert_eq!(bt(1_000_001.0), "หนึ่งล้านเอ็ดบาทถ้วน");
+        assert_eq!(bt(2_500_000.0), "สองล้านห้าแสนบาทถ้วน");
+        assert_eq!(
+            bt(1_234_567_890.0),
+            "หนึ่งพันสองร้อยสามสิบสี่ล้านห้าแสนหกหมื่นเจ็ดพันแปดร้อยเก้าสิบบาทถ้วน"
+        );
+        assert_eq!(bt(1e12), "หนึ่งล้านล้านบาทถ้วน");
+        assert_eq!(
+            m.call("BAHTTEXT", &[n(1e15)]),
+            Value::Error(vg_core::ErrorKind::Value)
+        );
+        assert_eq!(
+            m.call("BAHTTEXT", &[t("abc")]),
+            Value::Error(vg_core::ErrorKind::Value)
+        );
+        assert_eq!(s(m.call("BAHTTEXT", &[t("3")])), "สามบาทถ้วน");
         // Excel docs, ENCODEURL: the SharePoint file URL example.
         assert_eq!(
             s(m.call(

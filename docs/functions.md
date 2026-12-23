@@ -7,7 +7,7 @@ Inventory of the Excel 365 worksheet functions (by category of the Excel functio
 * **missing**: not implemented yet; see the note for what is needed.
 * **unsupported by design**: needs a service, add-in, data type or feature vastgrid does not have (network, OLAP cubes, pivot tables, ...); the formula parses and evaluates to `#NAME?`.
 
-Totals: 477 implemented, 15 evaluator special forms, 9 missing, 21 unsupported by design (522 functions).
+Totals: 478 implemented, 15 evaluator special forms, 8 missing, 21 unsupported by design (522 functions).
 
 ## Newer-function prefix in XLSX
 
@@ -455,10 +455,10 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 | `FISHER` | implemented |  |
 | `FISHERINV` | implemented |  |
 | `FORECAST` | implemented |  |
-| `FORECAST.ETS` | **missing** | Follow-up: AAA exponential smoothing; large. |
-| `FORECAST.ETS.CONFINT` | **missing** | Follow-up: as FORECAST.ETS. |
-| `FORECAST.ETS.SEASONALITY` | **missing** | Follow-up: as FORECAST.ETS. |
-| `FORECAST.ETS.STAT` | **missing** | Follow-up: as FORECAST.ETS. |
+| `FORECAST.ETS` | **missing** | Not shipped: Excel's AAA triple exponential smoothing fits its parameters with an undocumented optimiser, so results cannot be matched without reference values. |
+| `FORECAST.ETS.CONFINT` | **missing** | As FORECAST.ETS. |
+| `FORECAST.ETS.SEASONALITY` | **missing** | As FORECAST.ETS. |
+| `FORECAST.ETS.STAT` | **missing** | As FORECAST.ETS. |
 | `FORECAST.LINEAR` | implemented |  |
 | `FREQUENCY` | implemented |  |
 | `GAMMA` | implemented |  |
@@ -538,7 +538,7 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 |---|---|---|
 | `ARRAYTOTEXT` | implemented |  |
 | `ASC` | implemented |  |
-| `BAHTTEXT` | **missing** | Follow-up: Thai number words. |
+| `BAHTTEXT` | implemented |  |
 | `CHAR` | implemented |  |
 | `CLEAN` | implemented |  |
 | `CODE` | implemented |  |
@@ -615,6 +615,7 @@ Functions Excel stores with a future-function prefix (`_xlfn.`, or `_xlfn._xlws.
 
 * **REGEXTEST / REGEXEXTRACT / REGEXREPLACE** use the Rust `regex` crate, not PCRE2. Backreferences, lookahead/lookbehind, atomic groups and possessive quantifiers are unsupported and give `#VALUE!`; so do patterns over 4096 characters or too large to compile. `\d \w \s \b` are Unicode-aware, and `$` matches only at the very end of the text. Matching is linear-time, so pathological patterns cannot hang a recalculation. Replacement text understands `$0`..`$99`, `${n}`, `${name}` and `$$`; a group the pattern lacks is `#VALUE!`, and a result past 32,767 UTF-16 units fails as soon as it grows that large. `REGEXEXTRACT` mode 1 returns a column and mode 2 a row (both unverified against Excel); modes 1 and 2 give `#VALUE!` for array or multi-cell text/pattern/case arguments, mode 0 lifts over them.
 * **ISFORMULA / FORMULATEXT** read formulas through `EvalCtx::formula_text` (default `None`; `vg-formula` implements it for engine cells and prints the parsed formula, so `=a1*10` shows as `=A1*10`). Unverified: cells of a spill range other than the anchor report no formula (ISFORMULA FALSE, FORMULATEXT `#N/A`); Excel likely reports the anchor's formula.
+* **BAHTTEXT** reads the amount rounded to whole satang in Thai (`ลบ` for negatives, `ถ้วน` without satang, groups of six digits joined by `ล้าน`); magnitudes of 1E15 and above give `#VALUE!` (unverified).
 * **TRIMRANGE** returns the trimmed values as an array; the `.:.` reference operators are not supported.
 * **ODDLPRICE / ODDLYIELD / ODDFPRICE / ODDFYIELD** follow the quasi-coupon formulas of the Excel documentation (checked against its examples for bases 0 and 1; other bases are round-trip tested only).
 * **IMPOWER** uses the polar form for every exponent, so results carry the same last-digit noise as Excel (`IMPOWER("2+3i",3)` = `-46+9.00000000000001i`).
