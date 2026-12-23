@@ -1202,3 +1202,66 @@ fn structural_edit_probes_when_the_source_cannot_enumerate() {
     assert_eq!(enumerations, 0);
     assert!(probes >= 24, "{probes} formula() calls");
 }
+
+/// Relative references in a defined name are offsets from the cell using it (stored relative
+/// to A1), not positions: structural edits move only the absolute (`$`) axes, as in Excel.
+#[test]
+fn relative_names_survive_structural_edits() {
+    let mut doc = doc_over(&[]);
+    let dn = |name: &str, r: &str| DefinedName {
+        name: name.into(),
+        refers_to: r.into(),
+        scope: None,
+        hidden: false,
+    };
+    doc.names = vec![
+        dn("Left", "Sheet1!XFD1"),
+        dn("Above", "Sheet1!A1048576"),
+        dn("Here", "Sheet1!A1"),
+        dn("Abs", "Sheet1!$B$2"),
+        dn("Mixed", "Sheet1!$B2"),
+        dn("Col", "Sheet1!$A$1:$A$10"),
+    ];
+    let refs =
+        |doc: &Document| -> Vec<String> { doc.names.iter().map(|n| n.refers_to.clone()).collect() };
+    doc.insert_cols(S0, 1, 1).unwrap();
+    assert_eq!(
+        refs(&doc),
+        [
+            "Sheet1!XFD1",
+            "Sheet1!A1048576",
+            "Sheet1!A1",
+            "Sheet1!$C$2",
+            "Sheet1!$C2",
+            "Sheet1!$A$1:$A$10"
+        ]
+    );
+    doc.insert_rows(S0, 3, 1).unwrap();
+    assert_eq!(
+        refs(&doc),
+        [
+            "Sheet1!XFD1",
+            "Sheet1!A1048576",
+            "Sheet1!A1",
+            "Sheet1!$C$2",
+            "Sheet1!$C2",
+            "Sheet1!$A$1:$A$11"
+        ]
+    );
+    doc.delete_rows(S0, 0, 1).unwrap();
+    assert_eq!(
+        refs(&doc),
+        [
+            "Sheet1!XFD1",
+            "Sheet1!A1048576",
+            "Sheet1!A1",
+            "Sheet1!$C$1",
+            "Sheet1!$C2",
+            "Sheet1!$A$1:$A$10"
+        ]
+    );
+    // Deleting the cell an absolute name points to: #REF!, as in Excel.
+    doc.delete_rows(S0, 0, 1).unwrap();
+    assert!(refs(&doc)[3].contains("#REF!"), "{:?}", refs(&doc));
+    assert_eq!(refs(&doc)[0], "Sheet1!XFD1");
+}

@@ -46,6 +46,9 @@ pub(crate) enum Closure {
         required: usize,
         body: Expr,
         env: Vec<Binding>,
+        /// Where the LAMBDA was written (a defined name's sheet and using cell): its body's
+        /// references resolve there wherever it is called.
+        home: crate::names::Home,
     },
     /// A worksheet function used as a lambda by name (`BYROW(A1:C3, SUM)`); any arity.
     Builtin(String),
@@ -517,6 +520,7 @@ impl Ev<'_> {
             required,
             body: body.clone(),
             env: self.scope.borrow().clone(),
+            home: self.home(),
         }))
     }
 
@@ -547,7 +551,11 @@ impl Ev<'_> {
         };
         match c {
             Closure::Lambda {
-                params, body, env, ..
+                params,
+                body,
+                env,
+                home,
+                ..
             } => {
                 let mut scope = Vec::with_capacity(env.len() + params.len());
                 scope.extend(env.iter().cloned());
@@ -557,6 +565,14 @@ impl Ev<'_> {
                     name: p.clone(),
                     val: v,
                 }));
+                if *home != self.home() {
+                    // Created by a defined name evaluated elsewhere: run the body there.
+                    let sub = self.nested(*home);
+                    *sub.scope.borrow_mut() = scope;
+                    let r = sub.eval_any(body, sc);
+                    self.absorb(&sub);
+                    return r;
+                }
                 let saved = std::mem::replace(&mut *self.scope.borrow_mut(), scope);
                 let r = self.eval_any(body, sc);
                 *self.scope.borrow_mut() = saved;

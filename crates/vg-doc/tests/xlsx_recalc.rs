@@ -1061,3 +1061,69 @@ fn defined_names_follow_inserted_rows() {
     set(&mut doc, S0, 1, 2, "4");
     expect(&mut doc, S0, 0, 0, "12");
 }
+
+#[test]
+fn relative_name_survives_inserting_a_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rel.xlsx");
+    // Left: "the cell to the left of the cell using the name" (stored relative to A1).
+    let names = [vg_core::DefinedName {
+        name: "Left".into(),
+        refers_to: "S!XFD1".into(),
+        scope: None,
+        hidden: false,
+    }];
+    write_named(
+        &path,
+        vec![(
+            "S",
+            vec![vec![Some(C::Num(3.0)), Some(C::F("Left*2", Some(6.0)))]],
+        )],
+        &names,
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 0, 0, "4");
+    expect(&mut doc, S0, 0, 1, "8");
+    // Insert a column far to the right: nothing the formula reads moves.
+    doc.insert_cols(S0, 10, 1).unwrap();
+    settle(&mut doc);
+    assert_eq!(doc.defined_names()[0].refers_to, "S!XFD1");
+    set(&mut doc, S0, 0, 0, "5");
+    expect(&mut doc, S0, 0, 1, "10");
+}
+
+#[test]
+fn xlfn_placeholder_name_keeps_unimplemented_function_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xlfn.xlsx");
+    // Excel writes such a hidden name for every future function the workbook uses.
+    let names = [vg_core::DefinedName {
+        name: "_xlfn.PERCENTOF".into(),
+        refers_to: "#NAME?".into(),
+        scope: None,
+        hidden: true,
+    }];
+    write_named(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::F("_xlfn.PERCENTOF(B1,B1:B2)", Some(0.25))),
+                    Some(C::Num(1.0)),
+                ],
+                vec![None, Some(C::Num(3.0))],
+            ],
+        )],
+        &names,
+    );
+    let mut doc = open_ready(&path);
+    let msgs = doc.formulas_not_recalculated();
+    assert!(
+        msgs.iter().any(|m| m.contains("unsupported functions")),
+        "{msgs:?}"
+    );
+    set(&mut doc, S0, 0, 1, "2");
+    settle(&mut doc);
+    assert_eq!(text(&doc, S0, 0, 0), "0.25");
+}

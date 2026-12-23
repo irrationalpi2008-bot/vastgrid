@@ -10,6 +10,13 @@
 //!   (`Double(3)`).
 //! - References without a sheet in the definition of a sheet-scoped name are on that sheet;
 //!   in a workbook-scoped name, on the sheet of the formula using it.
+//! - Names used inside a definition are looked up from the sheet the definition is evaluated
+//!   on: for a sheet-scoped name its own sheet, for a workbook-scoped name the sheet of the
+//!   formula using it. So with a workbook `K=1`, a Sheet2-scoped `K=2` and a workbook
+//!   `W=K*10`, `=W` is 10 on Sheet1 and 20 on Sheet2. (Whether Excel resolves the inner `K`
+//!   the same way is not established; this is the documented behaviour here.)
+//! - A LAMBDA obtained from a name keeps the context it was made in (its sheet and the cell
+//!   its relative references are offsets from), wherever it is called.
 //! - Relative references in a definition are relative to the cell using the name, stored (as
 //!   files do) relative to A1, wrapping around the edges of Excel's grid: `Sheet1!A1` used in
 //!   C5 is C5, `Sheet1!XFD1` used in B1 is A1.
@@ -24,7 +31,7 @@
 //! replacing the name table dirties every formula that mentions a name.
 use crate::eval::Ev;
 use crate::lambda::{Bound, DepthGuard};
-use crate::{Axis, Expr, ParseCtx, RefKind};
+use crate::{Axis, Expr, ParseCtx, RefKind, Unsupported};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vg_core::{CellRef, DefinedName, ErrorKind, Registry, SheetId, Value, MAX_ROWS_XLSX};
@@ -57,6 +64,19 @@ pub(crate) fn name_key(name: &str) -> String {
     } else {
         name.to_uppercase()
     }
+}
+
+/// Whether formulas can use the defined name `n`. Built-in names (`_xlnm.Print_Area`,
+/// `_xlnm._FilterDatabase`, ...) are not referenced by that name, and `_xlfn.X` names are the
+/// hidden placeholders Excel writes for future functions a workbook calls (`#NAME?`): taking
+/// them as names would make calls of functions the engine lacks look supported.
+fn formula_visible(n: &DefinedName) -> bool {
+    let lower = |p: &str| {
+        n.name.len() >= p.len()
+            && n.name.is_char_boundary(p.len())
+            && n.name[..p.len()].eq_ignore_ascii_case(p)
+    };
+    !n.name.is_empty() && !lower("_xlnm.") && !lower("_xlfn.")
 }
 
 /// True when any axis of the reference is relative.
@@ -120,17 +140,19 @@ pub(crate) fn wrap_kind(k: &RefKind, at: CellRef) -> RefKind {
 }
 
 impl NameTable {
-    /// Builds the table of `names`. Names without a name are ignored; of names defined twice
-    /// in the same scope (case-insensitively) the first wins.
+    /// Builds the table of `names`. Names formulas cannot use ([`formula_visible`]) and
+    /// names without a name are ignored; of names defined twice in the same scope
+    /// (case-insensitively) the first wins.
     pub(crate) fn new(names: &[DefinedName], reg: &Registry) -> NameTable {
         let mut t = NameTable {
-            src: names.to_vec(),
+            src: names
+                .iter()
+                .filter(|n| formula_visible(n))
+                .cloned()
+                .collect(),
             ..NameTable::default()
         };
-        for n in names {
-            if n.name.is_empty() {
-                continue;
-            }
+        for n in names.iter().filter(|n| formula_visible(n)) {
             let key = (n.scope, name_key(&n.name));
             if t.map.contains_key(&key) {
                 continue;
@@ -165,9 +187,11 @@ impl NameTable {
         t
     }
 
-    /// True when the table was built from exactly `names`.
+    /// True when the table was built from the same names as `names` (ignoring the names
+    /// formulas cannot use).
     pub(crate) fn same_source(&self, names: &[DefinedName]) -> bool {
-        self.src == names
+        let mut it = names.iter().filter(|n| formula_visible(n));
+        self.src.iter().all(|a| it.next() == Some(a)) && it.next().is_none()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -200,7 +224,61 @@ impl NameTable {
     }
 }
 
-impl Ev<'_> {
+/// Where an expression is evaluated: the sheet of its unqualified references and how its
+/// relative references resolve. A LAMBDA remembers it, so a lambda a defined name evaluates
+/// to keeps reading the name's sheet and the cell using the name when the caller invokes it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Home {
+    pub sheet: SheetId,
+    pub shift: (i64, i64),
+    pub wrap: bool,
+}
+
+impl<'a> Ev<'a> {
+    /// Where this evaluation resolves references.
+    pub(crate) fn home(&self) -> Home {
+        Home {
+            sheet: self.sheet,
+            shift: self.shift,
+            wrap: self.wrap,
+        }
+    }
+
+    /// An evaluation of another expression for the same formula cell at `home`, with an empty
+    /// LET/LAMBDA scope; merge it back with [`Ev::absorb`].
+    pub(crate) fn nested(&self, home: Home) -> Ev<'a> {
+        let mut sub = Ev::new(
+            self.p,
+            self.host,
+            self.reg,
+            home.sheet,
+            self.at,
+            self.now,
+            self.rand.fork(),
+        );
+        sub.cancel = self.cancel;
+        sub.dynamic = self.dynamic;
+        sub.names = self.names;
+        sub.shift = home.shift;
+        sub.wrap = home.wrap;
+        sub.name_chain = self.name_chain.clone();
+        sub
+    }
+
+    /// Takes over what a [`Ev::nested`] evaluation learned: missing cells, volatility and the
+    /// references it read (dependencies of this formula).
+    pub(crate) fn absorb(&self, sub: &Ev<'_>) {
+        if sub.aborted.get() {
+            self.aborted.set(true);
+        }
+        if sub.volatile.get() {
+            self.volatile.set(true);
+        }
+        for d in sub.deps.take() {
+            self.dep(d);
+        }
+    }
+
     /// What the defined name `name` evaluates to for this formula, None when no such name is
     /// visible from it. Evaluated in a scope of its own (see the module docs); the references
     /// it reads become dependencies of this formula.
@@ -219,36 +297,253 @@ impl Ev<'_> {
         let Some(_guard) = DepthGuard::enter() else {
             return err(ErrorKind::Num);
         };
-        let mut sub = Ev::new(
-            self.p,
-            self.host,
-            self.reg,
-            def.scope.unwrap_or(self.sheet),
-            self.at,
-            self.now,
-            self.rand.fork(),
-        );
-        sub.cancel = self.cancel;
-        sub.dynamic = self.dynamic;
-        sub.names = self.names;
-        if def.relative {
-            sub.shift = (self.at.row as i64, self.at.col as i64);
-            sub.wrap = true;
-        }
-        sub.name_chain = self.name_chain.clone();
+        let mut sub = self.nested(Home {
+            sheet: def.scope.unwrap_or(self.sheet),
+            shift: if def.relative {
+                (self.at.row as i64, self.at.col as i64)
+            } else {
+                (0, 0)
+            },
+            wrap: def.relative,
+        });
         sub.name_chain.push(id);
         let b = sub.eval_any(&expr, sc);
-        if sub.aborted.get() {
-            self.aborted.set(true);
-        }
-        if sub.volatile.get() {
-            self.volatile.set(true);
-        }
-        for d in sub.deps.take() {
-            self.dep(d);
-        }
+        self.absorb(&sub);
         Some(b)
     }
+}
+
+/// A reference in the definition of a defined name, or of a name it uses (transitively).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NameRef {
+    /// Sheet the definition is evaluated on (references without a sheet are there).
+    pub sheet: SheetId,
+    pub sheet_name: Option<String>,
+    pub kind: RefKind,
+    /// Has a relative axis: an offset from the cell using the name ([`wrap_kind`]).
+    pub relative: bool,
+}
+
+/// What a defined name amounts to, through the names its definition uses: computed once per
+/// name table (see [`name_facts`]).
+pub(crate) struct NameFacts {
+    /// Whether the engine can calculate it (references to missing sheets aside: they depend
+    /// on the workbook and are checked by the caller against `refs`).
+    pub ok: Result<(), Unsupported>,
+    /// Calls a volatile function.
+    pub volatile: bool,
+    /// Every reference it may read, at most [`MAX_NAME_REFS`] (beyond that they are merged into
+    /// one bounding range per sheet, relative axes widened to the whole grid: a superset).
+    pub refs: Arc<Vec<NameRef>>,
+}
+
+/// (sheet the definition is evaluated on, name id).
+pub(crate) type FactsKey = (SheetId, u32);
+
+/// Cap on the references kept per name (see [`NameFacts::refs`]).
+pub(crate) const MAX_NAME_REFS: usize = 256;
+
+/// The cells a reference of a name may read, relative axes (offsets from the using cell)
+/// widened to the whole grid: (r0, c0, r1, c1).
+pub(crate) fn widened(kind: &RefKind) -> (u64, u64, u64, u64) {
+    let (mr, mc) = (crate::parse::MAX_ROW, crate::parse::MAX_COL);
+    let span = |a: Axis, b: Axis, max: u64| {
+        if a.abs && b.abs {
+            (a.idx.min(b.idx), a.idx.max(b.idx))
+        } else {
+            (0, max)
+        }
+    };
+    match *kind {
+        RefKind::Cell { row, col } => {
+            let (r0, r1) = span(row, row, mr);
+            let (c0, c1) = span(col, col, mc);
+            (r0, c0, r1, c1)
+        }
+        RefKind::Range { r0, c0, r1, c1 } => {
+            let (a0, a1) = span(r0, r1, mr);
+            let (b0, b1) = span(c0, c1, mc);
+            (a0, b0, a1, b1)
+        }
+        RefKind::Cols { c0, c1 } => {
+            let (b0, b1) = span(c0, c1, mc);
+            (0, b0, mr, b1)
+        }
+        RefKind::Rows { r0, r1 } => {
+            let (a0, a1) = span(r0, r1, mr);
+            (a0, 0, a1, mc)
+        }
+    }
+}
+
+/// Merges references into one absolute bounding range per sheet (a superset).
+fn collapse(refs: impl Iterator<Item = NameRef>) -> Vec<NameRef> {
+    type Box4 = (u64, u64, u64, u64);
+    let mut boxes: Vec<((SheetId, Option<String>), Box4)> = Vec::new();
+    for r in refs {
+        let w = widened(&r.kind);
+        let key = (r.sheet, r.sheet_name);
+        match boxes.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, b)) => {
+                *b = (b.0.min(w.0), b.1.min(w.1), b.2.max(w.2), b.3.max(w.3));
+            }
+            None => boxes.push((key, w)),
+        }
+    }
+    let abs = |idx: u64| Axis { idx, abs: true };
+    boxes
+        .into_iter()
+        .map(|((sheet, sheet_name), (r0, c0, r1, c1))| NameRef {
+            sheet,
+            sheet_name,
+            kind: RefKind::Range {
+                r0: abs(r0),
+                c0: abs(c0),
+                r1: abs(r1),
+                c1: abs(c1),
+            },
+            relative: false,
+        })
+        .collect()
+}
+
+/// One name being explored by [`name_facts`].
+struct Frame {
+    key: FactsKey,
+    ok: Result<(), Unsupported>,
+    volatile: bool,
+    refs: Vec<NameRef>,
+    children: Vec<FactsKey>,
+    next: usize,
+    /// Met a name still being explored: defined through itself.
+    cycle: bool,
+}
+
+fn frame(t: &NameTable, reg: &Registry, key: FactsKey) -> Frame {
+    let (eff, id) = key;
+    let mut f = Frame {
+        key,
+        ok: Ok(()),
+        volatile: false,
+        refs: Vec::new(),
+        children: Vec::new(),
+        next: 0,
+        cycle: false,
+    };
+    let Some(def) = t.def(id) else {
+        f.ok = Err(Unsupported::DefinedName);
+        return f;
+    };
+    let Some(e) = def.expr.as_deref() else {
+        f.ok = Err(Unsupported::Syntax);
+        return f;
+    };
+    // The names it uses are explored as children.
+    let defined = |n: &str| t.lookup(eff, n).map(|_| Ok(()));
+    if let Some(u) = crate::lambda::unsupported_in(e, reg, &defined) {
+        f.ok = Err(u);
+    }
+    f.volatile = def.volatile;
+    f.refs = crate::shift::precedents(e)
+        .into_iter()
+        .map(|r| NameRef {
+            sheet: eff,
+            relative: has_relative(&r.kind),
+            sheet_name: r.sheet,
+            kind: r.kind,
+        })
+        .collect();
+    let mut used = Vec::new();
+    crate::lambda::names_in(e, reg, &mut used);
+    for n in used {
+        if let Some(cid) = t.lookup(eff, n) {
+            let c = (t.eval_sheet(cid, eff), cid);
+            if !f.children.contains(&c) {
+                f.children.push(c);
+            }
+        }
+    }
+    f
+}
+
+/// The facts of the name `root`, memoised in `memo` (which must be cleared when the table
+/// changes). An explicit-stack depth-first search, so any depth of names defined through
+/// names is fine; the result of a name does not depend on the order names are asked for: a
+/// name that reaches a name defined through itself is [`Unsupported::DefinedName`].
+pub(crate) fn name_facts(
+    t: &NameTable,
+    reg: &Registry,
+    memo: &mut FxHashMap<FactsKey, Arc<NameFacts>>,
+    root: FactsKey,
+) -> Arc<NameFacts> {
+    if let Some(f) = memo.get(&root) {
+        return f.clone();
+    }
+    let mut active: rustc_hash::FxHashSet<FactsKey> = rustc_hash::FxHashSet::default();
+    active.insert(root);
+    let mut stack = vec![frame(t, reg, root)];
+    while let Some(top) = stack.last_mut() {
+        if let Some(&c) = top.children.get(top.next) {
+            top.next += 1;
+            if memo.contains_key(&c) {
+                continue;
+            }
+            if active.contains(&c) {
+                top.cycle = true;
+                continue;
+            }
+            active.insert(c);
+            stack.push(frame(t, reg, c));
+            continue;
+        }
+        let Some(f) = stack.pop() else { break };
+        active.remove(&f.key);
+        let mut ok = f.ok;
+        let mut volatile = f.volatile;
+        let mut cycle = f.cycle;
+        let mut kids: Vec<Arc<Vec<NameRef>>> = Vec::new();
+        for c in &f.children {
+            match memo.get(c) {
+                Some(cf) => {
+                    if ok.is_ok() {
+                        ok = cf.ok;
+                    }
+                    volatile |= cf.volatile;
+                    if !cf.refs.is_empty() && !kids.iter().any(|k| Arc::ptr_eq(k, &cf.refs)) {
+                        kids.push(cf.refs.clone());
+                    }
+                }
+                // Still being explored: a cycle through it.
+                None => cycle = true,
+            }
+        }
+        if cycle && ok.is_ok() {
+            ok = Err(Unsupported::DefinedName);
+        }
+        let refs = if f.refs.is_empty() && kids.len() <= 1 {
+            // Chains of names share their references.
+            kids.pop().unwrap_or_default()
+        } else {
+            let mut set: rustc_hash::FxHashSet<NameRef> = f.refs.into_iter().collect();
+            for k in &kids {
+                set.extend(k.iter().cloned());
+            }
+            let v: Vec<NameRef> = if set.len() > MAX_NAME_REFS {
+                collapse(set.into_iter())
+            } else {
+                set.into_iter().collect()
+            };
+            Arc::new(v)
+        };
+        memo.insert(f.key, Arc::new(NameFacts { ok, volatile, refs }));
+    }
+    memo.get(&root).cloned().unwrap_or_else(|| {
+        Arc::new(NameFacts {
+            ok: Err(Unsupported::DefinedName),
+            volatile: false,
+            refs: Arc::default(),
+        })
+    })
 }
 
 #[cfg(test)]

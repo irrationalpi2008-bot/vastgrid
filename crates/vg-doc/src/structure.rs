@@ -66,7 +66,7 @@
 //!   cancelled (their results would be in the old coordinates).
 use crate::backend::SourceKind;
 use crate::overlay::{AxisMap, CellEdit, Key, LogicalTable, Overlay};
-use crate::refs::{adjust_formula, RefCtx, RefEdit};
+use crate::refs::{adjust_formula, adjust_name_formula, RefCtx, RefEdit};
 use crate::shared::{Block, DocShared, Sheet};
 use crate::source::{Skipped, SrcFormula};
 use crate::undo::{resync, Command};
@@ -221,12 +221,16 @@ impl Document {
             }
             Command::Structure(ch) => {
                 if let Some((before, after)) = &ch.names {
-                    self.names = if forward { after } else { before }.clone();
-                    // Formulas using names are recalculated against the moved definitions.
-                    if let Ok(mut calc) = self.shared.calc.lock() {
-                        calc.f.set_names(&self.names);
+                    let names = if forward { after } else { before };
+                    // Formulas using names are recalculated against the moved definitions
+                    // (nothing to do when the edit left every definition as it was).
+                    if *names != self.names {
+                        self.names = names.clone();
+                        if let Ok(mut calc) = self.shared.calc.lock() {
+                            calc.f.set_names(&self.names);
+                        }
+                        self.recalc.kick();
                     }
-                    self.recalc.kick();
                 }
                 for k in COORD_JOBS {
                     self.supersede(k);
@@ -1386,7 +1390,7 @@ fn rewrite_names(
                 target_sheet: target,
                 sheet_names,
             };
-            match adjust_formula(body, &ctx, edit) {
+            match adjust_name_formula(body, &ctx, edit) {
                 Ok(Some(t)) => {
                     changed = true;
                     DefinedName {

@@ -99,13 +99,13 @@ impl Unsupported {
 }
 
 /// One coordinate of a reference with its `$` marker. `idx` is 0-based.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Axis {
     pub idx: u64,
     pub abs: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RefKind {
     Cell {
         row: Axis,

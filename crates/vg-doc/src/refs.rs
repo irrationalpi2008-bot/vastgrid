@@ -59,13 +59,35 @@ pub(crate) fn adjust_formula(
     };
     let e = vg_formula::parse(src, &pctx).map_err(|e| e.to_string())?;
     let mut changed = false;
-    let out = walk(&e, ctx, edit, &mut changed);
+    let out = walk(&e, ctx, edit, false, &mut changed);
     Ok(changed.then(|| vg_formula::print(&out)))
 }
 
-fn walk(e: &Expr, ctx: &RefCtx<'_>, edit: &RefEdit, changed: &mut bool) -> Expr {
+/// [`adjust_formula`] for the definition of a defined name. Its relative references are
+/// offsets from the cell using the name (stored relative to A1, wrapping around the grid),
+/// not positions: as in Excel, only absolute (`$`) axes follow the edit, relative axes keep
+/// their meaning unchanged (and so never become `#REF!`). In a mixed reference only the `$`
+/// axis moves.
+pub(crate) fn adjust_name_formula(
+    src: &str,
+    ctx: &RefCtx<'_>,
+    edit: &RefEdit,
+) -> Result<Option<String>, String> {
+    let pctx = ParseCtx {
+        sheet: ctx.formula_sheet,
+        sheet_names: ctx.sheet_names.to_vec(),
+    };
+    let e = vg_formula::parse(src, &pctx).map_err(|e| e.to_string())?;
+    let mut changed = false;
+    let out = walk(&e, ctx, edit, true, &mut changed);
+    Ok(changed.then(|| vg_formula::print(&out)))
+}
+
+/// `abs_only`: only absolute axes are adjusted ([`adjust_name_formula`]).
+fn walk(e: &Expr, ctx: &RefCtx<'_>, edit: &RefEdit, abs_only: bool, changed: &mut bool) -> Expr {
+    let walk = |x: &Expr, changed: &mut bool| walk(x, ctx, edit, abs_only, changed);
     match e {
-        Expr::Ref(r) if ctx.targets(r) => match adjust_kind(&r.kind, edit) {
+        Expr::Ref(r) if ctx.targets(r) => match adjust_kind(&r.kind, edit, abs_only) {
             Adjusted::Same => e.clone(),
             Adjusted::To(kind) => {
                 *changed = true;
@@ -79,25 +101,23 @@ fn walk(e: &Expr, ctx: &RefCtx<'_>, edit: &RefEdit, changed: &mut bool) -> Expr 
                 Expr::Err(ErrorKind::Ref)
             }
         },
-        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(walk(x, ctx, edit, changed))),
-        Expr::Percent(x) => Expr::Percent(Box::new(walk(x, ctx, edit, changed))),
-        Expr::Binary(op, a, b) => Expr::Binary(
-            *op,
-            Box::new(walk(a, ctx, edit, changed)),
-            Box::new(walk(b, ctx, edit, changed)),
-        ),
+        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(walk(x, changed))),
+        Expr::Percent(x) => Expr::Percent(Box::new(walk(x, changed))),
+        Expr::Binary(op, a, b) => {
+            Expr::Binary(*op, Box::new(walk(a, changed)), Box::new(walk(b, changed)))
+        }
         Expr::Call { name, args } => Expr::Call {
             name: name.clone(),
-            args: args.iter().map(|a| walk(a, ctx, edit, changed)).collect(),
+            args: args.iter().map(|a| walk(a, changed)).collect(),
         },
         Expr::Array(rows) => Expr::Array(
             rows.iter()
-                .map(|r| r.iter().map(|x| walk(x, ctx, edit, changed)).collect())
+                .map(|r| r.iter().map(|x| walk(x, changed)).collect())
                 .collect(),
         ),
         Expr::Invoke(f, args) => Expr::Invoke(
-            Box::new(walk(f, ctx, edit, changed)),
-            args.iter().map(|a| walk(a, ctx, edit, changed)).collect(),
+            Box::new(walk(f, changed)),
+            args.iter().map(|a| walk(a, changed)).collect(),
         ),
         other => other.clone(),
     }
@@ -178,6 +198,17 @@ fn axis_pair(a: Axis, b: Axis, f: impl Fn(u64, u64) -> Span) -> Option<Option<(A
     }
 }
 
+/// [`axis_pair`] moving only absolute axes: two relative axes stay, and of a mixed pair only
+/// the absolute one moves (as a single position; deleted => `#REF!`).
+fn abs_axis_pair(a: Axis, b: Axis, f: impl Fn(u64, u64) -> Span) -> Option<Option<(Axis, Axis)>> {
+    match (a.abs, b.abs) {
+        (true, true) => axis_pair(a, b, f),
+        (false, false) => Some(None),
+        (true, false) => Some(axis_pair(a, a, f)?.map(|(x, _)| (x, b))),
+        (false, true) => Some(axis_pair(b, b, f)?.map(|(x, _)| (a, x))),
+    }
+}
+
 const MAX_ROW: u64 = vg_formula::MAX_ROW;
 const MAX_COL: u64 = vg_formula::MAX_COL;
 
@@ -197,7 +228,7 @@ impl AxisEdit {
     }
 }
 
-fn adjust_kind(k: &RefKind, edit: &RefEdit) -> Adjusted {
+fn adjust_kind(k: &RefKind, edit: &RefEdit, abs_only: bool) -> Adjusted {
     let (rows, ax) = match *edit {
         RefEdit::InsertRows { at, n } => (true, AxisEdit::Insert(at, n)),
         RefEdit::DeleteRows { at, n } => (true, AxisEdit::Delete(at, n)),
@@ -209,7 +240,14 @@ fn adjust_kind(k: &RefKind, edit: &RefEdit) -> Adjusted {
         return Adjusted::Same;
     }
     let max = if rows { MAX_ROW } else { MAX_COL };
-    let pair = |a: Axis, b: Axis| axis_pair(a, b, |lo, hi| ax.apply(lo, hi, max));
+    let pair = |a: Axis, b: Axis| {
+        let f = |lo, hi| ax.apply(lo, hi, max);
+        if abs_only {
+            abs_axis_pair(a, b, f)
+        } else {
+            axis_pair(a, b, f)
+        }
+    };
     let res = match k {
         RefKind::Cell { row, col } => {
             let (a, b) = if rows { (*row, *row) } else { (*col, *col) };
