@@ -220,7 +220,12 @@ impl P<'_> {
             // Intersection: whitespace followed by something that starts a reference operand.
             let starts_operand = matches!(
                 t,
-                Tok::Word(_) | Tok::Sheet(_) | Tok::Sheets(..) | Tok::Struct { .. } | Tok::Op('(')
+                Tok::Word(_)
+                    | Tok::Sheet(_)
+                    | Tok::Sheets(..)
+                    | Tok::ExtSheet { .. }
+                    | Tok::Struct { .. }
+                    | Tok::Op('(')
             ) || (matches!(t, Tok::Num(_)) && self.tok_at(1) == &Tok::Op(':'));
             if self.tok().ws && starts_operand && is_refish(&lhs) {
                 if BP_INTERSECT.0 < min_bp {
@@ -272,6 +277,10 @@ impl P<'_> {
                     Some(e) => Ok(e),
                     None => perr("expected a reference after sheet name", self.pos()),
                 }
+            }
+            Tok::ExtSheet { book, sheet } => {
+                self.bump();
+                self.external(book.clone(), sheet.clone(), tok.start)
             }
             Tok::Sheets(first, last) => {
                 self.bump();
@@ -361,6 +370,41 @@ impl P<'_> {
             return None;
         }
         num_token_row(&t.t, self.src, t)
+    }
+
+    /// The reference after an external prefix: a cell, range, whole rows/columns or (with
+    /// `[1]!` or a sheet) a defined name of the other workbook.
+    fn external(
+        &mut self,
+        book: crate::ExtBook,
+        sheet: Option<String>,
+        start: usize,
+    ) -> Result<Expr, ParseError> {
+        if let Tok::Err(ErrorKind::Ref) = self.peek() {
+            self.bump();
+            return Ok(Expr::Err(ErrorKind::Ref));
+        }
+        let target = match self.ref_atom(sheet.clone(), None)? {
+            Some(Expr::Ref(r)) if sheet.is_some() => crate::ExtTarget::Ref(r.kind),
+            Some(_) => return perr("expected a name after an external workbook", start),
+            None => match self.tok().t.clone() {
+                Tok::Word(w) if !self.call_at(0) && !w.contains('$') => {
+                    self.bump();
+                    crate::ExtTarget::Name(w)
+                }
+                _ => {
+                    return perr(
+                        "expected a reference after an external workbook",
+                        self.pos(),
+                    )
+                }
+            },
+        };
+        Ok(Expr::External(Box::new(crate::ExtRef {
+            book,
+            sheet,
+            target,
+        })))
     }
 
     /// Tries to read a reference atom at the cursor (cell, cell:cell, col:col, row:row), on
@@ -737,7 +781,7 @@ fn optional_param(e: &Expr) -> Option<String> {
 
 fn is_refish(e: &Expr) -> bool {
     match e {
-        Expr::Ref(_) | Expr::Name(_) | Expr::Table(_) => true,
+        Expr::Ref(_) | Expr::External(_) | Expr::Name(_) | Expr::Table(_) => true,
         Expr::Binary(BinOp::Range | BinOp::Intersect | BinOp::Union, _, _) => true,
         Expr::Call { name, .. } => matches!(
             name.as_str(),
@@ -881,6 +925,39 @@ pub(crate) fn sheet_prefix(name: &str) -> String {
     }
 }
 
+/// The prefix of an external reference including the '!': `[1]Sheet1!`, `'[1]My Sheet'!`,
+/// `[1]!`, `[Book2.xlsx]Sheet1!`, `'C:\dir\[Book2.xlsx]Sheet1'!`.
+pub(crate) fn ext_prefix_text(book: &crate::ExtBook, sheet: Option<&str>) -> String {
+    let (dir, inner, plain) = match book {
+        crate::ExtBook::Index(n) => ("", n.to_string(), true),
+        crate::ExtBook::File { dir, name } => (dir.as_str(), name.clone(), !needs_quote(name)),
+    };
+    let sh = sheet.unwrap_or("");
+    // A name in a workbook given by file with a folder: `'C:\dir\Book2.xlsx'!Rate` (the
+    // separator keeps it from reading as a sheet of this workbook).
+    if sheet.is_none() && !dir.is_empty() {
+        return format!("'{}'!", format!("{dir}{inner}").replace('\'', "''"));
+    }
+    let quote = !dir.is_empty() || !plain || (sheet.is_some() && needs_quote(sh));
+    if sheet.is_none() && dir.is_empty() {
+        return format!("[{inner}]!");
+    }
+    if quote {
+        format!("'{}'!", format!("{dir}[{inner}]{sh}").replace('\'', "''"))
+    } else {
+        format!("[{inner}]{sh}!")
+    }
+}
+
+pub(crate) fn print_external(x: &crate::ExtRef) -> String {
+    let mut s = ext_prefix_text(&x.book, x.sheet.as_deref());
+    match &x.target {
+        crate::ExtTarget::Name(n) => s += n,
+        crate::ExtTarget::Ref(kind) => s += &print_ref(&RefExpr::new(None, kind.clone())),
+    }
+    s
+}
+
 pub(crate) fn col_text(a: Axis) -> String {
     format!("{}{}", if a.abs { "$" } else { "" }, col_name(a.idx as u32))
 }
@@ -1001,6 +1078,7 @@ pub(crate) fn print_into(out: &mut String, e: &Expr, d: bool) {
         Expr::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
         Expr::Err(k) => out.push_str(k.as_str()),
         Expr::Ref(r) => out.push_str(&print_ref(r)),
+        Expr::External(x) => out.push_str(&print_external(x)),
         Expr::Table(t) => out.push_str(&t.text),
         Expr::Name(n) => out.push_str(n),
         Expr::Missing => {}

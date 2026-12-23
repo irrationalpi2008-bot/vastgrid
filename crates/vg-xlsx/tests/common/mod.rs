@@ -45,6 +45,8 @@ pub struct Book {
     pub extra_overrides: String,
     pub main_content_type: Option<String>,
     pub sheet_rels: Vec<(usize, String)>,
+    /// Extra `<Relationship>` elements of the workbook part.
+    pub extra_wb_rels: String,
 }
 
 impl Book {
@@ -133,6 +135,7 @@ impl Book {
                 format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{r}</Relationships>"#).into_bytes(),
             ));
         }
+        rels.push_str(&self.extra_wb_rels);
         rels.push_str("</Relationships>");
         ct.push_str(&self.extra_overrides);
         ct.push_str("</Types>");
