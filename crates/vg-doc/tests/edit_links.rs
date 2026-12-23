@@ -91,6 +91,11 @@ fn save_xlsx(doc: &mut Document, path: &Path) {
     let id = doc.save(path, SaveFormat::Xlsx, SaveScope::WholeSheet);
     let r = wait_job(doc, id);
     assert!(matches!(r, JobResult::Saved(_)), "{r:?}");
+    // A whole-workbook save re-opens the saved file as the document's new source, which loads
+    // in the background; a view export is refused until it has. Wait for that condition.
+    wait(doc, "re-opened source loaded", |d| {
+        d.source_formulas_ready()
+    });
 }
 
 fn set(doc: &mut Document, sheet: SheetId, row: u64, col: Col, input: &str) {
@@ -427,7 +432,8 @@ fn untouched_links_stay_byte_identical_when_another_is_updated() {
     // An export of just the current view still carries the links (formulas keep `[n]`).
     let view = dir.join("view.xlsx");
     let id = doc.save(&view, SaveFormat::Xlsx, SaveScope::CurrentView);
-    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let r = wait_job(&mut doc, id);
+    assert!(matches!(r, JobResult::Saved(_)), "{r:?}");
     assert!(raw(&view, "xl/externalLinks/externalLink1.xml").is_some());
     assert_eq!(
         raw(&view, "xl/externalLinks/externalLink2.xml"),

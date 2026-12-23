@@ -27,6 +27,7 @@ use vg_core::{
 };
 use vg_numfmt::Entry;
 
+mod arrays;
 mod autoexpand;
 mod backend;
 mod calc;
@@ -70,6 +71,9 @@ pub enum DocError {
     Core(vg_core::CoreError),
     Parse(String),
     Unsupported(String),
+    /// An edit that would change part of a multi-cell array formula (Ctrl+Shift+Enter), which
+    /// Excel refuses too: change or clear the whole array instead.
+    PartOfArray,
 }
 impl fmt::Display for DocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -77,6 +81,7 @@ impl fmt::Display for DocError {
             DocError::Core(e) => write!(f, "{e}"),
             DocError::Parse(s) => write!(f, "{s}"),
             DocError::Unsupported(s) => write!(f, "unsupported: {s}"),
+            DocError::PartOfArray => write!(f, "You can't change part of an array."),
         }
     }
 }
@@ -330,6 +335,19 @@ fn empty_source() -> Arc<dyn TableSource> {
 }
 
 impl Document {
+    /// How the guards find the file's arrays: published ones, plus (until the file's formulas
+    /// are registered) a cached scan of the source (see `arrays`).
+    pub(crate) fn array_scan(&self) -> arrays::Scan<'_> {
+        if self.source_formulas_ready() {
+            if let Ok(mut c) = self.shared.array_scans.lock() {
+                c.clear();
+            }
+            arrays::Scan(None)
+        } else {
+            arrays::Scan(Some(&self.shared.array_scans))
+        }
+    }
+
     /// By extension + magic. CSV/TSV return immediately (index continues in background).
     pub fn open(path: &Path, notify: Arc<dyn Notifier>) -> Result<Document, DocError> {
         Self::open_with(Arc::new(RealBackend::default()), path, notify)
@@ -397,6 +415,7 @@ impl Document {
                 })
                 .collect();
             DocShared {
+                array_scans: Mutex::new(Default::default()),
                 sheets: RwLock::new(sheets),
                 names: RwLock::new(opened.sheets.iter().map(|(m, _)| m.name.clone()).collect()),
                 calc: Mutex::new(calc),
@@ -619,6 +638,7 @@ impl Document {
                         input: format!("={f}").into(),
                         value: Value::Empty,
                         formula: true,
+                        array: None,
                     }),
                     old_fmt,
                 )
@@ -638,6 +658,7 @@ impl Document {
                 input: input.into(),
                 value,
                 formula,
+                array: None,
             }),
             fmt,
         )
@@ -713,6 +734,7 @@ impl Document {
             let r = st.logical_row(view_row);
             (st.data.clone(), r, st.block_at(r, col).is_some())
         };
+        arrays::guard(&data, self.array_scan(), &[r], col..=col)?;
         let input = &*self.with_link_numbers(&data, (r, col), input)?;
         let appended = self.appended_for(&data, r)?;
         let (new, new_fmt) = self.make_edit(&data, (r, col), input, in_block);
@@ -778,6 +800,10 @@ impl Document {
                 .collect();
             (st.data.clone(), rows, st.blocks.clone())
         };
+        let width = grid.iter().map(|l| l.len()).max().unwrap_or(0) as Col;
+        if width > 0 {
+            arrays::guard(&data, self.array_scan(), &rows, at.1..=at.1 + width - 1)?;
+        }
         let mut appended = data.overlay.appended;
         for &r in &rows {
             appended = appended.max(self.appended_for(&data, r)?);
@@ -847,6 +873,7 @@ impl Document {
         if rows.is_empty() {
             return Ok(());
         }
+        arrays::guard(&data, self.array_scan(), &rows, range.c0..=range.c1)?;
         // Formula blocks inside the cleared area are removed as a whole.
         let contiguous = rows.windows(2).all(|w| w[1] == w[0] + 1);
         let (rmin, rmax) = (rows[0], rows[rows.len() - 1]);
@@ -937,6 +964,15 @@ impl Document {
             };
             (st.data.clone(), identity, top, rows, st.blocks.clone())
         };
+        {
+            // The cells written: the rows below the seed (a filled column writes them all).
+            let written: Vec<Row> = if rows.is_empty() {
+                (top + 1..=top + n).collect()
+            } else {
+                rows.clone()
+            };
+            arrays::guard(&data, self.array_scan(), &written, range.c0..=range.c1)?;
+        }
         let last_needed = if rows.is_empty() {
             top + n
         } else {
@@ -1939,7 +1975,7 @@ impl Document {
                 };
                 for (&(r, c), e) in sh.data().overlay.cells.iter().filter(|(_, e)| e.formula) {
                     let at = CellRef { row: r, col: c };
-                    any |= calc.f.set_formula(id, at, &e.input[1..]).is_ok();
+                    any |= crate::undo::register_edit(&mut calc, id, at, e);
                 }
             }
         }

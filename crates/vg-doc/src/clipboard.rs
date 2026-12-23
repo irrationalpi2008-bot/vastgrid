@@ -69,6 +69,9 @@ pub struct ClipCell {
     typed: bool,
     /// Whether the cell is a spilled (derived) value of a dynamic-array formula.
     spill: SpillPart,
+    /// The cell holds a legacy array formula whose whole range was copied: it keeps its kind
+    /// and extent when pasted or moved.
+    array: Option<crate::overlay::EditArray>,
 }
 
 /// How a copied cell relates to a dynamic-array spill.
@@ -191,6 +194,33 @@ pub struct Clipboard {
     /// Logical source range (cut only; equals the view range since cut needs no view).
     src_range: Option<CellRange>,
     cut: Option<CutInfo>,
+}
+
+/// The legacy array anchored at logical (r, c) when all of it lies in the copied `rows` x
+/// `range` columns. `arrays`: the sheet's multi-cell legacy arrays by anchor (see
+/// `arrays::legacy_arrays`).
+fn whole_array(
+    data: &LogicalTable,
+    arrays: &FxHashMap<Key, Key>,
+    key: Key,
+    rows: &[Row],
+    range: CellRange,
+) -> Option<crate::overlay::EditArray> {
+    let a = match data.edit(key.0, key.1) {
+        Some(e) => e.array.filter(|a| !a.dynamic)?,
+        None => {
+            let l = arrays.get(&key)?;
+            crate::overlay::EditArray {
+                rows: (l.0 - key.0) as u32,
+                cols: l.1 - key.1,
+                dynamic: false,
+            }
+        }
+    };
+    let inside = key.1 >= range.c0
+        && key.1 + a.cols <= range.c1
+        && (0..=u64::from(a.rows)).all(|i| rows.contains(&(key.0 + i)));
+    inside.then_some(a)
 }
 
 fn norm(r: CellRange) -> CellRange {
@@ -345,6 +375,7 @@ impl Clipboard {
                     src: None,
                     typed: false,
                     spill: SpillPart::No,
+                    array: None,
                 });
             }
         }
@@ -401,6 +432,7 @@ impl Clipboard {
                     r1c1: c.formula.clone(),
                     typed,
                     spill: SpillPart::No,
+                    array: None,
                 });
             }
         }
@@ -518,6 +550,8 @@ impl Document {
             (st.data.clone(), rows, st.blocks.clone(), st.view.is_some())
         };
         if cut {
+            // Excel: "You can't change part of an array."
+            crate::arrays::guard(&data, self.array_scan(), &logical, range.c0..=range.c1)?;
             if has_view {
                 return Err(DocError::Unsupported(
                     "cut is not available while the sheet is sorted or filtered (copy instead, \
@@ -540,6 +574,10 @@ impl Document {
             let tables = self.shared.table_text_of(sheet);
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
             let p = self.shared.provider();
+            let arrays: FxHashMap<Key, Key> =
+                crate::arrays::legacy_arrays(&data, self.array_scan())
+                    .into_iter()
+                    .collect();
             let in_rows: Option<rustc_hash::FxHashSet<Row>> =
                 (!data.overlay.spill.map.is_empty()).then(|| logical.iter().copied().collect());
             for &r in &logical {
@@ -641,6 +679,7 @@ impl Document {
                         src: Some(at),
                         typed: true,
                         spill,
+                        array: whole_array(&data, &arrays, (r, c), &logical, range),
                     });
                 }
             }
@@ -724,6 +763,9 @@ impl Document {
             let rows: Vec<Row> = (dest.r0..=dest.r1).map(|r| st.logical_row(r)).collect();
             (st.data.clone(), rows, st.blocks.clone())
         };
+        if mode != PasteMode::Formats {
+            crate::arrays::guard(&data, self.array_scan(), &rows, dest.c0..=dest.c1)?;
+        }
         let mut appended = data.overlay.appended;
         for &r in &rows {
             appended = appended.max(self.appended_for(&data, r)?);
@@ -771,11 +813,18 @@ impl Document {
                     let (new, entry_fmt) = match content(self, cell, at, mode) {
                         Content::Formula(f) => {
                             let input: Arc<str> = format!("={f}").into();
-                            let e = if calc.f.set_formula(sheet, at, &f).is_ok() {
+                            let array = cell.array.filter(|_| cell.formula.is_some());
+                            let ok = match array {
+                                Some(a) => calc.f.set_formula_mode(sheet, at, &f, a.mode(at)),
+                                None => calc.f.set_formula(sheet, at, &f),
+                            }
+                            .is_ok();
+                            let e = if ok {
                                 CellEdit {
                                     input,
                                     value: Value::Empty,
                                     formula: true,
+                                    array,
                                 }
                             } else {
                                 // Unparseable here: kept as text, like paste_tsv.
@@ -783,6 +832,7 @@ impl Document {
                                     value: Value::Text(input.clone()),
                                     input,
                                     formula: false,
+                                    array: None,
                                 }
                             };
                             (Some(e), None)
@@ -792,6 +842,7 @@ impl Document {
                                 input: input.into(),
                                 value,
                                 formula: false,
+                                array: None,
                             }),
                             None,
                         ),
@@ -878,6 +929,14 @@ impl Document {
         if has_view {
             return refuse("cut cells cannot be pasted while the sheet is sorted or filtered");
         }
+        let dest_rows: Vec<Row> = (dest.r0..=dest.r1).collect();
+        crate::arrays::guard_except(
+            &data,
+            self.array_scan(),
+            &dest_rows,
+            dest.c0..=dest.c1,
+            Some(from),
+        )?;
         let appended = self.appended_for(&data, dest.r1)?;
         let names: Vec<String> = self
             .shared
@@ -934,6 +993,7 @@ impl Document {
                         input: format!("={f}").into(),
                         value: cell.value.clone(),
                         formula: true,
+                        array: cell.array,
                     })
                 } else if cell.value == Value::Empty {
                     src_nonempty(r, c).then(CellEdit::cleared)
@@ -945,6 +1005,7 @@ impl Document {
                         },
                         value: cell.value.clone(),
                         formula: false,
+                        array: None,
                     })
                 };
                 let fmt = cell
@@ -991,6 +1052,7 @@ impl Document {
                             input: format!("={f}").into(),
                             value: e.value.clone(),
                             formula: true,
+                            array: e.array,
                         }),
                         old_fmt: fmt.clone(),
                         new_fmt: fmt,

@@ -274,6 +274,7 @@ impl Document {
                         input: format!("={f}").into(),
                         value: Value::Empty,
                         formula: true,
+                        array: None,
                     },
                 );
             }
@@ -303,6 +304,7 @@ impl Document {
                     },
                     value: Value::Text(name.as_str().into()),
                     formula: false,
+                    array: None,
                 },
             );
         }

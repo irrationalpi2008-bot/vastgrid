@@ -114,10 +114,22 @@ pub fn resync(
         }
     }
     for (k, e) in &data.overlay.cells {
-        if e.formula && calc.f.set_formula(sheet, cell(*k), &e.input[1..]).is_ok() {
+        if e.formula && register_edit(calc, sheet, cell(*k), e) {
             calc.any = true;
         }
     }
+}
+
+/// Registers the formula of edit `e` at `at` with the engine, with the array semantics it
+/// carries (a typed formula: the document default). Whether it was accepted.
+pub fn register_edit(calc: &mut Calc, sheet: SheetId, at: CellRef, e: &CellEdit) -> bool {
+    match e.array {
+        Some(a) => calc
+            .f
+            .set_formula_mode(sheet, at, &e.input[1..], a.mode(at)),
+        None => calc.f.set_formula(sheet, at, &e.input[1..]),
+    }
+    .is_ok()
 }
 
 fn cell(key: Key) -> CellRef {
@@ -202,7 +214,7 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
                     crate::source::restore_range(doc, &mut calc, &sh, &data, &blocks, block.range);
                     for c in removed {
                         if let Some(e) = c.old.as_ref().filter(|e| e.formula) {
-                            let _ = calc.f.set_formula(*sheet, cell(c.key), &e.input[1..]);
+                            register_edit(&mut calc, *sheet, cell(c.key), e);
                         }
                     }
                 }
@@ -271,7 +283,7 @@ pub fn set_cells(
         for ((k, e, _), was_formula) in targets.iter().zip(prev) {
             match e {
                 Some(e) if e.formula => {
-                    let _ = calc.f.set_formula(sheet, cell(*k), &e.input[1..]);
+                    register_edit(&mut calc, sheet, cell(*k), e);
                     calc.any = true;
                 }
                 _ => {

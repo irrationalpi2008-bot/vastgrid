@@ -1252,6 +1252,7 @@ impl Scanner {
                     input: format!("={f}").into(),
                     value: Value::Empty,
                     formula: true,
+                    array: None,
                 };
                 return PreEdit::Edit(e, None);
             }
@@ -1264,6 +1265,7 @@ impl Scanner {
             input: input.into(),
             value,
             formula: false,
+            array: None,
         };
         PreEdit::Edit(e, auto)
     }
@@ -1430,6 +1432,9 @@ impl Document {
         let Some(new_text) = pat.replace(&text, replacement) else {
             return Ok(false);
         };
+        // Excel: "You can't change part of an array."
+        let scan = self.array_scan();
+        crate::arrays::guard(&data, scan, &[r], col..=col)?;
         if virt {
             return Err(DocError::Unsupported(
                 "cells of a filled formula column cannot be replaced one by one (undo the fill \
@@ -1440,12 +1445,19 @@ impl Document {
         let in_block = blocks
             .iter()
             .any(|b| b.range.contains(CellRef { row: r, col }));
-        let (new, new_fmt) = self.make_edit(&data, (r, col), &new_text, in_block);
-        if let Some(e) = new.as_ref().filter(|e| e.formula) {
+        let (mut new, new_fmt) = self.make_edit(&data, (r, col), &new_text, in_block);
+        if let Some(e) = new.as_mut().filter(|e| e.formula) {
+            // A single-cell legacy array stays one (not a dynamic array) when its text changes.
+            e.array = crate::arrays::array_at(&data, scan, (r, col));
+            let at = CellRef { row: r, col };
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
-            calc.f
-                .set_formula(sheet, CellRef { row: r, col }, &e.input[1..])
-                .map_err(DocError::Parse)?;
+            match e.array {
+                Some(a) => calc
+                    .f
+                    .set_formula_mode(sheet, at, &e.input[1..], a.mode(at)),
+                None => calc.f.set_formula(sheet, at, &e.input[1..]),
+            }
+            .map_err(DocError::Parse)?;
         }
         let change = Change {
             key: (r, col),
@@ -1602,9 +1614,21 @@ impl Document {
                 Ok(s) => (s.data.clone(), s.blocks.clone()),
                 Err(_) => return JobResult::Failed(poisoned().to_string()),
             };
-            // Pass 1 (no lock): O(1) re-validation and overlay lookups per cell.
+            // Pass 1 (no lock): O(1) re-validation and overlay lookups per cell. Cells in
+            // part of a multi-cell legacy array are skipped (Excel refuses to change them).
+            let scan = self.array_scan();
+            let arrays = crate::arrays::arrays_of(&data, scan, true);
             let mut changes: Vec<Change> = Vec::with_capacity(list.len());
             for c in list {
+                let in_array = arrays.iter().any(|((r0, c0), (r1, c1))| {
+                    (r0, c0) != (r1, c1)
+                        && (*r0..=*r1).contains(&c.row)
+                        && (*c0..=*c1).contains(&c.col)
+                });
+                if in_array {
+                    skipped += 1;
+                    continue;
+                }
                 let key = (c.row, c.col);
                 let at = CellRef {
                     row: c.row,
@@ -1632,7 +1656,19 @@ impl Document {
                         (!src_empty || in_block).then(CellEdit::cleared),
                         old_fmt.clone(),
                     ),
-                    PreEdit::Edit(e, auto) => {
+                    PreEdit::Edit(mut e, auto) => {
+                        if e.formula {
+                            // A single-cell legacy array stays one.
+                            e.array = arrays
+                                .iter()
+                                .find(|(a, l)| a == l && *a == key)
+                                .map(|_| crate::overlay::EditArray {
+                                    rows: 0,
+                                    cols: 0,
+                                    dynamic: false,
+                                })
+                                .or(cur.and_then(|x| x.array).filter(|a| !a.dynamic));
+                        }
                         let fmt = match (&old_fmt, auto) {
                             (Some(o), _) => Some(o.clone()),
                             (None, Some(a))
@@ -1668,7 +1704,7 @@ impl Document {
                             row: ch.key.0,
                             col: ch.key.1,
                         };
-                        let ok = calc.f.set_formula(sheet, at, &e.input[1..]).is_ok();
+                        let ok = crate::undo::register_edit(&mut calc, sheet, at, e);
                         if !ok {
                             skipped += 1;
                         }
