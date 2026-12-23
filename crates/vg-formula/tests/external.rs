@@ -305,7 +305,7 @@ fn display_and_typed_names() {
     );
     assert_eq!(
         display_external("SUM('[2]My Sheet'!A1, [2]!Rate)+Sheet1!A1", &books),
-        "SUM('[Other.xlsx]My Sheet'!A1, [Other.xlsx]!Rate)+Sheet1!A1"
+        "SUM('[Other.xlsx]My Sheet'!A1, 'Other.xlsx'!Rate)+Sheet1!A1"
     );
     // A link the workbook does not have is left as it is.
     assert_eq!(display_external("[9]Sheet1!A1", &books), "[9]Sheet1!A1");
@@ -434,4 +434,133 @@ fn workbook_names_may_point_into_a_link() {
     // Without the link the name cannot be calculated.
     e.set_externals(&[]);
     assert_eq!(e.unsupported(&p, "SUM(Ext)"), Some(Unsupported::Reference));
+}
+
+#[test]
+fn names_in_a_linked_file_display_the_way_excel_does_and_read_back() {
+    let books = [book("file:///C:\\data\\Book2.xlsx"), book("Other.xlsx")];
+    let shown = display_external("[1]!Rate*2+[2]!Rate", &books);
+    assert_eq!(shown, "'C:\\data\\Book2.xlsx'!Rate*2+'Other.xlsx'!Rate");
+    // The shown text parses, prints as it came, and resolves back to the stored form.
+    assert_eq!(rt(&shown), shown);
+    assert_eq!(
+        resolve_external_books(&shown, &books).unwrap(),
+        "[1]!Rate*2+[2]!Rate"
+    );
+    // A sheet-scoped name in the linked book.
+    let shown = display_external("[1]Sheet1!Loc", &books);
+    assert_eq!(rt(&shown), shown);
+    assert_eq!(
+        resolve_external_books(&shown, &books).unwrap(),
+        "[1]Sheet1!Loc"
+    );
+}
+
+#[test]
+fn names_reached_through_a_defined_name_recalculate_when_the_cache_changes() {
+    let p = Prov::default();
+    let mut e = eng(&[book("Book2.xlsx")]);
+    let ext = vg_core::DefinedName {
+        name: "Ext".into(),
+        refers_to: "[1]Sheet1!$A$1".into(),
+        ..Default::default()
+    };
+    e.set_names(&[ext]);
+    assert_eq!(eval(&mut e, &p, "A1", "Ext*2"), n(20.0));
+    let mut b = book("Book2.xlsx");
+    b.sheets[0].cells[0].2 = n(50.0);
+    e.set_externals(&[b]);
+    recalc(&mut e, &p);
+    assert_eq!(e.value(S, at("A1")), Some(n(100.0)));
+}
+
+#[test]
+fn whole_column_reads_of_a_hostile_cache_are_bounded_and_reused() {
+    let p = Prov::default();
+    let mut b = book("Book2.xlsx");
+    // One cell at the very last row of the sheet.
+    b.sheets[0].cells.push((1_048_575, 0, n(1.0)));
+    let mut e = eng(&[b]);
+    let start = std::time::Instant::now();
+    for i in 0..20 {
+        let a1 = format!("C{}", i + 1);
+        let v = eval(&mut e, &p, &a1, "SUM([1]Sheet1!A:D)");
+        assert_eq!(v, Value::Error(ErrorKind::Ref), "refused, not computed");
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    // A normal cache: read, reused, and as long as the cached cells reach.
+    let mut e = eng(&[book("Book2.xlsx")]);
+    for i in 0..20 {
+        assert_eq!(
+            eval(&mut e, &p, &format!("C{}", i + 1), "SUM([1]Sheet1!A:B)"),
+            n(35.0)
+        );
+    }
+    assert_eq!(eval(&mut e, &p, "D1", "SUM([1]Sheet1!A1:C3)"), n(35.0));
+    assert_eq!(eval(&mut e, &p, "D2", "SUM([1]Sheet1!1:2)"), n(35.0));
+}
+
+#[test]
+fn sheet_ranges_into_another_workbook_are_not_supported() {
+    for f in [
+        "'[1]Sheet1:Sheet3'!A1",
+        "'C:\\d\\[Book2.xlsx]Sheet1:Sheet3'!A1:B2",
+    ] {
+        assert!(parse(f, &ctx()).is_err(), "{f}");
+    }
+}
+
+#[test]
+fn spoofing_characters_in_paths_are_refused_or_hidden() {
+    for f in [
+        "'C:\\d\\[Bo\u{202E}ok.xlsx]Sheet1'!A1",
+        "'C:\\d\u{0007}\\[Book.xlsx]Sheet1'!A1",
+        "'[Bo\u{2066}ok.xlsx]Sheet1'!A1",
+        "'C:\\d\u{202E}\\Book.xlsx'!Rate",
+    ] {
+        assert!(parse(f, &ctx()).is_err(), "{f:?}");
+    }
+    // A link whose stored path has such characters is shown as `[n]`.
+    let evil = [book("file:///C:\\da\u{202E}ta\\Boo\u{0001}k.xlsx")];
+    assert_eq!(display_external("[1]Sheet1!A1", &evil), "[1]Sheet1!A1");
+    // And typed text naming such a path is an error, not a lookup.
+    assert!(resolve_external_books("'C:\\d\u{202E}\\[Book.xlsx]Sheet1'!A1", &evil).is_err());
+}
+
+#[test]
+fn reference_questions_use_the_address_not_the_cache() {
+    let p = Prov::default();
+    let mut e = eng(&[book("Book2.xlsx")]);
+    assert_eq!(
+        eval(&mut e, &p, "A1", "ROWS([1]Sheet1!A:A)"),
+        n(1_048_576.0)
+    );
+    assert_eq!(
+        eval(&mut e, &p, "A2", "COLUMNS([1]Sheet1!1:1)"),
+        n(16_384.0)
+    );
+    assert_eq!(eval(&mut e, &p, "A3", "ROWS([1]Sheet1!A2:B9)"), n(8.0));
+    assert_eq!(eval(&mut e, &p, "A4", "COLUMNS([1]Sheet1!A1)"), n(1.0));
+    assert_eq!(
+        eval(&mut e, &p, "A5", "ISREF([1]Sheet1!A1)"),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval(&mut e, &p, "A6", "ISREF([1]Nope!A1)"),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        eval(&mut e, &p, "A7", "ROWS([1]Nope!A1)"),
+        Value::Error(ErrorKind::Ref)
+    );
+    // An unknown sheet never falls back to a workbook-level name of the same name.
+    assert_eq!(
+        eval(&mut e, &p, "A8", "[1]Nope!Rate"),
+        Value::Error(ErrorKind::Ref)
+    );
+    assert_eq!(eval(&mut e, &p, "A9", "[1]!Rate"), n(10.0));
 }

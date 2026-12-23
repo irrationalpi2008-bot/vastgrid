@@ -5,15 +5,18 @@
 //! Nothing here opens the other workbook; the cache is whatever the file stored
 //! ([`vg_core::ExternalBook`]). Cells the cache does not hold read as empty, an unknown book,
 //! sheet or name as `#REF!`.
-use crate::lexer::{lex, Tok};
+use crate::lexer::{has_spoofing_chars, lex, Tok};
 use crate::parse::ext_prefix_text;
 use crate::{Expr, ExtBook, ExtRef, ExtTarget, ParseCtx, RefKind};
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use vg_core::{ArrayVal, Col, ErrorKind, ExternalBook, Row, SheetId, Value};
 
-/// Largest number of cells an external range materialises.
-const MAX_RANGE_CELLS: u64 = 1 << 22;
+/// Largest number of cells an external range materialises as an array: the work of reading a
+/// range of an untrusted file stays bounded (and, memoised, is done once per range).
+const MAX_RANGE_CELLS: u64 = 1 << 20;
+/// Cells of memoised arrays kept per sheet.
+const MAX_MEMO_CELLS: u64 = 1 << 23;
 
 /// A link table as the formula functions of this module take it.
 pub type ExternalLinks = [ExternalBook];
@@ -22,8 +25,9 @@ struct SheetCache {
     /// Lower-case name.
     name: String,
     cells: FxHashMap<(Row, Col), Value>,
-    max_row: Row,
-    max_col: Col,
+    /// Arrays already built for a range (formulas read the same range again and again);
+    /// dropped with the cache. Bounded by [`MAX_MEMO_CELLS`].
+    memo: Mutex<(FxHashMap<RefKind, Value>, u64)>,
 }
 
 struct BookCache {
@@ -50,12 +54,9 @@ impl ExternalReg {
                         let mut c = SheetCache {
                             name: s.name.to_lowercase(),
                             cells: FxHashMap::default(),
-                            max_row: 0,
-                            max_col: 0,
+                            memo: Mutex::default(),
                         };
                         for (r, col, v) in &s.cells {
-                            c.max_row = c.max_row.max(*r);
-                            c.max_col = c.max_col.max(*col);
                             c.cells.insert((*r, *col), v.clone());
                         }
                         c
@@ -78,6 +79,29 @@ impl ExternalReg {
             .is_some_and(|i| i < self.books.len())
     }
 
+    /// The rows and columns the reference spans in the other workbook (what ROWS and COLUMNS
+    /// report), None when its book or sheet is not in the cache or it names a defined name.
+    pub(crate) fn dims(&self, x: &ExtRef) -> Option<(u64, u64)> {
+        let ExtTarget::Ref(kind) = &x.target else {
+            return None;
+        };
+        let ExtBook::Index(n) = &x.book else {
+            return None;
+        };
+        let book = (*n as usize)
+            .checked_sub(1)
+            .and_then(|i| self.books.get(i))?;
+        book.sheet(x.sheet.as_deref()?)?;
+        Some(match kind {
+            RefKind::Cell { .. } => (1, 1),
+            RefKind::Range { r0, c0, r1, c1 } => {
+                (r0.idx.abs_diff(r1.idx) + 1, c0.idx.abs_diff(c1.idx) + 1)
+            }
+            RefKind::Cols { c0, c1 } => (1 << 20, c0.idx.abs_diff(c1.idx) + 1),
+            RefKind::Rows { r0, r1 } => (r0.idx.abs_diff(r1.idx) + 1, 1 << 14),
+        })
+    }
+
     /// The value of an external reference.
     pub(crate) fn resolve(&self, x: &ExtRef) -> Value {
         let err = |k| Value::Error(k);
@@ -97,6 +121,92 @@ impl ExternalReg {
     }
 }
 
+impl SheetCache {
+    /// The cells of `kind`: a single cell as a value, anything larger as an array. Whole
+    /// columns and rows reach as far as the cached cells in them do.
+    fn read(&self, kind: &RefKind) -> Value {
+        let (r0, c0, r1, c1) = match kind {
+            RefKind::Cell { row, col } => {
+                return u32::try_from(col.idx)
+                    .ok()
+                    .and_then(|c| self.cells.get(&(row.idx, c)))
+                    .cloned()
+                    .unwrap_or(Value::Empty)
+            }
+            RefKind::Range { r0, c0, r1, c1 } => (
+                r0.idx.min(r1.idx),
+                c0.idx.min(c1.idx),
+                r0.idx.max(r1.idx),
+                c0.idx.max(c1.idx),
+            ),
+            RefKind::Cols { c0, c1 } => {
+                let (c0, c1) = (c0.idx.min(c1.idx), c0.idx.max(c1.idx));
+                let last = self
+                    .cells
+                    .keys()
+                    .filter(|(_, c)| (c0..=c1).contains(&u64::from(*c)))
+                    .map(|(r, _)| *r)
+                    .max()
+                    .unwrap_or(0);
+                (0, c0, last, c1)
+            }
+            RefKind::Rows { r0, r1 } => {
+                let (r0, r1) = (r0.idx.min(r1.idx), r0.idx.max(r1.idx));
+                let last = self
+                    .cells
+                    .keys()
+                    .filter(|(r, _)| (r0..=r1).contains(r))
+                    .map(|(_, c)| u64::from(*c))
+                    .max()
+                    .unwrap_or(0);
+                (r0, 0, r1, last)
+            }
+        };
+        let (rows, cols) = (r1 - r0 + 1, c1 - c0 + 1);
+        let area = rows.saturating_mul(cols);
+        if area > MAX_RANGE_CELLS {
+            return Value::Error(ErrorKind::Ref);
+        }
+        let memo = self.memo.lock().ok();
+        if let Some(v) = memo.as_ref().and_then(|m| m.0.get(kind)) {
+            return v.clone();
+        }
+        drop(memo);
+        let mut data = vec![Value::Empty; area as usize];
+        if area <= self.cells.len() as u64 {
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    if let Some(v) = u32::try_from(c).ok().and_then(|c| self.cells.get(&(r, c))) {
+                        data[((r - r0) * cols + (c - c0)) as usize] = v.clone();
+                    }
+                }
+            }
+        } else {
+            // Few cached cells in a big range: visit the cells, not the range.
+            for ((r, c), v) in &self.cells {
+                let c = u64::from(*c);
+                if (r0..=r1).contains(r) && (c0..=c1).contains(&c) {
+                    data[((r - r0) * cols + (c - c0)) as usize] = v.clone();
+                }
+            }
+        }
+        let v = Value::Array(Arc::new(ArrayVal {
+            rows: rows as u32,
+            cols: cols as u32,
+            data,
+        }));
+        if let Ok(mut m) = self.memo.lock() {
+            if m.1 + area > MAX_MEMO_CELLS {
+                m.0.clear();
+                m.1 = 0;
+            }
+            m.1 += area;
+            m.0.insert(kind.clone(), v.clone());
+        }
+        v
+    }
+}
+
 impl BookCache {
     fn sheet(&self, name: &str) -> Option<&SheetCache> {
         let l = name.to_lowercase();
@@ -104,60 +214,24 @@ impl BookCache {
     }
 
     fn read(&self, sheet: &str, kind: &RefKind) -> Value {
-        let Some(sh) = self.sheet(sheet) else {
-            return Value::Error(ErrorKind::Ref);
-        };
-        let (r0, c0, r1, c1, single) = match kind {
-            RefKind::Cell { row, col } => (row.idx, col.idx, row.idx, col.idx, true),
-            RefKind::Range { r0, c0, r1, c1 } => (
-                r0.idx.min(r1.idx),
-                c0.idx.min(c1.idx),
-                r0.idx.max(r1.idx),
-                c0.idx.max(c1.idx),
-                false,
-            ),
-            // Whole columns / rows: only what the cache holds can matter.
-            RefKind::Cols { c0, c1 } => {
-                (0, c0.idx.min(c1.idx), sh.max_row, c0.idx.max(c1.idx), false)
-            }
-            RefKind::Rows { r0, r1 } => (
-                r0.idx.min(r1.idx),
-                0,
-                r0.idx.max(r1.idx),
-                u64::from(sh.max_col),
-                false,
-            ),
-        };
-        let get = |r: u64, c: u64| match u32::try_from(c) {
-            Ok(c) => sh.cells.get(&(r, c)).cloned().unwrap_or(Value::Empty),
-            Err(_) => Value::Empty,
-        };
-        if single {
-            return get(r0, c0);
+        match self.sheet(sheet) {
+            Some(sh) => sh.read(kind),
+            None => Value::Error(ErrorKind::Ref),
         }
-        let (rows, cols) = (r1 - r0 + 1, c1 - c0 + 1);
-        if rows.saturating_mul(cols) > MAX_RANGE_CELLS {
-            return Value::Error(ErrorKind::Ref);
-        }
-        let mut data = Vec::with_capacity((rows * cols) as usize);
-        for r in r0..=r1 {
-            for c in c0..=c1 {
-                data.push(get(r, c));
-            }
-        }
-        Value::Array(Arc::new(ArrayVal {
-            rows: rows as u32,
-            cols: cols as u32,
-            data,
-        }))
     }
 
     fn name_value(&self, sheet: Option<&str>, name: &str) -> Value {
         let l = name.to_lowercase();
-        let scope = sheet.and_then(|s| {
-            let sl = s.to_lowercase();
-            self.sheets.iter().position(|x| x.name == sl)
-        });
+        let scope = match sheet {
+            Some(s) => {
+                let sl = s.to_lowercase();
+                match self.sheets.iter().position(|x| x.name == sl) {
+                    Some(i) => Some(i),
+                    None => return Value::Error(ErrorKind::Ref),
+                }
+            }
+            None => None,
+        };
         let def = self
             .names
             .iter()
@@ -209,20 +283,25 @@ pub(crate) fn external_refs(e: &Expr) -> Vec<&ExtRef> {
 
 /// Rewrites the book of every external prefix of `src` with `f`, leaving the rest of the text
 /// (spacing, case, strings) alone. None when the text does not tokenize or `f` gives up.
-fn rewrite_prefixes(src: &str, f: &mut dyn FnMut(&ExtBook) -> Option<ExtBook>) -> Option<String> {
-    let toks = lex(src).ok()?;
+fn rewrite_prefixes(
+    src: &str,
+    f: &mut dyn FnMut(&ExtBook) -> Option<ExtBook>,
+) -> Result<Option<String>, String> {
+    let toks = lex(src).map_err(|e| e.msg)?;
     let mut out = String::with_capacity(src.len() + 16);
     let mut last = 0usize;
     for t in &toks {
         if let Tok::ExtSheet { book, sheet } = &t.t {
-            let nb = f(book)?;
+            let Some(nb) = f(book) else {
+                return Ok(None);
+            };
             out.push_str(&src[last..t.start]);
             out.push_str(&ext_prefix_text(&nb, sheet.as_deref()));
             last = t.end;
         }
     }
     out.push_str(&src[last..]);
-    Some(out)
+    Ok(Some(out))
 }
 
 fn is_dir_char(c: char) -> bool {
@@ -236,19 +315,29 @@ pub fn display_external(src: &str, books: &ExternalLinks) -> String {
     if !src.contains('[') {
         return src.to_string();
     }
-    rewrite_prefixes(src, &mut |b| {
+    let shown = rewrite_prefixes(src, &mut |b| {
         Some(match b {
             ExtBook::Index(n) => match (*n as usize).checked_sub(1).and_then(|i| books.get(i)) {
-                Some(bk) if !bk.file_name().is_empty() => ExtBook::File {
-                    dir: bk.dir().to_string(),
-                    name: bk.file_name().to_string(),
-                },
+                // A path with control or direction-changing characters is not shown.
+                Some(bk)
+                    if !bk.file_name().is_empty()
+                        && !has_spoofing_chars(bk.dir())
+                        && !has_spoofing_chars(bk.file_name()) =>
+                {
+                    ExtBook::File {
+                        dir: bk.dir().to_string(),
+                        name: bk.file_name().to_string(),
+                    }
+                }
                 _ => b.clone(),
             },
             other => other.clone(),
         })
-    })
-    .unwrap_or_else(|| src.to_string())
+    });
+    match shown {
+        Ok(Some(s)) => s,
+        _ => src.to_string(),
+    }
 }
 
 /// The inverse of [`display_external`], for text the user typed: every book given by file
@@ -256,7 +345,7 @@ pub fn display_external(src: &str, books: &ExternalLinks) -> String {
 /// the link's). `Err` names the first file the workbook has no link to: typing a formula
 /// never creates a link.
 pub fn resolve_external_books(src: &str, books: &ExternalLinks) -> Result<String, String> {
-    if !src.contains('[') {
+    if !src.contains('[') && !src.contains('!') {
         return Ok(src.to_string());
     }
     let mut missing: Option<String> = None;
@@ -268,7 +357,7 @@ pub fn resolve_external_books(src: &str, books: &ExternalLinks) -> Result<String
                 bk.file_name().eq_ignore_ascii_case(name)
                     && (dir.is_empty()
                         || norm(bk.dir()).trim_end_matches('\\')
-                            == norm(dir).trim_end_matches(is_dir_char))
+                            == norm(dir).trim_end_matches('\\'))
             });
             match hit {
                 Some(i) => Some(ExtBook::Index(i as u32 + 1)),
@@ -278,7 +367,7 @@ pub fn resolve_external_books(src: &str, books: &ExternalLinks) -> Result<String
                 }
             }
         }
-    });
+    })?;
     match (out, missing) {
         (Some(s), _) => Ok(s),
         (None, Some(m)) => Err(format!("this workbook has no link to '{m}'")),

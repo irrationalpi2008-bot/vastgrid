@@ -943,10 +943,42 @@ impl<'a> Ev<'a> {
         av
     }
 
+    fn external_query(&self, name: &str, x: &crate::ExtRef) -> Value {
+        let Some(reg) = self.externals else {
+            return if name == "ISREF" {
+                Value::Bool(false)
+            } else {
+                verr(ErrorKind::Ref)
+            };
+        };
+        let dims = reg.dims(x);
+        match (name, dims) {
+            ("ISREF", d) => Value::Bool(
+                d.is_some()
+                    || (matches!(x.target, crate::ExtTarget::Name(_))
+                        && !matches!(reg.resolve(x), Value::Error(_))),
+            ),
+            ("ROWS", Some((r, _))) => Value::Number(r as f64),
+            ("COLUMNS", Some((_, c))) => Value::Number(c as f64),
+            _ => match reg.resolve(x) {
+                Value::Error(k) => verr(k),
+                Value::Array(a) => {
+                    Value::Number(if name == "ROWS" { a.rows } else { a.cols } as f64)
+                }
+                _ => Value::Number(1.0),
+            },
+        }
+    }
+
     fn call(&self, name: &str, args: &[Expr], sc: bool) -> R {
         let name = strip_fn_prefix(name);
         if let Some(r) = self.call_bound(name, args, sc) {
             return r;
+        }
+        // Reference queries about an external reference answer from its address, not from
+        // the cells the cache holds.
+        if let ([Expr::External(x)], "ROWS" | "COLUMNS" | "ISREF") = (args, name) {
+            return R::V(self.external_query(name, x));
         }
         match name {
             "IF" => return self.f_if(args, sc),

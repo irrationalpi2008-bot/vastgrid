@@ -362,7 +362,6 @@ impl P<'_> {
         num_token_row(&t.t, self.src, t)
     }
 
-    /// Tries to read a reference atom at the cursor (cell, cell:cell, col:col, row:row).
     /// The reference after an external prefix: a cell, range, whole rows/columns or (with
     /// `[1]!` or a sheet) a defined name of the other workbook.
     fn external(
@@ -398,6 +397,7 @@ impl P<'_> {
         })))
     }
 
+    /// Tries to read a reference atom at the cursor (cell, cell:cell, col:col, row:row).
     fn ref_atom(&mut self, sheet: Option<String>) -> Result<Option<Expr>, ParseError> {
         let t0 = self.tok().clone();
         let colon_next = self.tok_at(1) == &Tok::Op(':') && !self.toks[self.i + 1].ws;
@@ -896,6 +896,10 @@ pub(crate) fn ext_prefix_text(book: &crate::ExtBook, sheet: Option<&str>) -> Str
         crate::ExtBook::File { dir, name } => (dir.as_str(), name.clone(), !needs_quote(name)),
     };
     let sh = sheet.unwrap_or("");
+    // A name in a workbook given by file: `'C:\dir\Book2.xlsx'!Rate`.
+    if let (None, crate::ExtBook::File { dir, name }) = (sheet, book) {
+        return format!("'{}'!", format!("{dir}{name}").replace('\'', "''"));
+    }
     let quote = !dir.is_empty() || !plain || (sheet.is_some() && needs_quote(sh));
     if sheet.is_none() && dir.is_empty() {
         return format!("[{inner}]!");

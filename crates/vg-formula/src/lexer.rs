@@ -128,11 +128,8 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             if s.is_empty() {
                 return Err(err("empty sheet name", start));
             }
-            match split_ext_quoted(&s) {
-                Some((book, sheet)) => Tok::ExtSheet {
-                    book,
-                    sheet: Some(sheet),
-                },
+            match split_ext_quoted(&s).map_err(|m| err(m, start))? {
+                Some((book, sheet)) => Tok::ExtSheet { book, sheet },
                 None => Tok::Sheet(s),
             }
         } else if c == '#' {
@@ -197,7 +194,10 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                 }
             } else if b.get(i) == Some(&b'!') {
                 i += 1;
-                Tok::Sheet(w.to_string())
+                match file_prefix(w) {
+                    Some(book) => Tok::ExtSheet { book, sheet: None },
+                    None => Tok::Sheet(w.to_string()),
+                }
             } else {
                 Tok::Word(w.to_string())
             }
@@ -241,8 +241,6 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
     Ok(out)
 }
 
-/// End (exclusive) of the bracket group starting with the `[` at `i`, nested groups included;
-/// `'` escapes the character after it (`[Price '[USD']]`). None when it is not closed.
 /// The book of an external reference from the text in its brackets (and the directory
 /// before them): a plain number is the link's position, anything else a file name.
 fn ext_book(dir: &str, body: &str) -> crate::ExtBook {
@@ -257,22 +255,62 @@ fn ext_book(dir: &str, body: &str) -> crate::ExtBook {
     }
 }
 
-/// `dir[book]sheet` from inside a quoted sheet prefix (Excel never allows `[` or `]` in a
-/// sheet name, so a bracket group means an external reference).
-fn split_ext_quoted(s: &str) -> Option<(crate::ExtBook, String)> {
-    let open = s.find('[')?;
-    let close = open + s[open..].find(']')?;
-    let sheet = &s[close + 1..];
-    if sheet.is_empty() || sheet.contains(['[', ']']) {
+/// Characters that let a path in a formula pretend to be something else: control characters
+/// (C0, DEL, C1) and the bidirectional overrides, embeddings, isolates and marks.
+pub(crate) fn has_spoofing_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                | '\u{200E}' | '\u{200F}' | '\u{061C}')
+    })
+}
+
+const BOOK_EXTENSIONS: [&str; 5] = [".xlsx", ".xlsm", ".xlsb", ".xls", ".csv"];
+
+/// `Book2.xlsx` / `C:\dir\Book2.xlsx` (no sheet, the prefix of a name in that workbook).
+fn file_prefix(path: &str) -> Option<crate::ExtBook> {
+    let lower = path.to_ascii_lowercase();
+    if !BOOK_EXTENSIONS.iter().any(|e| lower.ends_with(e)) || has_spoofing_chars(path) {
         return None;
     }
-    Some((ext_book(&s[..open], &s[open + 1..close]), sheet.to_string()))
+    let cut = path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let name = &path[cut..];
+    (!name.is_empty()).then(|| crate::ExtBook::File {
+        dir: path[..cut].to_string(),
+        name: name.to_string(),
+    })
+}
+
+/// A quoted sheet prefix that names another workbook: `dir[book]sheet` (Excel never allows
+/// `[` or `]` in a sheet name) or the bare file `dir\book.xlsx` of a name (`sheet` None).
+/// `Ok(None)`: an ordinary sheet name. A sheet range (`[1]A:B`, a 3D reference into another
+/// workbook) and spoofing characters are errors.
+type ExtQuoted = Option<(crate::ExtBook, Option<String>)>;
+fn split_ext_quoted(s: &str) -> Result<ExtQuoted, &'static str> {
+    let Some(open) = s.find('[') else {
+        return Ok(file_prefix(s).map(|b| (b, None)));
+    };
+    let Some(close) = s[open..].find(']').map(|i| open + i) else {
+        return Ok(None);
+    };
+    let sheet = &s[close + 1..];
+    if sheet.contains(['[', ']']) {
+        return Ok(None);
+    }
+    if has_spoofing_chars(s) {
+        return Err("control or direction-changing characters in an external workbook path");
+    }
+    if sheet.contains(':') {
+        return Err("3D references into another workbook are not supported");
+    }
+    let sheet = (!sheet.is_empty()).then(|| sheet.to_string());
+    Ok(Some((ext_book(&s[..open], &s[open + 1..close]), sheet)))
 }
 
 /// An unquoted external prefix after the bracket group `body` that ends at `end`:
 /// `[1]Sheet1!` or `[1]!`. Returns the token and the offset after the `!`.
 fn ext_prefix(src: &str, body: &str, end: usize) -> Option<(Tok, usize)> {
-    if body.is_empty() || body.contains(['[', ']', '\'']) {
+    if body.is_empty() || body.contains(['[', ']', '\'']) || has_spoofing_chars(body) {
         return None;
     }
     let b = src.as_bytes();
@@ -296,6 +334,8 @@ fn ext_prefix(src: &str, body: &str, end: usize) -> Option<(Tok, usize)> {
     None
 }
 
+/// End (exclusive) of the bracket group starting with the `[` at `i`, nested groups included;
+/// `'` escapes the character after it (`[Price '[USD']]`). None when it is not closed.
 pub(crate) fn bracket_end(src: &str, i: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut it = src[i..].char_indices();

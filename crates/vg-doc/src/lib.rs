@@ -2114,10 +2114,6 @@ struct Parked {
     xlsx: Option<Arc<vg_xlsx::XlsxBook>>,
 }
 
-/// What of the opened file's comments and conditional formats a save may carry over, given per
-/// sheet whether its rows or columns were inserted/deleted. A conditional format of an
-/// untouched sheet can still mention a moved sheet (`=A!$B$5>0`), so once any sheet moved those
-/// that mention another sheet go too.
 /// The workbooks external references of the opened file point into.
 fn external_books_of(opened: &Opened) -> Vec<vg_core::ExternalBook> {
     opened
@@ -2127,6 +2123,10 @@ fn external_books_of(opened: &Opened) -> Vec<vg_core::ExternalBook> {
         .unwrap_or_default()
 }
 
+/// What of the opened file's comments and conditional formats a save may carry over, given per
+/// sheet whether its rows or columns were inserted/deleted. A conditional format of an
+/// untouched sheet can still mention a moved sheet (`=A!$B$5>0`), so once any sheet moved those
+/// that mention another sheet go too.
 fn filter_kept(kept: &vg_xlsx::KeptParts, edited: &[bool]) -> vg_xlsx::KeptParts {
     let k = kept.retain_sheets(|i| edited.get(i).is_some_and(|e| !e));
     if edited.iter().any(|e| *e) {

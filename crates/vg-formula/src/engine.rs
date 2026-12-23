@@ -1609,14 +1609,35 @@ impl EngineImpl {
     pub(crate) fn set_externals(&mut self, books: &[vg_core::ExternalBook]) {
         self.externals = crate::external::ExternalReg::new(books);
         self.version += 1;
+        // Formulas with an external reference, and those that reach one through a defined
+        // name.
         let users: Vec<(SheetId, CellRef)> = self
             .cells
             .iter()
-            .filter(|(_, fc)| !crate::external::external_refs(&fc.expr).is_empty())
+            .filter(|(k, fc)| {
+                !crate::external::external_refs(&fc.expr).is_empty()
+                    || self.name_users.contains(&Node::Cell(**k))
+            })
             .map(|(k, _)| *k)
             .collect();
         for k in users {
             self.dirty_cell(k);
+        }
+        for i in 0..self.blocks.len() {
+            let Some(Some(b)) = self.blocks.get_mut(i) else {
+                continue;
+            };
+            if crate::external::external_refs(&b.expr).is_empty()
+                && !self.name_users.contains(&Node::Block(i as u32))
+            {
+                continue;
+            }
+            b.deps_known = false;
+            b.stale.set(true);
+            b.cache.borrow_mut().clear();
+            let (sheet, range) = (b.sheet, b.range);
+            self.changed.push((sheet, range));
+            self.propagate(sheet, range);
         }
     }
 
