@@ -823,12 +823,17 @@ impl Scanner {
                                 continue;
                             }
                             let repl = match replacing {
-                                Some(with) if !virt => self.pat.replace(t, with).map(|n| {
-                                    let edit = cc.data.edit(r, col);
-                                    let old = edit.map(|e| (e.input.clone(), e.formula));
-                                    let pre = self.pre_edit(cc.data, r, col, &n, edit.is_some());
-                                    Box::new(Repl { old, pre })
-                                }),
+                                Some(with) if !virt => self
+                                    .pat
+                                    .replace(t, with)
+                                    .filter(|n| crate::text_too_long(n).is_none())
+                                    .map(|n| {
+                                        let edit = cc.data.edit(r, col);
+                                        let old = edit.map(|e| (e.input.clone(), e.formula));
+                                        let pre =
+                                            self.pre_edit(cc.data, r, col, &n, edit.is_some());
+                                        Box::new(Repl { old, pre })
+                                    }),
                                 _ => None,
                             };
                             hits.push(Hit {
@@ -1430,6 +1435,7 @@ impl Document {
         let Some(new_text) = pat.replace(&text, replacement) else {
             return Ok(false);
         };
+        crate::check_cell_text(&new_text)?;
         if virt {
             return Err(DocError::Unsupported(
                 "cells of a filled formula column cannot be replaced one by one (undo the fill \

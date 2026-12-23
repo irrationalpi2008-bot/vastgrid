@@ -3738,6 +3738,7 @@ dependencies = [
  "vg-core",
  "vg-doc",
  "vg-grid",
+ "zip",
 ]
 
 [[package]]

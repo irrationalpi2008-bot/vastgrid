@@ -67,6 +67,22 @@ pub trait TableSource: Send + Sync {
     fn info(&self) -> TableInfo;
     fn header(&self, col: Col) -> Cow<'_, str>;
     /// Cheap sampled column type guess (alignment / sort defaults).
+    /// Notes about data this source changed while reading it (for instance text cut to a
+    /// cell's 32,767 characters). May grow as more of the file is read; empty for most
+    /// sources.
+    fn read_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether any cell of this source holds rich text (formatted runs) that
+    /// [`TableSource::rich_text`] can return. Lets a writer skip the per-cell lookups.
+    fn has_rich_text(&self) -> bool {
+        false
+    }
+    /// The formatted runs of the text cell at (`row`, `col`) as the inner XML of a shared
+    /// string item (`<r><rPr>…</rPr><t>…</t></r>…`), when the file stored it as rich text.
+    fn rich_text(&self, _row: Row, _col: Col) -> Option<Arc<str>> {
+        None
+    }
     fn col_hint(&self, _col: Col) -> ColType {
         ColType::Mixed
     }
@@ -142,7 +158,43 @@ pub trait TableSource: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct SheetMeta {
     pub name: String,
+    /// Not shown in the tab strip (`state="hidden"` or `"veryHidden"`). Excel lists these
+    /// in its Unhide dialog unless `very_hidden` is also set.
     pub hidden: bool,
+    /// `state="veryHidden"`: only reachable by code, never offered for unhiding. Implies
+    /// `hidden`; kept apart so a save writes the state back exactly.
+    pub very_hidden: bool,
+}
+
+impl SheetMeta {
+    /// A visible sheet called `name`.
+    pub fn visible(name: impl Into<String>) -> SheetMeta {
+        SheetMeta {
+            name: name.into(),
+            hidden: false,
+            very_hidden: false,
+        }
+    }
+
+    /// The sheet's visibility state.
+    pub fn state(&self) -> SheetState {
+        match (self.hidden, self.very_hidden) {
+            (_, true) => SheetState::VeryHidden,
+            (true, false) => SheetState::Hidden,
+            (false, false) => SheetState::Visible,
+        }
+    }
+}
+
+/// A sheet's `state` attribute in `workbook.xml`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SheetState {
+    #[default]
+    Visible,
+    /// Hidden, but listed by Excel's Unhide command.
+    Hidden,
+    /// Hidden and never listed by Unhide.
+    VeryHidden,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -520,6 +572,20 @@ impl<'a> OutCell<'a> {
 /// What writers consume: vg-doc implements this over (source + edit overlay + view + formulas).
 pub trait SheetFeed: Send + Sync {
     fn name(&self) -> &str;
+    /// Visibility written to the workbook (`state` attribute); XLSX only.
+    fn state(&self) -> SheetState {
+        SheetState::Visible
+    }
+    /// Whether [`SheetFeed::rich_text`] may return something.
+    fn has_rich_text(&self) -> bool {
+        false
+    }
+    /// The rich-text runs (see [`TableSource::rich_text`]) of the cell the feed gave as output
+    /// row `row` (the number passed to `for_each_row`'s callback), column `col`; None for a
+    /// cell the user edited or that never held rich text.
+    fn rich_text(&self, _row: Row, _col: Col) -> Option<Arc<str>> {
+        None
+    }
     fn cols(&self) -> Col;
     fn rows(&self) -> u64;
     fn header(&self) -> Option<Vec<String>> {

@@ -77,6 +77,8 @@ pub(crate) struct SstTable {
     /// The book's own stop signal for the parser (set when the open fails or nobody can read
     /// the book any more), separate from the caller's `Cancel`, which the caller may share.
     abort: Cancel,
+    /// Formatted runs of the rich strings (see `crate::rich`).
+    pub rich: crate::rich::RichTable,
 }
 
 impl SstTable {
@@ -89,6 +91,7 @@ impl SstTable {
             }),
             cv: Condvar::new(),
             abort: Cancel::new(),
+            rich: crate::rich::RichTable::default(),
         }
     }
 
@@ -290,6 +293,18 @@ impl<'a> BlockSink<'a> {
 }
 
 impl SstSink for BlockSink<'_> {
+    fn rich(&mut self, runs: Option<&str>) {
+        let idx = self.table.len() + self.ends.len();
+        match runs.and_then(|r| self.table.rich.add(r)) {
+            Some(id) => self.table.rich.set_sst(idx as u32, id),
+            None => {
+                if runs.is_none() {
+                    self.table.rich.note_dropped();
+                }
+            }
+        }
+    }
+
     fn push(&mut self, s: &str) -> Result<bool> {
         self.text.push_str(s);
         self.ends.push(self.text.len());
