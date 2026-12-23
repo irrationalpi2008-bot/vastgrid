@@ -181,6 +181,8 @@ const TEXT: &[&str] = &[
     "MIDB",
     "NUMBERVALUE",
     "PROPER",
+    "REGEXREPLACE",
+    "REGEXTEST",
     "REPLACE",
     "REPLACEB",
     "REPT",

@@ -17,6 +17,7 @@ pub mod info;
 pub mod logical;
 pub mod lookup;
 pub mod math;
+pub mod regexfn;
 pub mod stat;
 pub mod statdist;
 pub mod text;
@@ -29,6 +30,7 @@ pub fn default_registry() -> Registry {
     math::register(&mut r);
     stat::register(&mut r);
     text::register(&mut r);
+    regexfn::register(&mut r);
     logical::register(&mut r);
     info::register(&mut r);
     datetime::register(&mut r);

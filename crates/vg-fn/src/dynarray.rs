@@ -66,6 +66,7 @@ pub fn register(r: &mut Registry) {
     reg(r, "VSTACK", 1, 255, ARR, "_xlfn.VSTACK", vstack);
     reg(r, "HSTACK", 1, 255, ARR, "_xlfn.HSTACK", hstack);
     reg(r, "TAKE", 2, 3, ARR, "_xlfn.TAKE", take);
+    reg(r, "TRIMRANGE", 1, 3, ARR, "_xlfn.TRIMRANGE", trimrange);
     reg(r, "DROP", 2, 3, ARR, "_xlfn.DROP", drop_fn);
     reg(r, "CHOOSECOLS", 2, 255, ARR, "_xlfn.CHOOSECOLS", choosecols);
     reg(r, "CHOOSEROWS", 2, 255, ARR, "_xlfn.CHOOSEROWS", chooserows);
@@ -638,6 +639,54 @@ fn take(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     done(take_drop(c, args, true))
 }
 
+/// TRIMRANGE(range, [trim_rows = 3], [trim_cols = 3]): removes blank (empty-cell) rows / columns
+/// from the edges: 0 none, 1 leading, 2 trailing, 3 both. Returns the trimmed values as an array
+/// (the `.:.` reference operators are not supported); an all-blank range gives #REF!. Blank rows
+/// below a whole-column reference's used range are not materialised even with trailing trimming
+/// off. Unverified: the all-blank result.
+fn trimrange(c: &CallCtx<'_>, args: &[Arg]) -> Value {
+    done(trim_range(c, args))
+}
+
+fn trim_range(c: &CallCtx<'_>, args: &[Arg]) -> R<Value> {
+    let mode = |i: usize| -> R<u8> {
+        match opt_int(c, args, i)? {
+            None => Ok(3),
+            Some(x) if (0.0..=3.0).contains(&x) => Ok(x as u8),
+            Some(_) => Err(ErrorKind::Value),
+        }
+    };
+    let (tr, tc) = (mode(1)?, mode(2)?);
+    let g = grid(c, &args[0])?;
+    let blank = |v: &Value| matches!(v, Value::Empty);
+    let row_blank = |r: usize| g.row(r).iter().all(blank);
+    let col_blank = |col: usize| (0..g.rows).all(|r| blank(&g.row(r)[col]));
+    let first_row = (0..g.rows).find(|&r| !row_blank(r)).ok_or(ErrorKind::Ref)?;
+    let last_row = (0..g.rows)
+        .rev()
+        .find(|&r| !row_blank(r))
+        .ok_or(ErrorKind::Ref)?;
+    let first_col = (0..g.cols).find(|&k| !col_blank(k)).ok_or(ErrorKind::Ref)?;
+    let last_col = (0..g.cols)
+        .rev()
+        .find(|&k| !col_blank(k))
+        .ok_or(ErrorKind::Ref)?;
+    let r0 = if tr & 1 != 0 { first_row } else { 0 };
+    let r1 = if tr & 2 != 0 { last_row } else { g.rows - 1 };
+    let c0 = if tc & 1 != 0 { first_col } else { 0 };
+    let c1 = if tc & 2 != 0 { last_col } else { g.cols - 1 };
+    let mut data = Vec::with_capacity((r1 - r0 + 1) * (c1 - c0 + 1));
+    for r in r0..=r1 {
+        data.extend_from_slice(&g.row(r)[c0..=c1]);
+    }
+    Ok(Grid {
+        rows: r1 - r0 + 1,
+        cols: c1 - c0 + 1,
+        data,
+    }
+    .into_value())
+}
+
 fn drop_fn(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     done(take_drop(c, args, false))
 }
@@ -1095,6 +1144,42 @@ mod tests {
         assert_eq!(grid(&v), (2, 2, vec![vn(1.0), vn(2.0), vn(3.0), na()]));
         let v = m.call("HSTACK", &[Arg::Val(nums(&[&[1.0], &[2.0]])), n(3.0)]);
         assert_eq!(grid(&v), (2, 2, vec![vn(1.0), vn(3.0), vn(2.0), na()]));
+    }
+
+    #[test]
+    fn trimrange_edges() {
+        // A2:C5 holds data in B3:B4 and C4 only.
+        let mut m = Mock::new();
+        m.set("B3", vn(1.0)).set("B4", vn(2.0)).set("C4", vn(3.0));
+        let a = r("A1:D6");
+        let v = m.call("TRIMRANGE", &[a.clone()]);
+        assert_eq!(
+            v,
+            arrv(vec![vec![vn(1.0), Value::Empty], vec![vn(2.0), vn(3.0)]])
+        );
+        // Trim only leading rows / only trailing columns.
+        let v = m.call("TRIMRANGE", &[a.clone(), n(1.0), n(0.0)]);
+        let (rows, cols, _) = grid(&v);
+        assert_eq!((rows, cols), (4, 4));
+        let v = m.call("TRIMRANGE", &[a.clone(), n(0.0), n(2.0)]);
+        let (rows, cols, _) = grid(&v);
+        assert_eq!((rows, cols), (6, 3));
+        // Omitted mode arguments default to trimming both ends.
+        let v = m.call("TRIMRANGE", &[a.clone(), Arg::Missing, n(2.0)]);
+        let (rows, cols, _) = grid(&v);
+        assert_eq!((rows, cols), (2, 3));
+        assert_eq!(
+            m.call("TRIMRANGE", &[a.clone(), n(4.0)]),
+            ve(ErrorKind::Value)
+        );
+        assert_eq!(m.call("TRIMRANGE", &[r("F1:G3")]), ve(ErrorKind::Ref));
+        // Whole-column reference with trailing blanks beyond the used range.
+        let v = m.call("TRIMRANGE", &[r("A:C")]);
+        assert_eq!(grid(&v).0, 2);
+        // Text "" is not blank.
+        m.set("E1", vt(""));
+        let v = m.call("TRIMRANGE", &[r("E1:F2")]);
+        assert_eq!(grid(&v).0, 1);
     }
 
     #[test]
