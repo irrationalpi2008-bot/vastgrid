@@ -4,7 +4,8 @@ use crate::book::MAX_TEXT_BYTES;
 use crate::budget::{BudgetStop, ESTIMATE_PER_CELL, ESTIMATE_PER_FORMULA, RESERVE_STEP};
 use crate::datefmt::iso8601_to_serial;
 use crate::keep::{Capture, RawCapture, CF_STOP, MAX_CF_BYTES};
-use crate::opc::{xml_err, xml_reader, Package};
+use crate::opc::{xml_err, Package};
+use crate::scan::{Pipe, Scanner};
 use crate::reader::BookShared;
 use crate::shift::{shared_formula_shift, strip_xlfn};
 use crate::sst::Lookup;
@@ -12,6 +13,7 @@ use crate::store::{unkey, Cell, FormulaRef, SheetData, StringPool, CHUNK, EMPTY}
 use crate::util::{decode_text, parse_cell_ref, utf16_len};
 use parking_lot::{Condvar, Mutex, RwLock};
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::io::Read;
@@ -548,7 +550,8 @@ fn load(sheet: &Arc<XlsxSheet>, part: &str) -> Result<Option<BudgetStop>> {
         }));
     }
     let mut p = Parser::new(sheet);
-    p.run(r)
+    // Inflate on its own thread so decompression overlaps with parsing.
+    std::thread::scope(|sc| p.run(Pipe::spawn(sc, r)))
 }
 
 /// Why the parser stopped early: an error, or the memory budget (a clean truncation).
@@ -702,6 +705,24 @@ fn parse_range_ref(v: &[u8]) -> Option<(u32, u32, u32, u32)> {
     Some((r1 as u32, c1, r2 as u32, c2))
 }
 
+/// `t` attribute of a cell.
+fn cell_type(v: &[u8]) -> CellT {
+    match v {
+        b"s" => CellT::S,
+        b"str" => CellT::Str,
+        b"b" => CellT::B,
+        b"e" => CellT::E,
+        b"inlineStr" => CellT::Inline,
+        b"d" => CellT::D,
+        _ => CellT::N,
+    }
+}
+
+/// An I/O error from the input, in the shape `xml_err` gives quick-xml's.
+fn io_err(e: std::io::Error) -> Stop {
+    xml_err(quick_xml::Error::Io(Arc::new(e))).into()
+}
+
 fn attr_u32(v: &[u8]) -> Option<u32> {
     if v.is_empty() || v.len() > 10 {
         return None;
@@ -834,63 +855,158 @@ impl<'a> Parser<'a> {
     }
 
     fn parse<R: Read>(&mut self, r: R) -> PResult {
-        let mut x = xml_reader(r);
-        let mut buf = Vec::with_capacity(1 << 12);
+        let mut sc = Scanner::new(r);
         loop {
-            let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
-            if self.cf_cap.is_some() {
-                // An abandoned capture (malformed or truncated input) falls through: the event
-                // that ended it is handled like any other, so nothing after it is missed.
-                if self.cf_event(&ev) != Capture::Abort {
-                    buf.clear();
-                    continue;
+            // Fast path: the common cell element is recognised directly in the buffer.
+            if self.cf_cap.is_none() && !self.in_cell && self.cap == Cap::None {
+                let w = sc.window().map_err(io_err)?;
+                if w.starts_with(b"<c ") {
+                    if let Some(n) = self.fast_cell(w)? {
+                        sc.consume(n);
+                        continue;
+                    }
                 }
             }
-            match ev {
-                Event::Start(ref e)
-                    if self.ext_depth == 0
-                        && e.local_name().as_ref() == b"conditionalFormatting" =>
-                {
-                    let mut c = RawCapture::new(MAX_CF_BYTES, CF_STOP);
-                    c.feed(&ev);
-                    self.cf_cap = Some(c);
-                }
-                Event::Start(ref e) => self.start(e, false)?,
-                Event::Empty(ref e) => self.start(e, true)?,
-                Event::End(ref e) => {
-                    let ln = e.local_name();
-                    match ln.as_ref() {
-                        b"v" | b"f" => self.cap = Cap::None,
-                        b"t" => {
-                            if self.cap == Cap::IsT {
-                                self.cap = Cap::None
-                            }
+            // Everything else goes through quick-xml, one unit at a time, so its handling of
+            // entities, CDATA, namespaces and malformed input is unchanged.
+            let Some(unit) = sc.next_unit().map_err(io_err)? else {
+                return Ok(());
+            };
+            let mut x = Reader::from_reader(sc.slice(unit));
+            let c = x.config_mut();
+            c.trim_text(false);
+            c.check_end_names = false;
+            c.check_comments = false;
+            // Each unit is read by a fresh reader, so it has no open start tags to match.
+            c.allow_unmatched_ends = true;
+            let ev = x.read_event().map_err(xml_err)?;
+            self.event(ev)?;
+        }
+    }
+
+    /// Handles one XML event.
+    fn event(&mut self, ev: Event<'_>) -> PResult {
+        if self.cf_cap.is_some() {
+            // An abandoned capture (malformed or truncated input) falls through: the event
+            // that ended it is handled like any other, so nothing after it is missed.
+            if self.cf_event(&ev) != Capture::Abort {
+                return Ok(());
+            }
+        }
+        match ev {
+            Event::Start(ref e)
+                if self.ext_depth == 0 && e.local_name().as_ref() == b"conditionalFormatting" =>
+            {
+                let mut c = RawCapture::new(MAX_CF_BYTES, CF_STOP);
+                c.feed(&ev);
+                self.cf_cap = Some(c);
+            }
+            Event::Start(ref e) => self.start(e, false)?,
+            Event::Empty(ref e) => self.start(e, true)?,
+            Event::End(ref e) => {
+                let ln = e.local_name();
+                match ln.as_ref() {
+                    b"v" | b"f" => self.cap = Cap::None,
+                    b"t" => {
+                        if self.cap == Cap::IsT {
+                            self.cap = Cap::None
                         }
-                        b"rPh" => self.rph = self.rph.saturating_sub(1),
-                        b"extLst" => self.ext_depth = self.ext_depth.saturating_sub(1),
-                        b"c" => self.end_cell()?,
-                        b"row" => self.end_row()?,
-                        _ => {}
                     }
+                    b"rPh" => self.rph = self.rph.saturating_sub(1),
+                    b"extLst" => self.ext_depth = self.ext_depth.saturating_sub(1),
+                    b"c" => self.end_cell()?,
+                    b"row" => self.end_row()?,
+                    _ => {}
                 }
-                Event::Text(ref t) => {
-                    if self.cap != Cap::None {
-                        self.push_text(t.as_ref());
-                    }
-                }
-                Event::CData(ref t) => {
-                    if self.cap != Cap::None {
-                        let esc = quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref()))
-                            .into_owned();
-                        self.push_text(esc.as_bytes());
-                    }
-                }
-                Event::Eof => break,
-                _ => {}
             }
-            buf.clear();
+            Event::Text(ref t) => {
+                if self.cap != Cap::None {
+                    self.push_text(t.as_ref());
+                }
+            }
+            Event::CData(ref t) => {
+                if self.cap != Cap::None {
+                    let esc =
+                        quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref())).into_owned();
+                    self.push_text(esc.as_bytes());
+                }
+            }
+            _ => {}
         }
         Ok(())
+    }
+
+    /// Fast path for `<c r=".." s=".." t=".."/>` and `<c r=".." s=".." t=".."><v>..</v></c>`
+    /// (attributes in any order, only `r`, `s` and `t`, plain double-quoted values). Returns the
+    /// bytes consumed, or `None` (nothing touched) when the cell is anything else (formulas,
+    /// inline strings, other attributes, namespaces, whitespace variants ...), which the generic
+    /// path then handles. For these shapes it performs exactly the steps of the generic path:
+    /// `begin_cell`, the `<v>` text capture, `end_cell`.
+    fn fast_cell(&mut self, w: &[u8]) -> std::result::Result<Option<usize>, Stop> {
+        let mut pos = None;
+        let mut bad_ref = false;
+        let mut t: &[u8] = b"";
+        let mut style = 0;
+        let mut i = 3;
+        // Attributes.
+        let empty = loop {
+            let (Some(&name), Some(b'='), Some(b'"')) = (w.get(i), w.get(i + 1), w.get(i + 2))
+            else {
+                return Ok(None);
+            };
+            let vs = i + 3;
+            let Some(len) = memchr::memchr(b'"', &w[vs..]) else {
+                return Ok(None);
+            };
+            let v = &w[vs..vs + len];
+            if v.contains(&b'&') || v.contains(&b'<') {
+                return Ok(None);
+            }
+            match name {
+                b'r' => match parse_cell_ref(v) {
+                    Some(p) => pos = Some(p),
+                    None => bad_ref = true,
+                },
+                b't' => t = v,
+                b's' => style = attr_u32(v).unwrap_or(0),
+                _ => return Ok(None),
+            }
+            i = vs + len + 1;
+            match w.get(i) {
+                Some(b' ') => i += 1,
+                Some(b'>') => break false,
+                Some(b'/') if w.get(i + 1) == Some(&b'>') => break true,
+                _ => return Ok(None),
+            }
+        };
+        // Content.
+        let (text, used) = if empty {
+            (None, i + 2)
+        } else {
+            let body = &w[i + 1..];
+            if !body.starts_with(b"<v>") {
+                return Ok(None);
+            }
+            let Some(l) = memchr::memchr(b'<', &body[3..]) else {
+                return Ok(None);
+            };
+            let text = &body[3..3 + l];
+            if !body[3 + l..].starts_with(b"</v></c>") || text.len() > MAX_TEXT_BYTES {
+                return Ok(None);
+            }
+            (Some(text), i + 1 + 3 + l + 8)
+        };
+        // Committed: same steps as the generic path.
+        self.begin_cell_with(pos, bad_ref, cell_type(t), style, 0);
+        if self.in_cell {
+            if let Some(text) = text {
+                self.has_v = true;
+                self.v.clear();
+                self.v.extend_from_slice(text);
+            }
+        }
+        self.end_cell()?;
+        Ok(Some(used))
     }
 
     /// Links shared-formula dependents that appeared before their master cell.
@@ -1144,33 +1260,39 @@ impl<'a> Parser<'a> {
     fn begin_cell(&mut self, e: &BytesStart<'_>) -> PResult {
         let mut pos = None;
         let mut bad_ref = false;
-        self.c_t = CellT::N;
-        self.c_style = 0;
-        self.c_cm = 0;
+        let mut t = CellT::N;
+        let mut style = 0;
+        let mut cm = 0;
         for a in e.attributes().with_checks(false).flatten() {
             match a.key.local_name().as_ref() {
                 b"r" => match parse_cell_ref(&a.value) {
                     Some(p) => pos = Some(p),
                     None => bad_ref = true,
                 },
-                b"t" => {
-                    self.c_t = match a.value.as_ref() {
-                        b"s" => CellT::S,
-                        b"str" => CellT::Str,
-                        b"b" => CellT::B,
-                        b"e" => CellT::E,
-                        b"inlineStr" => CellT::Inline,
-                        b"d" => CellT::D,
-                        _ => CellT::N,
-                    }
-                }
-                b"s" => self.c_style = attr_u32(&a.value).unwrap_or(0),
-                b"cm" => self.c_cm = attr_u32(&a.value).unwrap_or(0),
+                b"t" => t = cell_type(&a.value),
+                b"s" => style = attr_u32(&a.value).unwrap_or(0),
+                b"cm" => cm = attr_u32(&a.value).unwrap_or(0),
                 _ => {}
             }
         }
+        self.begin_cell_with(pos, bad_ref, t, style, cm);
+        Ok(())
+    }
+
+    /// Starts a cell from its parsed attributes (shared by the generic and the fast path).
+    fn begin_cell_with(
+        &mut self,
+        pos: Option<(Row, Col)>,
+        bad_ref: bool,
+        t: CellT,
+        style: u32,
+        cm: u32,
+    ) {
+        self.c_t = t;
+        self.c_style = style;
+        self.c_cm = cm;
         let (row, col) = match pos {
-            Some((r, c)) => (r, c),
+            Some((r, c)) => (r as u64, c as u32),
             None if self.skip_row => (MAX_ROWS_XLSX, 0),
             None => (self.cur_row as u64, self.next_col),
         };
@@ -1183,7 +1305,7 @@ impl<'a> Parser<'a> {
             self.bad_cells += 1;
             self.in_cell = false;
             self.next_col = self.next_col.saturating_add(1);
-            return Ok(());
+            return;
         }
         self.c_row = row as u32;
         self.c_col = col;
@@ -1191,7 +1313,6 @@ impl<'a> Parser<'a> {
         self.in_cell = true;
         self.f_si = None;
         self.f_kind = FKind::Normal;
-        Ok(())
     }
 
     fn begin_formula(&mut self, e: &BytesStart<'_>, empty: bool) {

@@ -55,6 +55,7 @@ mod datefmt;
 mod keep;
 mod opc;
 mod reader;
+mod scan;
 mod sheet;
 mod shift;
 mod sst;

@@ -54,6 +54,8 @@ fast-float2 = "0.2"
 itoa = "1"
 ryu = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# DEFLATE backend for zip (feature unification): zlib-rs is pure Rust and much faster than miniz_oxide.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 quick-xml = "0.37"
 libm = "0.2"
 rustc-hash = "2"

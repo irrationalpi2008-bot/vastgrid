@@ -3878,7 +3878,9 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "fast-float2",
+ "flate2",
  "itoa",
+ "memchr",
  "parking_lot",
  "proptest",
  "quick-xml 0.37.5",
