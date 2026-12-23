@@ -1341,12 +1341,10 @@ impl EngineImpl {
         // every operation inside it intersects as in pre-dynamic-array Excel.
         // Names count as ranges here (`@` of a single value is that value): the formula
         // need not be redone when the names change.
-        let expr = match mode {
-            crate::ArrayMode::Scalar => {
-                crate::implicit_intersection(&expr, &|_| true).unwrap_or(expr)
-            }
-            _ => expr,
-        };
+        let mut expr = expr;
+        if mode == crate::ArrayMode::Scalar {
+            crate::array_eval::implicit_intersection_mut(&mut expr, &|_| true);
+        }
         let statics = static_cells(&expr);
         let k = (s, at);
         let (dynamic, fixed) = match mode {
