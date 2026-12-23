@@ -45,6 +45,10 @@ pub fn register(r: &mut Registry) {
     r.register(x("TEXTJOIN", 3, 255, textjoin, "_xlfn.TEXTJOIN"));
     r.register(spec("TRIM", 1, 1, trim));
     r.register(spec("CLEAN", 1, 1, clean));
+    r.register(FnSpec {
+        file_name: Some("_xlfn.ENCODEURL"),
+        ..spec("ENCODEURL", 1, 1, encodeurl)
+    });
     r.register(spec("UPPER", 1, 1, upper));
     r.register(spec("LOWER", 1, 1, lower));
     r.register(spec("PROPER", 1, 1, proper));
@@ -344,6 +348,25 @@ fn low1(ch: char) -> char {
         (Some(l), None) if l.len_utf16() == ch.len_utf16() => l,
         _ => ch,
     }
+}
+
+/// ENCODEURL: percent-encodes the UTF-8 bytes of the text except the RFC 3986 unreserved
+/// characters (`A-Z a-z 0-9 - . _ ~`), with upper-case hex digits. Unverified: whether Excel also
+/// keeps `! * ' ( )` as `encodeURIComponent` does.
+fn encodeurl(c: &CallCtx<'_>, a: &[Arg]) -> Value {
+    lift(c, a, 1, &|v| {
+        rv(tx(v, 0).map(|s| {
+            let mut out = String::with_capacity(s.len());
+            for b in s.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        }))
+    })
 }
 
 fn upper(c: &CallCtx<'_>, a: &[Arg]) -> Value {
@@ -1805,6 +1828,27 @@ mod tests {
         );
         assert_eq!(s(m.call("TRIM", &[t("a\u{a0} b")])), "a\u{a0} b");
         assert_eq!(s(m.call("CLEAN", &[t("a\u{9}b\u{7}c\u{7f}")])), "abc\u{7f}");
+        // Excel docs, ENCODEURL: the SharePoint file URL example.
+        assert_eq!(
+            s(m.call(
+                "ENCODEURL",
+                &[t(
+                    "http://contoso.sharepoint.com/Finance/Profit and Loss Statement.xlsx"
+                )]
+            )),
+            "http%3A%2F%2Fcontoso.sharepoint.com%2FFinance%2FProfit%20and%20Loss%20Statement.xlsx"
+        );
+        assert_eq!(s(m.call("ENCODEURL", &[t("a-b_c.d~e")])), "a-b_c.d~e");
+        assert_eq!(
+            s(m.call("ENCODEURL", &[t("é€&=?")])),
+            "%C3%A9%E2%82%AC%26%3D%3F"
+        );
+        assert_eq!(s(m.call("ENCODEURL", &[n(1.5)])), "1.5");
+        assert_eq!(s(m.call("ENCODEURL", &[t("")])), "");
+        assert_eq!(
+            m.call("ENCODEURL", &[e(vg_core::ErrorKind::NA)]),
+            Value::Error(vg_core::ErrorKind::NA)
+        );
         assert_eq!(s(m.call("UPPER", &[t("total ß")])), "TOTAL ß");
         assert_eq!(s(m.call("LOWER", &[t("E. E. Cummings")])), "e. e. cummings");
         assert_eq!(

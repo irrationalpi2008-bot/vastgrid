@@ -752,3 +752,9 @@ note = "removed in Excel 2007+"
 formula = "INFO(#DIV/0!)"
 expected = "#DIV/0!"
 status = "verified"
+
+[[case]]
+formula = "ISFORMULA(A2)"
+expected = "TRUE"
+status = "unverified"
+note = "depends on a spill-aware formula lookup: for a non-anchor cell of a spill range Excel likely reports the anchor's formula (ISFORMULA TRUE, FORMULATEXT = anchor formula); vastgrid currently answers FALSE / #N/A (see tests/engine.rs)"

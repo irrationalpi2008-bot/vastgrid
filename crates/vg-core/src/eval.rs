@@ -88,6 +88,11 @@ pub trait EvalCtx {
     fn used_range(&self, sheet: SheetId) -> CellRange;
     fn rand(&self) -> f64;
     fn cancelled(&self) -> bool;
+    /// Formula stored in a cell, without the leading `=` (ISFORMULA, FORMULATEXT); `None` when
+    /// the cell holds no formula. Contexts that do not track formulas keep this default.
+    fn formula_text(&self, _sheet: SheetId, _at: CellRef) -> Option<String> {
+        None
+    }
 }
 
 /// A function argument after evaluation. Reference expressions arrive as `Ref` (so ROW, COLUMN,

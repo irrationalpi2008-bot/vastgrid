@@ -690,3 +690,20 @@ fn column_rename_rewrites_only_structured_references() {
         }
     }
 }
+
+#[test]
+fn display_print_uses_user_spelling() {
+    let show = |s: &str| vg_formula::print_display(&parse(s, &ctx()).unwrap());
+    assert_eq!(show("sum(a1#)"), "SUM(A1#)");
+    assert_eq!(show("@A1:A3"), "@A1:A3");
+    assert_eq!(
+        show("1E+20+1.5E-7+123456789012345678"),
+        "1E+20+1.5E-07+1.23456789012346E+17"
+    );
+    assert_eq!(show("0.1+100000000000"), "0.1+100000000000");
+    // The stored spelling used by the XLSX path is unchanged.
+    let plain = |s: &str| vg_formula::print(&parse(s, &ctx()).unwrap());
+    assert_eq!(plain("A1#"), "ANCHORARRAY(A1)");
+    assert_eq!(plain("@A1:A3"), "SINGLE(A1:A3)");
+    assert_eq!(plain("1E+20"), "100000000000000000000");
+}
