@@ -9,8 +9,8 @@ use vg_core::{
 };
 use vg_formula::{
     adjust_refs, display_external, parse, print, resolve_external_books, shift_formula, ArrayMode,
-    Axis, CalcOptions, Engine, ExtBook, ExtRef, ExtTarget, Expr, ParseCtx, RecalcStatus,
-    RefEdit, RefKind, Unsupported,
+    Axis, CalcOptions, Engine, Expr, ExtBook, ExtRef, ExtTarget, ParseCtx, RecalcStatus, RefEdit,
+    RefKind, Unsupported,
 };
 
 /// Mutable sparse two-sheet provider.
@@ -214,7 +214,12 @@ fn print_round_trips() {
 
 #[test]
 fn does_not_disturb_structured_references() {
-    for s in ["Table1[Col]", "[@Col]", "Table1[[#This Row],[Col]]", "SUM(Table1[a])"] {
+    for s in [
+        "Table1[Col]",
+        "[@Col]",
+        "Table1[[#This Row],[Col]]",
+        "SUM(Table1[a])",
+    ] {
         assert!(
             !matches!(parse(s, &ctx()), Ok(Expr::External(_))),
             "{s} is not external"
@@ -236,7 +241,10 @@ fn copy_and_fill_move_relative_parts() {
         shift_formula("'[1]My Sheet'!A1:B2", 2, 0).unwrap(),
         "'[1]My Sheet'!A3:B4"
     );
-    assert_eq!(shift_formula("[1]Sheet1!A1", -1, 0).unwrap(), "[1]Sheet1!#REF!");
+    assert_eq!(
+        shift_formula("[1]Sheet1!A1", -1, 0).unwrap(),
+        "[1]Sheet1!#REF!"
+    );
 }
 
 #[test]
@@ -252,11 +260,20 @@ fn structural_edits_leave_external_references_alone() {
         let out = adjust_refs(f, &ctx, S, &edit).unwrap().unwrap();
         assert!(out.starts_with("[1]Sheet1!A5+"), "{edit:?}: {out}");
         assert!(out.ends_with("+[1]Sheet1!B1:B9"), "{edit:?}: {out}");
-        assert!(!out.contains("+Sheet1!A5+"), "the local reference moved: {out}");
+        assert!(
+            !out.contains("+Sheet1!A5+"),
+            "the local reference moved: {out}"
+        );
     }
     // Only external references: nothing to rewrite.
     assert_eq!(
-        adjust_refs("[1]Sheet1!A5", &ctx, S, &RefEdit::InsertRows { at: 0, n: 3 }).unwrap(),
+        adjust_refs(
+            "[1]Sheet1!A5",
+            &ctx,
+            S,
+            &RefEdit::InsertRows { at: 0, n: 3 }
+        )
+        .unwrap(),
         None
     );
     assert_eq!(
@@ -265,7 +282,12 @@ fn structural_edits_leave_external_references_alone() {
             &ctx,
             S,
             &RefEdit::Move {
-                from: CellRange { r0: 0, c0: 0, r1: 9, c1: 9 },
+                from: CellRange {
+                    r0: 0,
+                    c0: 0,
+                    r1: 9,
+                    c1: 9
+                },
                 to: at("D4")
             }
         )
@@ -288,7 +310,11 @@ fn display_and_typed_names() {
     // A link the workbook does not have is left as it is.
     assert_eq!(display_external("[9]Sheet1!A1", &books), "[9]Sheet1!A1");
     assert_eq!(display_external("1+2", &books), "1+2");
-    for f in ["[1]Sheet1!A1*2", "SUM('[2]My Sheet'!A1, [2]!Rate)+Sheet1!A1", "1+[2]Sheet1!B1:B2"] {
+    for f in [
+        "[1]Sheet1!A1*2",
+        "SUM('[2]My Sheet'!A1, [2]!Rate)+Sheet1!A1",
+        "1+[2]Sheet1!B1:B2",
+    ] {
         assert_eq!(
             resolve_external_books(&display_external(f, &books), &books).unwrap(),
             f
@@ -322,8 +348,17 @@ fn evaluates_from_the_cache() {
     // A cell the cache does not hold is empty.
     assert_eq!(eval(&mut e, &p, "A8", "[1]Sheet1!Z99+1"), n(1.0));
     // Unknown book, sheet or name.
-    for f in ["[2]Sheet1!A1", "[1]Nope!A1", "[1]!Nope", "[Book2.xlsx]Sheet1!A1"] {
-        assert_eq!(eval(&mut e, &p, "B1", f), Value::Error(ErrorKind::Ref), "{f}");
+    for f in [
+        "[2]Sheet1!A1",
+        "[1]Nope!A1",
+        "[1]!Nope",
+        "[Book2.xlsx]Sheet1!A1",
+    ] {
+        assert_eq!(
+            eval(&mut e, &p, "B1", f),
+            Value::Error(ErrorKind::Ref),
+            "{f}"
+        );
     }
     // Mixed with local cells.
     p.set("C1", n(3.0));
@@ -364,11 +399,24 @@ fn stored_formulas_and_unsupported() {
     let mut e = eng(&[book("Book2.xlsx")]);
     assert_eq!(e.unsupported(&p, "[1]Sheet1!A1+1"), None);
     // A link the workbook does not have cannot be calculated: the cached value stays.
-    assert_eq!(e.unsupported(&p, "[2]Sheet1!A1+1"), Some(Unsupported::Reference));
-    e.set_formula_stored(&p, S, at("A1"), "[1]Sheet1!A1+1", ArrayMode::Scalar, Some(n(11.0)))
-        .unwrap();
+    assert_eq!(
+        e.unsupported(&p, "[2]Sheet1!A1+1"),
+        Some(Unsupported::Reference)
+    );
+    e.set_formula_stored(
+        &p,
+        S,
+        at("A1"),
+        "[1]Sheet1!A1+1",
+        ArrayMode::Scalar,
+        Some(n(11.0)),
+    )
+    .unwrap();
     assert_eq!(e.value(S, at("A1")), Some(n(11.0)));
-    assert_eq!(e.formula_text(S, at("A1")).as_deref(), Some("[1]Sheet1!A1+1"));
+    assert_eq!(
+        e.formula_text(S, at("A1")).as_deref(),
+        Some("[1]Sheet1!A1+1")
+    );
 }
 
 #[test]

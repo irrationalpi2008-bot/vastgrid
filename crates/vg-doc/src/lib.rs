@@ -646,10 +646,7 @@ impl Document {
     /// `input` with the linked files a formula names (`[Book2.xlsx]Sheet1!A1`) turned into
     /// the `[n]` of the existing link, the form formulas are stored in. Typing a formula never
     /// creates a link: naming a file the workbook has no link to is an error.
-    fn with_link_numbers<'a>(
-        &self,
-        input: &'a str,
-    ) -> Result<std::borrow::Cow<'a, str>, DocError> {
+    fn with_link_numbers<'a>(&self, input: &'a str) -> Result<std::borrow::Cow<'a, str>, DocError> {
         let Some(f) = input.strip_prefix('=').filter(|f| f.contains('[')) else {
             return Ok(input.into());
         };

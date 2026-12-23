@@ -1279,7 +1279,9 @@ fn write_inner(
     if !links.is_empty() {
         wb.extend_from_slice(b"<externalReferences>");
         for i in 0..links.len() {
-            wb.extend_from_slice(format!("<externalReference r:id=\"rId{}\"/>", link_rid(i)).as_bytes());
+            wb.extend_from_slice(
+                format!("<externalReference r:id=\"rId{}\"/>", link_rid(i)).as_bytes(),
+            );
         }
         wb.extend_from_slice(b"</externalReferences>");
     }
@@ -1343,7 +1345,10 @@ fn write_inner(
         w.small("xl/metadata.xml", METADATA_XML.as_bytes())?;
     }
     for (i, l) in links.iter().enumerate() {
-        w.small(&format!("xl/externalLinks/externalLink{}.xml", i + 1), &l.part)?;
+        w.small(
+            &format!("xl/externalLinks/externalLink{}.xml", i + 1),
+            &l.part,
+        )?;
         if let Some(r) = &l.rels {
             w.small(
                 &format!("xl/externalLinks/_rels/externalLink{}.xml.rels", i + 1),

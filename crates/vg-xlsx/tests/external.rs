@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use std::io::Read;
-use vg_core::{Cancel, ErrorKind, TableSource, Value, WorkbookSource};
+use vg_core::{Cancel, ErrorKind, Value, WorkbookSource};
 use vg_xlsx::{write_workbook, WriteBook, WriteOptions, XlsxBook};
 
 const CT_LINK: &str =
@@ -33,10 +33,22 @@ fn linked() -> Vec<u8> {
         r#"<Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="{CT_LINK}"/><Override PartName="/xl/externalLinks/externalLink2.xml" ContentType="{CT_LINK}"/>"#
     );
     b.extra_parts = vec![
-        ("xl/externalLinks/externalLink1.xml".into(), LINK1.as_bytes().to_vec()),
-        ("xl/externalLinks/_rels/externalLink1.xml.rels".into(), RELS1.as_bytes().to_vec()),
-        ("xl/externalLinks/externalLink2.xml".into(), LINK2.as_bytes().to_vec()),
-        ("xl/externalLinks/_rels/externalLink2.xml.rels".into(), RELS2.as_bytes().to_vec()),
+        (
+            "xl/externalLinks/externalLink1.xml".into(),
+            LINK1.as_bytes().to_vec(),
+        ),
+        (
+            "xl/externalLinks/_rels/externalLink1.xml.rels".into(),
+            RELS1.as_bytes().to_vec(),
+        ),
+        (
+            "xl/externalLinks/externalLink2.xml".into(),
+            LINK2.as_bytes().to_vec(),
+        ),
+        (
+            "xl/externalLinks/_rels/externalLink2.xml.rels".into(),
+            RELS2.as_bytes().to_vec(),
+        ),
     ];
     b.build()
 }
@@ -85,12 +97,21 @@ fn links_are_read_with_target_cache_and_names() {
     let books = b.external_books();
     assert_eq!(books.len(), 2);
     assert_eq!(books[0].target, "file:///C:\\data\\Book2.xlsx");
-    assert_eq!((books[0].file_name(), books[0].dir()), ("Book2.xlsx", "C:\\data\\"));
+    assert_eq!(
+        (books[0].file_name(), books[0].dir()),
+        ("Book2.xlsx", "C:\\data\\")
+    );
     assert_eq!((books[1].file_name(), books[1].dir()), ("Other.xlsx", ""));
     assert_eq!(books[0].sheets[0].name, "Sheet1");
-    assert!(books[0].sheets[0].cells.contains(&(0, 0, Value::Number(10.0))));
-    assert!(books[0].sheets[0].cells.contains(&(0, 1, Value::Text("hi".into()))));
-    assert!(books[0].sheets[1].cells.contains(&(0, 0, Value::Error(ErrorKind::Div0))));
+    assert!(books[0].sheets[0]
+        .cells
+        .contains(&(0, 0, Value::Number(10.0))));
+    assert!(books[0].sheets[0]
+        .cells
+        .contains(&(0, 1, Value::Text("hi".into()))));
+    assert!(books[0].sheets[1]
+        .cells
+        .contains(&(0, 0, Value::Error(ErrorKind::Div0))));
     assert_eq!(books[0].names[0].name, "Rate");
     assert_eq!(books[0].names[0].refers_to, "Sheet1!$A$2");
     assert_eq!(books[1].sheets[0].cells, vec![(2, 2, Value::Number(5.0))]);
@@ -100,7 +121,11 @@ fn links_are_read_with_target_cache_and_names() {
     assert_eq!(t.formula(0, 1).as_deref(), Some("'[1]My Sheet'!A1"));
     assert_eq!(t.formula(0, 2).as_deref(), Some("[2]Data!C3+[1]!Rate"));
     // Carried over, so not reported as lost.
-    assert!(!b.dropped_on_save().iter().any(|d| d.contains("external")), "{:?}", b.dropped_on_save());
+    assert!(
+        !b.dropped_on_save().iter().any(|d| d.contains("external")),
+        "{:?}",
+        b.dropped_on_save()
+    );
 }
 
 #[test]
@@ -115,7 +140,11 @@ fn save_keeps_parts_rels_and_content_types_byte_identical() {
             "link {n}"
         );
         assert_eq!(
-            raw(&out, &format!("xl/externalLinks/_rels/externalLink{n}.xml.rels")).as_deref(),
+            raw(
+                &out,
+                &format!("xl/externalLinks/_rels/externalLink{n}.xml.rels")
+            )
+            .as_deref(),
             Some(rels.as_bytes()),
             "rels {n}"
         );
@@ -139,7 +168,10 @@ fn save_keeps_parts_rels_and_content_types_byte_identical() {
     // Formulas are written back in the `[n]` form.
     let s1 = part(&out, "xl/worksheets/sheet1.xml");
     assert!(s1.contains("<f>[1]Sheet1!A1*2</f>"), "{s1}");
-    assert!(s1.contains("<f>&apos;[1]My Sheet&apos;!A1</f>") || s1.contains("<f>'[1]My Sheet'!A1</f>"), "{s1}");
+    assert!(
+        s1.contains("<f>&apos;[1]My Sheet&apos;!A1</f>") || s1.contains("<f>'[1]My Sheet'!A1</f>"),
+        "{s1}"
+    );
     assert!(s1.contains("[2]Data!C3+[1]!Rate"), "{s1}");
 
     // And the saved file reads back the same, a second save changing nothing.
@@ -163,7 +195,13 @@ fn without_kept_parts_nothing_is_written() {
     let p = dir.path().join("o.xlsx");
     write_workbook(
         &p,
-        &WriteBook { sheets: &refs, styles: &b.styles(), names: &[], tables: &[], keep: None },
+        &WriteBook {
+            sheets: &refs,
+            styles: &b.styles(),
+            names: &[],
+            tables: &[],
+            keep: None,
+        },
         &WriteOptions::default(),
         &Cancel::new(),
         &|_| {},
@@ -178,15 +216,24 @@ fn without_kept_parts_nothing_is_written() {
 fn hostile_links_are_bounded_and_never_fail_the_open() {
     // Garbage parts, a missing part, a relationship pointing at a traversal path and an
     // absurd number of cells: the book still opens, the target is only text.
-    let mut b = Book::new().sheet("S", sheet_xml(r#"<row r="1"><c r="A1"><v>1</v></c></row>"#, ""));
+    let mut b = Book::new().sheet(
+        "S",
+        sheet_xml(r#"<row r="1"><c r="A1"><v>1</v></c></row>"#, ""),
+    );
     b.defined_names = r#"<externalReferences><externalReference r:id="rIdE1"/><externalReference r:id="rIdE2"/><externalReference r:id="rIdMissing"/></externalReferences>"#.into();
     b.extra_wb_rels = format!(
         r#"<Relationship Id="rIdE1" Type="{NS_R}/externalLink" Target="externalLinks/externalLink1.xml"/><Relationship Id="rIdE2" Type="{NS_R}/externalLink" Target="externalLinks/nothere.xml"/>"#
     );
-    b.extra_overrides = format!(r#"<Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="{CT_LINK}"/>"#);
-    let mut big = String::from(r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="x"><externalBook r:id="rId1"><sheetNames><sheetName val="S"/></sheetNames><sheetDataSet><sheetData sheetId="0">"#);
+    b.extra_overrides = format!(
+        r#"<Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="{CT_LINK}"/>"#
+    );
+    let mut big = String::from(
+        r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="x"><externalBook r:id="rId1"><sheetNames><sheetName val="S"/></sheetNames><sheetDataSet><sheetData sheetId="0">"#,
+    );
     for r in 1..=2000 {
-        big.push_str(&format!(r#"<row r="{r}"><cell r="A{r}"><v>{r}</v></cell></row>"#));
+        big.push_str(&format!(
+            r#"<row r="{r}"><cell r="A{r}"><v>{r}</v></cell></row>"#
+        ));
     }
     big.push_str("</sheetData></sheetDataSet></externalBook></externalLink>");
     b.extra_parts = vec![
@@ -202,8 +249,19 @@ fn hostile_links_are_bounded_and_never_fail_the_open() {
     assert_eq!(books[0].sheets[0].cells.len(), 2000);
     assert_eq!(books[0].file_name(), "passwd");
     assert!(books[1].sheets.is_empty() && books[2].sheets.is_empty());
-    assert!(book.warnings().iter().any(|w| w.contains("external link 2")), "{:?}", book.warnings());
+    assert!(
+        book.warnings()
+            .iter()
+            .any(|w| w.contains("external link 2")),
+        "{:?}",
+        book.warnings()
+    );
     // Saving still works and keeps the numbering (stand-in parts for the unreadable links).
     let out = rewrite(&book);
-    assert_eq!(part(&out, "xl/workbook.xml").matches("<externalReference ").count(), 3);
+    assert_eq!(
+        part(&out, "xl/workbook.xml")
+            .matches("<externalReference ")
+            .count(),
+        3
+    );
 }

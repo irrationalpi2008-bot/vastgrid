@@ -7,7 +7,7 @@
 //! sheet or name as `#REF!`.
 use crate::lexer::{lex, Tok};
 use crate::parse::ext_prefix_text;
-use crate::{ExtBook, ExtRef, ExtTarget, Expr, ParseCtx, RefKind};
+use crate::{Expr, ExtBook, ExtRef, ExtTarget, ParseCtx, RefKind};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vg_core::{ArrayVal, Col, ErrorKind, ExternalBook, Row, SheetId, Value};
@@ -73,7 +73,9 @@ impl ExternalReg {
 
     /// Whether book `n` (1-based) exists.
     pub(crate) fn has_book(&self, n: u32) -> bool {
-        (n as usize).checked_sub(1).is_some_and(|i| i < self.books.len())
+        (n as usize)
+            .checked_sub(1)
+            .is_some_and(|i| i < self.books.len())
     }
 
     /// The value of an external reference.
@@ -115,14 +117,20 @@ impl BookCache {
                 false,
             ),
             // Whole columns / rows: only what the cache holds can matter.
-            RefKind::Cols { c0, c1 } => (0, c0.idx.min(c1.idx), sh.max_row, c0.idx.max(c1.idx), false),
-            RefKind::Rows { r0, r1 } => (r0.idx.min(r1.idx), 0, r0.idx.max(r1.idx), u64::from(sh.max_col), false),
-        };
-        let get = |r: u64, c: u64| {
-            match u32::try_from(c) {
-                Ok(c) => sh.cells.get(&(r, c)).cloned().unwrap_or(Value::Empty),
-                Err(_) => Value::Empty,
+            RefKind::Cols { c0, c1 } => {
+                (0, c0.idx.min(c1.idx), sh.max_row, c0.idx.max(c1.idx), false)
             }
+            RefKind::Rows { r0, r1 } => (
+                r0.idx.min(r1.idx),
+                0,
+                r0.idx.max(r1.idx),
+                u64::from(sh.max_col),
+                false,
+            ),
+        };
+        let get = |r: u64, c: u64| match u32::try_from(c) {
+            Ok(c) => sh.cells.get(&(r, c)).cloned().unwrap_or(Value::Empty),
+            Err(_) => Value::Empty,
         };
         if single {
             return get(r0, c0);
@@ -258,7 +266,9 @@ pub fn resolve_external_books(src: &str, books: &ExternalLinks) -> Result<String
             let norm = |s: &str| s.replace('/', "\\").to_lowercase();
             let hit = books.iter().position(|bk| {
                 bk.file_name().eq_ignore_ascii_case(name)
-                    && (dir.is_empty() || norm(bk.dir()).trim_end_matches('\\') == norm(dir).trim_end_matches(is_dir_char))
+                    && (dir.is_empty()
+                        || norm(bk.dir()).trim_end_matches('\\')
+                            == norm(dir).trim_end_matches(is_dir_char))
             });
             match hit {
                 Some(i) => Some(ExtBook::Index(i as u32 + 1)),
@@ -275,4 +285,3 @@ pub fn resolve_external_books(src: &str, books: &ExternalLinks) -> Result<String
         (None, None) => Ok(src.to_string()),
     }
 }
-

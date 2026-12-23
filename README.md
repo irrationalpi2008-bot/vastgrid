@@ -117,7 +117,8 @@ What works today on `main`:
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 
 **Known gaps** (see the [roadmap](docs/index.md#roadmap)): no charts or pivot tables; no 3D
-references (`Sheet1:Sheet3!A1`) or external-workbook references, and `GETPIVOTDATA`, `WEBSERVICE`,
+references (`Sheet1:Sheet3!A1`); external-workbook references (`[1]Sheet1!A1`) calculate from the
+values cached in the file but never open the linked file; `GETPIVOTDATA`, `WEBSERVICE`,
 `IMAGE` and the `CUBE*` functions are not supported. Saving an opened XLSX as XLSX carries over
 cell comments (legacy notes with their VML drawing), conditional formatting (with the `dxf` styles
 it uses), defined names and Excel tables, except that comments and conditional formats are dropped

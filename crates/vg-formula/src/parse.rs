@@ -220,7 +220,11 @@ impl P<'_> {
             // Intersection: whitespace followed by something that starts a reference operand.
             let starts_operand = matches!(
                 t,
-                Tok::Word(_) | Tok::Sheet(_) | Tok::ExtSheet { .. } | Tok::Struct { .. } | Tok::Op('(')
+                Tok::Word(_)
+                    | Tok::Sheet(_)
+                    | Tok::ExtSheet { .. }
+                    | Tok::Struct { .. }
+                    | Tok::Op('(')
             ) || (matches!(t, Tok::Num(_)) && self.tok_at(1) == &Tok::Op(':'));
             if self.tok().ws && starts_operand && is_refish(&lhs) {
                 if BP_INTERSECT.0 < min_bp {
@@ -379,7 +383,12 @@ impl P<'_> {
                     self.bump();
                     crate::ExtTarget::Name(w)
                 }
-                _ => return perr("expected a reference after an external workbook", self.pos()),
+                _ => {
+                    return perr(
+                        "expected a reference after an external workbook",
+                        self.pos(),
+                    )
+                }
             },
         };
         Ok(Expr::External(Box::new(crate::ExtRef {

@@ -32,7 +32,8 @@
 //! registered like any other (the document hands the names and tables to the engine:
 //! `Formulas::set_names`, `Formulas::set_tables`). Formulas the engine cannot calculate
 //! (names that are not defined or are defined through themselves, references to unknown
-//! tables, functions it does not implement, 3D / external references:
+//! tables, functions it does not implement, 3D references, external references to a link the
+//! file does not list:
 //! `vg_formula::Engine::unsupported_on`) are
 //! not registered: they keep the value the file cached instead of turning into `#NAME?` on
 //! the first edit of a precedent, and are counted per sheet ([`Skipped`],

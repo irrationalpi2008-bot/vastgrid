@@ -626,7 +626,8 @@ fn column_rename_rewrites_only_structured_references() {
         (
             "SUM(Sales[Qty]) + '[Book.xlsx]Sheet1'!A1",
             None,
-            Some("SUM(Sales[Quantity])+'[Book.xlsx]Sheet1'!A1"),
+            // Re-printed canonically: the quotes are not needed.
+            Some("SUM(Sales[Quantity])+[Book.xlsx]Sheet1!A1"),
         ),
         (
             "LAMBDA(x,[y],x)(1)+SUM(Sales[Qty])",
@@ -641,8 +642,15 @@ fn column_rename_rewrites_only_structured_references() {
     ] {
         assert_eq!(run(src, home).unwrap().as_deref(), want, "{src}");
     }
-    // An external reference by index does not parse: the caller keeps the text as it is.
-    assert!(run("SUM(Sales[Qty]) + [1]Sheet1!A1", None).is_err());
+    // Text that does not parse: the caller keeps it as it is.
+    assert!(run("SUM(Sales[Qty]) + [1]Sheet1!", None).is_err());
+    // An external reference parses and is carried through untouched.
+    assert_eq!(
+        run("SUM(Sales[Qty]) + [1]Sheet1!A1", None)
+            .unwrap()
+            .as_deref(),
+        Some("SUM(Sales[Quantity])+[1]Sheet1!A1")
+    );
     // Any new name prints so that it parses back to itself.
     for to in [
         "Unit Price",

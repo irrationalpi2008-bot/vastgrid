@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vg_core::{CellWindow, Col, GridModel, NoopNotifier, SheetId};
+use vg_core::{CellWindow, Col, NoopNotifier, SheetId};
 use vg_doc::{DocEvent, Document, JobId, JobResult, SaveFormat, SaveScope};
 
 const S0: SheetId = SheetId(0);
@@ -57,17 +57,6 @@ fn expect(doc: &mut Document, sheet: SheetId, row: u64, col: Col, want: &str) {
     }
 }
 
-/// Waits until the first sheet has finished loading, without polling the document (so no
-/// formula registration starts).
-fn wait_loaded(doc: &Document) {
-    let g = doc.grid(S0);
-    let start = Instant::now();
-    while !g.shape().rows_exact {
-        assert!(start.elapsed() < Duration::from_secs(30), "load timed out");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
 /// Opens and waits until the stored formulas are registered (and anything that kicked off
 /// has finished recalculating).
 fn open_ready(path: &Path) -> Document {
@@ -109,7 +98,6 @@ fn set(doc: &mut Document, sheet: SheetId, row: u64, col: Col, input: &str) {
     doc.set_cell(sheet, row, col, input).unwrap();
 }
 
-
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/external_link.xlsx")
 }
@@ -144,7 +132,11 @@ fn stored_external_formulas_show_cached_values_and_the_linked_file_name() {
     );
     assert_eq!(edit_text(&doc, 0, 3), "='C:\\data\\[Book2.xlsx]'!Rate*A1");
     // They are registered with the engine, not left as unsupported.
-    assert!(doc.formulas_not_recalculated().is_empty(), "{:?}", doc.formulas_not_recalculated());
+    assert!(
+        doc.formulas_not_recalculated().is_empty(),
+        "{:?}",
+        doc.formulas_not_recalculated()
+    );
 }
 
 #[test]
@@ -169,7 +161,10 @@ fn typed_formulas_use_the_cache_and_accept_the_file_name_of_an_existing_link() {
     set(&mut doc, S0, 5, 0, "=[book2.xlsx]Sheet1!B2*2");
     expect(&mut doc, S0, 5, 0, "8");
     // Stored as `[n]`, shown with the file name.
-    assert_eq!(edit_text(&doc, 5, 0), "='C:\\data\\[Book2.xlsx]Sheet1'!B2*2");
+    assert_eq!(
+        edit_text(&doc, 5, 0),
+        "='C:\\data\\[Book2.xlsx]Sheet1'!B2*2"
+    );
     // Typing never creates a link.
     assert!(doc.set_cell(S0, 6, 0, "=[Other.xlsx]Sheet1!A1").is_err());
     // A range, a name and an unknown sheet of the linked book.
@@ -185,11 +180,20 @@ fn structural_edits_do_not_touch_external_references() {
     doc.insert_rows(S0, 0, 2).unwrap();
     wait(&mut doc, "inserted", |_| true);
     // The formulas moved down two rows; what they read in the other workbook did not.
-    assert_eq!(edit_text(&doc, 2, 1), "='C:\\data\\[Book2.xlsx]Sheet1'!A1*2");
-    assert_eq!(edit_text(&doc, 2, 2), "=SUM('C:\\data\\[Book2.xlsx]Sheet1'!A1:B2)+A3");
+    assert_eq!(
+        edit_text(&doc, 2, 1),
+        "='C:\\data\\[Book2.xlsx]Sheet1'!A1*2"
+    );
+    assert_eq!(
+        edit_text(&doc, 2, 2),
+        "=SUM('C:\\data\\[Book2.xlsx]Sheet1'!A1:B2)+A3"
+    );
     doc.insert_cols(S0, 0, 1).unwrap();
     wait(&mut doc, "inserted", |_| true);
-    assert_eq!(edit_text(&doc, 2, 2), "='C:\\data\\[Book2.xlsx]Sheet1'!A1*2");
+    assert_eq!(
+        edit_text(&doc, 2, 2),
+        "='C:\\data\\[Book2.xlsx]Sheet1'!A1*2"
+    );
     set(&mut doc, S0, 2, 1, "9");
     expect(&mut doc, S0, 2, 3, "44");
 }
@@ -209,11 +213,18 @@ fn save_keeps_links_and_writes_formulas_back_as_stored() {
         "xl/externalLinks/externalLink1.xml",
         "xl/externalLinks/_rels/externalLink1.xml.rels",
     ] {
-        assert_eq!(raw(&out, name), raw(&src, name), "{name} is carried over byte for byte");
+        assert_eq!(
+            raw(&out, name),
+            raw(&src, name),
+            "{name} is carried over byte for byte"
+        );
     }
     let sheet = String::from_utf8(raw(&out, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
     assert!(sheet.contains("<f>[1]Sheet1!A1*2</f>"), "{sheet}");
-    assert!(sheet.contains("<f>[1]Sheet1!A2</f>"), "typed file name saved as [1]: {sheet}");
+    assert!(
+        sheet.contains("<f>[1]Sheet1!A2</f>"),
+        "typed file name saved as [1]: {sheet}"
+    );
     let ct = String::from_utf8(raw(&out, "[Content_Types].xml").unwrap()).unwrap();
     assert!(ct.contains("/xl/externalLinks/externalLink1.xml"), "{ct}");
     let wb = String::from_utf8(raw(&out, "xl/workbook.xml").unwrap()).unwrap();

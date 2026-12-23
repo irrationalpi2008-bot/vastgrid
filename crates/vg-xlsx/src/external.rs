@@ -115,7 +115,9 @@ fn link_target(rels: &[u8], link: &[u8]) -> String {
         let mut id = None;
         loop {
             match x.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == b"externalBook" => {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                    if e.local_name().as_ref() == b"externalBook" =>
+                {
                     id = attr(&e, b"id");
                     break;
                 }
@@ -131,7 +133,9 @@ fn link_target(rels: &[u8], link: &[u8]) -> String {
     let mut first = None;
     loop {
         match x.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == b"Relationship" => {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == b"Relationship" =>
+            {
                 let target = attr(&e, b"Target").unwrap_or_default();
                 if want.is_some() && attr(&e, b"Id") == want {
                     return clip(target);
@@ -172,11 +176,7 @@ pub(crate) fn parse_link(xml: &[u8], target: String) -> ExternalBook {
     let mut cell: Option<(u64, u32, String)> = None;
     let mut in_v = false;
     let mut text = Vec::new();
-    loop {
-        let ev = match x.read_event_into(&mut buf).map_err(xml_err) {
-            Ok(ev) => ev,
-            Err(_) => break,
-        };
+    while let Ok(ev) = x.read_event_into(&mut buf).map_err(xml_err) {
         match &ev {
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
                 b"sheetName" if book.sheets.len() < MAX_SHEETS => {
@@ -314,7 +314,10 @@ mod tests {
     #[test]
     fn target_comes_from_the_relationship_the_book_names() {
         let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="x" Target="other.xlsx" TargetMode="External"/><Relationship Id="rId1" Type="x" Target="file:///C:\d\Book2.xlsx" TargetMode="External"/></Relationships>"#;
-        assert_eq!(link_target(rels, LINK.as_bytes()), "file:///C:\\d\\Book2.xlsx");
+        assert_eq!(
+            link_target(rels, LINK.as_bytes()),
+            "file:///C:\\d\\Book2.xlsx"
+        );
         assert_eq!(link_target(b"", LINK.as_bytes()), "");
     }
 }

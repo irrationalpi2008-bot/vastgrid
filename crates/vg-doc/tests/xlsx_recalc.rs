@@ -1631,7 +1631,7 @@ fn header_rename_reaches_every_reference_to_the_column() {
 fn unreadable_formula_does_not_stop_a_header_rename() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.xlsx");
-    two_tables_book(&path, Some(C::F("[1]Sheet1!A1+1", Some(5.0))));
+    two_tables_book(&path, Some(C::F("[1]Sheet1!+1", Some(5.0))));
     let mut doc = open_ready(&path);
     set(&mut doc, S0, 0, 0, "Amount");
     settle(&mut doc);
@@ -1672,7 +1672,7 @@ fn deleting_a_table_column_ignores_unreadable_formulas_elsewhere() {
                     vec![n(3.0), n(30.0)],
                 ],
             ),
-            ("T", vec![vec![Some(C::F("[1]Sheet1!A1+1", Some(5.0)))]]),
+            ("T", vec![vec![Some(C::F("[1]Sheet1!+1", Some(5.0)))]]),
         ],
         &[],
         &[sales],

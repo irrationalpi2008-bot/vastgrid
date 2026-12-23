@@ -1402,10 +1402,12 @@ impl EngineImpl {
         if unknown_table {
             return Some(crate::Unsupported::Table);
         }
-        let bad_link = crate::external::external_refs(expr).iter().any(|x| match &x.book {
-            crate::ExtBook::Index(n) => !self.externals.has_book(*n),
-            crate::ExtBook::File { .. } => true,
-        });
+        let bad_link = crate::external::external_refs(expr)
+            .iter()
+            .any(|x| match &x.book {
+                crate::ExtBook::Index(n) => !self.externals.has_book(*n),
+                crate::ExtBook::File { .. } => true,
+            });
         if bad_link {
             return Some(crate::Unsupported::Reference);
         }

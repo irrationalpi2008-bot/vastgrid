@@ -394,7 +394,10 @@ impl XlsxBook {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        shared.warnings.lock().extend(links.warnings.iter().cloned());
+        shared
+            .warnings
+            .lock()
+            .extend(links.warnings.iter().cloned());
         let mut rel_features = Vec::with_capacity(st.sheets.len());
         let mut list_objects = Vec::new();
         for (i, e) in st.sheets.iter().enumerate() {

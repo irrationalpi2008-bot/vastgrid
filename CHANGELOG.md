@@ -7,7 +7,11 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+- External workbook references (`[1]Sheet1!A1`, `[1]Sheet1!A1:B2`, `[1]!Name`, `'[1]My Sheet'!A1`): the
+  `externalLink` parts of an XLSX are read, formulas calculate from the cached values, the formula
+  bar shows the linked file name (`[Book2.xlsx]Sheet1!A1`) and accepts it when the link exists, and
+  saving writes the link parts back unchanged. Structural edits leave such references alone.
 
 ## [0.1.0]
 
