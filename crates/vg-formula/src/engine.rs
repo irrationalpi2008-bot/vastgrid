@@ -257,7 +257,7 @@ impl Dependents {
 #[derive(Default)]
 struct Deps {
     list: Vec<SheetRange>,
-    cube: Vec<SheetRange>,
+    cube: FxHashSet<SheetRange>,
 }
 
 impl Deps {
@@ -1698,7 +1698,7 @@ impl EngineImpl {
     /// OFFSET/INDIRECT targets are covered by volatility instead).
     fn static_deps(&self, p: &dyn CellProvider, s: SheetId, at: CellRef, expr: &Expr) -> Deps {
         let mut out = Vec::new();
-        let mut cube = Vec::new();
+        let mut cube = FxHashSet::default();
         for r in crate::shift::precedents(expr) {
             let rs = ref_ranges(p, s, &r.sheet, &r.sheet_end, &r.kind);
             if r.is_3d() {
@@ -2280,11 +2280,10 @@ impl EngineImpl {
     /// (only those whose cell on the edited sheet lies in the moved band).
     fn register_deps(&mut self, n: Node, deps: &Deps) {
         let Some(gen) = self.node_gen(n) else { return };
-        let cube: FxHashSet<&SheetRange> = deps.cube.iter().collect();
         let mut ranges: Vec<SheetRange> = Vec::new();
         for d in &deps.list {
             let r = d.range;
-            if r.r0 == r.r1 && r.c0 == r.c1 && !cube.contains(d) {
+            if r.r0 == r.r1 && r.c0 == r.c1 && !deps.cube.contains(d) {
                 let k = (
                     d.sheet,
                     CellRef {
@@ -2439,7 +2438,7 @@ impl EngineImpl {
     /// Footprint of a block: union of its template references over all block cells.
     fn block_footprint(&self, p: &dyn CellProvider, b: &Block) -> Deps {
         let mut out = Vec::new();
-        let mut cube = Vec::new();
+        let mut cube = FxHashSet::default();
         let rows = b.range.r1 - b.range.r0;
         let cols = (b.range.c1 - b.range.c0) as u64;
         let dr0 = b.range.r0 as i64 - b.origin.row as i64;
@@ -2537,7 +2536,7 @@ impl EngineImpl {
                         sr.range.c1 = crate::parse::MAX_COL as Col;
                     }
                     if r.sheet_end.is_some() {
-                        cube.push(sr);
+                        cube.insert(sr);
                     }
                     out.push(sr);
                 }
