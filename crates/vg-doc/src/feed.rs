@@ -386,6 +386,25 @@ impl SaveFeed<'_> {
 }
 
 impl SaveFeed<'_> {
+    /// Maps a source column to its logical column (columns inserted or deleted since the file
+    /// was read move it); None when it was deleted.
+    fn logical_cols(&self) -> impl Fn(Col) -> Option<Col> {
+        let inv = self.data.overlay.cols_map.as_ref().map(|m| m.inverse());
+        move |sc| match &inv {
+            None => Some(sc),
+            Some(i) => i.get(sc as u64).map(|c| c as Col),
+        }
+    }
+
+    /// Maps a source row to its logical row (None when deleted).
+    fn logical_rows(&self) -> impl Fn(Row) -> Option<Row> {
+        let inv = self.data.overlay.rows_map.as_ref().map(|m| m.inverse());
+        move |sr| match &inv {
+            None => Some(sr),
+            Some(i) => i.get(sr),
+        }
+    }
+
     /// Rows and columns the user's cell formats and number formats reach (past the data they
     /// are written as empty cells; whole-column and whole-row formats are not cells). Like
     /// Excel's used range this is deliberate, and a CSV save writes the empty rows and columns
@@ -406,8 +425,9 @@ impl SaveFeed<'_> {
             // Rows the file styled (and the user's) meet the user's columns in cells that carry
             // both formats.
             let mut line_rows = o.style.rows.keys().max().map_or(0, |r| r + 1);
-            if !o.structurally_edited() {
-                if let Some(&(r, _)) = self.data.src.row_styles().last() {
+            let to_logical = self.logical_rows();
+            for (r, _) in self.data.src.row_styles() {
+                if let Some(r) = to_logical(r) {
                     line_rows = line_rows.max(r + 1);
                 }
             }
@@ -460,6 +480,22 @@ impl SheetFeed for SaveFeed<'_> {
             .find(|&(a, b, _)| a <= sc && sc <= b)
             .map(|r| r.2)
     }
+    fn col_widths(&self) -> Vec<(Col, Col, f32)> {
+        if !matches!(self.order, Order::All) {
+            return Vec::new();
+        }
+        let to_logical = self.logical_cols();
+        let mut out: Vec<(Col, Col, f32)> = Vec::new();
+        for (a, b, w) in self.data.src.col_widths() {
+            for sc in a..=b.min(a.saturating_add(vg_formula::MAX_COL as Col)) {
+                if let Some(c) = to_logical(sc) {
+                    out.push((c, c, w));
+                }
+            }
+        }
+        out.sort_by_key(|r| r.0);
+        out
+    }
     fn merges(&self) -> Vec<vg_core::CellRange> {
         match self.order {
             Order::All => self.data.merges().to_vec(),
@@ -472,9 +508,10 @@ impl SheetFeed for SaveFeed<'_> {
             return Vec::new();
         }
         let mut by_col: std::collections::BTreeMap<Col, StyleId> = Default::default();
-        if !self.data.overlay.structurally_edited() {
-            for (a, b, s) in self.data.src.col_styles() {
-                for c in a..=b.min(a.saturating_add(vg_formula::MAX_COL as Col)) {
+        let to_logical = self.logical_cols();
+        for (a, b, s) in self.data.src.col_styles() {
+            for sc in a..=b.min(a.saturating_add(vg_formula::MAX_COL as Col)) {
+                if let Some(c) = to_logical(sc) {
                     by_col.insert(c, s);
                 }
             }
@@ -512,8 +549,9 @@ impl SheetFeed for SaveFeed<'_> {
             return Vec::new();
         }
         let mut by_row: std::collections::BTreeMap<Row, StyleId> = Default::default();
-        if !self.data.overlay.structurally_edited() {
-            for (r, s) in self.data.src.row_styles() {
+        let to_logical = self.logical_rows();
+        for (r, s) in self.data.src.row_styles() {
+            if let Some(r) = to_logical(r) {
                 by_row.insert(r, s);
             }
         }
@@ -540,8 +578,7 @@ impl SheetFeed for SaveFeed<'_> {
         let n = self.rows();
         let cols = 0..self.cols();
         let defaults = SrcDefaults::new(&*self.data.src);
-        let defaults =
-            (!defaults.is_empty() && !self.data.overlay.structurally_edited()).then_some(defaults);
+        let defaults = (!defaults.is_empty()).then_some(defaults);
         let mut i = 0u64;
         while i < n {
             if cancel.is_cancelled() {

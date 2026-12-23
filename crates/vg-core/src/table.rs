@@ -548,6 +548,11 @@ pub trait SheetFeed: Send + Sync {
     fn col_width(&self, _col: Col) -> Option<f32> {
         None
     }
+    /// Widths to write as `(first, last, width)` runs: tells the writer how far to look for
+    /// `col_width` (columns past the data can have widths too). Empty = only the data columns.
+    fn col_widths(&self) -> Vec<(Col, Col, f32)> {
+        Vec::new()
+    }
     /// Merged ranges to write (output coordinates).
     fn merges(&self) -> Vec<CellRange> {
         Vec::new()

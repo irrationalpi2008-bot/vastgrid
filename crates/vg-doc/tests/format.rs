@@ -504,3 +504,123 @@ fn column_widths_of_the_file_survive_an_edit_and_save() {
     save(&mut doc, &out2, SaveFormat::Xlsx);
     assert_eq!(widths(&out2), vec![(2, 2, 13.0)]);
 }
+
+/// A one-sheet feed with data in A:C, widths and column formats the test chooses.
+struct Wide {
+    widths: Vec<(u32, f32)>,
+    col_styles: Vec<(u32, u32, u32)>,
+}
+
+impl vg_core::SheetFeed for Wide {
+    fn name(&self) -> &str {
+        "S"
+    }
+    fn cols(&self) -> u32 {
+        3
+    }
+    fn rows(&self) -> u64 {
+        2
+    }
+    fn col_width(&self, c: u32) -> Option<f32> {
+        self.widths.iter().find(|w| w.0 == c).map(|w| w.1)
+    }
+    fn col_widths(&self) -> Vec<(u32, u32, f32)> {
+        self.widths.iter().map(|w| (w.0, w.0, w.1)).collect()
+    }
+    fn col_styles(&self) -> Vec<(u32, u32, u32)> {
+        self.col_styles.clone()
+    }
+    fn for_each_row(
+        &self,
+        _: &vg_core::Cancel,
+        f: &mut dyn FnMut(u64, &[vg_core::OutCell<'_>]),
+    ) -> Result<(), vg_core::CoreError> {
+        for r in 0..2u64 {
+            let cells: Vec<vg_core::OutCell<'_>> = (0..3)
+                .map(|c| vg_core::OutCell::new(vg_core::Raw::Number((r * 3 + c) as f64), None, 0))
+                .collect();
+            f(r, &cells);
+        }
+        Ok(())
+    }
+}
+
+fn write_wide(path: &std::path::Path, feed: &Wide, styles: &vg_core::StyleSheet) {
+    let feeds: [&dyn vg_core::SheetFeed; 1] = [feed];
+    let book = vg_xlsx::WriteBook {
+        sheets: &feeds,
+        styles,
+        names: &[],
+        tables: &[],
+        keep: None,
+    };
+    vg_xlsx::write_workbook(
+        path,
+        &book,
+        &vg_xlsx::WriteOptions::default(),
+        &vg_core::Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+}
+
+fn widths_of(p: &std::path::Path) -> Vec<(u32, u32, f32)> {
+    use vg_core::WorkbookSource;
+    let b = vg_xlsx::open_workbook_bytes(
+        std::fs::read(p).unwrap(),
+        &vg_xlsx::ReadOptions::default(),
+        &vg_core::Cancel::new(),
+        noop(),
+    )
+    .unwrap();
+    b.wait_all().unwrap();
+    b.sheet(0).col_widths()
+}
+
+#[test]
+fn widths_of_columns_past_the_data_survive_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("f.xlsx");
+    let feed = Wide {
+        widths: vec![(1, 13.0), (5, 13.0)],
+        col_styles: vec![],
+    };
+    write_wide(&first, &feed, &vg_core::StyleSheet::default());
+    assert_eq!(widths_of(&first), vec![(1, 1, 13.0), (5, 5, 13.0)]);
+    let mut doc = reopen(&first);
+    doc.set_cell(S0, 0, 0, "edited").unwrap();
+    let out = dir.path().join("f2.xlsx");
+    save(&mut doc, &out, SaveFormat::Xlsx);
+    assert_eq!(widths_of(&out), vec![(1, 1, 13.0), (5, 5, 13.0)]);
+}
+
+#[test]
+fn column_formats_and_widths_follow_their_column_through_an_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("g.xlsx");
+    let st = vg_core::StyleSheet {
+        xfs: vec![
+            vg_core::CellXf::default(),
+            vg_core::CellXf {
+                font_color: Some([0, 0, 255]),
+                ..vg_core::CellXf::default()
+            },
+        ],
+        ..vg_core::StyleSheet::default()
+    };
+    // Column F: blue font and width 13.
+    let feed = Wide {
+        widths: vec![(5, 13.0)],
+        col_styles: vec![(5, 5, 1)],
+    };
+    write_wide(&first, &feed, &st);
+    let mut doc = reopen(&first);
+    assert_eq!(doc.cell_xf(S0, 40, 5).font_color, Some([0, 0, 255]));
+    doc.insert_cols(S0, 2, 2).unwrap();
+    let out = dir.path().join("g2.xlsx");
+    save(&mut doc, &out, SaveFormat::Xlsx);
+    assert_eq!(widths_of(&out), vec![(7, 7, 13.0)], "F is now H");
+    let d2 = reopen(&out);
+    assert_eq!(d2.cell_xf(S0, 40, 7).font_color, Some([0, 0, 255]));
+    assert_eq!(d2.cell_xf(S0, 40, 5).font_color, None, "the old F is plain");
+}

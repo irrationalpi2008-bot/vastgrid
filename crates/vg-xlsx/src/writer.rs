@@ -1506,7 +1506,14 @@ fn write_inner(
         w.feed_cols = feed
             .cols()
             .max(w.header.as_ref().map_or(0, |h| h.len() as Col));
-        w.widths = (0..w.feed_cols.min(MAX_COLS_XLSX))
+        // Columns past the data can carry widths too.
+        let width_cols = feed
+            .col_widths()
+            .iter()
+            .map(|r| r.1.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        w.widths = (0..w.feed_cols.max(width_cols).min(MAX_COLS_XLSX))
             .map(|c| feed.col_width(c))
             .collect();
         w.take_tables(book.tables);
