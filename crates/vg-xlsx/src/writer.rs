@@ -5,11 +5,11 @@
 //! the ECMA-376 schema so Excel opens the file without a repair prompt.
 use crate::keep::{KeptParts, KeptSheet};
 use crate::opc::zip_err;
-use crate::zipout::{EntryOpts, ZipOut};
 use crate::shift::{restore_xlfn, strip_xlfn};
 use crate::util::{
     push_col_name, push_number, push_ooxml_text, push_xml_attr, truncate_utf16, utf16_len,
 };
+use crate::zipout::{EntryOpts, ZipOut};
 use crate::{WriteBook, WriteOptions};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;

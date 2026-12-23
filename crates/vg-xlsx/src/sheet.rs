@@ -5,8 +5,8 @@ use crate::budget::{BudgetStop, ESTIMATE_PER_CELL, ESTIMATE_PER_FORMULA, RESERVE
 use crate::datefmt::iso8601_to_serial;
 use crate::keep::{Capture, RawCapture, CF_STOP, MAX_CF_BYTES};
 use crate::opc::{xml_err, Package};
-use crate::scan::{Pipe, Scanner};
 use crate::reader::BookShared;
+use crate::scan::{Pipe, Scanner};
 use crate::shift::{shared_formula_shift, strip_xlfn};
 use crate::sst::Lookup;
 use crate::store::{unkey, Cell, FormulaRef, SheetData, StringPool, CHUNK, EMPTY};
@@ -924,12 +924,10 @@ impl<'a> Parser<'a> {
                     self.push_text(t.as_ref());
                 }
             }
-            Event::CData(ref t) => {
-                if self.cap != Cap::None {
-                    let esc =
-                        quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref())).into_owned();
-                    self.push_text(esc.as_bytes());
-                }
+            Event::CData(ref t) if self.cap != Cap::None => {
+                let esc =
+                    quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref())).into_owned();
+                self.push_text(esc.as_bytes());
             }
             _ => {}
         }
@@ -1292,7 +1290,7 @@ impl<'a> Parser<'a> {
         self.c_style = style;
         self.c_cm = cm;
         let (row, col) = match pos {
-            Some((r, c)) => (r as u64, c as u32),
+            Some((r, c)) => (r, c),
             None if self.skip_row => (MAX_ROWS_XLSX, 0),
             None => (self.cur_row as u64, self.next_col),
         };

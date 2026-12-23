@@ -44,7 +44,12 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 }
 
 /// Compresses `input` (plus pending output) with `flush`, appending to `out`.
-fn deflate(c: &mut Compress, mut input: &[u8], out: &mut Vec<u8>, flush: FlushCompress) -> io::Result<()> {
+fn deflate(
+    c: &mut Compress,
+    mut input: &[u8],
+    out: &mut Vec<u8>,
+    flush: FlushCompress,
+) -> io::Result<()> {
     loop {
         // `compress_vec` only fills spare capacity.
         if out.capacity() - out.len() < 4096 {
@@ -257,7 +262,11 @@ impl ZipOut {
     }
 
     /// Starts a new entry (finishing the previous one).
-    pub(crate) fn start_file(&mut self, name: impl ToString, opts: EntryOpts) -> Result<(), ZipError> {
+    pub(crate) fn start_file(
+        &mut self,
+        name: impl ToString,
+        opts: EntryOpts,
+    ) -> Result<(), ZipError> {
         self.finish_entry()?;
         let name = name.to_string();
         let large = opts.est_bytes >= LARGE_FROM;
@@ -329,7 +338,10 @@ impl ZipOut {
         else {
             return Ok(());
         };
-        let pool = self.pool.as_ref().expect("pool exists for parallel entries");
+        let pool = self
+            .pool
+            .as_ref()
+            .expect("pool exists for parallel entries");
         loop {
             // Collect finished blocks; block only while over the outstanding limit.
             loop {
@@ -441,8 +453,9 @@ impl ZipOut {
         }
         self.w.write_all(&p)?;
         if cur.large {
-            self.w
-                .seek(SeekFrom::Start(cur.header_off + 30 + cur.name.len() as u64 + 4))?;
+            self.w.seek(SeekFrom::Start(
+                cur.header_off + 30 + cur.name.len() as u64 + 4,
+            ))?;
             let mut p = Vec::with_capacity(16);
             le64(&mut p, cur.usize);
             le64(&mut p, cur.csize);
@@ -586,7 +599,9 @@ mod tests {
         let mut s = seed;
         let mut v = Vec::with_capacity(n + 64);
         while v.len() < n {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let x = (s >> 33) as u32;
             v.extend_from_slice(format!("<c r=\"A{}\"><v>{}</v></c>", x % 1000, x % 97).as_bytes());
         }
@@ -602,7 +617,8 @@ mod tests {
         let mut want = Vec::new();
         for (i, &(est, n)) in sizes.iter().enumerate() {
             let data = corpus(n, i as u64 + 1);
-            z.start_file(format!("d/e{i}.xml"), EntryOpts { est_bytes: est }).unwrap();
+            z.start_file(format!("d/e{i}.xml"), EntryOpts { est_bytes: est })
+                .unwrap();
             // Odd write sizes exercise block boundaries.
             for ch in data.chunks(65_537) {
                 z.write_all(ch).unwrap();
@@ -654,8 +670,15 @@ mod tests {
         let size = |workers| {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("t.zip");
-            let mut z = ZipOut::new(BufWriter::new(File::create(&p).unwrap())).with_workers(workers);
-            z.start_file("a", EntryOpts { est_bytes: PARALLEL_FROM }).unwrap();
+            let mut z =
+                ZipOut::new(BufWriter::new(File::create(&p).unwrap())).with_workers(workers);
+            z.start_file(
+                "a",
+                EntryOpts {
+                    est_bytes: PARALLEL_FROM,
+                },
+            )
+            .unwrap();
             z.write_all(&data).unwrap();
             z.finish().unwrap();
             std::fs::metadata(&p).unwrap().len()
