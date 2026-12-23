@@ -795,7 +795,7 @@ impl Writer<'_> {
             match &value {
                 Raw::Empty => {}
                 Raw::Text(s) => {
-                    let s = self.limit_text(s, row1 - 1, c).into_owned();
+                    let s = self.limit_text(s, row1 - 1, c);
                     self.buf.extend_from_slice(b"<v>");
                     push_ooxml_text(&mut self.buf, &s);
                     self.buf.extend_from_slice(b"</v>");
@@ -816,7 +816,7 @@ impl Writer<'_> {
                 return Ok(());
             }
             Raw::Text(s) => {
-                let s = self.limit_text(s, row1 - 1, c).into_owned();
+                let s = self.limit_text(s, row1 - 1, c);
                 let idx = self.sst.add(&s)?;
                 self.cell_open(row1, c, style, Some("s"));
                 self.buf.extend_from_slice(b"<v>");
