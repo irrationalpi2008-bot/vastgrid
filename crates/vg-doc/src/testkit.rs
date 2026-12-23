@@ -73,6 +73,7 @@ fn from_table(src: Arc<dyn TableSource>, notify: Arc<dyn Notifier>, kind: Source
             SheetMeta {
                 name,
                 hidden: false,
+                very_hidden: false,
             },
             src,
         )],
@@ -221,6 +222,7 @@ impl Backend for MockBackend {
                 SheetMeta {
                     name,
                     hidden: false,
+                    very_hidden: false,
                 },
                 Arc::new(MemTable::from_rows(Some(header), rows)) as Arc<dyn TableSource>,
             )],
@@ -378,6 +380,7 @@ fn open_mock_xlsx(text: &str) -> std::result::Result<Opened, DocError> {
                     SheetMeta {
                         name,
                         hidden: false,
+                        very_hidden: false,
                     },
                     Arc::new(FormulaTable {
                         table: MemTable::from_rows(None, rows),

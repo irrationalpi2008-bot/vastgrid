@@ -56,6 +56,7 @@ mod external;
 mod keep;
 mod opc;
 mod reader;
+mod rich;
 mod scan;
 mod sheet;
 mod shift;
@@ -64,6 +65,7 @@ mod store;
 mod tables;
 mod util;
 mod writer;
+mod xlpm;
 mod zipout;
 
 pub use budget::BudgetStop;

@@ -794,6 +794,9 @@ impl Document {
                 "pasting {n} cells (limit {MAX_CELL_OP})"
             )));
         }
+        for cell in &clip.cells {
+            crate::check_cell_text(&cell.input)?;
+        }
         let dest = dest_range(target, pr, pc)?;
         let sh = self.sheet(sheet)?;
         let (data, rows, blocks, has_view) = {

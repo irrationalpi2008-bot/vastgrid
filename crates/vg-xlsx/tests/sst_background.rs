@@ -71,7 +71,12 @@ fn sheet_waits_for_strings_the_parser_has_not_reached() {
         book.wait_all().unwrap();
         assert!(book.warnings().is_empty(), "{:?}", book.warnings());
         let g = grid(&*book.sheet(0));
-        assert_eq!(book.dropped_on_save().len(), 1, "rich text is reported");
+        assert!(
+            book.dropped_on_save().is_empty(),
+            "rich runs are kept, so nothing is reported: {:?}",
+            book.dropped_on_save()
+        );
+        assert!(book.sheet(0).has_rich_text(), "the runs were kept");
         g
     });
     assert_eq!(inline.len(), 50_000 / 7 + 1);

@@ -316,6 +316,7 @@ impl RealBackend {
                 SheetMeta {
                     name,
                     hidden: false,
+                    very_hidden: false,
                 },
                 table as Arc<dyn TableSource>,
             )],

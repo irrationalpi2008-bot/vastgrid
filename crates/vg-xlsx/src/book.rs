@@ -30,6 +30,7 @@ pub(crate) enum SheetKind {
 pub(crate) struct SheetEntry {
     pub name: String,
     pub hidden: bool,
+    pub very_hidden: bool,
     pub part: Option<String>,
     pub kind: SheetKind,
 }
@@ -139,6 +140,7 @@ pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
                             name: attr(e, b"name")
                                 .unwrap_or_else(|| format!("Sheet{}", s.sheets.len() + 1)),
                             hidden: state == "hidden" || state == "veryHidden",
+                            very_hidden: state == "veryHidden",
                             part: rel.filter(|r| !r.external).map(|r| r.target.clone()),
                             kind,
                         });
@@ -677,6 +679,9 @@ pub(crate) struct SstCounters {
 pub(crate) trait SstSink {
     /// Takes the next string. `Ok(false)` stops the read (the memory budget refused it).
     fn push(&mut self, s: &str) -> Result<bool>;
+    /// Called just before [`SstSink::push`] for a string that has formatted runs: `runs` holds
+    /// them (inner XML of the item), or None when they were too large or malformed to keep.
+    fn rich(&mut self, _runs: Option<&str>) {}
 }
 
 /// Reads sharedStrings.xml and hands every string, in index order, to `sink` (rich-text runs
@@ -687,14 +692,19 @@ pub(crate) fn read_sst<R: Read>(r: R, sink: &mut impl SstSink) -> Result<SstCoun
     let mut info = SstCounters::default();
     let mut text: Vec<u8> = Vec::new();
     let (mut in_si, mut in_t, mut rph, mut rich) = (false, false, 0u32, false);
+    let mut runs = crate::rich::RunCollector::default();
     loop {
         let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
+        if in_si && rph == 0 {
+            runs.feed(&ev);
+        }
         match ev {
             Event::Start(ref e) => match e.local_name().as_ref() {
                 b"si" => {
                     in_si = true;
                     rich = false;
                     text.clear();
+                    runs.reset();
                 }
                 b"rPh" => rph += 1,
                 b"t" if in_si && rph == 0 => in_t = true,
@@ -733,6 +743,9 @@ pub(crate) fn read_sst<R: Read>(r: R, sink: &mut impl SstSink) -> Result<SstCoun
                         info.too_long += 1;
                     }
                     info.rich += rich as usize;
+                    if rich {
+                        sink.rich(runs.runs());
+                    }
                     if !sink.push(&s)? {
                         break;
                     }
