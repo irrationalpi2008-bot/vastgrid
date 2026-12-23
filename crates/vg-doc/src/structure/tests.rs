@@ -1439,3 +1439,19 @@ fn filter_settings_follow_column_edits_and_report_deleted_ones() {
     assert_eq!(n[0].filter.lost.len(), 2, "{:?}", n[0].filter.lost);
     assert!(n[0].filter.lost[0].contains("'C'"));
 }
+
+#[test]
+fn mentions_sheet_sees_3d_prefixes() {
+    for (text, name, want) in [
+        ("Data!A1", "data", true),
+        ("'My S'!A1", "My S", true),
+        ("SUM(S1:Data!A1)", "Data", true),
+        ("SUM('My S:My S'!A1)", "My S", true),
+        ("SUM('Jan:My S'!A1)", "my s", true),
+        ("SUM('it''s:it''s'!A1)", "it's", true),
+        ("SUM(A1)", "Data", false),
+        ("Other!A1", "Data", false),
+    ] {
+        assert_eq!(mentions_sheet(text, name), want, "{text} / {name}");
+    }
+}

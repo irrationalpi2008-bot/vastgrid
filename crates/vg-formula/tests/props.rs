@@ -36,7 +36,21 @@ fn refexpr() -> impl Strategy<Value = Expr> {
         (axis(16_383), axis(16_383)).prop_map(|(c0, c1)| RefKind::Cols { c0, c1 }),
         (axis(100_000), axis(100_000)).prop_map(|(r0, r1)| RefKind::Rows { r0, r1 }),
     ];
-    (sheet(), kind).prop_map(|(sheet, kind)| Expr::Ref(RefExpr { sheet, kind }))
+    // A 3D reference (`Sheet2:'My Sheet'!A1` as `'Sheet2:My Sheet'!A1`) when `end` is set.
+    let end = prop_oneof![
+        3 => Just(None),
+        1 => Just(Some("Sheet3".to_string())),
+        1 => Just(Some("Q 4".to_string())),
+        1 => Just(Some("R1C1".to_string())),
+    ];
+    (sheet(), end, kind).prop_map(|(sheet, end, kind)| {
+        let sheet_end = sheet.as_ref().and(end);
+        Expr::Ref(RefExpr {
+            sheet,
+            sheet_end,
+            kind,
+        })
+    })
 }
 
 fn num() -> impl Strategy<Value = f64> {

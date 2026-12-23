@@ -58,8 +58,8 @@ Excel's behaviour is the specification: operator precedence and coercion, error 
 15-significant-digit comparison and display, the 1900 date system with its leap-year quirk,
 ECMA-376 number formats, and about 430 worksheet functions. Cases that have not yet been confirmed against a
 real Excel are marked `unverified` in the test corpus. Dynamic arrays (spill), `LET`/`LAMBDA`,
-defined names and Excel tables with structured references are supported. Not supported: external
-links and 3D references (they return `#NAME?` and keep the formula text), `GETPIVOTDATA`,
+defined names, Excel tables with structured references and 3D references (`SUM(Sheet1:Sheet3!A1)`)
+are supported. Not supported: external links (they keep the cached value and the formula text), `GETPIVOTDATA`,
 `WEBSERVICE`, `IMAGE` and the `CUBE*` functions.
 
 ## Roadmap
@@ -70,7 +70,7 @@ an XLSX save drops unsupported content (comments and conditional formatting are 
 fallback fonts for CJK and emoji.
 
 Still open:
-- 3D and external-workbook references.
+- External-workbook references.
 - Keeping more of an XLSX on save: table column formatting, data validation, merged
   cells, hyperlinks, threaded comments; extending a table by paste or fill.
 - Splitting XLSX saves above 1,048,576 rows (today: save as CSV).

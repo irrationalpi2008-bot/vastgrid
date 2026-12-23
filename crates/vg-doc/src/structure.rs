@@ -536,7 +536,7 @@ impl Document {
     }
 
     /// Formulas stored in the workbook that this version cannot calculate (undefined or
-    /// circular names, unknown tables, functions it does not implement, 3D or external
+    /// circular names, unknown tables, functions it does not implement, external
     /// references): they keep showing the values saved in the file and are not recalculated
     /// when their inputs change. One message per sheet and reason, e.g. "Sheet1: 3 formulas
     /// use unsupported functions ...". Known once [`Document::source_formulas_ready`] (empty
@@ -805,15 +805,17 @@ fn probe_source_formulas(
     Some(out)
 }
 
-/// True when formula text might refer to sheet `name` (`name!` or `'name'!`, ignoring case).
-/// A cheap filter: a false positive only costs a parse.
+/// True when formula text might refer to sheet `name` (`name!`, `'name'!`, or as the last
+/// sheet of a 3D prefix: `First:name!`, `'First:name'!`; ignoring case). A cheap filter: a
+/// false positive only costs a parse.
 fn mentions_sheet(text: &str, name: &str) -> bool {
     if !text.contains('!') {
         return false;
     }
     let t = text.to_lowercase();
     let n = name.to_lowercase();
-    t.contains(&format!("{n}!")) || t.contains(&format!("'{}'!", n.replace('\'', "''")))
+    let q = n.replace('\'', "''");
+    t.contains(&format!("{n}!")) || t.contains(&format!("{q}'!"))
 }
 
 // ------------------------------------------------------------------ the edit and its delta
@@ -1550,9 +1552,13 @@ impl SheetJob<'_> {
         let target_name = self.names.get(self.target.0 as usize);
         let mut cuts = Vec::new();
         for r in refs {
-            let targets = match &r.sheet {
-                None => self.id == self.target,
-                Some(n) => target_name.is_some_and(|t| t.eq_ignore_ascii_case(n)),
+            let is_target = |n: &str| target_name.is_some_and(|t| t.eq_ignore_ascii_case(n));
+            // As `vg_formula::adjust_refs`: a 3D reference follows an edit only when it spans
+            // the edited sheet alone.
+            let targets = match (&r.sheet, &r.sheet_end) {
+                (None, _) => self.id == self.target,
+                (Some(n), None) => is_target(n),
+                (Some(a), Some(b)) => is_target(a) && is_target(b),
             };
             if !targets {
                 continue;
