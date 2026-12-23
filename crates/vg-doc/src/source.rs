@@ -237,7 +237,9 @@ pub fn register(
                 ) else {
                     continue;
                 };
-                if ka != kl {
+                // A single-cell legacy array is still an array formula when saved: without
+                // `t="array"` Excel would evaluate it with implicit intersection.
+                if ka != kl || !a.dynamic {
                     anchors.insert(ka, kl);
                 }
                 if !a.dynamic {

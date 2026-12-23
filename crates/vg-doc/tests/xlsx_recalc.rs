@@ -545,6 +545,14 @@ fn legacy_array_formula_recalculates_over_its_range() {
     save_xlsx(&mut doc, &out);
     let a = array_in(&out, 0, 1).expect("still an array formula");
     assert!(!a.dynamic && (a.last_row, a.last_col) == (2, 1), "{a:?}");
+    // The single-cell {=SUM(A1:A3*A1:A3)} stays an array formula too: written as a plain
+    // formula it would be evaluated with implicit intersection by Excel (found by the
+    // LibreOffice interop harness, scripts/interop).
+    let single = array_in(&out, 0, 2).expect("single-cell array formula kept");
+    assert!(
+        !single.dynamic && (single.last_row, single.last_col) == (0, 2),
+        "{single:?}"
+    );
     let mut doc2 = open_ready(&out);
     assert_eq!(text(&doc2, S0, 1, 1), "50");
     set(&mut doc2, S0, 2, 0, "4");

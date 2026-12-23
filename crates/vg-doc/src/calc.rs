@@ -282,7 +282,12 @@ impl DocShared {
                         anchors: &mut FxHashMap<(u64, u32), (u64, u32)>| {
                 let (r, c) = key;
                 let last = (range.r1, range.c1);
-                if (range.r0, range.c0) != last {
+                // Single-cell legacy arrays keep their anchor too, so they save as arrays.
+                let legacy = matches!(
+                    f.array_mode(sheet.id, CellRef { row: r, col: c }),
+                    Some(ArrayMode::Fixed(_))
+                );
+                if (range.r0, range.c0) != last || legacy {
                     anchors.insert((r, c), last);
                 }
                 // An anchor no change touched keeps its (already computed) cells.
@@ -332,6 +337,10 @@ impl DocShared {
                     if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
                         fixed.insert((r, c));
                     }
+                } else if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
+                    // A single-cell legacy array: no spill, but it saves as an array formula.
+                    anchors.insert((r, c), (r, c));
+                    fixed.insert((r, c));
                 }
             }
             // Array formulas stored in the source (and not typed over).
@@ -353,6 +362,9 @@ impl DocShared {
                         if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
                             fixed.insert(key);
                         }
+                    } else if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
+                        anchors.insert(key, key);
+                        fixed.insert(key);
                     } else if f.formula_text(sheet.id, at).is_none() && !old.stale {
                         // Not registered yet (registration runs in slices): keep the cached
                         // cells published with it.
