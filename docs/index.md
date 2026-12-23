@@ -59,8 +59,10 @@ Excel's behaviour is the specification: operator precedence and coercion, error 
 ECMA-376 number formats, and about 430 worksheet functions. Cases that have not yet been confirmed against a
 real Excel are marked `unverified` in the test corpus. Dynamic arrays (spill), `LET`/`LAMBDA`,
 `GROUPBY`/`PIVOTBY` (with `PERCENTOF`), defined names, Excel tables with structured references,
-3D references (`SUM(Sheet1:Sheet3!A1)`) and external-workbook references (calculated from the
-values cached in the file, refreshed on request with Data > Edit Links) are supported. Not supported: `GETPIVOTDATA`,
+3D references (`SUM(Sheet1:Sheet3!A1)`) and external-workbook references, 3D ones included
+(`SUM([Book.xlsx]Jan:Mar!A1)`; calculated from the values cached in the file, refreshed on request
+with Data > Edit Links) are supported. A save drops the links no formula or defined name reads any
+more (Edit Links > Remove Unused does it at once). Not supported: `GETPIVOTDATA`,
 `WEBSERVICE`, `IMAGE` and the `CUBE*` functions.
 
 ## Roadmap
@@ -74,7 +76,6 @@ sheet of more than 1,048,576 rows as several XLSX worksheets (with a confirmatio
 and the header row repeated on every part), and fallback fonts for CJK and emoji.
 
 Still open:
-- Removing links that no formula reads any more; external 3D references (`[1]Sheet1:Sheet3!A1`).
 - Keeping more of an XLSX on save: extended (x14) conditional-format and validation rules,
   conditional-format and validation formulas that refer to other sheets across row or column
   edits, comments after a sort or filter export.

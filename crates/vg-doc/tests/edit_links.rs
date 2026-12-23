@@ -391,7 +391,7 @@ fn untouched_links_stay_byte_identical_when_another_is_updated() {
                     .into_bytes(),
                 "xl/workbook.xml" => String::from_utf8(v)
                     .unwrap()
-                    .replace("</externalReferences>", r#"<externalReference r:id="rId3"/></externalReferences>"#)
+                    .replace("</externalReferences>", r#"<externalReference r:id="rId3"/></externalReferences><definedNames><definedName name="Other">[2]Data!$C$3</definedName></definedNames>"#)
                     .into_bytes(),
                 "xl/_rels/workbook.xml.rels" => String::from_utf8(v)
                     .unwrap()
@@ -415,6 +415,8 @@ fn untouched_links_stay_byte_identical_when_another_is_updated() {
     linked_book(&dir, "Book2.xlsx");
     let mut doc = open_ready(&main);
     assert_eq!(doc.external_links().len(), 2);
+    // Link 2 is read by a defined name only, which is enough to keep it in the file.
+    assert_eq!(doc.unused_links().unwrap(), Vec::<usize>::new());
     doc.update_link_values(1).unwrap();
     let out = dir.join("saved.xlsx");
     save_xlsx(&mut doc, &out);
@@ -481,7 +483,10 @@ fn break_link_replaces_formulas_with_values_in_one_undo_step() {
     wait(&mut doc, "formulas registered", |d| {
         d.source_formulas_ready()
     });
-    assert_eq!(doc.break_link(1).unwrap(), 0);
+    // Nothing reads the link now, so the save left its parts out and the list is empty.
+    assert!(raw(&out, "xl/externalLinks/externalLink1.xml").is_none());
+    assert!(doc.external_links().is_empty());
+    assert!(doc.break_link(1).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
 

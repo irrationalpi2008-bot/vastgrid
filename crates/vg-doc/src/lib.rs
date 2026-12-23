@@ -963,6 +963,11 @@ impl Document {
             return Ok(input.into());
         };
         let books = self.shared.externals();
+        if let Some(n) = links::removed_link_in(f, &books) {
+            return Err(DocError::Parse(format!(
+                "this workbook has no link '[{n}]' (it was removed)"
+            )));
+        }
         match vg_formula::resolve_external_books(f, &books) {
             Ok(t) if t == f => Ok(input.into()),
             Ok(t) => Ok(format!("={t}").into()),
@@ -1971,6 +1976,7 @@ impl Document {
             l.clear();
         }
         let pre_dropped = self.dropped.clone();
+        let links_ready = self.source_formulas_ready();
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
             save_job(
@@ -1991,6 +1997,7 @@ impl Document {
                 &split_sheets,
                 allow_row_loss,
                 xlsx.as_deref(),
+                links_ready,
             )?;
             if is_xlsx {
                 let mut lost = pre_dropped;
@@ -2695,6 +2702,7 @@ fn save_job(
     split_sheets: &[SheetId],
     allow_row_loss: bool,
     xlsx: Option<&vg_xlsx::XlsxBook>,
+    links_ready: bool,
 ) -> vg_core::Result<()> {
     // A whole-sheet save of a file that is still indexing waits for the rest of its rows
     // (the feeds read the row count once; writing early would truncate the file).
@@ -2800,7 +2808,26 @@ fn save_job(
     };
     // What is tied to the addresses of a sheet split into worksheets cannot follow its rows.
     let kept = kept.map(|k| k.without_sheets(|i| split_sheets.contains(&SheetId(i as u32))));
-    let kept = links::kept_with_links(shared, kept, format, xlsx);
+    // Links nothing reads any more are left out of an XLSX; the others move up to fill the gaps.
+    let prune = match format {
+        SaveFormat::Xlsx => links::plan_prune(shared, links_ready, defined, kept.as_ref()),
+        SaveFormat::Csv { .. } => None,
+    };
+    let kept = links::kept_with_links(shared, kept, format, xlsx, prune.as_deref());
+    let renumbered_names: Vec<DefinedName>;
+    let defined = match &prune {
+        Some(p) if defined.iter().any(|d| d.refers_to.contains('[')) => {
+            renumbered_names = defined
+                .iter()
+                .map(|d| DefinedName {
+                    refers_to: p.renumber(&d.refers_to),
+                    ..d.clone()
+                })
+                .collect();
+            &renumbered_names[..]
+        }
+        _ => defined,
+    };
     let any_blocks = parts.iter().any(|p| !p.3.is_empty());
     let provider = any_blocks.then(|| shared.provider());
     let total: u64 = parts
@@ -2839,6 +2866,7 @@ fn save_job(
                 values_for_tables,
                 table_text: table_text.clone(),
                 range_names: range_names.clone(),
+                link_prune: prune.clone(),
                 ctx: vg_formula::ParseCtx {
                     sheet: id,
                     sheet_names: names.to_vec(),

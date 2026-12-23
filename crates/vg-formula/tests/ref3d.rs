@@ -103,9 +103,12 @@ fn names_that_need_quotes_are_not_3d_prefixes() {
         Expr::Binary(BinOp::Range, _, _)
     ));
     // A quoted prefix with an empty side or two colons is an error.
-    // An external reference's quoted prefix is never 3D: a sheet range in another workbook
-    // is not supported (an error), and is not read as a sheet named "[1]A:B" either.
-    assert!(parse("'[1]A:B'!X1", &ctx(0)).is_err());
+    // An external reference's quoted prefix is a 3D reference into the other workbook (see
+    // tests/external.rs), never a sheet of this one named "[1]A:B".
+    match parse("'[1]A:B'!X1", &ctx(0)).unwrap() {
+        Expr::External(x) => assert_eq!(x.sheet_end.as_deref(), Some("B")),
+        other => panic!("{other:?}"),
+    }
     for bad in [
         "':Sheet2'!A1",
         "'Sheet1:'!A1",

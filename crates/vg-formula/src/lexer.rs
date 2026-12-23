@@ -19,10 +19,12 @@ pub(crate) enum Tok {
     /// Sheet prefix (`Sheet1!` or `'My Sheet'!`), unquoted/unescaped name.
     Sheet(String),
     /// Sheet prefix of an external reference: `[1]Sheet1!`, `'[1]My Sheet'!`, `[1]!`,
-    /// `'C:\dir\[Book2.xlsx]Sheet1'!`. `sheet` is None for `[1]!`.
+    /// `'C:\dir\[Book2.xlsx]Sheet1'!`, `[1]Jan:Mar!`. `sheet` is None for `[1]!`.
     ExtSheet {
         book: crate::ExtBook,
         sheet: Option<String>,
+        /// Last sheet of a 3D prefix (`[1]Jan:Mar!`).
+        sheet_end: Option<String>,
     },
     /// 3D sheet prefix (`Sheet1:Sheet3!` or `'Jan 2024:Mar 2024'!`): first and last sheet,
     /// unquoted/unescaped. Sheet names cannot contain ':', so a quoted prefix with one is 3D.
@@ -131,11 +133,17 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             if s.is_empty() {
                 return Err(err("empty sheet name", start));
             }
-            // A quoted prefix with '[' is an external reference (checked before ':': a
-            // range of sheets in another workbook is not supported); only then does a ':'
-            // make a 3D prefix of this workbook (sheet names cannot hold one).
-            if let Some((book, sheet)) = split_ext_quoted(&s).map_err(|m| err(m, start))? {
-                Tok::ExtSheet { book, sheet }
+            // A quoted prefix with '[' is an external reference (checked before ':': its
+            // ':' makes a 3D prefix into the other workbook); only then does a ':' make a
+            // 3D prefix of this workbook (sheet names cannot hold one).
+            if let Some((book, sheet, sheet_end)) =
+                split_ext_quoted(&s).map_err(|m| err(m, start))?
+            {
+                Tok::ExtSheet {
+                    book,
+                    sheet,
+                    sheet_end,
+                }
             } else {
                 match s.split_once(':') {
                     Some((a, b)) => {
@@ -300,11 +308,11 @@ fn file_prefix(path: &str) -> Option<crate::ExtBook> {
 /// A quoted sheet prefix that names another workbook: `dir[book]sheet` (Excel never allows
 /// `[` or `]` in a sheet name) or the bare file `dir\book.xlsx` of a name (`sheet` None).
 /// `Ok(None)`: an ordinary sheet name. A sheet range (`[1]A:B`, a 3D reference into another
-/// workbook) and spoofing characters are errors.
-type ExtQuoted = Option<(crate::ExtBook, Option<String>)>;
+/// workbook) gives its two sheets; spoofing characters are errors.
+type ExtQuoted = Option<(crate::ExtBook, Option<String>, Option<String>)>;
 fn split_ext_quoted(s: &str) -> Result<ExtQuoted, &'static str> {
     let Some(open) = s.find('[') else {
-        return Ok(file_prefix(s).map(|b| (b, None)));
+        return Ok(file_prefix(s).map(|b| (b, None, None)));
     };
     let Some(close) = s[open..].find(']').map(|i| open + i) else {
         return Ok(None);
@@ -316,16 +324,20 @@ fn split_ext_quoted(s: &str) -> Result<ExtQuoted, &'static str> {
     if has_spoofing_chars(s) {
         return Err("control or direction-changing characters in an external workbook path");
     }
-    if sheet.contains(':') {
-        return Err("3D references into another workbook are not supported");
+    let book = ext_book(&s[..open], &s[open + 1..close]);
+    if let Some((a, b)) = sheet.split_once(':') {
+        if a.is_empty() || b.is_empty() || b.contains(':') {
+            return Err("invalid 3D sheet range");
+        }
+        return Ok(Some((book, Some(a.to_string()), Some(b.to_string()))));
     }
     let sheet = (!sheet.is_empty()).then(|| sheet.to_string());
-    Ok(Some((ext_book(&s[..open], &s[open + 1..close]), sheet)))
+    Ok(Some((book, sheet, None)))
 }
 
 /// An unquoted external prefix after the bracket group `body` that ends at `end`:
-/// `[1]Sheet1!` or `[1]!`. Returns the token and the offset after the `!`. A range of sheets
-/// of another workbook (`[1]Sheet1:Sheet3!`) is an error: not supported.
+/// `[1]Sheet1!`, `[1]Sheet1:Sheet3!` (a 3D prefix) or `[1]!`. Returns the token and the offset
+/// after the `!`.
 fn ext_prefix(src: &str, body: &str, end: usize) -> Result<Option<(Tok, usize)>, &'static str> {
     if body.is_empty() || body.contains(['[', ']', '\'']) || has_spoofing_chars(body) {
         return Ok(None);
@@ -333,7 +345,12 @@ fn ext_prefix(src: &str, body: &str, end: usize) -> Result<Option<(Tok, usize)>,
     let b = src.as_bytes();
     if b.get(end) == Some(&b'!') {
         let book = ext_book("", body);
-        return Ok(Some((Tok::ExtSheet { book, sheet: None }, end + 1)));
+        let t = Tok::ExtSheet {
+            book,
+            sheet: None,
+            sheet_end: None,
+        };
+        return Ok(Some((t, end + 1)));
     }
     let word_end = |from: usize| {
         let mut j = from;
@@ -350,12 +367,22 @@ fn ext_prefix(src: &str, body: &str, end: usize) -> Result<Option<(Tok, usize)>,
     if j > end && b.get(j) == Some(&b'!') {
         let book = ext_book("", body);
         let sheet = Some(src[end..j].to_string());
-        return Ok(Some((Tok::ExtSheet { book, sheet }, j + 1)));
+        let t = Tok::ExtSheet {
+            book,
+            sheet,
+            sheet_end: None,
+        };
+        return Ok(Some((t, j + 1)));
     }
     if j > end && b.get(j) == Some(&b':') {
         let k = word_end(j + 1);
         if k > j + 1 && b.get(k) == Some(&b'!') {
-            return Err("3D references into another workbook are not supported");
+            let t = Tok::ExtSheet {
+                book: ext_book("", body),
+                sheet: Some(src[end..j].to_string()),
+                sheet_end: Some(src[j + 1..k].to_string()),
+            };
+            return Ok(Some((t, k + 1)));
         }
     }
     Ok(None)

@@ -101,6 +101,11 @@ impl ExternalReg {
             .checked_sub(1)
             .and_then(|i| self.books.get(i))?;
         book.sheet(x.sheet.as_deref()?)?;
+        if x.sheet_end.is_some() {
+            // A 3D reference is only read by the functions that take one, never by ROWS,
+            // COLUMNS or ISREF.
+            return None;
+        }
         Some(match kind {
             RefKind::Cell { .. } => (1, 1),
             RefKind::Range { r0, c0, r1, c1 } => {
@@ -109,6 +114,36 @@ impl ExternalReg {
             RefKind::Cols { c0, c1 } => (1 << 20, c0.idx.abs_diff(c1.idx) + 1),
             RefKind::Rows { r0, r1 } => (r0.idx.abs_diff(r1.idx) + 1, 1 << 14),
         })
+    }
+
+    /// The values of a 3D external reference, one per sheet of the span in the other
+    /// workbook's tab order, each as an array (so a text cell counts like it does in a range).
+    /// `#REF!` when the book or one of the two sheets is not in the cache.
+    pub(crate) fn resolve_3d(&self, x: &ExtRef) -> Result<Vec<Value>, ErrorKind> {
+        let (ExtBook::Index(n), ExtTarget::Ref(kind), Some(a), Some(b)) = (
+            &x.book,
+            &x.target,
+            x.sheet.as_deref(),
+            x.sheet_end.as_deref(),
+        ) else {
+            return Err(ErrorKind::Ref);
+        };
+        let book = (*n as usize)
+            .checked_sub(1)
+            .and_then(|i| self.books.get(i))
+            .ok_or(ErrorKind::Ref)?;
+        let (lo, hi) = book.span(a, b).ok_or(ErrorKind::Ref)?;
+        Ok(book.sheets[lo..=hi]
+            .iter()
+            .map(|s| match s.read(kind) {
+                Value::Array(a) => Value::Array(a),
+                v => Value::Array(Arc::new(ArrayVal {
+                    rows: 1,
+                    cols: 1,
+                    data: vec![v],
+                })),
+            })
+            .collect())
     }
 
     /// The value of an external reference.
@@ -121,6 +156,9 @@ impl ExternalReg {
             return err(ErrorKind::Ref);
         };
         match &x.target {
+            // Outside the functions that take 3D references it is `#VALUE!`, as an internal
+            // one is.
+            ExtTarget::Ref(_) if x.sheet_end.is_some() => err(ErrorKind::Value),
             ExtTarget::Ref(kind) => match x.sheet.as_deref() {
                 Some(sh) => book.read(sh, kind),
                 None => err(ErrorKind::Ref),
@@ -233,6 +271,16 @@ impl BookCache {
         self.sheets.iter().find(|s| s.name == l)
     }
 
+    /// Positions of the sheets `a` and `b` in tab order, first to last.
+    fn span(&self, a: &str, b: &str) -> Option<(usize, usize)> {
+        let pos = |n: &str| {
+            let l = n.to_lowercase();
+            self.sheets.iter().position(|s| s.name == l)
+        };
+        let (x, y) = (pos(a)?, pos(b)?);
+        Some((x.min(y), x.max(y)))
+    }
+
     fn read(&self, sheet: &str, kind: &RefKind) -> Value {
         match self.sheet(sheet) {
             Some(sh) => sh.read(kind),
@@ -311,12 +359,21 @@ fn rewrite_prefixes(
     let mut out = String::with_capacity(src.len() + 16);
     let mut last = 0usize;
     for t in &toks {
-        if let Tok::ExtSheet { book, sheet } = &t.t {
+        if let Tok::ExtSheet {
+            book,
+            sheet,
+            sheet_end,
+        } = &t.t
+        {
             let Some(nb) = f(book) else {
                 return Ok(None);
             };
             out.push_str(&src[last..t.start]);
-            out.push_str(&ext_prefix_text(&nb, sheet.as_deref()));
+            out.push_str(&ext_prefix_text(
+                &nb,
+                sheet.as_deref(),
+                sheet_end.as_deref(),
+            ));
             last = t.end;
         }
     }
@@ -351,6 +408,23 @@ pub fn display_external(src: &str, books: &ExternalLinks) -> String {
         })
     });
     match shown {
+        Ok(Some(s)) => s,
+        _ => src.to_string(),
+    }
+}
+
+/// Renumbers the `[n]` of every external prefix of `src` (a formula as files store it) with
+/// `f`, which gives the new number of link `n`; used when links are dropped and the rest move
+/// up. A prefix `f` has no number for, or text that does not tokenize, is left as it is.
+pub fn renumber_external_links(src: &str, f: &dyn Fn(u32) -> Option<u32>) -> String {
+    if !src.contains('[') {
+        return src.to_string();
+    }
+    let out = rewrite_prefixes(src, &mut |b| match b {
+        ExtBook::Index(n) => f(*n).map(ExtBook::Index),
+        other => Some(other.clone()),
+    });
+    match out {
         Ok(Some(s)) => s,
         _ => src.to_string(),
     }

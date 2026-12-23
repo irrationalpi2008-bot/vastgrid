@@ -152,6 +152,9 @@ pub(crate) enum R {
     /// has not been checked against Excel; one recollection says `#REF!`. The golden cases
     /// in `testdata/formula/ref3d.toml` are marked `unverified` accordingly.
     Cube(Vec<SheetRange>),
+    /// A 3D reference into another workbook: the cached values of its range on each sheet,
+    /// in the other workbook's tab order. Taken by the same functions as [`R::Cube`].
+    ExtCube(Vec<Value>),
 }
 
 /// Functions that accept 3D references (Excel's documented list plus the legacy names of the
@@ -536,7 +539,7 @@ impl<'a> Ev<'a> {
             // A multi-cell result is implicitly intersected with the formula's cell (#VALUE!
             // when they share no row/column), as in Excel's file (non-spilling) semantics.
             R::Ref(sr) => self.intersect_value(&sr),
-            R::Union(_) | R::Cube(_) => verr(ErrorKind::Value),
+            R::Union(_) | R::Cube(_) | R::ExtCube(_) => verr(ErrorKind::Value),
         };
         match v {
             Value::Empty => Value::Number(0.0),
@@ -551,7 +554,7 @@ impl<'a> Ev<'a> {
         let v = match self.eval(e, false, true) {
             R::V(v) => v,
             R::Ref(sr) => self.ref_array_full(&sr),
-            R::Union(_) | R::Cube(_) => verr(ErrorKind::Value),
+            R::Union(_) | R::Cube(_) | R::ExtCube(_) => verr(ErrorKind::Value),
         };
         // GROUPBY and PIVOTBY spill genuinely blank cells (subtotal keys, empty
         // intersections): Excel shows them blank and ISBLANK reads them as blank.
@@ -800,7 +803,7 @@ impl<'a> Ev<'a> {
                     self.ref_array(&sr)
                 }
             }
-            R::Union(_) | R::Cube(_) => verr(ErrorKind::Value),
+            R::Union(_) | R::Cube(_) | R::ExtCube(_) => verr(ErrorKind::Value),
         }
     }
 
@@ -829,6 +832,13 @@ impl<'a> Ev<'a> {
             Expr::Ref(r) => match self.resolve(r) {
                 Ok(sr) => R::Ref(sr),
                 Err(k) => R::V(verr(k)),
+            },
+            Expr::External(x) if x.sheet_end.is_some() => match self.externals {
+                Some(reg) => match reg.resolve_3d(x) {
+                    Ok(v) => R::ExtCube(v),
+                    Err(k) => R::V(verr(k)),
+                },
+                None => R::V(verr(ErrorKind::Ref)),
             },
             Expr::External(x) => R::V(match self.externals {
                 Some(reg) => reg.resolve(x),
@@ -892,7 +902,7 @@ impl<'a> Ev<'a> {
         match r {
             R::Ref(sr) => Ok(vec![sr]),
             R::Union(v) => Ok(v),
-            R::Cube(_) => Err(ErrorKind::Value),
+            R::Cube(_) | R::ExtCube(_) => Err(ErrorKind::Value),
             R::V(Value::Error(e)) => Err(e),
             R::V(_) => Err(ErrorKind::Value),
         }
@@ -1055,7 +1065,8 @@ impl<'a> Ev<'a> {
                 }
                 R::Union(v) => av.push(Arg::Val(self.union_array(&v))),
                 R::Cube(v) if cube => av.extend(v.into_iter().map(Arg::Ref)),
-                R::Cube(_) => return Err(ErrorKind::Value),
+                R::ExtCube(v) if cube => av.extend(v.into_iter().map(Arg::Val)),
+                R::Cube(_) | R::ExtCube(_) => return Err(ErrorKind::Value),
             }
         }
         Ok(av)
@@ -1143,7 +1154,7 @@ impl<'a> Ev<'a> {
                 match self.eval(a0, false, false) {
                     R::Ref(sr) => return self.index_ref(&[sr], &args[1..]),
                     R::Union(v) => return self.index_ref(&v, &args[1..]),
-                    R::Cube(_) => return R::V(verr(ErrorKind::Value)),
+                    R::Cube(_) | R::ExtCube(_) => return R::V(verr(ErrorKind::Value)),
                     R::V(v) => first = Some(Arg::Val(v)),
                 }
             }
@@ -1151,7 +1162,7 @@ impl<'a> Ev<'a> {
                 return R::V(match self.eval(a0, false, false) {
                     R::Ref(_) => Value::Number(1.0),
                     R::Union(v) => Value::Number(v.len() as f64),
-                    R::Cube(_) => verr(ErrorKind::Value),
+                    R::Cube(_) | R::ExtCube(_) => verr(ErrorKind::Value),
                     R::V(Value::Error(e)) => verr(e),
                     R::V(_) => verr(ErrorKind::Value),
                 });

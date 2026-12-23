@@ -143,6 +143,8 @@ pub struct SaveFeed<'a> {
     pub table_text: Arc<TableText>,
     /// Which defined names stand for ranges (how a legacy formula is written back).
     pub range_names: Arc<crate::source::RangeNames>,
+    /// Links left out of the file: the formulas written renumber the others.
+    pub link_prune: Option<Arc<crate::links::LinkPrune>>,
     /// This sheet and the workbook's sheet names (to parse formula text).
     pub ctx: vg_formula::ParseCtx,
 }
@@ -276,7 +278,21 @@ impl SaveFeed<'_> {
                 return None;
             }
         }
-        Some(self.table_text.rewrite(text, &self.ctx, at))
+        let out = self.table_text.rewrite(text, &self.ctx, at);
+        Some(self.renumber_links(text, out))
+    }
+
+    /// `out` (the rewritten `text`, None for `text` itself) with the links renumbered.
+    fn renumber_links(&self, text: &str, out: Option<String>) -> Option<String> {
+        let Some(p) = &self.link_prune else {
+            return out;
+        };
+        let cur = out.as_deref().unwrap_or(text);
+        if !cur.contains('[') {
+            return out;
+        }
+        let new = p.renumber(cur);
+        (new != text).then_some(new)
     }
 
     fn block_value(&self, at: CellRef) -> Value {
@@ -331,6 +347,10 @@ impl SaveFeed<'_> {
                         c as i64 - b.range.c0 as i64,
                     )
                     .unwrap_or_else(|_| b.anchor.clone());
+                let text = self
+                    .link_prune
+                    .as_ref()
+                    .map_or(text.clone(), |p| p.renumber(&text));
                 owned.push((k, self.block_value(at), text));
                 row.push(OutCell {
                     value: Raw::Empty,
