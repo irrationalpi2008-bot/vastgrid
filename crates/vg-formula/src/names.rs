@@ -279,6 +279,9 @@ impl<'a> Ev<'a> {
         for d in sub.deps.take() {
             self.dep(d);
         }
+        for d in sub.take_coarse_deps() {
+            self.coarse_dep(d);
+        }
         self.cube_deps.borrow_mut().extend(sub.cube_deps.take());
     }
 
