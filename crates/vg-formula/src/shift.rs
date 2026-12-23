@@ -53,6 +53,7 @@ pub(crate) fn shift_expr(e: &Expr, dr: i64, dc: i64) -> Expr {
                 Some(kind) => Expr::External(Box::new(crate::ExtRef {
                     book: x.book.clone(),
                     sheet: x.sheet.clone(),
+                    sheet_end: x.sheet_end.clone(),
                     target: crate::ExtTarget::Ref(kind),
                 })),
                 None => Expr::Err(ErrorKind::Ref),

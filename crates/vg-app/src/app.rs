@@ -2441,6 +2441,22 @@ impl VastgridApp {
                     self.refresh_links_dialog();
                 }
             }
+            LinksOutcome::RemoveUnused => {
+                let r = self.host.as_mut().map(|h| h.remove_unused_links());
+                match r {
+                    Some(Ok(0)) => self.toast("Every link is still read by a formula", false),
+                    Some(Ok(n)) => self.toast(
+                        format!(
+                            "{n} unused {} removed",
+                            if n == 1 { "link" } else { "links" }
+                        ),
+                        false,
+                    ),
+                    Some(Err(e)) => self.toast(e, true),
+                    None => {}
+                }
+                self.refresh_links_dialog();
+            }
             LinksOutcome::Break(i) => {
                 let r = self.host.as_mut().map(|h| h.break_link(i));
                 match r {

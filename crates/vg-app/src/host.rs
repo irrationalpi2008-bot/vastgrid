@@ -517,6 +517,11 @@ pub trait DocumentHost {
     fn break_link(&mut self, _index: usize) -> Result<usize, String> {
         Err("this document has no links".into())
     }
+    /// Drops the links no formula or defined name reads any more (not undoable; a save drops
+    /// them too); how many.
+    fn remove_unused_links(&mut self) -> Result<usize, String> {
+        Err("this document has no links".into())
+    }
 }
 
 /// One undoable cell change at a SOURCE row and SOURCE column id (survives sort/filter and
@@ -2231,6 +2236,9 @@ pub mod doc {
         fn break_link(&mut self, index: usize) -> Result<usize, String> {
             self.doc.break_link(index).map_err(|e| e.to_string())
         }
+        fn remove_unused_links(&mut self) -> Result<usize, String> {
+            self.doc.remove_unused_links().map_err(|e| e.to_string())
+        }
         fn poll(&mut self) -> Vec<HostEvent> {
             let mut out = std::mem::take(&mut self.pending);
             if self.links_notice_pending {
@@ -2536,6 +2544,9 @@ pub mod doc {
             assert_eq!(h.break_link(1).unwrap(), 5);
             assert!(h.undo());
             assert_eq!(h.break_link(1).unwrap(), 5);
+            // Nothing is left that reads the link now: Remove Unused drops it.
+            assert_eq!(h.remove_unused_links().unwrap(), 1);
+            assert_eq!(h.remove_unused_links().unwrap(), 0);
         }
 
         /// A file still loading is `busy` from the moment it is opened (before any `poll`)

@@ -52,6 +52,15 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 - Data > Edit Links: list the links with their status, update their values from the linked
   XLSX/CSV (on request only), change a link's source, or break a link (one undo step).
 
+- 3D references into an external workbook (`=SUM([Book.xlsx]Jan:Mar!A1)`, stored as
+  `[1]Jan:Mar!A1`): they parse, calculate from the values cached for each sheet of the span (in the
+  linked workbook's tab order, in the functions that take 3D references) and round-trip through
+  XLSX. Elsewhere they read `#VALUE!`, as local 3D references do.
+- Links no formula or defined name reads any more are dropped: an XLSX save leaves out their
+  `externalLink` parts and renumbers `[n]` in the formulas and names, and Data > Edit Links has a
+  Remove Unused button (not undoable). Links that a kept validation or conditional format, or a
+  formula the engine cannot read, still names are never renumbered.
+
 ### Fixed
 - Ordinary formulas of an XLSX file (a plain `<f>`, no dynamic-array flag) are evaluated with
   legacy implicit intersection, as Excel 365 does: `=SUM(H1:H3*2)` in row 7 is `#VALUE!`, not 12.
