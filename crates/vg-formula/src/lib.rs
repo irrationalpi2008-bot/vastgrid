@@ -10,6 +10,7 @@ use vg_core::{
 };
 
 mod adjust;
+mod array_eval;
 mod engine;
 mod eval;
 mod lambda;
@@ -24,6 +25,7 @@ mod tables;
 pub use adjust::{
     adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, ColumnEdit, RefEdit,
 };
+pub use array_eval::needs_array_eval;
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
 pub use tables::{TableArea, TableRef};
 

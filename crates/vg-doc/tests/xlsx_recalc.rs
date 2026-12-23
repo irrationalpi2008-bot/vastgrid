@@ -560,6 +560,80 @@ fn legacy_array_formula_recalculates_over_its_range() {
 }
 
 #[test]
+fn typed_formulas_that_need_array_evaluation_save_as_single_cell_dynamic_arrays() {
+    // Excel 365 stores `=SUM(A1:A3*B1:B3)` as a dynamic array (`cm="1"`); as a plain formula
+    // Excel and LibreOffice would apply implicit intersection (A1*B1). Found by the interop
+    // harness (scripts/interop).
+    let dir = tempfile::tempdir().unwrap();
+    let path = book(
+        dir.path(),
+        "dyn1.xlsx",
+        &[
+            (0, 0, "1"),
+            (1, 0, "2"),
+            (2, 0, "3"),
+            (0, 1, "10"),
+            (1, 1, "20"),
+            (2, 1, "30"),
+            (0, 2, "=SUM(A1:A3*B1:B3)"),
+            (1, 2, "=SUM(A1:A3)"),
+            (2, 2, "=A1*B1"),
+            (3, 2, "=SUMPRODUCT(A1:A3,B1:B3)"),
+            (4, 2, "=MAX(IF(A1:A3>1,B1:B3))"),
+        ],
+    );
+    let mut doc = open_ready(&path);
+    expect(&mut doc, S0, 0, 2, "140");
+    expect(&mut doc, S0, 4, 2, "30");
+    let a = array_in(&path, 0, 2).expect("range arithmetic is stored as an array formula");
+    assert!(a.dynamic && (a.last_row, a.last_col) == (0, 2), "{a:?}");
+    assert!(
+        array_in(&path, 4, 2).is_some(),
+        "array evaluation inside IF"
+    );
+    for row in [1, 2, 3] {
+        assert!(
+            array_in(&path, row, 2).is_none(),
+            "row {row} is a plain formula"
+        );
+    }
+    // Round trip: still an array after loading and saving again, still 140 after an edit.
+    set(&mut doc, S0, 0, 0, "4");
+    expect(&mut doc, S0, 0, 2, "170");
+    let out = dir.path().join("dyn2.xlsx");
+    save_xlsx(&mut doc, &out);
+    assert!(array_in(&out, 0, 2).is_some_and(|a| a.dynamic));
+    assert!(array_in(&out, 1, 2).is_none());
+}
+
+#[test]
+fn single_cell_dynamic_array_from_a_file_stays_an_array_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dyn-in.xlsx");
+    write(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::A("SUM(A1:A3*2)", 12.0, (0, 1), true)),
+                ],
+                vec![Some(C::Num(2.0))],
+                vec![Some(C::Num(3.0))],
+            ],
+        )],
+    );
+    let mut doc = open_ready(&path);
+    set(&mut doc, S0, 1, 0, "5");
+    expect(&mut doc, S0, 0, 1, "18");
+    let out = dir.path().join("dyn-out.xlsx");
+    save_xlsx(&mut doc, &out);
+    let a = array_in(&out, 0, 1).expect("still an array formula");
+    assert!(a.dynamic && (a.last_row, a.last_col) == (0, 1), "{a:?}");
+}
+
+#[test]
 fn edits_made_while_loading_reach_formulas_registered_later() {
     let dir = tempfile::tempdir().unwrap();
     let path = book(dir.path(), "early.xlsx", &[(0, 1, "3"), (0, 0, "=B1*2")]);

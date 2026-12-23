@@ -362,9 +362,14 @@ impl DocShared {
                         if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
                             fixed.insert(key);
                         }
-                    } else if matches!(f.array_mode(sheet.id, at), Some(ArrayMode::Fixed(_))) {
+                    } else if let Some(mode @ (ArrayMode::Fixed(_) | ArrayMode::Dynamic)) =
+                        f.array_mode(sheet.id, at)
+                    {
+                        // A single-cell array of the file: no spill, still saved as an array.
                         anchors.insert(key, key);
-                        fixed.insert(key);
+                        if matches!(mode, ArrayMode::Fixed(_)) {
+                            fixed.insert(key);
+                        }
                     } else if f.formula_text(sheet.id, at).is_none() && !old.stale {
                         // Not registered yet (registration runs in slices): keep the cached
                         // cells published with it.

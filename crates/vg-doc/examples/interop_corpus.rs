@@ -797,6 +797,37 @@ fn shared_and_arrays(dir: &Path) -> Case {
     c
 }
 
+/// Formulas that need array evaluation: Excel 365 stores them as single-cell dynamic arrays;
+/// as plain formulas other engines apply implicit intersection and change the result.
+fn implicit_intersection(dir: &Path) -> Case {
+    let src = dir.join("_src_ii.xlsx");
+    write_source(
+        &src,
+        vec![("II", nums(&[&[1.0, 10.0], &[2.0, 20.0], &[3.0, 30.0]]))],
+        &[],
+        &[],
+    );
+    let mut doc = open_ready(&src);
+    let list: [(&str, &str, f64); 7] = [
+        ("C1", "SUM(A1:A3*B1:B3)", 140.0),
+        ("C2", "SUMPRODUCT(A1:A3,B1:B3)", 140.0),
+        ("C3", "SUM(A1:A3*2)", 12.0),
+        ("C4", "MAX(IF(A1:A3>1,B1:B3))", 30.0),
+        ("C5", "SUM(A1:A3)", 6.0),
+        ("C6", "SUM(--(B1:B3>10))", 2.0),
+        ("C7", "A1*B1", 10.0),
+    ];
+    let mut c = case("implicit_intersection.xlsx", &["II"]);
+    for (a, f, _) in list {
+        set(&mut doc, 0, a, &format!("={f}"));
+    }
+    save_doc(&mut doc, &dir.join(&c.file));
+    for (a, f, v) in list {
+        c.cells.push(n("II", a, v).formula(f));
+    }
+    c
+}
+
 /// Defined names (workbook and sheet scoped, constants, formulas) used by formulas.
 fn names(dir: &Path) -> Case {
     let src = dir.join("_src_names.xlsx");
@@ -876,6 +907,7 @@ fn tables(dir: &Path) -> Case {
         totals_rows: 0,
         columns: vec![col("Item"), col("Qty"), col("Unit Price")],
         auto_filter: true,
+        filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
     };
@@ -906,7 +938,7 @@ fn tables(dir: &Path) -> Case {
     set(
         &mut doc,
         0,
-        "D2",
+        "F2",
         "=Sales[[#This Row],[Qty]]*Sales[[#This Row],[Unit Price]]",
     );
     let mut c = case("tables.xlsx", &["Orders"]);
@@ -927,7 +959,7 @@ fn tables(dir: &Path) -> Case {
     c.cells
         .push(s(sh, "E5", "Pear").formula("INDEX(Sales[Item],2)"));
     c.cells
-        .push(n(sh, "D2", 3.0).formula("Sales[[#This Row],[Qty]]*Sales[[#This Row],[Unit Price]]"));
+        .push(n(sh, "F2", 3.0).formula("Sales[[#This Row],[Qty]]*Sales[[#This Row],[Unit Price]]"));
     c.tables.push(("Sales".into(), sh.into(), "A1:C5".into()));
     c
 }
@@ -1120,6 +1152,7 @@ fn main() {
         dates_formats(&dir),
         formulas(&dir),
         shared_and_arrays(&dir),
+        implicit_intersection(&dir),
         names(&dir),
         tables(&dir),
         comments_cf(&dir),

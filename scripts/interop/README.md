@@ -32,7 +32,7 @@ Use `CARGO_BUILD_JOBS=2` on small machines; `--release` builds the Rust tools in
 trailing / only whitespace, CRLF, tabs, XML specials, control characters, `_x0041_` look-alikes,
 32,767-char string, duplicates), `dates_formats` (typed dates/times/percent, 12 number formats, formulas
 returning dates), `formulas` (36 functions, error results), `shared_arrays` (shared formula groups,
-legacy single- and multi-cell array formulas, dynamic arrays `SEQUENCE`/`SORT`), `names` (workbook /
+legacy single- and multi-cell array formulas, dynamic arrays `SEQUENCE`/`SORT`), `implicit_intersection` (formulas that need array evaluation, stored as single-cell dynamic arrays), `names` (workbook /
 sheet scoped names, constants, formula names), `tables` (Excel table + structured references),
 `comments_cf` (comments and conditional formats kept from a loaded file), `sheets` (12 sheets whose
 names need quoting), `wide` (all 16,384 columns), `tall` (1,048,576 rows; `--big`), `zip64_resave`

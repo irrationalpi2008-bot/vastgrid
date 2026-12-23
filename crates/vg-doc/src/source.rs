@@ -237,11 +237,10 @@ pub fn register(
                 ) else {
                     continue;
                 };
-                // A single-cell legacy array is still an array formula when saved: without
-                // `t="array"` Excel would evaluate it with implicit intersection.
-                if ka != kl || !a.dynamic {
-                    anchors.insert(ka, kl);
-                }
+                // A single-cell array (legacy or dynamic) is still an array formula when
+                // saved: without `t="array"` Excel would evaluate it with implicit
+                // intersection.
+                anchors.insert(ka, kl);
                 if !a.dynamic {
                     fixed.insert(ka);
                 }

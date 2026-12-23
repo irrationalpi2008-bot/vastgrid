@@ -122,6 +122,7 @@ def check(path):
     if bad:
         problems.append(f"CRC error in {bad}")
     nameset = set(names)
+    names_all = names
 
     # --- every XML part parses
     trees = {}
@@ -318,6 +319,8 @@ def check(path):
                     "#GETTING_DATA", "#SPILL!", "#CALC!", "#FIELD!", "#BLOCKED!", "#UNKNOWN!", "#CONNECT!",
                 ):
                     problems.append(f"{part}: {ref} bad error {v.text!r}")
+                if c.get("cm") is not None and not any(n.endswith("metadata.xml") for n in names_all):
+                    problems.append(f"{part}: {ref} has cm={c.get('cm')} but the package has no metadata part")
                 f = c.find(f"{{{M}}}f")
                 if f is not None and f.get("t") in ("shared",) and f.get("si") is None:
                     problems.append(f"{part}: {ref} shared formula without si")
