@@ -1385,7 +1385,7 @@ impl EngineImpl {
                     r.sheet_name
                         .as_deref()
                         .is_some_and(|n| p.sheet_id(n).is_none())
-                });
+                }) || f.books.iter().any(|&b| !self.externals.has_book(b));
                 if missing {
                     Err(crate::Unsupported::Reference)
                 } else {

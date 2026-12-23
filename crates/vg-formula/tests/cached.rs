@@ -448,7 +448,10 @@ fn unsupported_constructs_are_reported() {
         ("Missing!A1+1", Some(U::Reference)),
         // No table named Table1 (`Engine::set_tables`).
         ("Table1[Col]+B1", Some(U::Table)),
-        ("[1]Other!A1+B1", Some(U::Syntax)),
+        // External references need the link (`Engine::set_externals`), 3D ones are not implemented.
+        ("[1]Other!A1+B1", Some(U::Reference)),
+        ("[Book2.xlsx]Other!A1+B1", Some(U::Reference)),
+        ("Sheet1!A1+", Some(U::Syntax)),
     ];
     for (src, want) in cases {
         assert_eq!(e.unsupported(&p, src), *want, "{src}");

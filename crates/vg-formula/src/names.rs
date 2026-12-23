@@ -41,7 +41,7 @@ use vg_core::{CellRef, DefinedName, ErrorKind, Registry, SheetId, Value, MAX_ROW
 pub(crate) struct NameDef {
     /// Sheet of a sheet-scoped name.
     pub scope: Option<SheetId>,
-    /// The parsed definition; None when it does not parse (external or structured references).
+    /// The parsed definition; None when it does not parse.
     pub expr: Option<Arc<Expr>>,
     /// The definition holds a relative reference (resolved against the cell using the name).
     pub relative: bool,
@@ -341,6 +341,9 @@ pub(crate) struct NameFacts {
     /// The structured references it may read, bare table names as `Table[]` (resolved by the
     /// caller for the cell using the name, against the engine's tables).
     pub tables: Arc<Vec<TableRef>>,
+    /// The external links (1-based; 0 for one given by file name) it may read: the caller
+    /// checks that the workbook has them.
+    pub books: Arc<Vec<u32>>,
 }
 
 /// (sheet the definition is evaluated on, name id).
@@ -420,6 +423,7 @@ struct Frame {
     volatile: bool,
     refs: Vec<NameRef>,
     tables: Vec<TableRef>,
+    books: Vec<u32>,
     children: Vec<FactsKey>,
     next: usize,
     /// Met a name still being explored: defined through itself.
@@ -434,6 +438,7 @@ fn frame(t: &NameTable, reg: &Registry, tables: &TableReg, key: FactsKey) -> Fra
         volatile: false,
         refs: Vec::new(),
         tables: Vec::new(),
+        books: Vec::new(),
         children: Vec::new(),
         next: 0,
         cycle: false,
@@ -461,6 +466,15 @@ fn frame(t: &NameTable, reg: &Registry, tables: &TableReg, key: FactsKey) -> Fra
         }
         if !f.tables.contains(tr) {
             f.tables.push(tr.clone());
+        }
+    }
+    for x in crate::external::external_refs(e) {
+        let n = match x.book {
+            crate::ExtBook::Index(n) => n,
+            crate::ExtBook::File { .. } => 0,
+        };
+        if !f.books.contains(&n) {
+            f.books.push(n);
         }
     }
     f.volatile = def.volatile;
@@ -529,9 +543,15 @@ pub(crate) fn name_facts(
         let mut cycle = f.cycle;
         let mut kids: Vec<Arc<Vec<NameRef>>> = Vec::new();
         let mut trefs = f.tables;
+        let mut books = f.books;
         for c in &f.children {
             match memo.get(c) {
                 Some(cf) => {
+                    for b in cf.books.iter() {
+                        if !books.contains(b) {
+                            books.push(*b);
+                        }
+                    }
                     for tr in cf.tables.iter() {
                         if !trefs.contains(tr) {
                             trefs.push(tr.clone());
@@ -574,6 +594,7 @@ pub(crate) fn name_facts(
                 volatile,
                 refs,
                 tables: Arc::new(trefs),
+                books: Arc::new(books),
             }),
         );
     }
@@ -583,6 +604,7 @@ pub(crate) fn name_facts(
             volatile: false,
             refs: Arc::default(),
             tables: Arc::default(),
+            books: Arc::default(),
         })
     })
 }
@@ -652,11 +674,12 @@ mod tests {
         assert_eq!(t.def(l).unwrap().scope, Some(SheetId(1)));
         assert_eq!(t.eval_sheet(l, SheetId(0)), SheetId(1));
         assert_eq!(t.eval_sheet(g, SheetId(3)), SheetId(3));
+        // A name defined as an external reference parses (it reads the link's cache).
         assert!(t
             .def(t.lookup(SheetId(0), "ext").unwrap())
             .unwrap()
             .expr
-            .is_none());
+            .is_some());
         assert!(
             t.def(t.lookup(SheetId(0), "rel").unwrap())
                 .unwrap()

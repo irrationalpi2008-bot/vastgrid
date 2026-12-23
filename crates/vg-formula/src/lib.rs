@@ -121,7 +121,7 @@ pub enum BinOp {
 /// A construct of a formula the engine cannot calculate ([`Engine::unsupported`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Unsupported {
-    /// The text does not parse (external workbook references `[1]Sheet!A1`, ...).
+    /// The text does not parse.
     Syntax,
     /// A name that is neither a LET/LAMBDA name nor a workbook defined name of the engine
     /// ([`Engine::set_names`]), or a defined name that refers to itself.
@@ -140,10 +140,10 @@ impl Unsupported {
     /// Short description for messages ("defined names", ...).
     pub fn describe(self) -> &'static str {
         match self {
-            Unsupported::Syntax => "external or other unsupported references",
+            Unsupported::Syntax => "formulas the engine cannot read",
             Unsupported::DefinedName => "undefined or circular names",
             Unsupported::Function => "unsupported functions",
-            Unsupported::Reference => "3D or unresolvable sheet references",
+            Unsupported::Reference => "3D, external or unresolvable sheet references",
             Unsupported::Table => "references to unknown tables",
         }
     }

@@ -370,3 +370,20 @@ fn stored_formulas_and_unsupported() {
     assert_eq!(e.value(S, at("A1")), Some(n(11.0)));
     assert_eq!(e.formula_text(S, at("A1")).as_deref(), Some("[1]Sheet1!A1+1"));
 }
+
+#[test]
+fn workbook_names_may_point_into_a_link() {
+    let p = Prov::default();
+    let mut e = eng(&[book("Book2.xlsx")]);
+    let ext = vg_core::DefinedName {
+        name: "Ext".into(),
+        refers_to: "[1]Sheet1!$A$1:$A$2".into(),
+        ..Default::default()
+    };
+    e.set_names(&[ext]);
+    assert_eq!(e.unsupported(&p, "SUM(Ext)"), None);
+    assert_eq!(eval(&mut e, &p, "A1", "SUM(Ext)*2"), n(60.0));
+    // Without the link the name cannot be calculated.
+    e.set_externals(&[]);
+    assert_eq!(e.unsupported(&p, "SUM(Ext)"), Some(Unsupported::Reference));
+}
