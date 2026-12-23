@@ -161,6 +161,7 @@ const STAT: &[&str] = &[
 /// text.rs
 const TEXT: &[&str] = &[
     "ASC",
+    "BAHTTEXT",
     "CHAR",
     "CLEAN",
     "CODE",
