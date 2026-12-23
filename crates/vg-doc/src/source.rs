@@ -28,8 +28,10 @@
 //! overlay's spill map) or nothing, and the anchor is never blocked by its own cached cells.
 //! A re-spill that shrinks leaves the cells it no longer covers empty, as in Excel.
 //!
-//! Formulas the engine cannot calculate (workbook defined names, functions it does not
-//! implement, 3D / structured / external references: `vg_formula::Engine::unsupported`) are
+//! Formulas that use workbook defined names are registered like any other (the document hands
+//! the names to the engine: `Formulas::set_names`). Formulas the engine cannot calculate
+//! (names that are not defined or are defined through themselves, functions it does not
+//! implement, 3D / structured / external references: `vg_formula::Engine::unsupported_on`) are
 //! not registered: they keep the value the file cached instead of turning into `#NAME?` on
 //! the first edit of a precedent, and are counted per sheet ([`Skipped`],
 //! `Document::formulas_not_recalculated`).
@@ -185,7 +187,7 @@ pub fn register(
         };
         array_anchors
             .iter()
-            .filter(|f| calc.f.unsupported(&names, &f.text).is_some())
+            .filter(|f| calc.f.unsupported(&names, sheet, &f.text).is_some())
             .map(|f| (f.row, f.col))
             .collect()
     };

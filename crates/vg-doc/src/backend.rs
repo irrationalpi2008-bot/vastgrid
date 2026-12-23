@@ -114,15 +114,19 @@ pub trait Formulas: Send {
         }
         .map_err(|_| vg_formula::Unsupported::Syntax)
     }
-    /// What in `src` the engine cannot calculate, if anything (see
-    /// `vg_formula::Engine::unsupported`).
+    /// What in `src` (a formula on sheet `s`) the engine cannot calculate, if anything (see
+    /// `vg_formula::Engine::unsupported_on`).
     fn unsupported(
         &mut self,
         _p: &dyn CellProvider,
+        _s: SheetId,
         _src: &str,
     ) -> Option<vg_formula::Unsupported> {
         None
     }
+    /// Replaces the workbook defined names formulas can use (see
+    /// `vg_formula::Engine::set_names`).
+    fn set_names(&mut self, _names: &[DefinedName]) {}
     /// Array semantics of the formula stored at `at` (None: no stored formula there).
     fn array_mode(&self, _s: SheetId, _at: CellRef) -> Option<vg_formula::ArrayMode> {
         None
@@ -273,6 +277,7 @@ impl Backend for RealBackend {
     fn new_formulas(&self, props: &WorkbookProps) -> Box<dyn Formulas> {
         Box::new(EngineFormulas {
             engine: None,
+            names: Vec::new(),
             opts: vg_formula::CalcOptions {
                 manual: props.manual_calc,
                 iterate: props.iterate,
@@ -404,6 +409,8 @@ impl Backend for RealBackend {
 /// `vg_formula::Engine`, created on first use so documents without formulas cost nothing.
 struct EngineFormulas {
     engine: Option<vg_formula::Engine>,
+    /// Defined names, handed to the engine when it is created.
+    names: Vec<DefinedName>,
     opts: vg_formula::CalcOptions,
 }
 
@@ -417,6 +424,7 @@ impl EngineFormulas {
             // recalculate when their inputs change.
             let mut e = vg_formula::Engine::new(Arc::new(vg_fn::default_registry()), opts);
             e.set_dynamic_arrays(true);
+            e.set_names(&self.names);
             e
         })
     }
@@ -525,8 +533,19 @@ impl Formulas for EngineFormulas {
         self.engine()
             .set_formula_stored(p, s, at, src, mode, cached)
     }
-    fn unsupported(&mut self, p: &dyn CellProvider, src: &str) -> Option<vg_formula::Unsupported> {
-        self.engine().unsupported(p, src)
+    fn unsupported(
+        &mut self,
+        p: &dyn CellProvider,
+        s: SheetId,
+        src: &str,
+    ) -> Option<vg_formula::Unsupported> {
+        self.engine().unsupported_on(p, s, src)
+    }
+    fn set_names(&mut self, names: &[DefinedName]) {
+        self.names = names.to_vec();
+        if let Some(e) = &mut self.engine {
+            e.set_names(names);
+        }
     }
     fn array_mode(&self, s: SheetId, at: CellRef) -> Option<vg_formula::ArrayMode> {
         self.engine.as_ref().and_then(|e| e.array_mode(s, at))
