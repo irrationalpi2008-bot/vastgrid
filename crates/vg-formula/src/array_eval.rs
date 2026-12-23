@@ -24,7 +24,7 @@
 //! return a range or one of their value arguments is multi-valued; unknown functions and
 //! LAMBDA calls always are.
 use crate::scalar_params::scalar_params;
-use crate::{Expr, RefKind, TableArea};
+use crate::{Expr, ExtTarget, RefKind, TableArea};
 
 /// Functions whose result is an array whatever their arguments.
 const ARRAY_FUNCS: &[&str] = &[
@@ -244,13 +244,23 @@ fn call_multi(name: &str, args: &[Expr]) -> bool {
     }
 }
 
+fn kind_multi(k: &RefKind) -> bool {
+    match k {
+        RefKind::Cell { .. } => false,
+        RefKind::Range { r0, c0, r1, c1 } => r0 != r1 || c0 != c1,
+        RefKind::Cols { .. } | RefKind::Rows { .. } => true,
+    }
+}
+
 /// Whether `e` can evaluate to more than one value.
 fn multi(e: &Expr) -> bool {
     match e {
-        Expr::Ref(r) => match &r.kind {
-            RefKind::Cell { .. } => false,
-            RefKind::Range { r0, c0, r1, c1 } => r0 != r1 || c0 != c1,
-            RefKind::Cols { .. } | RefKind::Rows { .. } => true,
+        Expr::Ref(r) => kind_multi(&r.kind),
+        // The cached values of another workbook: a range is multi-valued; its names are not
+        // treated as ranges (they are read as cached values).
+        Expr::External(x) => match &x.target {
+            ExtTarget::Ref(k) => kind_multi(k),
+            ExtTarget::Name(_) => false,
         },
         Expr::Table(t) => t.area != TableArea::ThisRow,
         Expr::Name(_) => true,
@@ -349,6 +359,9 @@ mod tests {
 
     #[test]
     fn scalar_formulas_do_not() {
+        assert!(!needs("[1]Sheet1!A1*2"));
+        assert!(!needs("SUM([1]Sheet1!A1:B2)+A1"));
+        assert!(needs("SUM([1]Sheet1!A1:B2*2)"));
         assert!(!needs("A1+B1"));
         assert!(!needs("SUM(A1:A3)"));
         assert!(!needs("SUM(A1:A3,B1:B3)*2"));

@@ -745,11 +745,8 @@ impl Document {
             let r = st.logical_row(view_row);
             (st.data.clone(), r, st.block_at(r, col).is_some())
         };
-<<<<<<< HEAD
         guard_arrays(&data, &[r], col..=col)?;
-=======
         let input = &*self.with_link_numbers(&data, (r, col), input)?;
->>>>>>> origin/main
         let appended = self.appended_for(&data, r)?;
         let (new, new_fmt) = self.make_edit(&data, (r, col), input, in_block);
         if let Some(e) = new.as_ref().filter(|e| e.formula) {
