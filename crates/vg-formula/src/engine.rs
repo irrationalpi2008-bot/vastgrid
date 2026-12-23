@@ -7,6 +7,7 @@
 //! circular reference. Dependencies are the references actually resolved during evaluation, so
 //! IF branches, OFFSET and INDIRECT are tracked exactly (dynamic dependency discovery).
 use crate::eval::{now_serial_utc, seed, Ev, Host, Rand};
+use crate::spill_index::SpillIndex;
 use crate::{CalcOptions, Expr, ParseCtx, ParseError, RecalcStatus};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -287,9 +288,9 @@ pub struct EngineImpl {
     /// Whether `set_formula` stores dynamic-array (spilling) formulas.
     dynamic_default: bool,
     /// Active spill ranges per sheet: (range, anchor).
-    spills: FxHashMap<SheetId, Vec<(CellRange, CellRef)>>,
+    spills: FxHashMap<SheetId, SpillIndex>,
     /// Ranges blocked anchors tried to spill into (re-evaluated when a cell there changes).
-    spill_blocked: FxHashMap<SheetId, Vec<(CellRange, CellRef)>>,
+    spill_blocked: FxHashMap<SheetId, SpillIndex>,
     /// Workbook defined names.
     names: crate::names::NameTable,
     /// Nodes whose formula mentions a name (recalculated when the names change). May hold
@@ -636,7 +637,7 @@ impl EHost<'_> {
             .map(|o| (o.sheet, o.range))
             .collect();
         for (sheet, v) in &self.e.spills {
-            ranges.extend(v.iter().map(|(r, _)| (*sheet, *r)));
+            ranges.extend(v.ranges().map(|r| (*sheet, r)));
         }
         let host = ParHost {
             cells: &self.e.cells,
@@ -835,11 +836,11 @@ impl Host for EHost<'_> {
         let mut blocks: Vec<CellRange> = regions.iter().map(|x| x.range).collect();
         // Spilled cells are formula output too: enumerate them like block cells.
         if let Some(v) = self.e.spills.get(&sr.sheet) {
-            for (sp, _) in v {
-                if let Some(x) = crate::util_intersect(*sp, r) {
+            v.for_each_intersecting(r, &mut |sp, _| {
+                if let Some(x) = crate::util_intersect(sp, r) {
                     blocks.push(x);
                 }
-            }
+            });
         }
         let regions = RefCell::new(regions);
         let buf: RefCell<Option<ParBuf>> = RefCell::new(None);
@@ -1298,7 +1299,7 @@ impl EngineImpl {
             }
             self.dirty.remove(&k);
             if let Some(r) = spill_range {
-                self.spills.entry(s).or_default().push((r, at));
+                self.spills.entry(s).or_default().insert(r, at);
                 grow(&mut self.extent, s, r);
             }
             self.register_deps(Node::Cell(k), &deps);
@@ -1684,11 +1685,11 @@ impl EngineImpl {
         let mut hit: Vec<Key> = Vec::new();
         for map in [&self.spills, &self.spill_blocked] {
             if let Some(v) = map.get(&s) {
-                for (r, a) in v {
-                    if Some(*a) != except && crate::util_intersect(*r, rect).is_some() {
-                        hit.push((s, *a));
+                v.for_each_intersecting(rect, &mut |_, a| {
+                    if Some(a) != except {
+                        hit.push((s, a));
                     }
-                }
+                });
             }
         }
         for k in hit {
@@ -1701,12 +1702,12 @@ impl EngineImpl {
     fn release_spill(&mut self, k: Key, spill: Option<CellRange>, blocked: Option<CellRange>) {
         let (s, at) = k;
         if let Some(v) = self.spill_blocked.get_mut(&s) {
-            v.retain(|(_, a)| *a != at);
+            v.remove(at);
         }
         let _ = blocked;
         if let Some(r) = spill {
             if let Some(v) = self.spills.get_mut(&s) {
-                v.retain(|(_, a)| *a != at);
+                v.remove(at);
             }
             self.changed.push((s, r));
             self.propagate(s, r);
@@ -1716,14 +1717,14 @@ impl EngineImpl {
 
     /// Re-evaluates anchors whose blocked spill range intersects `freed`.
     fn wake_blocked(&mut self, s: SheetId, freed: CellRange, except: CellRef) {
-        let hit: Vec<Key> = match self.spill_blocked.get(&s) {
-            Some(v) => v
-                .iter()
-                .filter(|(r, a)| *a != except && crate::util_intersect(*r, freed).is_some())
-                .map(|(_, a)| (s, *a))
-                .collect(),
-            None => Vec::new(),
-        };
+        let mut hit: Vec<Key> = Vec::new();
+        if let Some(v) = self.spill_blocked.get(&s) {
+            v.for_each_intersecting(freed, &mut |_, a| {
+                if a != except {
+                    hit.push((s, a));
+                }
+            });
+        }
         for k in hit {
             self.dirty_cell(k);
         }
@@ -1731,11 +1732,7 @@ impl EngineImpl {
 
     /// The active spill whose range covers `at` (the anchor's own cell included).
     fn spill_at(&self, s: SheetId, at: CellRef) -> Option<CellRef> {
-        self.spills
-            .get(&s)?
-            .iter()
-            .find(|(r, _)| r.contains(at))
-            .map(|(_, a)| *a)
+        self.spills.get(&s)?.at(at)
     }
 
     /// True when spilling from anchor `k` into `range` is blocked by data, another formula, a
@@ -1761,9 +1758,7 @@ impl EngineImpl {
             return true;
         }
         if let Some(v) = self.spills.get(&s) {
-            if v.iter()
-                .any(|(r, a)| *a != anchor && crate::util_intersect(*r, range).is_some())
-            {
+            if v.any_other_intersecting(range, anchor) {
                 return true;
             }
         }
@@ -1869,17 +1864,17 @@ impl EngineImpl {
         }
         // Index bookkeeping.
         if let Some(list) = self.spill_blocked.get_mut(&s) {
-            list.retain(|(_, a)| *a != at);
+            list.remove(at);
         }
         if let Some(r) = blocked {
-            self.spill_blocked.entry(s).or_default().push((r, at));
+            self.spill_blocked.entry(s).or_default().insert(r, at);
         }
         if old_range != new_range {
             if let Some(list) = self.spills.get_mut(&s) {
-                list.retain(|(_, a)| *a != at);
+                list.remove(at);
             }
             if let Some(r) = new_range {
-                self.spills.entry(s).or_default().push((r, at));
+                self.spills.entry(s).or_default().insert(r, at);
                 grow(&mut self.extent, s, r);
             }
         }

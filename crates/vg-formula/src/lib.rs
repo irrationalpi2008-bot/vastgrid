@@ -17,6 +17,7 @@ mod names;
 mod parse;
 mod scalar_params;
 mod shift;
+mod spill_index;
 
 pub use adjust::{adjust_name_refs, adjust_refs, RefEdit};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
