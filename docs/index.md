@@ -56,25 +56,33 @@ The full shortcut table is in the
 
 Excel's behaviour is the specification: operator precedence and coercion, error propagation,
 15-significant-digit comparison and display, the 1900 date system with its leap-year quirk,
-ECMA-376 number formats, and about 160 functions. Cases that have not yet been confirmed against a
-real Excel are marked `unverified` in the test corpus. Not supported yet: dynamic-array spill,
-`LET`/`LAMBDA`, external links and 3D references (they return
-`#NAME?` and keep the formula text).
+ECMA-376 number formats, and about 430 worksheet functions. Cases that have not yet been confirmed against a
+real Excel are marked `unverified` in the test corpus. Dynamic arrays (spill), `LET`/`LAMBDA`,
+defined names and Excel tables with structured references are supported. Not supported: external
+links and 3D references (they return `#NAME?` and keep the formula text), `GETPIVOTDATA`,
+`WEBSERVICE`, `IMAGE` and the `CUBE*` functions.
 
 ## Roadmap
 
-- Find and replace, fill, insert/delete rows and columns with reference updates.
-- Dynamic arrays (`FILTER`, `SORT`, `UNIQUE`, spill) and `LET`/`LAMBDA`.
-- Warning before an XLSX save drops unsupported content, and splitting saves above 1,048,576 rows.
-- Fallback fonts for CJK and emoji; native macOS menu bar; better screen-reader support.
+Done: find and replace, fill, insert/delete rows and columns with reference updates, dynamic
+arrays and `LET`/`LAMBDA`, defined names, Excel tables and structured references, a warning before
+an XLSX save drops unsupported content (comments and conditional formatting are kept), and
+fallback fonts for CJK and emoji.
+
+Still open:
+- 3D and external-workbook references.
+- Keeping more of an XLSX on save: table filter state and formatting, data validation, merged
+  cells, hyperlinks, threaded comments; typing below a table extending it.
+- Splitting XLSX saves above 1,048,576 rows (today: save as CSV).
+- Native macOS menu bar; better screen-reader support; colour emoji.
 - Pivot tables and charts.
 - Code-signed and notarized builds.
 
 ## Benchmarks
 
 Benchmarks are produced by [`vg-bench`](https://github.com/irrationalpi2008-bot/vastgrid/tree/main/crates/vg-bench);
-published results will appear in the README's
-[Benchmarks section](https://github.com/irrationalpi2008-bot/vastgrid#benchmarks) once measured.
+results are in the README's
+[Benchmarks section](https://github.com/irrationalpi2008-bot/vastgrid#benchmarks).
 
 ## For contributors and maintainers
 
