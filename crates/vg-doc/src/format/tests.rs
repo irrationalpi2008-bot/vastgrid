@@ -4,7 +4,7 @@ use super::*;
 use crate::testkit::mock_from_table;
 use std::sync::Arc;
 use std::time::Instant;
-use vg_core::{CellFlags, CellWindow, GridModel, MemTable, NoopNotifier, Value};
+use vg_core::{CellFlags, CellWindow, MemTable, NoopNotifier, Value};
 
 const S0: SheetId = SheetId(0);
 

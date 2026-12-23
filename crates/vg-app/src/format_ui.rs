@@ -933,7 +933,6 @@ impl FormatDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vg_core::CellXf;
 
     #[test]
     fn categories_round_trip_through_their_codes() {

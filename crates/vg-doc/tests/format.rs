@@ -3,8 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{
-    Border, BorderStyle, CellRange, GridModel, HAlign, NoopNotifier, Notifier, SheetId, Underline,
-    VAlign,
+    Border, BorderStyle, CellRange, HAlign, NoopNotifier, Notifier, SheetId, Underline, VAlign,
 };
 use vg_doc::{
     BorderOp, DocEvent, Document, JobResult, MergeKind, SaveFormat, SaveScope, StylePatch,
