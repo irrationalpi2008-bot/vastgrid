@@ -1111,6 +1111,94 @@ fn f_accrint(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     })
 }
 
+/// ACCRINTM(issue, settlement, rate, [par = 1000], [basis = 0]): `par * rate * yearfrac`.
+fn f_accrintm(c: &CallCtx<'_>, args: &[Arg]) -> Value {
+    let (has_par, has_basis) = (present(args, 3), present(args, 4));
+    lift_all(c, args, &|v| {
+        let issue = date(c, &v[0])?;
+        let settle = date(c, &v[1])?;
+        let rate = nv(v, 2)?;
+        let par = opt(v, 3, has_par, 1000.0)?;
+        let basis = basis_check(opt(v, 4, has_basis, 0.0)?)?;
+        guard(rate > 0.0 && par > 0.0 && issue < settle, Num)?;
+        Ok(par * rate * year_frac(issue, settle, basis)?)
+    })
+}
+
+/// AMORLINC(cost, date_purchased, first_period, salvage, period, rate, [basis = 0]): French
+/// linear depreciation. Period 0 is the (pro-rated) first period; `period` is truncated.
+fn f_amorlinc(c: &CallCtx<'_>, args: &[Arg]) -> Value {
+    let has_basis = present(args, 6);
+    lift_all(c, args, &|v| {
+        let cost = nv(v, 0)?;
+        let purchased = date(c, &v[1])?;
+        let first = date(c, &v[2])?;
+        let salvage = nv(v, 3)?;
+        let period = nv(v, 4)?.trunc();
+        let rate = nv(v, 5)?;
+        let basis = basis_check(opt(v, 6, has_basis, 0.0)?)?;
+        guard(
+            cost > 0.0 && salvage >= 0.0 && salvage <= cost && period >= 0.0 && rate > 0.0,
+            Num,
+        )?;
+        guard(purchased <= first, Num)?;
+        let one = cost * rate;
+        let first_amount = year_frac(purchased, first, basis)? * one;
+        let full = ((cost - salvage - first_amount) / one).floor().max(0.0);
+        Ok(if period == 0.0 {
+            first_amount.min(cost - salvage)
+        } else if period <= full {
+            one
+        } else if period == full + 1.0 {
+            (cost - salvage - one * full - first_amount).max(0.0)
+        } else {
+            0.0
+        })
+    })
+}
+
+/// Shared inputs of ODDLPRICE / ODDLYIELD: the odd last coupon period measured in coupon periods
+/// (`dc` = last interest -> maturity, `dsc` = settlement -> maturity, `a` = last interest ->
+/// settlement), as year fractions times the frequency.
+fn oddl_terms(c: &CallCtx<'_>, v: &[Value]) -> R<(f64, f64, f64, f64)> {
+    let settle = date(c, &v[0])?;
+    let mat = date(c, &v[1])?;
+    let last = date(c, &v[2])?;
+    let freq = freq_check(nv(v, 6)?)? as f64;
+    let basis = basis_check(if v.len() > 7 { nv(v, 7)? } else { 0.0 })?;
+    guard(last < settle && settle < mat, Num)?;
+    Ok((
+        year_frac(last, mat, basis)? * freq,
+        year_frac(settle, mat, basis)? * freq,
+        year_frac(last, settle, basis)? * freq,
+        freq,
+    ))
+}
+
+/// ODDLPRICE(settlement, maturity, last_interest, rate, yld, redemption, frequency, [basis]).
+fn f_oddlprice(c: &CallCtx<'_>, args: &[Arg]) -> Value {
+    let has_basis = present(args, 7);
+    lift_all(c, &args[..], &|v| {
+        let (dc, dsc, a, f) = oddl_terms(c, &v[..if has_basis { 8 } else { 7 }])?;
+        let (rate, yld, red) = (nv(v, 3)?, nv(v, 4)?, nv(v, 5)?);
+        guard(rate >= 0.0 && yld >= 0.0 && red > 0.0, Num)?;
+        let p = (red + dc * 100.0 * rate / f) / (1.0 + dsc * yld / f);
+        Ok(p - a * 100.0 * rate / f)
+    })
+}
+
+/// ODDLYIELD(settlement, maturity, last_interest, rate, pr, redemption, frequency, [basis]).
+fn f_oddlyield(c: &CallCtx<'_>, args: &[Arg]) -> Value {
+    let has_basis = present(args, 7);
+    lift_all(c, &args[..], &|v| {
+        let (dc, dsc, a, f) = oddl_terms(c, &v[..if has_basis { 8 } else { 7 }])?;
+        let (rate, pr, red) = (nv(v, 3)?, nv(v, 4)?, nv(v, 5)?);
+        guard(rate >= 0.0 && pr > 0.0 && red > 0.0, Num)?;
+        let k = pr + a * 100.0 * rate / f;
+        Ok(((red + dc * 100.0 * rate / f) / k - 1.0) * f / dsc)
+    })
+}
+
 /// (settlement, maturity, basis) of the discount-security functions at positions 0, 1, `b`.
 fn disc_dates(c: &CallCtx<'_>, v: &[Value], b: usize) -> R<(i64, i64, i64)> {
     let s = date(c, &v[0])?;
@@ -1300,6 +1388,10 @@ pub fn register(r: &mut Registry) {
     r.register(spec("TBILLPRICE", 3, 3, f_tbillprice));
     r.register(spec("TBILLYIELD", 3, 3, f_tbillyield));
     r.register(spec("ACCRINT", 6, 8, f_accrint));
+    r.register(spec("ACCRINTM", 3, 5, f_accrintm));
+    r.register(spec("AMORLINC", 6, 7, f_amorlinc));
+    r.register(spec("ODDLPRICE", 7, 8, f_oddlprice));
+    r.register(spec("ODDLYIELD", 7, 8, f_oddlyield));
     r.register(spec("PRICE", 6, 7, f_price));
     r.register(spec("YIELD", 6, 7, f_yield));
     r.register(spec("DURATION", 5, 6, f_duration));
@@ -1713,6 +1805,79 @@ mod tests {
         );
         assert_eq!(
             m.call("COUPNUM", &[n(-1.0), d(2009, 4, 1), n(2.0)]),
+            ve(ErrorKind::Num)
+        );
+    }
+
+    #[test]
+    fn accrintm_amorlinc_oddl() {
+        let m = Mock::new();
+        let d = |y: i32, mo: u8, dd: u8| n(civil_to_day(Civil { y, m: mo, d: dd }) as f64);
+        // Excel docs, ACCRINTM: issue 4/1/2008, settlement 6/15/2008, rate 10%, par 1000, basis 3
+        // => 20.54794521.
+        close(
+            m.call("ACCRINTM", &[d(2008, 4, 1), d(2008, 6, 15), n(0.1), n(1000.0), n(3.0)]),
+            20.54794521,
+            1e-8,
+        );
+        // par defaults to 1000, basis to 0 (30/360: 74 days).
+        close(
+            m.call("ACCRINTM", &[d(2008, 4, 1), d(2008, 6, 15), n(0.1)]),
+            1000.0 * 0.1 * 74.0 / 360.0,
+            1e-9,
+        );
+        for bad in [
+            [d(2008, 6, 15), d(2008, 4, 1), n(0.1)],
+            [d(2008, 4, 1), d(2008, 6, 15), n(0.0)],
+        ] {
+            assert_eq!(m.call("ACCRINTM", &bad), ve(ErrorKind::Num));
+        }
+        // Excel docs, AMORLINC: cost 2400, purchased 8/19/2008, first period ends 12/31/2008,
+        // salvage 300, period 1, rate 15%, basis 1 => 360.
+        let am = |per: f64| {
+            m.call(
+                "AMORLINC",
+                &[n(2400.0), d(2008, 8, 19), d(2008, 12, 31), n(300.0), n(per), n(0.15), n(1.0)],
+            )
+        };
+        close(am(1.0), 360.0, 1e-9);
+        close(am(0.0), 134.0 / 366.0 * 360.0, 1e-9);
+        close(am(5.0), 360.0, 1e-9);
+        // Remainder in period 6, nothing after it; the periods add up to cost - salvage.
+        let total: f64 = (0..=8)
+            .map(|p| match am(p as f64) {
+                Value::Number(x) => x,
+                o => panic!("{o:?}"),
+            })
+            .sum();
+        close(Value::Number(total), 2100.0, 1e-9);
+        close(am(9.0), 0.0, 0.0);
+        // Excel docs, ODDLPRICE: settlement 2/7/2008, maturity 6/15/2008, last interest
+        // 10/15/2007, rate 3.75%, yield 4.05%, redemption 100, semi-annual, basis 0 => 99.87829.
+        let oddl = |f: &str, x: f64| {
+            m.call(
+                f,
+                &[d(2008, 2, 7), d(2008, 6, 15), d(2007, 10, 15), n(0.0375), n(x), n(100.0), n(2.0), n(0.0)],
+            )
+        };
+        close(oddl("ODDLPRICE", 0.0405), 99.87829, 1e-5);
+        // Excel docs, ODDLYIELD: settlement 4/20/2008, maturity 6/15/2008, last interest
+        // 12/24/2007, rate 3.75%, price 99.875, redemption 100, semi-annual, basis 0 => 0.045192.
+        close(
+            m.call(
+                "ODDLYIELD",
+                &[d(2008, 4, 20), d(2008, 6, 15), d(2007, 12, 24), n(0.0375), n(99.875), n(100.0), n(2.0), n(0.0)],
+            ),
+            0.045192,
+            1e-6,
+        );
+        let y = oddl("ODDLYIELD", 99.875);
+        assert!(matches!(y, Value::Number(_)));
+        assert_eq!(
+            m.call(
+                "ODDLPRICE",
+                &[d(2008, 2, 7), d(2008, 6, 15), d(2008, 3, 1), n(0.0375), n(0.0405), n(100.0), n(2.0)]
+            ),
             ve(ErrorKind::Num)
         );
     }
