@@ -321,6 +321,8 @@ pub(crate) struct NameRef {
     /// Sheet the definition is evaluated on (references without a sheet are there).
     pub sheet: SheetId,
     pub sheet_name: Option<String>,
+    /// Last sheet of a 3D reference (see [`crate::RefExpr::sheet_end`]).
+    pub sheet_end: Option<String>,
     pub kind: RefKind,
     /// Has a relative axis: an offset from the cell using the name ([`wrap_kind`]).
     pub relative: bool,
@@ -384,10 +386,11 @@ pub(crate) fn widened(kind: &RefKind) -> (u64, u64, u64, u64) {
 /// Merges references into one absolute bounding range per sheet (a superset).
 fn collapse(refs: impl Iterator<Item = NameRef>) -> Vec<NameRef> {
     type Box4 = (u64, u64, u64, u64);
-    let mut boxes: Vec<((SheetId, Option<String>), Box4)> = Vec::new();
+    type Key = (SheetId, Option<String>, Option<String>);
+    let mut boxes: Vec<(Key, Box4)> = Vec::new();
     for r in refs {
         let w = widened(&r.kind);
-        let key = (r.sheet, r.sheet_name);
+        let key = (r.sheet, r.sheet_name, r.sheet_end);
         match boxes.iter_mut().find(|(k, _)| *k == key) {
             Some((_, b)) => {
                 *b = (b.0.min(w.0), b.1.min(w.1), b.2.max(w.2), b.3.max(w.3));
@@ -398,17 +401,20 @@ fn collapse(refs: impl Iterator<Item = NameRef>) -> Vec<NameRef> {
     let abs = |idx: u64| Axis { idx, abs: true };
     boxes
         .into_iter()
-        .map(|((sheet, sheet_name), (r0, c0, r1, c1))| NameRef {
-            sheet,
-            sheet_name,
-            kind: RefKind::Range {
-                r0: abs(r0),
-                c0: abs(c0),
-                r1: abs(r1),
-                c1: abs(c1),
+        .map(
+            |((sheet, sheet_name, sheet_end), (r0, c0, r1, c1))| NameRef {
+                sheet,
+                sheet_name,
+                sheet_end,
+                kind: RefKind::Range {
+                    r0: abs(r0),
+                    c0: abs(c0),
+                    r1: abs(r1),
+                    c1: abs(c1),
+                },
+                relative: false,
             },
-            relative: false,
-        })
+        )
         .collect()
 }
 
@@ -469,6 +475,7 @@ fn frame(t: &NameTable, reg: &Registry, tables: &TableReg, key: FactsKey) -> Fra
             sheet: eff,
             relative: has_relative(&r.kind),
             sheet_name: r.sheet,
+            sheet_end: r.sheet_end,
             kind: r.kind,
         })
         .collect();

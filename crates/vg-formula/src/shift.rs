@@ -44,10 +44,7 @@ pub(crate) fn shift_ref_kind(k: &RefKind, dr: i64, dc: i64) -> Option<RefKind> {
 pub(crate) fn shift_expr(e: &Expr, dr: i64, dc: i64) -> Expr {
     match e {
         Expr::Ref(r) => match shift_ref_kind(&r.kind, dr, dc) {
-            Some(kind) => Expr::Ref(RefExpr {
-                sheet: r.sheet.clone(),
-                kind,
-            }),
+            Some(kind) => Expr::Ref(r.with_kind(kind)),
             None => Expr::Err(ErrorKind::Ref),
         },
         Expr::Unary(op, x) => Expr::Unary(*op, Box::new(shift_expr(x, dr, dc))),
@@ -95,7 +92,7 @@ pub(crate) fn shift_formula(src: &str, dr: i64, dc: i64) -> Result<String, Parse
     let not_call = |k: usize| k + 1 >= n || toks[k + 1].t != Tok::Op('(');
     while i < n {
         // Candidate start (a sheet prefix is kept verbatim).
-        let start_ref = if matches!(toks[i].t, Tok::Sheet(_)) {
+        let start_ref = if matches!(toks[i].t, Tok::Sheet(_) | Tok::Sheets(..)) {
             i + 1
         } else {
             i
@@ -190,6 +187,29 @@ pub(crate) fn precedents(e: &Expr) -> Vec<RefExpr> {
         }
     }
     out
+}
+
+/// Whether `e` has a 3D reference (`Sheet1:Sheet3!A1`).
+pub(crate) fn has_3d(e: &Expr) -> bool {
+    let mut st = vec![e];
+    while let Some(e) = st.pop() {
+        match e {
+            Expr::Ref(r) if r.is_3d() => return true,
+            Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
+            Expr::Binary(_, a, b) => {
+                st.push(a);
+                st.push(b);
+            }
+            Expr::Call { args, .. } => st.extend(args.iter()),
+            Expr::Invoke(f, args) => {
+                st.push(f);
+                st.extend(args.iter());
+            }
+            Expr::Array(rows) => st.extend(rows.iter().flatten()),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Names that are volatile regardless of the registry contents.

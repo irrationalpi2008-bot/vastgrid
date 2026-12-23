@@ -1,0 +1,311 @@
+# 3D references (`Sheet1:Sheet3!A1`): the golden workbook's tab order is Sheet1, Sheet2,
+# My Sheet (tests/common). Expected values worked out from Excel's documented semantics:
+# the same range on every sheet between the endpoints, passed to the function as if each
+# sheet's range were its own argument. Error codes for functions and operators that do not
+# take 3D references are not checked against Excel (unverified).
+
+[[case]]
+formula = "SUM('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 7
+status = "verified"
+note = "3D cell across the three sheets"
+
+[[case]]
+formula = "SUM('Sheet1:My Sheet'!A1:B2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 77
+status = "verified"
+note = "3D range; text and logicals in references are ignored"
+
+[[case]]
+formula = "SUM(Sheet1:Sheet2!A1:B1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 33
+status = "verified"
+note = "unquoted 3D range"
+
+[[case]]
+formula = "SUM('Sheet1:My Sheet'!A1,100)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 107
+status = "verified"
+note = "3D reference among other arguments"
+
+[[case]]
+formula = "SUM(100,'Sheet1:My Sheet'!A1:B1,Sheet1!B1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 187
+status = "verified"
+note = "3D reference in the middle"
+
+[[case]]
+formula = "SUM(Sheet2:Sheet1!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 3
+status = "verified"
+note = "endpoints in reverse tab order cover the same sheets"
+
+[[case]]
+formula = "SUM('Sheet2:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 6
+status = "verified"
+note = "sheets between the endpoints in tab order"
+
+[[case]]
+formula = "SUM(Sheet1:Sheet1!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1
+status = "verified"
+note = "one-sheet span"
+
+[[case]]
+formula = "SUM(sheet1:SHEET2!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 3
+status = "verified"
+note = "sheet names are case-insensitive"
+
+[[case]]
+formula = "SUM(Sheet1:Nope!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#REF!"
+status = "verified"
+note = "missing endpoint sheet"
+
+[[case]]
+formula = "SUM(Nope:Sheet2!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#REF!"
+status = "verified"
+note = "missing first sheet"
+
+[[case]]
+formula = "COUNT('Sheet1:My Sheet'!A1:B2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 6
+status = "verified"
+
+[[case]]
+formula = "COUNTA('Sheet1:My Sheet'!A1:B2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 8
+status = "verified"
+note = "text and TRUE count"
+
+[[case]]
+formula = "AVERAGE('Sheet1:My Sheet'!A1:B2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 12.833333333333334
+status = "verified"
+
+[[case]]
+formula = "AVERAGEA('Sheet1:My Sheet'!A1:B2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 9.75
+status = "verified"
+note = "text counts 0, TRUE counts 1"
+
+[[case]]
+formula = "MAX('Sheet1:My Sheet'!A1:B2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 40
+status = "verified"
+
+[[case]]
+formula = "MAXA('Sheet1:My Sheet'!A1:A2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 4
+status = "verified"
+
+[[case]]
+formula = "MIN('Sheet1:My Sheet'!A1:B2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1
+status = "verified"
+
+[[case]]
+formula = "MINA('Sheet1:My Sheet'!A1:A2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 0
+status = "verified"
+note = "text in a reference counts 0 for MINA"
+
+[[case]]
+formula = "PRODUCT('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 8
+status = "verified"
+
+[[case]]
+formula = "STDEV('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1.5275252316519468
+tol = 1e-12
+status = "verified"
+
+[[case]]
+formula = "STDEV.S('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1.5275252316519468
+tol = 1e-12
+status = "verified"
+
+[[case]]
+formula = "STDEVP('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1.247219128924647
+tol = 1e-12
+status = "verified"
+
+[[case]]
+formula = "STDEV.P('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1.247219128924647
+tol = 1e-12
+status = "verified"
+
+[[case]]
+formula = "STDEVA('Sheet1:My Sheet'!A1:A2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1.51657508881031
+tol = 1e-12
+status = "unverified"
+note = "values 1,2,4,\"x\"=0,TRUE=1; depends on vg-fn implementing STDEVA"
+
+[[case]]
+formula = "STDEVPA('Sheet1:My Sheet'!A1:A2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1.3564659966250536
+tol = 1e-12
+status = "unverified"
+note = "depends on vg-fn implementing STDEVPA"
+
+[[case]]
+formula = "VAR('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 2.3333333333333335
+tol = 1e-12
+status = "verified"
+
+[[case]]
+formula = "VAR.S('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 2.3333333333333335
+tol = 1e-12
+status = "verified"
+
+[[case]]
+formula = "VARP('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1.5555555555555556
+tol = 1e-12
+status = "verified"
+
+[[case]]
+formula = "VAR.P('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1.5555555555555556
+tol = 1e-12
+status = "verified"
+
+[[case]]
+formula = "VARA('Sheet1:My Sheet'!A1:A2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 2.3
+tol = 1e-12
+status = "unverified"
+note = "depends on vg-fn implementing VARA"
+
+[[case]]
+formula = "VARPA('Sheet1:My Sheet'!A1:A2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 1.84
+tol = 1e-12
+status = "unverified"
+note = "depends on vg-fn implementing VARPA"
+
+[[case]]
+formula = "COUNT('Sheet1:My Sheet'!C1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 0
+status = "verified"
+note = "blank on every sheet"
+
+[[case]]
+formula = "SUM('Sheet1:My Sheet'!A:A)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 7
+status = "verified"
+note = "whole column on every sheet"
+
+[[case]]
+formula = "SUM('Sheet1:My Sheet'!1:1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = 77
+status = "verified"
+note = "whole row on every sheet"
+
+[[case]]
+formula = "'Sheet1:My Sheet'!A1"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#VALUE!"
+status = "unverified"
+note = "a 3D reference outside a function that takes one; Excel's error code not checked"
+
+[[case]]
+formula = "'Sheet1:My Sheet'!A1+1"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#VALUE!"
+status = "unverified"
+note = "operators do not take 3D references; error code not checked"
+
+[[case]]
+formula = "INDEX('Sheet1:My Sheet'!A1:B2,1,1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#VALUE!"
+status = "unverified"
+note = "INDEX does not take 3D references; error code not checked"
+
+[[case]]
+formula = "VLOOKUP(1,'Sheet1:My Sheet'!A1:B2,2,FALSE)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#VALUE!"
+status = "unverified"
+note = "lookups do not take 3D references; error code not checked"
+
+[[case]]
+formula = "ROWS('Sheet1:My Sheet'!A1:B2)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#VALUE!"
+status = "unverified"
+note = "error code not checked"
+
+[[case]]
+formula = "SUMPRODUCT('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#VALUE!"
+status = "unverified"
+note = "not in Excel's list of functions taking 3D references"
+
+[[case]]
+formula = "AREAS('Sheet1:My Sheet'!A1)"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#VALUE!"
+status = "unverified"
+note = "error code not checked"
+
+[[case]]
+formula = "INDIRECT(\"Sheet1:Sheet2!A1\")"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#REF!"
+status = "unverified"
+note = "INDIRECT does not resolve 3D references"
+
+[[case]]
+formula = "SUM(('Sheet1:My Sheet'!A1,B1))"
+inputs = { "Sheet1!A1" = 1, "Sheet1!B1" = 10, "Sheet2!A1" = 2, "Sheet2!B1" = 20, "Sheet2!A2" = "x", "My Sheet!A1" = 4, "My Sheet!B1" = 40, "My Sheet!A2" = true }
+expected = "#VALUE!"
+status = "unverified"
+note = "union with a 3D reference; error code not checked"

@@ -298,6 +298,11 @@ pub struct EngineImpl {
     /// Nodes whose formula mentions a name (recalculated when the names change). May hold
     /// nodes that no longer exist.
     name_users: FxHashSet<Node>,
+    /// Nodes whose formula reads a 3D reference, directly or through a defined name. A
+    /// structural edit on one sheet does not rewrite 3D references (see `adjust.rs`), so the
+    /// cells they read change under them: they are recalculated by
+    /// [`Self::mark_range_readers_changed`]. May hold nodes that no longer exist.
+    cube_users: FxHashSet<Node>,
     /// What each defined name amounts to (supported, volatile, references), by (sheet the
     /// definition is evaluated on, name id): computed on first use, cleared when the names
     /// change.
@@ -982,8 +987,32 @@ impl Host for EHost<'_> {
     }
 }
 
-/// The range a reference of a formula on sheet `s` covers (whole columns/rows extend over the
-/// whole grid); None when its sheet does not exist.
+/// The ranges a reference of a formula on sheet `s` covers, one per sheet (several for a 3D
+/// reference `sheet:sheet_end!...`; whole columns/rows extend over the whole grid); empty when
+/// a named sheet does not exist.
+fn ref_ranges(
+    p: &dyn CellProvider,
+    s: SheetId,
+    sheet: &Option<String>,
+    sheet_end: &Option<String>,
+    kind: &crate::RefKind,
+) -> Vec<SheetRange> {
+    let Some((lo, hi)) = crate::sheet_span_of(p, s, sheet, sheet_end) else {
+        return Vec::new();
+    };
+    let Some(first) = ref_range(p, lo, &None, kind) else {
+        return Vec::new();
+    };
+    (lo.0..=hi.0)
+        .map(|k| SheetRange {
+            sheet: SheetId(k),
+            range: first.range,
+        })
+        .collect()
+}
+
+/// The range an ordinary (one-sheet) reference of a formula on sheet `s` covers (whole
+/// columns/rows extend over the whole grid); None when its sheet does not exist.
 fn ref_range(
     p: &dyn CellProvider,
     s: SheetId,
@@ -1116,6 +1145,7 @@ impl EngineImpl {
             spill_blocked: FxHashMap::default(),
             names: crate::names::NameTable::default(),
             name_users: FxHashSet::default(),
+            cube_users: FxHashSet::default(),
             name_facts: RefCell::new(FxHashMap::default()),
             tables: crate::tables::TableReg::default(),
             table_users: FxHashMap::default(),
@@ -1284,6 +1314,7 @@ impl EngineImpl {
         } else {
             self.name_users.remove(&Node::Cell(k));
         }
+        self.file_cube_user(Node::Cell(k), s, &expr);
         let keys = self.table_keys_of(s, &expr);
         self.file_table_user(Node::Cell(k), keys);
         let mut deps = Vec::new();
@@ -1376,9 +1407,7 @@ impl EngineImpl {
             };
             Some(f.ok.and_then(|()| {
                 let missing = f.refs.iter().any(|r| {
-                    r.sheet_name
-                        .as_deref()
-                        .is_some_and(|n| p.sheet_id(n).is_none())
+                    crate::sheet_span_of(p, r.sheet, &r.sheet_name, &r.sheet_end).is_none()
                 });
                 if missing {
                     Err(crate::Unsupported::Reference)
@@ -1398,7 +1427,7 @@ impl EngineImpl {
         }
         let missing_sheet = crate::shift::precedents(expr)
             .iter()
-            .any(|r| r.sheet.as_deref().is_some_and(|n| p.sheet_id(n).is_none()));
+            .any(|r| crate::sheet_span(p, s, r).is_none());
         missing_sheet.then_some(crate::Unsupported::Reference)
     }
 
@@ -1437,6 +1466,26 @@ impl EngineImpl {
     }
 
     /// Whether `expr` mentions a name that may be a defined name.
+    /// Whether `expr` on sheet `s` reads a 3D reference, in its text or through the defined
+    /// names it uses.
+    fn reads_3d(&self, s: SheetId, expr: &Expr) -> bool {
+        crate::shift::has_3d(expr)
+            || (self.mentions_names(expr)
+                && self
+                    .used_facts(s, expr)
+                    .iter()
+                    .any(|f| f.refs.iter().any(|r| r.sheet_end.is_some())))
+    }
+
+    /// Records whether node `n` (formula `expr` on sheet `s`) is in [`Self::cube_users`].
+    fn file_cube_user(&mut self, n: Node, s: SheetId, expr: &Expr) {
+        if self.reads_3d(s, expr) {
+            self.cube_users.insert(n);
+        } else {
+            self.cube_users.remove(&n);
+        }
+    }
+
     fn mentions_names(&self, expr: &Expr) -> bool {
         let mut st = vec![expr];
         while let Some(e) = st.pop() {
@@ -1557,7 +1606,9 @@ impl EngineImpl {
                     };
                     let volatile = self.is_volatile(k.0, &fc.expr);
                     let keys = self.table_keys_of(k.0, &fc.expr);
+                    let expr = fc.expr.clone();
                     self.file_table_user(n, keys);
+                    self.file_cube_user(n, k.0, &expr);
                     if let Some(fc) = self.cells.get_mut(&k) {
                         fc.volatile = volatile;
                     }
@@ -1573,7 +1624,9 @@ impl EngineImpl {
                     };
                     let volatile = self.is_volatile(b.sheet, &b.expr);
                     let keys = self.table_keys_of(b.sheet, &b.expr);
+                    let (bs, expr) = (b.sheet, b.expr.clone());
                     self.file_table_user(n, keys);
+                    self.file_cube_user(n, bs, &expr);
                     let Some(Some(b)) = self.blocks.get_mut(i as usize) else {
                         continue;
                     };
@@ -1669,15 +1722,15 @@ impl EngineImpl {
     ) -> Vec<SheetRange> {
         let mut out = Vec::new();
         for r in crate::shift::precedents(expr) {
-            out.extend(ref_range(p, s, &r.sheet, &r.kind));
+            out.extend(ref_ranges(p, s, &r.sheet, &r.sheet_end, &r.kind));
         }
         for f in self.used_facts(s, expr) {
             for r in f.refs.iter() {
                 if r.relative {
                     let kind = crate::names::wrap_kind(&r.kind, at);
-                    out.extend(ref_range(p, r.sheet, &r.sheet_name, &kind));
+                    out.extend(ref_ranges(p, r.sheet, &r.sheet_name, &r.sheet_end, &kind));
                 } else {
-                    out.extend(ref_range(p, r.sheet, &r.sheet_name, &r.kind));
+                    out.extend(ref_ranges(p, r.sheet, &r.sheet_name, &r.sheet_end, &r.kind));
                 }
             }
             for t in f.tables.iter() {
@@ -1735,6 +1788,7 @@ impl EngineImpl {
             self.name_users
                 .insert(Node::Block(self.blocks.len() as u32));
         }
+        self.file_cube_user(Node::Block(self.blocks.len() as u32), s, &expr);
         let keys = self.table_keys_of(s, &expr);
         self.file_table_user(Node::Block(self.blocks.len() as u32), keys);
         self.blocks.push(Some(Block {
@@ -1775,6 +1829,7 @@ impl EngineImpl {
             }
             self.forget_deps(Node::Cell(k));
             self.name_users.remove(&Node::Cell(k));
+            self.cube_users.remove(&Node::Cell(k));
             self.dirty.remove(&k);
             self.volatile.remove(&k);
             self.circular.remove(&k);
@@ -1831,6 +1886,7 @@ impl EngineImpl {
                 });
             }
             let named = self.name_users.contains(&Node::Block(i as u32));
+            let cube = self.cube_users.contains(&Node::Block(i as u32));
             for p in parts {
                 add.push((
                     p,
@@ -1839,6 +1895,7 @@ impl EngineImpl {
                     b.src.clone(),
                     b.volatile,
                     named,
+                    cube,
                 ));
             }
             *slot = None;
@@ -1847,11 +1904,16 @@ impl EngineImpl {
         for n in removed {
             self.forget_deps(n);
             self.name_users.remove(&n);
+            self.cube_users.remove(&n);
         }
-        for (range, origin, expr, src, volatile, named) in add {
+        for (range, origin, expr, src, volatile, named, cube) in add {
             let gen = self.next_gen();
             if named {
                 self.name_users
+                    .insert(Node::Block(self.blocks.len() as u32));
+            }
+            if cube {
+                self.cube_users
                     .insert(Node::Block(self.blocks.len() as u32));
             }
             self.blocks.push(Some(Block {
@@ -2398,12 +2460,8 @@ impl EngineImpl {
         let dr0 = b.range.r0 as i64 - b.origin.row as i64;
         let dc0 = b.range.c0 as i64 - b.origin.col as i64;
         for r in crate::shift::precedents(&b.expr) {
-            let sheet = match &r.sheet {
-                None => b.sheet,
-                Some(n) => match p.sheet_id(n) {
-                    Some(s) => s,
-                    None => continue,
-                },
+            let Some((lo, hi)) = crate::sheet_span(p, b.sheet, &r) else {
+                continue;
             };
             let span = |a: crate::Axis, d0: i64, len: u64, max: u64| -> (u64, u64) {
                 if a.abs {
@@ -2463,32 +2521,34 @@ impl EngineImpl {
                     }
                 }
             };
-            out.push(SheetRange { sheet, range });
+            out.extend((lo.0..=hi.0).map(|k| SheetRange {
+                sheet: SheetId(k),
+                range,
+            }));
         }
         // Names the template uses: their references, with relative axes (offsets from the
         // cell using the name) widened to the whole grid.
         for f in self.used_facts(b.sheet, &b.expr) {
             for r in f.refs.iter() {
-                let Some(mut sr) = ref_range(p, r.sheet, &r.sheet_name, &r.kind) else {
-                    continue;
-                };
-                let (rows_rel, cols_rel) = match r.kind {
-                    crate::RefKind::Cell { row, col } => (!row.abs, !col.abs),
-                    crate::RefKind::Range { r0, c0, r1, c1 } => {
-                        (!r0.abs || !r1.abs, !c0.abs || !c1.abs)
+                for mut sr in ref_ranges(p, r.sheet, &r.sheet_name, &r.sheet_end, &r.kind) {
+                    let (rows_rel, cols_rel) = match r.kind {
+                        crate::RefKind::Cell { row, col } => (!row.abs, !col.abs),
+                        crate::RefKind::Range { r0, c0, r1, c1 } => {
+                            (!r0.abs || !r1.abs, !c0.abs || !c1.abs)
+                        }
+                        crate::RefKind::Cols { c0, c1 } => (false, !c0.abs || !c1.abs),
+                        crate::RefKind::Rows { r0, r1 } => (!r0.abs || !r1.abs, false),
+                    };
+                    if rows_rel {
+                        sr.range.r0 = 0;
+                        sr.range.r1 = crate::parse::MAX_ROW;
                     }
-                    crate::RefKind::Cols { c0, c1 } => (false, !c0.abs || !c1.abs),
-                    crate::RefKind::Rows { r0, r1 } => (!r0.abs || !r1.abs, false),
-                };
-                if rows_rel {
-                    sr.range.r0 = 0;
-                    sr.range.r1 = crate::parse::MAX_ROW;
+                    if cols_rel {
+                        sr.range.c0 = 0;
+                        sr.range.c1 = crate::parse::MAX_COL as Col;
+                    }
+                    out.push(sr);
                 }
-                if cols_rel {
-                    sr.range.c0 = 0;
-                    sr.range.c1 = crate::parse::MAX_COL as Col;
-                }
-                out.push(sr);
             }
             for t in f.tables.iter() {
                 out.extend(self.tables.footprint(t, b.sheet, b.range));
@@ -2840,14 +2900,19 @@ impl EngineImpl {
         if let Some(ri) = self.range_deps.get(&s) {
             ri.query_rect(range, &mut ranged);
         }
-        if ranged.is_empty() {
+        // Readers of 3D references: their single cells did not follow the edit either.
+        let cubes: Vec<Node> = self.cube_users.iter().copied().collect();
+        if ranged.is_empty() && cubes.is_empty() {
             return;
         }
         self.version += 1;
-        for (n, e) in ranged {
-            if !self.range_entry_live(n, e) {
-                continue;
-            }
+        let live: Vec<Node> = ranged
+            .into_iter()
+            .filter(|&(n, e)| self.range_entry_live(n, e))
+            .map(|(n, _)| n)
+            .chain(cubes)
+            .collect();
+        for n in live {
             match n {
                 Node::Cell(k) => {
                     let Some(fc) = self.cells.get_mut(&k) else {
