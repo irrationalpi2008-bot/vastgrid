@@ -70,7 +70,52 @@ pub enum HostEvent {
     },
     /// Background indexing progress (0..=1) of a file still being opened.
     IndexProgress(f32),
+    /// A short, non-blocking message (a toast): the workbook has links, a link was updated.
+    Notice(String),
+    /// How many formulas read each link (index = link number - 1), counted in the background
+    /// after [`DocumentHost::request_link_counts`].
+    LinkCounts(Vec<usize>),
     Error(String),
+}
+
+/// Whether the file a link points at can be read ([`LinkRow`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    Found,
+    NotFound,
+    /// A network location: not looked at (that alone contacts the host) until the user
+    /// confirms an update.
+    Network,
+    /// Not a local file (a URL, an unusable path): never opened.
+    Unsupported,
+}
+
+impl LinkState {
+    pub fn label(self) -> &'static str {
+        match self {
+            LinkState::Found => "Found",
+            LinkState::NotFound => "Not found",
+            LinkState::Network => "Network path, not checked",
+            LinkState::Unsupported => "Not a local file",
+        }
+    }
+}
+
+/// One entry of the Edit Links dialog.
+#[derive(Clone, Debug)]
+pub struct LinkRow {
+    /// The `n` of `[n]` in formulas.
+    pub index: usize,
+    pub file: String,
+    /// The target as stored (shown on hover).
+    pub target: String,
+    /// The absolute path an update would read.
+    pub path: Option<String>,
+    pub state: LinkState,
+    /// Formulas reading the link, when known.
+    pub formulas: Option<usize>,
+    /// Updated or re-pointed since the file was opened.
+    pub changed: bool,
 }
 
 /// Optional editing operations a [`DocumentHost`] may support.
@@ -367,6 +412,33 @@ pub trait DocumentHost {
     fn job_status(&self) -> Option<JobStatus>;
     fn cancel_jobs(&mut self);
     fn poll(&mut self) -> Vec<HostEvent>;
+
+    /// The workbooks this document's formulas link to (Data > Edit Links); empty without
+    /// links.
+    fn links(&self) -> Vec<LinkRow> {
+        Vec::new()
+    }
+    /// Starts refreshing the cached values of link `index` from its file in the background;
+    /// the outcome arrives as a [`HostEvent::Notice`] or [`HostEvent::Error`]. Never
+    /// automatic: only the user asks for it.
+    ///
+    /// `allow_network`: the user confirmed contacting a network location.
+    fn update_link(&mut self, _index: usize, _allow_network: bool) -> Result<(), String> {
+        Err("this document has no links".into())
+    }
+    /// Stops the update started by [`DocumentHost::update_link`], if any.
+    fn cancel_link_update(&mut self) {}
+    /// Starts counting, in the background, the formulas that read each link
+    /// ([`HostEvent::LinkCounts`]).
+    fn request_link_counts(&mut self) {}
+    /// Re-points link `index` at `path` (the cached values stay until updated).
+    fn change_link_source(&mut self, _index: usize, _path: &Path) -> Result<(), String> {
+        Err("this document has no links".into())
+    }
+    /// Replaces the formulas reading link `index` with their values (one undo step); how many.
+    fn break_link(&mut self, _index: usize) -> Result<usize, String> {
+        Err("this document has no links".into())
+    }
 }
 
 /// One undoable cell change at a SOURCE row and SOURCE column id (survives sort/filter and
@@ -1320,6 +1392,13 @@ pub mod doc {
         q.col.is_some() && !rows_exact
     }
 
+    /// A link update in the background: the link, its cancel flag and its result.
+    type LinkJob = (
+        usize,
+        vg_core::Cancel,
+        std::sync::mpsc::Receiver<Result<vg_doc::LinkRefresh, vg_doc::DocError>>,
+    );
+
     /// Wraps a `vg_doc::Document` (first sheet only in v1).
     pub struct DocHost {
         doc: Document,
@@ -1356,6 +1435,12 @@ pub mod doc {
         other_views: HashMap<u32, bool>,
         /// The open-time feature check has not run yet (it waits for every sheet to load).
         warn_pending: bool,
+        /// A link update running in the background (link index, its result).
+        link_job: Option<LinkJob>,
+        /// A background count of the formulas reading each link.
+        link_counts: Option<std::sync::mpsc::Receiver<Vec<usize>>>,
+        /// Tell the user once that the workbook has links (never updated automatically).
+        links_notice_pending: bool,
         /// An XLSX save finished; its dropped-features list is computed once the reloaded file
         /// is ready (never waiting on the UI thread).
         save_warn_pending: bool,
@@ -1384,6 +1469,9 @@ pub mod doc {
                 reported: 0,
                 other_views: HashMap::new(),
                 warn_pending: true,
+                link_job: None,
+                link_counts: None,
+                links_notice_pending: true,
                 save_warn_pending: false,
             })
         }
@@ -1877,8 +1965,137 @@ pub mod doc {
                 self.doc.cancel(*id);
             }
         }
+        fn links(&self) -> Vec<LinkRow> {
+            self.doc
+                .external_links()
+                .into_iter()
+                .map(|l| LinkRow {
+                    index: l.index,
+                    file: l.file,
+                    target: l.target,
+                    path: l.path.map(|p| p.display().to_string()),
+                    state: match l.status {
+                        vg_doc::LinkStatus::Found => LinkState::Found,
+                        vg_doc::LinkStatus::NotFound => LinkState::NotFound,
+                        vg_doc::LinkStatus::Network => LinkState::Network,
+                        vg_doc::LinkStatus::Unsupported => LinkState::Unsupported,
+                    },
+                    formulas: l.formulas,
+                    changed: l.changed,
+                })
+                .collect()
+        }
+        fn update_link(&mut self, index: usize, allow_network: bool) -> Result<(), String> {
+            if self.link_job.is_some() {
+                return Err("a link is already being updated".into());
+            }
+            let plan = if allow_network {
+                self.doc.plan_link_update_confirmed(index)
+            } else {
+                self.doc.plan_link_update(index)
+            }
+            .map_err(|e| e.to_string())?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let notify = self.notify.clone();
+            let cancel = vg_core::Cancel::new();
+            let c = cancel.clone();
+            std::thread::Builder::new()
+                .name("vg-link-update".into())
+                .spawn(move || {
+                    let _ = tx.send(plan.run(&c));
+                    notify.wake();
+                })
+                .map_err(|e| e.to_string())?;
+            self.link_job = Some((index, cancel, rx));
+            Ok(())
+        }
+        fn cancel_link_update(&mut self) {
+            if let Some((_, c, _)) = &self.link_job {
+                c.cancel();
+            }
+        }
+        fn request_link_counts(&mut self) {
+            let Some(counter) = self.doc.link_formula_counter() else {
+                return;
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let notify = self.notify.clone();
+            let spawned = std::thread::Builder::new()
+                .name("vg-link-count".into())
+                .spawn(move || {
+                    let _ = tx.send(counter.run());
+                    notify.wake();
+                });
+            if spawned.is_ok() {
+                self.link_counts = Some(rx);
+            }
+        }
+        fn change_link_source(&mut self, index: usize, path: &Path) -> Result<(), String> {
+            self.doc
+                .change_link_source(index, path)
+                .map_err(|e| e.to_string())
+        }
+        fn break_link(&mut self, index: usize) -> Result<usize, String> {
+            self.doc.break_link(index).map_err(|e| e.to_string())
+        }
         fn poll(&mut self) -> Vec<HostEvent> {
             let mut out = std::mem::take(&mut self.pending);
+            if self.links_notice_pending {
+                self.links_notice_pending = false;
+                if let Some(n) = self.doc.links_notice() {
+                    out.push(HostEvent::Notice(n));
+                }
+            }
+            if let Some(rx) = &self.link_counts {
+                match rx.try_recv() {
+                    Ok(c) => {
+                        self.link_counts = None;
+                        out.push(HostEvent::LinkCounts(c));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.link_counts = None,
+                }
+            }
+            if let Some((index, _, rx)) = &self.link_job {
+                let index = *index;
+                match rx.try_recv() {
+                    Ok(Ok(refresh)) => {
+                        self.link_job = None;
+                        match self.doc.apply_link_update(refresh) {
+                            Ok(r) => {
+                                let mut msg = format!("Link {index} updated ({} cells)", r.cells);
+                                if !r.missing_sheets.is_empty() {
+                                    msg += &format!(
+                                        "; sheets not in the linked file: {}",
+                                        r.missing_sheets.join(", ")
+                                    );
+                                }
+                                if !r.missing_names.is_empty() {
+                                    msg += &format!(
+                                        "; names not in the linked file: {}",
+                                        r.missing_names.join(", ")
+                                    );
+                                }
+                                if r.truncated {
+                                    msg += "; the linked file was only partly read";
+                                }
+                                out.push(HostEvent::Notice(msg));
+                            }
+                            Err(e) => out.push(HostEvent::Error(format!("Update failed: {e}"))),
+                        }
+                    }
+                    Ok(Err(vg_doc::DocError::Core(CoreError::Cancelled))) => {
+                        self.link_job = None;
+                        out.push(HostEvent::Notice("Update cancelled".into()));
+                    }
+                    Ok(Err(e)) => {
+                        self.link_job = None;
+                        out.push(HostEvent::Error(format!("Update failed: {e}")));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.link_job = None,
+                }
+            }
             if let Some(r) = self.copy_job.as_ref().and_then(|j| j.try_take()) {
                 self.copy_job = None;
                 match r {
@@ -2056,6 +2273,54 @@ pub mod doc {
                 std::thread::sleep(Duration::from_millis(2));
             }
             panic!("jobs did not finish: {all:?}");
+        }
+
+        #[test]
+        fn edit_links_list_notice_and_break() {
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/xlsx/external_link.xlsx");
+            let mut h = DocHost::open(&fixture, Arc::new(NoopNotifier)).unwrap();
+            // Told once, never updated by itself.
+            let mut notices = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut ready = false;
+            while Instant::now() < deadline && !ready {
+                for e in h.poll() {
+                    if let HostEvent::Notice(n) = e {
+                        notices.push(n);
+                    }
+                }
+                ready = h.doc.source_formulas_ready();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(ready);
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains("Edit Links"));
+            assert!(h.poll().iter().all(|e| !matches!(e, HostEvent::Notice(_))));
+            let rows = h.links();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].index, rows[0].file.as_str()), (1, "Book2.xlsx"));
+            // A Windows path from the fixture is not a file here.
+            assert_eq!(rows[0].state, LinkState::NotFound);
+            assert!(h.update_link(1, false).is_err());
+            assert!(h.update_link(7, false).is_err());
+            // Counting is a background step.
+            h.request_link_counts();
+            let mut counts = None;
+            let end = Instant::now() + Duration::from_secs(20);
+            while counts.is_none() && Instant::now() < end {
+                for e in h.poll() {
+                    if let HostEvent::LinkCounts(c) = e {
+                        counts = Some(c);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(counts, Some(vec![5]));
+            // Break Link works through the host, and undo takes it back.
+            assert_eq!(h.break_link(1).unwrap(), 5);
+            assert!(h.undo());
+            assert_eq!(h.break_link(1).unwrap(), 5);
         }
 
         fn open_csv(name: &str, body: &str) -> (tempfile::TempDir, DocHost) {

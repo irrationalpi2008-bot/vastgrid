@@ -99,11 +99,17 @@ fn needs_x_escape(c: char) -> bool {
 /// Encodes `s` for a `<t>`/`<v>` element: `_xHHHH_` for control characters, `_x005F_` for an
 /// underscore that would otherwise start an escape, then XML-escapes the result into `out`.
 pub(crate) fn push_ooxml_text(out: &mut Vec<u8>, s: &str) {
+    push_xml_text(out, &ooxml_escape(s));
+}
+
+/// `s` with control characters (which XML 1.0 cannot hold, not even as character references)
+/// as `_xHHHH_` and an underscore that would start an escape as `_x005F_`; borrowed when
+/// nothing needs it. XML escaping is still to be applied.
+pub(crate) fn ooxml_escape(s: &str) -> Cow<'_, str> {
     let b = s.as_bytes();
     let plain = !s.chars().any(needs_x_escape) && !(0..b.len()).any(|i| escape_at(b, i).is_some());
     if plain {
-        push_xml_text(out, s);
-        return;
+        return Cow::Borrowed(s);
     }
     let mut tmp = String::with_capacity(s.len() + 16);
     for (i, c) in s.char_indices() {
@@ -115,7 +121,7 @@ pub(crate) fn push_ooxml_text(out: &mut Vec<u8>, s: &str) {
             tmp.push(c);
         }
     }
-    push_xml_text(out, &tmp);
+    Cow::Owned(tmp)
 }
 
 /// Unescapes XML text (entities) and then `_xHHHH_` escapes. Invalid UTF-8 is replaced lossily and

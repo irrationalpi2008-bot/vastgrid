@@ -47,6 +47,18 @@ pub(crate) fn shift_expr(e: &Expr, dr: i64, dc: i64) -> Expr {
             Some(kind) => Expr::Ref(r.with_kind(kind)),
             None => Expr::Err(ErrorKind::Ref),
         },
+        // Copying a formula moves the relative parts of a reference into another workbook too.
+        Expr::External(x) => match &x.target {
+            crate::ExtTarget::Ref(k) => match shift_ref_kind(k, dr, dc) {
+                Some(kind) => Expr::External(Box::new(crate::ExtRef {
+                    book: x.book.clone(),
+                    sheet: x.sheet.clone(),
+                    target: crate::ExtTarget::Ref(kind),
+                })),
+                None => Expr::Err(ErrorKind::Ref),
+            },
+            crate::ExtTarget::Name(_) => e.clone(),
+        },
         Expr::Unary(op, x) => Expr::Unary(*op, Box::new(shift_expr(x, dr, dc))),
         Expr::Percent(x) => Expr::Percent(Box::new(shift_expr(x, dr, dc))),
         Expr::Binary(op, a, b) => Expr::Binary(
@@ -92,7 +104,10 @@ pub(crate) fn shift_formula(src: &str, dr: i64, dc: i64) -> Result<String, Parse
     let not_call = |k: usize| k + 1 >= n || toks[k + 1].t != Tok::Op('(');
     while i < n {
         // Candidate start (a sheet prefix is kept verbatim).
-        let start_ref = if matches!(toks[i].t, Tok::Sheet(_) | Tok::Sheets(..)) {
+        let start_ref = if matches!(
+            toks[i].t,
+            Tok::Sheet(_) | Tok::Sheets(..) | Tok::ExtSheet { .. }
+        ) {
             i + 1
         } else {
             i

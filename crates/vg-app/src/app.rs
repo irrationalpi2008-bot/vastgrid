@@ -15,6 +15,7 @@ use crate::insert_delete::{
     direct_op, InsDelDialog, InsDelKind, InsDelOp, InsDelOutcome, CONFIRM_LIMIT,
 };
 use crate::keymap::{grid_command, shortcut_label, Command};
+use crate::links_dialog::{LinksDialog, LinksOutcome};
 use crate::notifier::EguiNotifier;
 use crate::paste_special::{PasteSpecialDialog, PasteSpecialOutcome};
 use crate::save_guard::{open_warning, save_action, SaveAction};
@@ -217,6 +218,8 @@ pub struct VastgridApp {
     goto: Option<(String, bool)>,
     filter: Option<FilterDialog>,
     sort: Option<SortDialog>,
+    /// The Edit Links dialog.
+    links: Option<LinksDialog>,
     insdel: Option<InsDelDialog>,
     /// Open Recent checked for missing files since its menu last opened.
     recent_checked: bool,
@@ -293,6 +296,7 @@ impl VastgridApp {
             goto: None,
             filter: None,
             sort: None,
+            links: None,
             insdel: None,
             recent_checked: false,
             stats: None,
@@ -671,6 +675,7 @@ impl VastgridApp {
         self.dialogs(ctx);
         self.confirm_open_dialog(ctx);
         self.paste_special_dialog(ctx);
+        self.links_dialog(ctx);
         self.save_prompt_dialog(ctx);
         self.show_toasts(ctx);
         self.apply_actions(ctx);
@@ -938,6 +943,17 @@ impl VastgridApp {
                         ),
                         false,
                     );
+                }
+                HostEvent::LinkCounts(c) => {
+                    if let Some(d) = &mut self.links {
+                        d.set_counts(&c);
+                    }
+                }
+                HostEvent::Notice(text) => {
+                    self.toast(text, false);
+                    // An update that ended: the cells and the dialog show the new state.
+                    self.refresh_links_dialog();
+                    self.data_changed();
                 }
                 HostEvent::IndexProgress(f) => {
                     self.index_progress = (f < 1.0).then_some(f);
@@ -1624,6 +1640,11 @@ impl VastgridApp {
                         ui.close_menu();
                         self.actions.push(GridAction::ClearFilter);
                     }
+                    ui.separator();
+                    if item(ui, has_doc, "Edit Links…", "") {
+                        ui.close_menu();
+                        self.open_links_dialog();
+                    }
                 });
                 ui.menu_button("View", |ui| {
                     ui.label(RichText::new("Theme").weak());
@@ -2070,6 +2091,87 @@ impl VastgridApp {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text));
             });
+    }
+
+    /// Opens Data > Edit Links…: lists the links; nothing is read until the user asks.
+    fn open_links_dialog(&mut self) {
+        let Some(h) = &self.host else { return };
+        let rows = h.links();
+        if rows.is_empty() {
+            self.toast("This workbook has no links.", false);
+            return;
+        }
+        self.links = Some(LinksDialog::new(rows));
+        // How many formulas read each link is counted in the background.
+        if let Some(h) = self.host.as_mut() {
+            h.request_link_counts();
+        }
+    }
+
+    fn refresh_links_dialog(&mut self) {
+        let rows = self.host.as_ref().map(|h| h.links());
+        if let (Some(d), Some(rows)) = (&mut self.links, rows) {
+            d.updating = false;
+            d.refresh(rows);
+        }
+    }
+
+    fn links_dialog(&mut self, ctx: &Context) {
+        let Some(d) = &mut self.links else { return };
+        let mut out = LinksOutcome::None;
+        egui::Modal::new(egui::Id::new("edit-links")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            out = d.ui(ui);
+        });
+        match out {
+            LinksOutcome::None => {}
+            LinksOutcome::Close => {
+                self.links = None;
+                self.refocus_grid = true;
+            }
+            LinksOutcome::CancelUpdate => {
+                if let Some(h) = self.host.as_mut() {
+                    h.cancel_link_update();
+                }
+            }
+            LinksOutcome::Update(i, allow_network) => {
+                let r = self.host.as_mut().map(|h| h.update_link(i, allow_network));
+                match r {
+                    Some(Ok(())) => {
+                        if let Some(d) = &mut self.links {
+                            d.updating = true;
+                        }
+                    }
+                    Some(Err(e)) => self.toast(e, true),
+                    None => {}
+                }
+            }
+            LinksOutcome::ChangeSource(i) => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Spreadsheets", &["xlsx", "csv", "tsv"])
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+                {
+                    let r = self.host.as_mut().map(|h| h.change_link_source(i, &p));
+                    if let Some(Err(e)) = r {
+                        self.toast(e, true);
+                    }
+                    self.refresh_links_dialog();
+                }
+            }
+            LinksOutcome::Break(i) => {
+                let r = self.host.as_mut().map(|h| h.break_link(i));
+                match r {
+                    Some(Ok(n)) => {
+                        self.toast(format!("Link {i} broken: {n} formulas replaced"), false)
+                    }
+                    Some(Err(e)) => self.toast(e, true),
+                    None => {}
+                }
+                self.refresh_links_dialog();
+                self.data_changed();
+            }
+        }
     }
 
     fn paste_special_dialog(&mut self, ctx: &Context) {

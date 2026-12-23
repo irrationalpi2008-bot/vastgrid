@@ -169,7 +169,7 @@ pub(crate) fn resolve_target(base: &str, target: &str) -> String {
     parts.join("/")
 }
 
-fn rels_path(part: &str) -> String {
+pub(crate) fn rels_path(part: &str) -> String {
     match part.rfind('/') {
         Some(p) => format!("{}/_rels/{}.rels", &part[..p], &part[p + 1..]),
         None => format!("_rels/{part}.rels"),

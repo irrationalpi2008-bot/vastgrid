@@ -122,6 +122,8 @@ pub(crate) struct Ev<'a> {
     pub(crate) names: Option<&'a crate::names::NameTable>,
     /// Excel tables structured references resolve against (None: none, `#REF!`).
     pub(crate) tables: Option<&'a crate::tables::TableReg>,
+    /// Cached cells of the workbooks external references point into (None: `#REF!`).
+    pub(crate) externals: Option<&'a crate::external::ExternalReg>,
     /// `shift` resolves the relative references of a defined name: offsets from A1 that wrap
     /// around the grid (see `names.rs`) rather than a move that fails off the grid.
     pub(crate) wrap: bool,
@@ -463,6 +465,7 @@ impl<'a> Ev<'a> {
             scope: RefCell::new(Vec::new()),
             names: None,
             tables: None,
+            externals: None,
             wrap: false,
             name_chain: smallvec::SmallVec::new(),
         }
@@ -811,6 +814,10 @@ impl<'a> Ev<'a> {
                 Ok(sr) => R::Ref(sr),
                 Err(k) => R::V(verr(k)),
             },
+            Expr::External(x) => R::V(match self.externals {
+                Some(reg) => reg.resolve(x),
+                None => verr(ErrorKind::Ref),
+            }),
             Expr::Table(t) => self.table_ref(t),
             Expr::Unary(..) | Expr::Percent(..) => {
                 // Iterate over chains of prefix/postfix operators.
@@ -1038,10 +1045,42 @@ impl<'a> Ev<'a> {
         Ok(av)
     }
 
+    fn external_query(&self, name: &str, x: &crate::ExtRef) -> Value {
+        let Some(reg) = self.externals else {
+            return if name == "ISREF" {
+                Value::Bool(false)
+            } else {
+                verr(ErrorKind::Ref)
+            };
+        };
+        let dims = reg.dims(x);
+        match (name, dims) {
+            ("ISREF", d) => Value::Bool(
+                d.is_some()
+                    || (matches!(x.target, crate::ExtTarget::Name(_))
+                        && !matches!(reg.resolve(x), Value::Error(_))),
+            ),
+            ("ROWS", Some((r, _))) => Value::Number(r as f64),
+            ("COLUMNS", Some((_, c))) => Value::Number(c as f64),
+            _ => match reg.resolve(x) {
+                Value::Error(k) => verr(k),
+                Value::Array(a) => {
+                    Value::Number(if name == "ROWS" { a.rows } else { a.cols } as f64)
+                }
+                _ => Value::Number(1.0),
+            },
+        }
+    }
+
     fn call(&self, name: &str, args: &[Expr], sc: bool) -> R {
         let name = strip_fn_prefix(name);
         if let Some(r) = self.call_bound(name, args, sc) {
             return r;
+        }
+        // Reference queries about an external reference answer from its address, not from
+        // the cells the cache holds.
+        if let ([Expr::External(x)], "ROWS" | "COLUMNS" | "ISREF") = (args, name) {
+            return R::V(self.external_query(name, x));
         }
         match name {
             "IF" => return self.f_if(args, sc),

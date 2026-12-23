@@ -55,6 +55,7 @@ pub mod grid_view;
 pub mod host;
 pub mod insert_delete;
 pub mod keymap;
+pub mod links_dialog;
 pub mod notifier;
 pub mod paste_special;
 pub mod save_guard;

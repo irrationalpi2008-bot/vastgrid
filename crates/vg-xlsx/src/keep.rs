@@ -37,6 +37,9 @@ pub struct KeptParts {
     /// The `<dxf>` elements of styles.xml in file order: conditional-format rules refer to
     /// them by index, so they are written back as a whole whenever any sheet keeps a format.
     pub dxfs: Arc<Vec<Vec<u8>>>,
+    /// The workbook's external links (`[1]Sheet1!A1` reads link 1), parts and relationships
+    /// verbatim, in file order. Workbook-wide: unaffected by edits to sheets.
+    pub external_links: Arc<Vec<crate::external::KeptExternalLink>>,
 }
 
 impl KeptParts {
@@ -67,6 +70,7 @@ impl KeptParts {
                 })
                 .collect(),
             dxfs: self.dxfs.clone(),
+            external_links: self.external_links.clone(),
         }
     }
 
@@ -400,7 +404,7 @@ mod tests {
         };
         let k = KeptParts {
             sheets: vec![s.clone(), s],
-            dxfs: Default::default(),
+            ..KeptParts::default()
         };
         assert!(k.retain_sheets(|i| i == 1).has_cond_formats(1));
         assert!(!k.retain_sheets(|i| i == 1).has_cond_formats(0));
@@ -412,7 +416,7 @@ mod tests {
         };
         let k = KeptParts {
             sheets: vec![x],
-            dxfs: Default::default(),
+            ..KeptParts::default()
         };
         assert!(!k.without_cross_sheet_cond_formats().any_cond_formats());
     }

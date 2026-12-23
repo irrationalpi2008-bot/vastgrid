@@ -1784,8 +1784,8 @@ fn header_rename_reaches_every_reference_to_the_column() {
     expect(&mut again, S0, 2, 3, "15");
 }
 
-/// A formula that cannot be parsed (an external reference by index) keeps its text and
-/// does not stop the rename of the others.
+/// A formula the engine cannot calculate (an external reference to a link the file lacks)
+/// keeps its text and does not stop the rename of the others.
 #[test]
 fn unreadable_formula_does_not_stop_a_header_rename() {
     let dir = tempfile::tempdir().unwrap();
@@ -1831,7 +1831,7 @@ fn deleting_a_table_column_ignores_unreadable_formulas_elsewhere() {
                     vec![n(3.0), n(30.0)],
                 ],
             ),
-            ("T", vec![vec![Some(C::F("[1]Sheet1!A1+1", Some(5.0)))]]),
+            ("T", vec![vec![Some(C::F("[1]Sheet1!+1", Some(5.0)))]]),
         ],
         &[],
         &[sales],

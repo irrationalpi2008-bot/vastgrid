@@ -52,6 +52,7 @@ use vg_core::{Cancel, DateSystem, DefinedName, ListObject, Result, SheetFeed, St
 mod book;
 mod budget;
 mod datefmt;
+mod external;
 mod keep;
 mod opc;
 mod reader;
@@ -66,6 +67,7 @@ mod writer;
 mod zipout;
 
 pub use budget::BudgetStop;
+pub use external::{write_link, KeptExternalLink};
 pub use keep::{KeptComments, KeptParts, KeptSheet};
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
