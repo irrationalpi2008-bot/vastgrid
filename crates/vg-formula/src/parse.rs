@@ -519,7 +519,7 @@ impl P<'_> {
 /// (vg-fn registry entries with a prefixed `file_name`, plus the evaluator's special forms).
 /// Only these lose the prefix when parsed; any other prefixed name (IMAGE, PY, ...) keeps it
 /// so the formula prints back unchanged.
-const KNOWN_PREFIXED: [&str; 139] = [
+const KNOWN_PREFIXED: [&str; 149] = [
     "ACOT",
     "ACOTH",
     "AGGREGATE",
@@ -561,6 +561,7 @@ const KNOWN_PREFIXED: [&str; 139] = [
     "DAYS",
     "DECIMAL",
     "DROP",
+    "ENCODEURL",
     "ERF.PRECISE",
     "ERFC.PRECISE",
     "EXPAND",
@@ -583,6 +584,14 @@ const KNOWN_PREFIXED: [&str; 139] = [
     "HYPGEOM.DIST",
     "IFNA",
     "IFS",
+    "IMCOSH",
+    "IMCOT",
+    "IMCSC",
+    "IMCSCH",
+    "IMSEC",
+    "IMSECH",
+    "IMSINH",
+    "IMTAN",
     "ISO.CEILING",
     "ISOMITTED",
     "ISOWEEKNUM",
@@ -659,6 +668,7 @@ const KNOWN_PREFIXED: [&str; 139] = [
     "XLOOKUP",
     "XMATCH",
     "XOR",
+    "Z.TEST",
 ];
 
 /// Canonical function name: upper-case; a `_xlfn.` / `_xlws.` prefix is dropped for known
