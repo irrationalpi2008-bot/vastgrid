@@ -278,9 +278,13 @@ impl P<'_> {
                     None => perr("expected a reference after sheet name", self.pos()),
                 }
             }
-            Tok::ExtSheet { book, sheet } => {
+            Tok::ExtSheet {
+                book,
+                sheet,
+                sheet_end,
+            } => {
                 self.bump();
-                self.external(book.clone(), sheet.clone(), tok.start)
+                self.external(book.clone(), sheet.clone(), sheet_end.clone(), tok.start)
             }
             Tok::Sheets(first, last) => {
                 self.bump();
@@ -378,13 +382,14 @@ impl P<'_> {
         &mut self,
         book: crate::ExtBook,
         sheet: Option<String>,
+        sheet_end: Option<String>,
         start: usize,
     ) -> Result<Expr, ParseError> {
         if let Tok::Err(ErrorKind::Ref) = self.peek() {
             self.bump();
             return Ok(Expr::Err(ErrorKind::Ref));
         }
-        let target = match self.ref_atom(sheet.clone(), None)? {
+        let target = match self.ref_atom(sheet.clone(), sheet_end.clone())? {
             Some(Expr::Ref(r)) if sheet.is_some() => crate::ExtTarget::Ref(r.kind),
             Some(_) => return perr("expected a name after an external workbook", start),
             None => match self.tok().t.clone() {
@@ -403,6 +408,7 @@ impl P<'_> {
         Ok(Expr::External(Box::new(crate::ExtRef {
             book,
             sheet,
+            sheet_end,
             target,
         })))
     }
@@ -927,18 +933,29 @@ pub(crate) fn sheet_prefix(name: &str) -> String {
 
 /// The prefix of an external reference including the '!': `[1]Sheet1!`, `'[1]My Sheet'!`,
 /// `[1]!`, `[Book2.xlsx]Sheet1!`, `'C:\dir\[Book2.xlsx]Sheet1'!`.
-pub(crate) fn ext_prefix_text(book: &crate::ExtBook, sheet: Option<&str>) -> String {
+pub(crate) fn ext_prefix_text(
+    book: &crate::ExtBook,
+    sheet: Option<&str>,
+    sheet_end: Option<&str>,
+) -> String {
     let (dir, inner, plain) = match book {
         crate::ExtBook::Index(n) => ("", n.to_string(), true),
         crate::ExtBook::File { dir, name } => (dir.as_str(), name.clone(), !needs_quote(name)),
     };
-    let sh = sheet.unwrap_or("");
+    let joined = match (sheet, sheet_end) {
+        (Some(a), Some(b)) => format!("{a}:{b}"),
+        (a, _) => a.unwrap_or("").to_string(),
+    };
+    let sh = joined.as_str();
     // A name in a workbook given by file with a folder: `'C:\dir\Book2.xlsx'!Rate` (the
     // separator keeps it from reading as a sheet of this workbook).
     if sheet.is_none() && !dir.is_empty() {
         return format!("'{}'!", format!("{dir}{inner}").replace('\'', "''"));
     }
-    let quote = !dir.is_empty() || !plain || (sheet.is_some() && needs_quote(sh));
+    let quote = !dir.is_empty()
+        || !plain
+        || sheet.is_some_and(needs_quote)
+        || sheet_end.is_some_and(needs_quote);
     if sheet.is_none() && dir.is_empty() {
         return format!("[{inner}]!");
     }
@@ -950,7 +967,7 @@ pub(crate) fn ext_prefix_text(book: &crate::ExtBook, sheet: Option<&str>) -> Str
 }
 
 pub(crate) fn print_external(x: &crate::ExtRef) -> String {
-    let mut s = ext_prefix_text(&x.book, x.sheet.as_deref());
+    let mut s = ext_prefix_text(&x.book, x.sheet.as_deref(), x.sheet_end.as_deref());
     match &x.target {
         crate::ExtTarget::Name(n) => s += n,
         crate::ExtTarget::Ref(kind) => s += &print_ref(&RefExpr::new(None, kind.clone())),

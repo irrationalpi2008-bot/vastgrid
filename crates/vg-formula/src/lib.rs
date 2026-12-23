@@ -27,7 +27,9 @@ pub use adjust::{
     adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, ColumnEdit, RefEdit,
 };
 pub use array_eval::{implicit_intersection, legacy_form, needs_array_eval};
-pub use external::{display_external, external_refs, resolve_external_books, ExternalLinks};
+pub use external::{
+    display_external, external_refs, renumber_external_links, resolve_external_books, ExternalLinks,
+};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
 pub use tables::{TableArea, TableRef};
 
@@ -248,7 +250,9 @@ pub enum ExtTarget {
 }
 
 /// An external workbook reference: `[1]Sheet1!A1`, `[1]Sheet1!A1:B2`, `[1]!Name`,
-/// `'[1]My Sheet'!A1`. It reads the values the file cached for that workbook
+/// `'[1]My Sheet'!A1`, and 3D references `[1]Jan:Mar!A1` (the same range on each sheet of the
+/// other workbook between the two, in its tab order; only the functions that take 3D
+/// references of this workbook accept them). It reads the values the file cached for that workbook
 /// ([`Engine::set_externals`]); it never depends on a cell of this workbook, and structural
 /// edits leave it alone (it points into another workbook).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,6 +260,10 @@ pub struct ExtRef {
     pub book: ExtBook,
     /// Sheet of the other workbook; None only for a workbook-scoped name.
     pub sheet: Option<String>,
+    /// Last sheet of a 3D reference into the other workbook (`[1]Jan:Mar!A1`: `sheet` is
+    /// `Jan`, this `Mar`; either way round). None for an ordinary external reference. Only
+    /// set together with `sheet` and an [`ExtTarget::Ref`].
+    pub sheet_end: Option<String>,
     pub target: ExtTarget,
 }
 

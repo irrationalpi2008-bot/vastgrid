@@ -305,10 +305,13 @@ struct ExtFormula {
     extent: Option<CellRange>,
 }
 
-/// Every formula of the workbook with an external reference. Takes the engine lock only to
-/// copy the formula texts out; the parsing happens after.
-fn collect_external_formulas(shared: &DocShared) -> Vec<ExtFormula> {
-    let names = shared.names.read().map(|n| n.clone()).unwrap_or_default();
+/// A formula text that may read a link (it holds a `[`): its sheet, cell, text and the range an
+/// array or spill formula fills.
+type FormulaText = (SheetId, CellRef, String, Option<CellRange>);
+
+/// The texts of the workbook's formulas that hold a `[`. Takes the engine lock only to copy
+/// them out.
+fn bracket_formulas(shared: &DocShared) -> Vec<FormulaText> {
     let mut texts = Vec::new();
     if let Ok(calc) = shared.calc.lock() {
         for sh in shared.sheet_list() {
@@ -331,8 +334,15 @@ fn collect_external_formulas(shared: &DocShared) -> Vec<ExtFormula> {
             }
         }
     }
+    texts
+}
+
+/// Every formula of the workbook with an external reference. The parsing happens off the
+/// engine lock.
+fn collect_external_formulas(shared: &DocShared) -> Vec<ExtFormula> {
+    let names = shared.names.read().map(|n| n.clone()).unwrap_or_default();
     let mut out = Vec::new();
-    for (sheet, at, text, extent) in texts {
+    for (sheet, at, text, extent) in bracket_formulas(shared) {
         let ctx = vg_formula::ParseCtx {
             sheet,
             sheet_names: names.clone(),
@@ -351,6 +361,185 @@ fn collect_external_formulas(shared: &DocShared) -> Vec<ExtFormula> {
         }
     }
     out
+}
+
+/// The `n` of every `[n]` in `text`, found without parsing (for text that does not parse).
+fn bracketed_numbers(text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'[' {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && b.get(j) == Some(&b']') {
+                if let Ok(n) = text[i + 1..j].parse() {
+                    out.push(n);
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Which links something still reads.
+#[derive(Default)]
+struct LinkUse {
+    /// Links a formula or defined name reads.
+    used: FxHashSet<u32>,
+    /// Links up to this number are never dropped: text that cannot be rewritten (a formula
+    /// that does not parse, a validation or conditional format kept as the file had it) names
+    /// a link, and dropping an earlier one would renumber it.
+    pinned: u32,
+}
+
+impl LinkUse {
+    fn pin_text(&mut self, text: &str) {
+        for n in bracketed_numbers(text) {
+            self.pinned = self.pinned.max(n);
+        }
+    }
+
+    fn is_used(&self, n: u32) -> bool {
+        n <= self.pinned || self.used.contains(&n)
+    }
+}
+
+/// What reads the links: the formulas, the defined names, and the parts kept from the file.
+/// The formulas must have been read from the source (`Document::source_formulas_ready`).
+fn link_use(
+    shared: &DocShared,
+    defined: &[vg_core::DefinedName],
+    kept: Option<&vg_xlsx::KeptParts>,
+) -> LinkUse {
+    let sheets = shared.names.read().map(|n| n.clone()).unwrap_or_default();
+    let mut u = LinkUse::default();
+    let scan = |u: &mut LinkUse, sheet: SheetId, text: &str| {
+        let ctx = vg_formula::ParseCtx {
+            sheet,
+            sheet_names: sheets.clone(),
+        };
+        match vg_formula::parse(text.trim_start_matches('='), &ctx) {
+            Ok(e) => {
+                for r in vg_formula::external_refs(&e) {
+                    match r.book {
+                        ExtBook::Index(n) => {
+                            u.used.insert(n);
+                        }
+                        // Typed by file name: resolved to a link when stored.
+                        ExtBook::File { .. } => {}
+                    }
+                }
+            }
+            Err(_) => u.pin_text(text),
+        }
+    };
+    for (sheet, _, text, _) in bracket_formulas(shared) {
+        scan(&mut u, sheet, &text);
+    }
+    // Formulas the engine does not take (text it cannot read) stay in the source as written:
+    // they cannot be renumbered, so the links they name are pinned.
+    let cancel = Cancel::new();
+    for sh in shared.sheet_list() {
+        let ctx = vg_formula::ParseCtx {
+            sheet: sh.id,
+            sheet_names: sheets.clone(),
+        };
+        let _ = sh
+            .data()
+            .src
+            .for_each_formula(&cancel, &mut |_, _, text: &str| {
+                if text.contains('[') && vg_formula::parse(text, &ctx).is_err() {
+                    u.pin_text(text);
+                }
+            });
+    }
+    for d in defined {
+        if d.refers_to.contains('[') {
+            scan(&mut u, d.scope.unwrap_or(SheetId(0)), &d.refers_to);
+        }
+    }
+    if let Some(k) = kept {
+        for s in &k.sheets {
+            if let Some(c) = &s.cond_formats {
+                u.pin_text(&String::from_utf8_lossy(c));
+            }
+            for v in &s.validations {
+                u.pin_text(&String::from_utf8_lossy(&v.body));
+            }
+        }
+    }
+    u
+}
+
+/// A link whose slot was emptied by [`Document::remove_unused_links`]: nothing is left of it
+/// but its place in the numbering, until the file is saved.
+fn is_removed(b: &ExternalBook) -> bool {
+    b.target.is_empty()
+}
+
+/// Links dropped from a saved file: the new number of each link (0-based position = old
+/// number - 1), 0 for a dropped one.
+pub(crate) struct LinkPrune {
+    new_index: Vec<u32>,
+}
+
+impl LinkPrune {
+    /// Whether link `i` (0-based) stays in the file.
+    pub(crate) fn keeps(&self, i: usize) -> bool {
+        self.new_index.get(i).is_some_and(|n| *n != 0)
+    }
+
+    /// The formula text with its links renumbered.
+    pub(crate) fn renumber(&self, text: &str) -> String {
+        vg_formula::renumber_external_links(text, &|n| match self
+            .new_index
+            .get((n as usize).wrapping_sub(1))
+        {
+            Some(0) | None => None,
+            Some(m) => Some(*m),
+        })
+    }
+}
+
+/// The links a save leaves out: those emptied by removal and, once the workbook's formulas
+/// have been read (`formulas_ready`), those nothing reads. None when every link stays.
+pub(crate) fn plan_prune(
+    shared: &DocShared,
+    formulas_ready: bool,
+    defined: &[vg_core::DefinedName],
+    kept: Option<&vg_xlsx::KeptParts>,
+) -> Option<Arc<LinkPrune>> {
+    let books = shared.externals();
+    if books.is_empty() {
+        return None;
+    }
+    let u = formulas_ready.then(|| link_use(shared, defined, kept));
+    let mut next = 0u32;
+    let mut any = false;
+    let new_index: Vec<u32> = books
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let n = i as u32 + 1;
+            let drop = match &u {
+                Some(u) => !u.is_used(n),
+                // Not read yet: only what was removed on purpose goes.
+                None => is_removed(b),
+            };
+            if drop {
+                any = true;
+                0
+            } else {
+                next += 1;
+                next
+            }
+        })
+        .collect();
+    any.then(|| Arc::new(LinkPrune { new_index }))
 }
 
 impl Document {
@@ -375,6 +564,7 @@ impl Document {
         books
             .iter()
             .enumerate()
+            .filter(|(_, b)| !is_removed(b))
             .map(|(i, b)| {
                 let path = resolve_link_path(&b.target, base.as_deref());
                 LinkInfo {
@@ -408,7 +598,12 @@ impl Document {
     /// whether to update them"): the app shows it once. None without links. Values are never
     /// updated automatically.
     pub fn links_notice(&self) -> Option<String> {
-        let n = self.shared.externals().len();
+        let n = self
+            .shared
+            .externals()
+            .iter()
+            .filter(|b| !is_removed(b))
+            .count();
         (n > 0).then(|| {
             format!(
                 "This workbook has links to {n} other {}. Values are from the last update; \
@@ -541,9 +736,51 @@ impl Document {
         }
     }
 
+    /// The links no formula, defined name or kept validation/conditional format reads any more
+    /// (numbers as formulas write them, `[n]`), for the Edit Links dialog's "Remove unused
+    /// links". Fails before the workbook's formulas have been read.
+    pub fn unused_links(&self) -> Result<Vec<usize>, DocError> {
+        if !self.source_formulas_ready() {
+            return Err(DocError::Unsupported(
+                "the workbook's formulas are still being read; try again in a moment".into(),
+            ));
+        }
+        let kept = self.xlsx.as_ref().map(|b| b.kept_parts());
+        let u = link_use(&self.shared, &self.names, kept.as_deref());
+        Ok(self
+            .shared
+            .externals()
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| !is_removed(b) && !u.is_used(*i as u32 + 1))
+            .map(|(i, _)| i + 1)
+            .collect())
+    }
+
+    /// Drops the links [`Document::unused_links`] lists: they leave the Edit Links list and
+    /// the saved file's link parts (the rest are renumbered there, in formulas and defined
+    /// names, so no `[n]` ever points at another workbook). A save also drops the links nothing
+    /// reads, so this only makes it show now. Returns how many were removed. Not undoable.
+    pub fn remove_unused_links(&mut self) -> Result<usize, DocError> {
+        let unused = self.unused_links()?;
+        if unused.is_empty() {
+            return Ok(0);
+        }
+        let mut books = (*self.shared.externals()).clone();
+        for i in &unused {
+            if let Some(b) = books.get_mut(i - 1) {
+                // Keeps its place: formulas of the session still number the others as before.
+                *b = ExternalBook::default();
+            }
+        }
+        self.set_links(books, None);
+        Ok(unused.len())
+    }
+
     /// Replaces every formula that reads link `index` with its current value, as one undo
     /// step: an array or spilling formula leaves all the values it had. Returns how many
-    /// formulas were replaced. The link itself stays in the file's link list.
+    /// formulas were replaced. The link stays in the list until a save finds nothing reading it
+    /// (it is then left out of the file).
     pub fn break_link(&mut self, index: usize) -> Result<usize, DocError> {
         self.link_book(index)?;
         if !self.source_formulas_ready() {
@@ -659,6 +896,7 @@ pub(crate) fn kept_with_links(
     kept: Option<vg_xlsx::KeptParts>,
     format: &crate::SaveFormat,
     xlsx: Option<&vg_xlsx::XlsxBook>,
+    prune: Option<&LinkPrune>,
 ) -> Option<vg_xlsx::KeptParts> {
     let (crate::SaveFormat::Xlsx, Some(book)) = (format, xlsx) else {
         return kept;
@@ -682,6 +920,16 @@ pub(crate) fn kept_with_links(
                 *slot = vg_xlsx::write_link(b);
             }
         }
+        k.external_links = Arc::new(links);
+    }
+    if let Some(p) = prune {
+        let links: Vec<_> = k
+            .external_links
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| p.keeps(*i))
+            .map(|(_, l)| l.clone())
+            .collect();
         k.external_links = Arc::new(links);
     }
     Some(k)

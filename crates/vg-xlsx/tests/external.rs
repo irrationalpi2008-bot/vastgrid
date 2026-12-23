@@ -302,3 +302,48 @@ fn hostile_links_are_bounded_and_never_fail_the_open() {
         3
     );
 }
+
+#[test]
+fn three_d_references_into_a_link_round_trip() {
+    let mut b = Book::new().sheet(
+        "Sheet1",
+        sheet_xml(
+            r#"<row r="1"><c r="A1"><f>SUM('[1]Sheet1:My Sheet'!A1:B1)</f><v>10</v></c><c r="B1"><f>SUM([1]Sheet1:Sheet1!A1)</f><v>10</v></c></row>"#,
+            "",
+        ),
+    );
+    b.defined_names =
+        r#"<externalReferences><externalReference r:id="rIdE1"/></externalReferences>"#.into();
+    b.extra_wb_rels = format!(
+        r#"<Relationship Id="rIdE1" Type="{NS_R}/externalLink" Target="externalLinks/externalLink1.xml"/>"#
+    );
+    b.extra_overrides = format!(
+        r#"<Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="{CT_LINK}"/>"#
+    );
+    b.extra_parts = vec![
+        (
+            "xl/externalLinks/externalLink1.xml".into(),
+            LINK1.as_bytes().to_vec(),
+        ),
+        (
+            "xl/externalLinks/_rels/externalLink1.xml.rels".into(),
+            RELS1.as_bytes().to_vec(),
+        ),
+    ];
+    let book = open_all(b.build());
+    let t = sheet0(&book);
+    // The formula text is kept as the file stores it.
+    assert_eq!(
+        t.formula(0, 0).as_deref(),
+        Some("SUM('[1]Sheet1:My Sheet'!A1:B1)")
+    );
+    assert_eq!(t.formula(0, 1).as_deref(), Some("SUM([1]Sheet1:Sheet1!A1)"));
+    let out = rewrite(&book);
+    let sheet = part(&out, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("SUM('[1]Sheet1:My Sheet'!A1:B1)"), "{sheet}");
+    assert!(sheet.contains("SUM([1]Sheet1:Sheet1!A1)"), "{sheet}");
+    assert_eq!(
+        raw(&out, "xl/externalLinks/externalLink1.xml").as_deref(),
+        Some(LINK1.as_bytes())
+    );
+}
