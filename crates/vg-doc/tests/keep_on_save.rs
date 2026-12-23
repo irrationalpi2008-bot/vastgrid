@@ -231,20 +231,15 @@ fn what_cannot_be_carried_over_is_listed_before_saving() {
     );
     let doc = Document::open(&src, noop()).unwrap();
     let d = doc.dropped_on_save();
-    for want in [
-        "1 chart",
-        "1 image",
-        "1 pivot table",
-        "VBA macros",
-        "data validation on A",
-        "data validation on B",
-    ] {
+    for want in ["1 chart", "1 image", "1 pivot table", "VBA macros"] {
         assert!(d.iter().any(|f| f == want), "missing {want:?} in {d:?}");
     }
-    // Comments and conditional formats are carried over, so they are not on the list.
+    // Comments, conditional formats and data validation are carried over, so they are not on
+    // the list.
     assert!(
-        !d.iter()
-            .any(|f| f.contains("comments") || f.contains("conditional")),
+        !d.iter().any(|f| f.contains("comments")
+            || f.contains("conditional")
+            || f.contains("data validation")),
         "{d:?}"
     );
 }

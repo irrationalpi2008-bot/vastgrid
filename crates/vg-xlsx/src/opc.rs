@@ -103,6 +103,8 @@ pub(crate) struct Rel {
     pub typ: String,
     /// Resolved part name (no leading '/'); empty for external targets.
     pub target: String,
+    /// The `Target` attribute as written; only kept for external targets (URLs, paths).
+    pub raw_target: String,
     pub external: bool,
 }
 
@@ -352,6 +354,7 @@ impl Package {
                         } else {
                             resolve_target(part, &target)
                         },
+                        raw_target: if external { target } else { String::new() },
                         external,
                     });
                 }

@@ -42,6 +42,7 @@ mod fill;
 mod find;
 mod format;
 mod grid;
+mod keep_remap;
 mod overlay;
 mod refs;
 mod shared;
@@ -564,8 +565,10 @@ impl Document {
     }
 
     /// Features the file has that this version will drop when saving as XLSX (show before save).
-    /// Cell comments and conditional formatting are carried over, and listed only for sheets
-    /// whose rows or columns were inserted or deleted. See also [`Self::dropped_by_last_save`].
+    /// Cell comments, conditional formatting, data validation and hyperlinks are carried over.
+    /// Comments and conditional formats are listed for sheets whose rows or columns were
+    /// inserted or deleted; so are validations that refer to cells (their formulas are not
+    /// rewritten). Validations and hyperlinks otherwise follow the edit. See also [`Self::dropped_by_last_save`].
     ///
     /// For an XLSX source this waits until every sheet has finished loading (sheet-level
     /// features are only known then), so call it when the user saves, not while opening.
@@ -591,8 +594,8 @@ impl Document {
                 v.push(format!("{l} of table '{}' on {name}", t.name));
             }
         }
-        // The reader assumes comments and conditional formats are carried over. They are tied
-        // to cell addresses, so what `save_job` drops is listed here.
+        // The reader assumes comments, conditional formats, validations and hyperlinks are
+        // carried over. They are tied to cell addresses, so what `save_job` drops is listed here.
         if let Some(book) = &self.xlsx {
             let kept = book.kept_parts();
             let mut edited = vec![false; kept.sheets.len()];
@@ -607,11 +610,19 @@ impl Document {
                 }
             }
             let left = filter_kept(&kept, &edited);
+            let any_edited = edited.iter().any(|e| *e);
+            let ref_ok = kept.without_reference_validations(any_edited, &edited);
             for (i, m) in self.meta.iter().enumerate().take(kept.sheets.len()) {
                 let name = m.name.as_str();
                 const WHY: &str = "rows or columns were inserted or deleted";
                 if kept.has_comments(i) && !left.has_comments(i) {
                     v.push(format!("comments on {name} ({WHY})"));
+                }
+                if kept.sheets[i].validations.len() > ref_ok.sheets[i].validations.len() {
+                    v.push(format!(
+                        "data validation on {name} (it refers to cells, and rows or columns \
+                         were inserted or deleted in the workbook)"
+                    ));
                 }
                 if kept.has_cond_formats(i) && !left.has_cond_formats(i) {
                     if edited[i] {
@@ -2505,6 +2516,9 @@ fn save_job(
     let mut parts = Vec::new();
     // Per sheet: rows or columns were inserted/deleted, so addresses of the file moved.
     let mut moved = Vec::new();
+    // Per sheet: where the file's rows and columns went (edited sheets only), to move the
+    // validations and hyperlinks.
+    let mut remaps: Vec<Option<keep_remap::SheetRemap>> = Vec::new();
     for s in &sheets {
         if csv_sheet.is_some_and(|c| c != s.id) {
             continue;
@@ -2513,7 +2527,14 @@ fn save_job(
             .state
             .read()
             .map_err(|_| CoreError::Unsupported("poisoned".into()))?;
-        moved.push(st.data.overlay.structurally_edited());
+        let edited = st.data.overlay.structurally_edited();
+        moved.push(edited);
+        remaps.push(edited.then(|| {
+            keep_remap::SheetRemap::new(
+                st.data.overlay.file_rows.as_deref(),
+                st.data.overlay.cols_map.as_deref(),
+            )
+        }));
         let order = match (scope, &st.view) {
             (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
             _ => feed::Order::All,
@@ -2538,13 +2559,16 @@ fn save_job(
         }
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));
     }
-    // Comments and conditional formats are tied to cell addresses: carried over only for a
-    // whole-sheet save, and only for sheets whose rows and columns did not move (and, for
-    // conditional formats, only while no sheet's did, if they mention another sheet).
+    // Comments, conditional formats, data validations and hyperlinks are tied to cell addresses:
+    // carried over only for a whole-sheet save. Comments and conditional formats only for sheets
+    // whose rows and columns did not move (and, for conditional formats, only while no sheet's
+    // did, if they mention another sheet); validations and hyperlinks follow the move.
     let kept = match (format, xlsx, scope) {
-        (SaveFormat::Xlsx, Some(book), SaveScope::WholeSheet) => {
-            Some(filter_kept(&book.kept_parts(), &moved))
-        }
+        (SaveFormat::Xlsx, Some(book), SaveScope::WholeSheet) => Some(keep_remap::adjust_kept(
+            filter_kept(&book.kept_parts(), &moved),
+            &moved,
+            &remaps,
+        )),
         _ => None,
     };
     let kept = links::kept_with_links(shared, kept, format, xlsx);

@@ -24,12 +24,15 @@
 //! `CoreError::Unsupported`.
 //!
 //! # Carried-over parts
-//! Cell comments (legacy comments part + VML drawing) and conditional formatting (+ the `dxf`
-//! styles it uses) are collected by [`XlsxBook::kept_parts`] and re-emitted by the writer when
-//! given through [`WriteBook::keep`]; they are tied to cell addresses, so the caller must drop
-//! them for sheets whose rows or columns moved ([`KeptParts::retain_sheets`]).
+//! Cell comments (legacy comments part + VML drawing), conditional formatting (+ the `dxf`
+//! styles it uses), data validation and hyperlinks (external targets as relationships) are
+//! collected by [`XlsxBook::kept_parts`] and re-emitted by the writer when given through
+//! [`WriteBook::keep`]; they are tied to cell addresses. Comments and conditional formats are
+//! carried over verbatim, so the caller must drop them for sheets whose rows or columns moved
+//! ([`KeptParts::retain_sheets`]); validations and hyperlinks are structured and can follow the
+//! move ([`KeptParts::remap_sheet`]).
 //! [`XlsxBook::dropped_on_save`] assumes they are carried over and lists only what is lost anyway
-//! (threaded comments, extended conditional-format rules, data validation, charts, ...).
+//! (threaded comments, extended conditional-format and validation rules, charts, ...).
 //!
 //! # Writer
 //! [`write_workbook`] streams `SheetFeed`s into `<out>.tmp` and renames it over `out`. Memory is
@@ -70,7 +73,9 @@ mod zipout;
 
 pub use budget::BudgetStop;
 pub use external::{write_link, KeptExternalLink};
-pub use keep::{KeptComments, KeptParts, KeptSheet};
+pub use keep::{
+    AxisRemap, KeptComments, KeptHyperlink, KeptParts, KeptSheet, KeptValidation, Rect,
+};
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
 pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};

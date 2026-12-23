@@ -381,7 +381,6 @@ fn dropped_features_are_reported() {
         "1 external link",
         "query table 'Q' on Data",
         "comments on Data",
-        "data validation on Data",
         "hidden rows on Data",
     ] {
         assert!(d.iter().any(|f| f == want), "missing {want:?} in {d:?}");
@@ -396,6 +395,10 @@ fn dropped_features_are_reported() {
     );
     assert!(b.kept_parts().has_cond_formats(0));
     assert!(!b.kept_parts().has_cond_formats(1));
+    // So are data validations.
+    assert!(!d.iter().any(|f| f.starts_with("data validation")), "{d:?}");
+    assert!(b.kept_parts().has_validations(0));
+    assert!(!b.kept_parts().has_validations(1));
     assert!(
         !d.iter().any(|f| f.contains("drawing")),
         "drawing counted via charts: {d:?}"

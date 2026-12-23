@@ -965,6 +965,8 @@ pub struct SheetDelta {
     /// (before, after).
     pub rows_map: (Option<Arc<AxisMap>>, Option<Arc<AxisMap>>),
     pub cols_map: (Option<Arc<AxisMap>>, Option<Arc<AxisMap>>),
+    /// `Overlay::file_rows` (before, after).
+    pub file_rows: (Option<Arc<AxisMap>>, Option<Arc<AxisMap>>),
     pub appended: (u64, u64),
     pub append_base: (Option<Row>, Option<Row>),
     /// Entries the re-keying dropped (deleted, or pushed off the sheet), at their OLD keys.
@@ -1141,6 +1143,7 @@ fn apply_delta(o: &mut Overlay, d: &SheetDelta, forward: bool) {
     };
     o.rows_map = pick(&d.rows_map);
     o.cols_map = pick(&d.cols_map);
+    o.file_rows = pick(&d.file_rows);
     if d.shift.is_some() {
         o.structural = if forward {
             o.structural.saturating_add(1)
@@ -1383,6 +1386,7 @@ impl SheetJob<'_> {
             shift: self.edited().then_some(ax),
             rows_map: (ov.rows_map.clone(), ov.rows_map.clone()),
             cols_map: (ov.cols_map.clone(), ov.cols_map.clone()),
+            file_rows: (ov.file_rows.clone(), ov.file_rows.clone()),
             appended: (ov.appended, ov.appended),
             append_base: (data.append_base, data.append_base),
             removed_cells: Vec::new(),
@@ -1504,6 +1508,13 @@ impl SheetJob<'_> {
         d.style = Some((ov.style.clone(), Arc::new(shift_style(&ov.style, data, ax))));
         let mut appended = ov.appended;
         if ax.rows {
+            let mut fm = ov
+                .file_rows
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(AxisMap::open_identity);
+            ax.apply_map(&mut fm);
+            d.file_rows.1 = (!fm.is_identity(0)).then(|| Arc::new(fm));
             let backed = data.src_rows();
             let rows = data.rows();
             if ax.at < backed {

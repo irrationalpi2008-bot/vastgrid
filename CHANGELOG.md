@@ -8,6 +8,10 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- Data validation and hyperlinks of an opened XLSX are kept when it is saved (external link targets
+  as relationships). After rows or columns are inserted or deleted their ranges follow the edit and
+  deleted parts go; a validation whose formula refers to cells is dropped then, and listed in the
+  save warning.
 - External workbook references (`[1]Sheet1!A1`, `[1]Sheet1!A1:B2`, `[1]!Name`, `'[1]My Sheet'!A1`): the
   `externalLink` parts of an XLSX are read, formulas calculate from the cached values, the formula
   bar shows the linked file name (`[Book2.xlsx]Sheet1!A1`) and accepts it when the link exists, and

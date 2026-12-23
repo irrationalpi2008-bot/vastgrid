@@ -1,7 +1,7 @@
 //! Small shared helpers: XML escaping, the OOXML `_xHHHH_` escape, A1 cell references and number
 //! text. Everything here is allocation-light because it sits on the per-cell hot path.
 use std::borrow::Cow;
-use vg_core::{Col, Row};
+use vg_core::{Col, Row, MAX_COLS_XLSX, MAX_ROWS_XLSX};
 
 /// Appends `s` XML-escaped for element content (`&`, `<`, `>`).
 pub(crate) fn push_xml_text(out: &mut Vec<u8>, s: &str) {
@@ -218,6 +218,34 @@ pub(crate) fn parse_cell_ref(b: &[u8]) -> Option<(Row, Col)> {
         return None;
     }
     Some((row - 1, (col - 1) as Col))
+}
+
+/// A space-separated list of `A1` / `A1:B3` references (an `sqref`) as rectangles; entries that
+/// do not parse or lie off the grid are skipped.
+pub(crate) fn parse_sqref(v: &[u8]) -> Vec<crate::keep::Rect> {
+    v.split(|b| b.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+        .filter_map(parse_rect)
+        .collect()
+}
+
+/// `A1` or `A1:B3` as a rectangle (corners put in order), `None` off the grid.
+pub(crate) fn parse_rect(v: &[u8]) -> Option<crate::keep::Rect> {
+    let (a, b) = match v.iter().position(|&c| c == b':') {
+        Some(i) => (&v[..i], &v[i + 1..]),
+        None => (v, v),
+    };
+    let (r1, c1) = parse_cell_ref(a)?;
+    let (r2, c2) = parse_cell_ref(b)?;
+    if r1.max(r2) >= MAX_ROWS_XLSX || c1.max(c2) >= MAX_COLS_XLSX {
+        return None;
+    }
+    Some(crate::keep::Rect {
+        r0: r1.min(r2) as u32,
+        c0: c1.min(c2),
+        r1: r1.max(r2) as u32,
+        c1: c1.max(c2),
+    })
 }
 
 /// Column letters for a 0-based column.

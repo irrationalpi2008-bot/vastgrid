@@ -231,6 +231,24 @@ impl Inverse {
         let &(x, len, start) = self.runs.get(k)?;
         (x <= src && src - x < len).then(|| start + (src - x))
     }
+
+    /// The logical span taken by the source indices `lo..=hi` that are still mapped: from the
+    /// logical index of the first surviving one to that of the last (inserted indices between
+    /// them are inside the span). `None` when every one of them was deleted.
+    pub fn span(&self, lo: u64, hi: u64) -> Option<(u64, u64)> {
+        if lo > hi {
+            return None;
+        }
+        // First run that ends after `lo`, last run that starts at or before `hi`.
+        let first = self
+            .runs
+            .get(self.runs.partition_point(|r| r.0.saturating_add(r.1) <= lo))?;
+        let j = self.runs.partition_point(|r| r.0 <= hi);
+        let last = self.runs.get(j.checked_sub(1)?)?;
+        let a = lo.max(first.0);
+        let b = hi.min(last.0.saturating_add(last.1) - 1);
+        (a <= b).then(|| (first.2 + (a - first.0), last.2 + (b - last.0)))
+    }
 }
 
 /// One edited cell. `input` is what the user typed ("=SUM(A:A)" for formulas).
@@ -302,6 +320,10 @@ pub struct Overlay {
     /// Row/column inserts and deletes applied (and not undone): addresses of the file moved,
     /// even when no map records it (edits below the source's last row).
     pub structural: u32,
+    /// Where the rows of the opened FILE are now, open-ended: unlike `rows_map` it also records
+    /// edits past the source's last row, so file addresses (validations, hyperlinks) can follow
+    /// them. None = no row edit in effect.
+    pub file_rows: Option<Arc<AxisMap>>,
     /// Values of dynamic-array spill cells (everything a spill covers except its anchor).
     /// DERIVED state: refreshed by the recalculation write-back from the formula engine, never
     /// part of an undo command, never an edit (no input text, no EDITED flag). A user edit at
