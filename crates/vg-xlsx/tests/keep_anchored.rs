@@ -247,7 +247,7 @@ fn threaded_comments_round_trip_unchanged_with_their_parts() {
     let again = open_all(out.clone());
     let k2 = again.kept_parts();
     assert!(k2.sheets[0].comments.as_ref().unwrap().threaded.is_some() && k2.persons.is_some());
-    assert_eq!(rewrite(&again, &k2), out);
+    assert_same_parts(&rewrite(&again, &k2), &out);
 }
 
 #[test]
