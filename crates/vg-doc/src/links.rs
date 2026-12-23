@@ -649,6 +649,7 @@ fn edit_of(v: Value) -> CellEdit {
         input,
         value: v,
         formula: false,
+        array: None,
     }
 }
 

@@ -240,6 +240,35 @@ pub struct CellEdit {
     /// Typed value, or the last computed result of a formula.
     pub value: Value,
     pub formula: bool,
+    /// The formula is stored as an array formula (a legacy Ctrl+Shift+Enter array or a dynamic
+    /// array) in a file and keeps that kind when a structural edit rewrites its text.
+    pub array: Option<EditArray>,
+}
+
+/// Kind and extent of the array formula an edited cell holds (see [`CellEdit::array`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EditArray {
+    /// Rows and columns the array covers beyond its anchor cell.
+    pub rows: u32,
+    pub cols: u32,
+    /// Dynamic array (`cm`) rather than a legacy Ctrl+Shift+Enter array.
+    pub dynamic: bool,
+}
+
+impl EditArray {
+    /// The engine's array mode for an anchor at `at`.
+    pub fn mode(self, at: vg_core::CellRef) -> vg_formula::ArrayMode {
+        if self.dynamic {
+            vg_formula::ArrayMode::Dynamic
+        } else {
+            vg_formula::ArrayMode::Fixed(vg_core::CellRange {
+                r0: at.row,
+                c0: at.col,
+                r1: at.row + self.rows as u64,
+                c1: at.col + self.cols,
+            })
+        }
+    }
 }
 
 impl CellEdit {
@@ -248,6 +277,7 @@ impl CellEdit {
             input: "".into(),
             value: Value::Empty,
             formula: false,
+            array: None,
         }
     }
 }
@@ -1187,6 +1217,7 @@ mod tests {
                 input: "x".into(),
                 value: Value::Text("x".into()),
                 formula: false,
+                array: None,
             },
         );
         o.cells.insert(
@@ -1195,6 +1226,7 @@ mod tests {
                 input: "7".into(),
                 value: Value::Number(7.0),
                 formula: false,
+                array: None,
             },
         );
         o.appended = 2;
@@ -1276,6 +1308,7 @@ mod tests {
                 input: "x".into(),
                 value: Value::Text("x".into()),
                 formula: false,
+                array: None,
             },
         );
         let t = Arc::new(lt(o.clone()));

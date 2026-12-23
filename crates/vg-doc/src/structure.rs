@@ -181,6 +181,7 @@ impl Document {
         let (edata, eblocks) = snaps
             .get(sheet.0 as usize)
             .ok_or_else(|| DocError::Unsupported(format!("no sheet {}", sheet.0)))?;
+        crate::arrays::guard_structural(edata, self.array_scan(), ax)?;
         if ax.rows && !edata.src.info().done {
             return Err(DocError::Unsupported(
                 "rows can be inserted or deleted once the file has finished loading".into(),
@@ -392,6 +393,7 @@ impl Document {
                             },
                             value: Value::Text(name.as_str().into()),
                             formula: false,
+                            array: None,
                         }),
                         old_fmt: fmt.clone(),
                         new_fmt: fmt,
@@ -1138,7 +1140,7 @@ pub(crate) fn apply_change(doc: &DocShared, ch: &StructureChange, forward: bool)
                 let at = CellRef { row: k.0, col: k.1 };
                 match if forward { Some(new) } else { old.as_ref() } {
                     Some(e) if e.formula => {
-                        if calc.f.set_formula(d.sheet, at, &e.input[1..]).is_ok() {
+                        if crate::undo::register_edit(&mut calc, d.sheet, at, e) {
                             calc.any = true;
                         }
                     }
@@ -1176,6 +1178,7 @@ fn formula_edit(text: String, value: Value) -> CellEdit {
         input: format!("={text}").into(),
         value,
         formula: true,
+        array: None,
     }
 }
 
@@ -1329,8 +1332,17 @@ impl SheetJob<'_> {
                 };
                 if let Some(t) = self.adjust_strict(&text, (lr, lc))? {
                     take_budget(budget, 1)?;
-                    d.cells
-                        .push((nk, None, formula_edit(t, data.src_value(lr, lc))));
+                    let mut edit = formula_edit(t, data.src_value(lr, lc));
+                    // The rewritten formula keeps its array kind (legacy / dynamic).
+                    edit.array =
+                        data.src
+                            .array_formula(sr, sc)
+                            .map(|a| crate::overlay::EditArray {
+                                rows: a.last_row.saturating_sub(a.first_row) as u32,
+                                cols: a.last_col.saturating_sub(a.first_col),
+                                dynamic: a.dynamic,
+                            });
+                    d.cells.push((nk, None, edit));
                 }
             }
         }
