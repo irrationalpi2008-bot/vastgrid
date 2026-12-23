@@ -916,44 +916,45 @@ fn op_text(op: BinOp) -> &'static str {
     }
 }
 
-fn print_child(out: &mut String, e: &Expr, min: u8) {
+fn print_child(out: &mut String, e: &Expr, min: u8, d: bool) {
     if prec(e) < min {
         out.push('(');
-        print_into(out, e);
+        print_into(out, e, d);
         out.push(')');
     } else {
-        print_into(out, e);
+        print_into(out, e, d);
     }
 }
 
-fn print_union_inner(out: &mut String, e: &Expr) {
+fn print_union_inner(out: &mut String, e: &Expr, d: bool) {
     if let Expr::Binary(BinOp::Union, a, b) = e {
-        print_union_inner(out, a);
+        print_union_inner(out, a, d);
         out.push(',');
         // A union on the right needs its own parentheses (left-associative).
         if matches!(**b, Expr::Binary(BinOp::Union, _, _)) {
-            print_into(out, b);
+            print_into(out, b, d);
         } else {
-            print_child(out, b, 11);
+            print_child(out, b, 11, d);
         }
     } else {
-        print_child(out, e, 11);
+        print_child(out, e, 11, d);
     }
 }
 
-fn print_args(out: &mut String, args: &[Expr]) {
+fn print_args(out: &mut String, args: &[Expr], d: bool) {
     out.push('(');
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        print_into(out, a);
+        print_into(out, a, d);
     }
     out.push(')');
 }
 
-pub(crate) fn print_into(out: &mut String, e: &Expr) {
+pub(crate) fn print_into(out: &mut String, e: &Expr, d: bool) {
     match e {
+        Expr::Num(n) if d => out.push_str(&vg_numfmt::number_to_text(*n, vg_core::Locale::en_us())),
         Expr::Num(n) => out.push_str(&fmt_num(*n)),
         Expr::Str(s) => {
             out.push('"');
@@ -968,36 +969,47 @@ pub(crate) fn print_into(out: &mut String, e: &Expr) {
         Expr::Missing => {}
         Expr::Unary(op, x) => {
             out.push(if *op == UnOp::Neg { '-' } else { '+' });
-            print_child(out, x, 7);
+            print_child(out, x, 7, d);
         }
         Expr::Percent(x) => {
-            print_child(out, x, 6);
+            print_child(out, x, 6, d);
             out.push('%');
         }
         Expr::Binary(BinOp::Union, _, _) => {
             out.push('(');
-            print_union_inner(out, e);
+            print_union_inner(out, e, d);
             out.push(')');
         }
         Expr::Binary(op, a, b) => {
             let p = prec(e);
-            print_child(out, a, p);
+            print_child(out, a, p, d);
             out.push_str(op_text(*op));
-            print_child(out, b, p + 1);
+            print_child(out, b, p + 1, d);
+        }
+        // Display form (FORMULATEXT): `A1#` and `@x` instead of the file-level calls.
+        Expr::Call { name, args }
+            if d && name == "ANCHORARRAY" && matches!(args[..], [Expr::Ref(_)]) =>
+        {
+            print_into(out, &args[0], d);
+            out.push('#');
+        }
+        Expr::Call { name, args } if d && name == "SINGLE" && args.len() == 1 => {
+            out.push('@');
+            print_child(out, &args[0], 7, d);
         }
         Expr::Call { name, args } => {
             out.push_str(name);
-            print_args(out, args);
+            print_args(out, args, d);
         }
         Expr::Invoke(f, args) => {
             if matches!(**f, Expr::Call { .. } | Expr::Invoke(..)) {
-                print_into(out, f);
+                print_into(out, f, d);
             } else {
                 out.push('(');
-                print_into(out, f);
+                print_into(out, f, d);
                 out.push(')');
             }
-            print_args(out, args);
+            print_args(out, args, d);
         }
         Expr::Array(rows) => {
             out.push('{');
@@ -1009,7 +1021,7 @@ pub(crate) fn print_into(out: &mut String, e: &Expr) {
                     if j > 0 {
                         out.push(',');
                     }
-                    print_into(out, x);
+                    print_into(out, x, d);
                 }
             }
             out.push('}');

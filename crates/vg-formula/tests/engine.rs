@@ -115,6 +115,21 @@ fn isformula_and_formulatext_see_engine_formulas() {
         e.ensure(&p, S, at("D2")),
         Value::Text("=SUM(A1:A3)+B1".into())
     );
+    // Display form: spill references, the implicit-intersection operator and General numbers.
+    e.set_dynamic_arrays(true);
+    e.set_formula(S, at("H1"), "SEQUENCE(2)").unwrap();
+    e.set_formula(S, at("H2"), "SUM(H1#)").unwrap();
+    e.set_formula(S, at("H3"), "FORMULATEXT(H2)").unwrap();
+    e.set_formula(S, at("I1"), "@A1:A3+1E+20+0.1+1.5E-7")
+        .unwrap();
+    e.set_formula(S, at("I2"), "FORMULATEXT(I1)").unwrap();
+    assert_eq!(e.ensure(&p, S, at("H3")), Value::Text("=SUM(H1#)".into()));
+    assert_eq!(
+        e.ensure(&p, S, at("I2")),
+        Value::Text("=@A1:A3+1E+20+0.1+1.5E-07".into())
+    );
+    // The stored (file) spelling is unchanged.
+    assert_eq!(e.formula_text(S, at("H2")).as_deref(), Some("SUM(H1#)"));
     // Unverified: cells inside a spill range other than the anchor hold no formula of their own.
     e.set_dynamic_arrays(true);
     e.set_formula(S, at("F1"), "SEQUENCE(3)").unwrap();
