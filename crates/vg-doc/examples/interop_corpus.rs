@@ -986,6 +986,7 @@ fn tables(dir: &Path) -> Case {
         auto_filter: true,
         filter: Default::default(),
         removed_columns: Vec::new(),
+        dxfs: Default::default(),
         style: None,
     };
     let rows = vec![

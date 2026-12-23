@@ -318,6 +318,39 @@ pub struct ListColumn {
     /// still mean this column, and are rewritten to `name` when saved. Never read from or
     /// written to a file.
     pub aliases: Vec<String>,
+    /// `headerRowDxfId`: index into the workbook's `<dxfs>` of the format of the column's
+    /// header cell (column formatting, as opposed to the table style). Kept as the file has it.
+    pub header_dxf: Option<u32>,
+    /// `dataDxfId`: the `<dxfs>` index of the format of the column's data cells.
+    pub data_dxf: Option<u32>,
+    /// `totalsRowDxfId`: the `<dxfs>` index of the format of the column's totals cell.
+    pub totals_dxf: Option<u32>,
+}
+
+/// The table-level `<dxfs>` indices of an Excel table: formats Excel applies to a whole
+/// part of the table (the header row, the data area, the totals row and their borders). Kept
+/// as the file has them; the writer drops an index its workbook has no `<dxf>` for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListDxfs {
+    /// `headerRowDxfId`.
+    pub header_row: Option<u32>,
+    /// `dataDxfId`.
+    pub data: Option<u32>,
+    /// `totalsRowDxfId`.
+    pub totals_row: Option<u32>,
+    /// `headerRowBorderDxfId`.
+    pub header_row_border: Option<u32>,
+    /// `tableBorderDxfId`.
+    pub table_border: Option<u32>,
+    /// `totalsRowBorderDxfId`.
+    pub totals_row_border: Option<u32>,
+}
+
+impl ListDxfs {
+    /// No part of the table has a differential format.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Table style of an Excel table (`<tableStyleInfo>`).
@@ -458,12 +491,23 @@ pub struct ListObject {
     /// The AutoFilter's filter and sort settings (empty when it has none).
     pub filter: ListFilter,
     pub style: Option<ListStyle>,
+    /// Table-level differential formats (`headerRowDxfId` and the like); see [`ListDxfs`].
+    pub dxfs: ListDxfs,
     /// Names of columns deleted while editing: references to them are `#REF!` (and are
     /// saved as `#REF!`). Never read from or written to a file.
     pub removed_columns: Vec<String>,
 }
 
 impl ListObject {
+    /// Whether the table or one of its columns refers to a `<dxf>` format.
+    pub fn uses_dxfs(&self) -> bool {
+        !self.dxfs.is_empty()
+            || self
+                .columns
+                .iter()
+                .any(|c| c.header_dxf.or(c.data_dxf).or(c.totals_dxf).is_some())
+    }
+
     /// The data rows (between the header and totals rows), None when there are none.
     pub fn data_rows(&self) -> Option<(Row, Row)> {
         let r0 = self.range.r0.checked_add(self.header_rows as u64)?;

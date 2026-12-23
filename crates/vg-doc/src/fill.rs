@@ -527,6 +527,8 @@ impl Document {
                 }
             }
         }
+        // Filling next to a table grows it (see the `autoexpand` module).
+        let growth = self.bulk_growth(sheet, written);
         let mut cmds = vec![Command::Cells {
             sheet,
             changes,
@@ -540,8 +542,7 @@ impl Document {
         }
         let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
-        self.record(cmd);
-        Ok(())
+        self.record_with_growth(sheet, growth, cmd)
     }
 }
 

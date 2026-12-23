@@ -1803,6 +1803,7 @@ fn structured_references_recalculate_follow_inserted_rows_and_survive_a_save() {
         auto_filter: true,
         filter: Default::default(),
         removed_columns: Vec::new(),
+        dxfs: Default::default(),
         style: None,
     };
     write_book(
@@ -1915,6 +1916,7 @@ fn sales_book(path: &Path) -> vg_core::ListObject {
         auto_filter: true,
         filter: Default::default(),
         removed_columns: Vec::new(),
+        dxfs: Default::default(),
         style: None,
     };
     write_book(
@@ -2064,6 +2066,7 @@ fn table_growth_recalculates_stored_rows_formula() {
         auto_filter: true,
         filter: Default::default(),
         removed_columns: Vec::new(),
+        dxfs: Default::default(),
         style: None,
     };
     write_book(
@@ -2161,6 +2164,7 @@ fn list_object(
         auto_filter: true,
         filter: Default::default(),
         removed_columns: Vec::new(),
+        dxfs: Default::default(),
         style: None,
     }
 }
@@ -2777,6 +2781,7 @@ fn lt(
         auto_filter: true,
         filter: Default::default(),
         removed_columns: Vec::new(),
+        dxfs: Default::default(),
         style: None,
     }
 }
@@ -3173,8 +3178,9 @@ fn only_plain_typing_at_the_edge_grows_a_table() {
     // Empty input does not grow.
     set(&mut doc, S0, 3, 0, "");
     assert_eq!(doc.tables()[0].range.r1, 2);
-    // Pasting does not grow (not a single typed edit).
-    doc.paste_tsv(S0, (3, 0), "a\tb").unwrap();
+    // A paste that does not span the table's width does not grow it (one that does: see
+    // `pasting_below_a_table_grows_it`).
+    doc.paste_tsv(S0, (3, 0), "a").unwrap();
     assert_eq!(doc.tables()[0].range.r1, 2);
     // Diagonal (below and right of the corner): no growth.
     set(&mut doc, S0, 3, 2, "x");
@@ -3528,4 +3534,275 @@ fn inserted_table_rows_get_the_calculated_column() {
     doc.insert_rows(S0, 4, 1).unwrap();
     settle(&mut doc);
     assert_eq!(text(&doc, S0, 4, 2), "");
+}
+
+// ---------------------------------------------------------------- paste and fill grow tables
+
+const CALC: &str = "Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]";
+
+/// `Sales` at A1:C4 (Qty, Price, Total = Qty*Price as a calculated column; rows 1*10, 2*20,
+/// 3*10), `=SUM(Sales[Total])` in E1, and optionally more tables.
+fn growing_book(dir: &Path, more: &[vg_core::ListObject]) -> Document {
+    let path = dir.join("g.xlsx");
+    let t = lt(
+        (0, 0, 3, 2),
+        &[("Qty", None), ("Price", None), ("Total", Some(CALC))],
+        0,
+    );
+    let row =
+        |q: f64, p: f64, t: f64| vec![Some(C::Num(q)), Some(C::Num(p)), Some(C::F(CALC, Some(t)))];
+    let first = vec![
+        None,
+        None,
+        None,
+        None,
+        Some(C::F("SUM(Sales[Total])", Some(80.0))),
+    ];
+    let mut tables = vec![t];
+    tables.extend_from_slice(more);
+    let mut rows = vec![
+        first,
+        row(1.0, 10.0, 10.0),
+        row(2.0, 20.0, 40.0),
+        row(3.0, 10.0, 30.0),
+    ];
+    // Rows under the extra tables exist (as empty ones) so that those are kept.
+    let last = more.iter().map(|m| m.range.r1 as usize).max().unwrap_or(0);
+    while rows.len() <= last {
+        rows.push(vec![None]);
+    }
+    write_book(&path, vec![("S", rows)], &[], &tables);
+    open_ready(&path)
+}
+
+fn sales_range(doc: &Document) -> (u64, Col, u64, Col) {
+    let r = doc.tables()[0].range;
+    (r.r0, r.c0, r.r1, r.c1)
+}
+
+fn cr(r0: u64, c0: Col, r1: u64, c1: Col) -> vg_core::CellRange {
+    vg_core::CellRange { r0, c0, r1, c1 }
+}
+
+/// Pasting a block that spans the table's width onto the row below it grows the table over
+/// the pasted rows, calculated columns fill into them, formulas over the table recalculate,
+/// and one undo step reverts the paste and the growth together.
+#[test]
+fn pasting_below_a_table_grows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = growing_book(dir.path(), &[]);
+    expect(&mut doc, S0, 0, 4, "80");
+    // Qty and Price only (the Total column is pasted empty: its calculated-column formula
+    // fills it).
+    doc.paste_tsv(S0, (4, 0), "4\t5\t\n6\t7\t").unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 5, 2));
+    assert_eq!(formula_text(&doc, 4, 2), format!("={CALC}"));
+    assert_eq!(formula_text(&doc, 5, 2), format!("={CALC}"));
+    expect(&mut doc, S0, 4, 2, "20");
+    expect(&mut doc, S0, 5, 2, "42");
+    expect(&mut doc, S0, 0, 4, "142");
+    // One undo step.
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    for (r, c) in [(4, 0), (4, 1), (4, 2), (5, 0), (5, 2)] {
+        assert_eq!(text(&doc, S0, r, c), "", "({r},{c})");
+    }
+    expect(&mut doc, S0, 0, 4, "80");
+    assert!(doc.redo());
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 5, 2));
+    expect(&mut doc, S0, 0, 4, "142");
+    // Pasting values the calculated column does not own overrides it.
+    assert!(doc.undo());
+    settle(&mut doc);
+    doc.paste_tsv(S0, (4, 0), "1\t1\t99").unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 4, 2));
+    assert_eq!(text(&doc, S0, 4, 2), "99");
+}
+
+/// The clipboard paths grow a table the same way: a copied range (all modes but Formats) and
+/// external text/HTML.
+#[test]
+fn clipboard_paste_and_external_paste_grow_a_table() {
+    use vg_doc::PasteMode;
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = growing_book(dir.path(), &[]);
+    // Copy the three data rows' Qty and Price and paste them below: three new rows.
+    let clip = doc.copy(S0, cr(1, 0, 3, 2)).unwrap();
+    doc.paste(S0, cr(4, 0, 4, 0), &clip, PasteMode::All)
+        .unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 6, 2));
+    expect(&mut doc, S0, 6, 2, "30");
+    expect(&mut doc, S0, 0, 4, "160");
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    assert_eq!(text(&doc, S0, 6, 0), "");
+    // Paste special Formats writes nothing new: no growth.
+    doc.paste(S0, cr(4, 0, 4, 0), &clip, PasteMode::Formats)
+        .unwrap();
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    // External text.
+    doc.paste_external(S0, cr(4, 0, 4, 0), Some("7\t8\t"), None, PasteMode::All)
+        .unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 4, 2));
+    expect(&mut doc, S0, 4, 2, "56");
+    assert!(doc.undo());
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+}
+
+/// A paste that touches the column right of the table across its full height adds columns,
+/// named after the pasted header cells; undo reverts it as one step.
+#[test]
+fn pasting_right_of_a_table_adds_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = growing_book(dir.path(), &[]);
+    // Column D is free (E1 holds a formula, so paste at D: header "Note" plus three rows).
+    doc.paste_tsv(S0, (0, 3), "Note\na\nb\nc").unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 3, 3));
+    assert_eq!(column_names(&doc), ["Qty", "Price", "Total", "Note"]);
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    assert_eq!(column_names(&doc), ["Qty", "Price", "Total"]);
+    assert_eq!(text(&doc, S0, 0, 3), "");
+    // A duplicate header text is renamed, and the header cell shows the new name.
+    doc.paste_tsv(S0, (0, 3), "qty\n1\n2\n3").unwrap();
+    settle(&mut doc);
+    assert_eq!(column_names(&doc), ["Qty", "Price", "Total", "Column1"]);
+    assert_eq!(text(&doc, S0, 0, 3), "Column1");
+    // Not the full height: nothing grows.
+    assert!(doc.undo());
+    doc.paste_tsv(S0, (1, 3), "1\n2").unwrap();
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+}
+
+/// Fill Down and Fill Right (and a fill-handle drag) past the table's edge grow it; the
+/// calculated column fills the new rows; each is one undo step.
+#[test]
+fn fill_next_to_a_table_grows_it() {
+    use vg_doc::FillMode;
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = growing_book(dir.path(), &[]);
+    // Fill Down from the last data row over two rows below.
+    doc.fill_down(S0, cr(3, 0, 5, 2)).unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 5, 2));
+    assert_eq!(text(&doc, S0, 5, 0), "3");
+    expect(&mut doc, S0, 5, 2, "30");
+    expect(&mut doc, S0, 0, 4, "140");
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    assert_eq!(text(&doc, S0, 5, 0), "");
+    expect(&mut doc, S0, 0, 4, "80");
+    assert!(doc.redo());
+    assert_eq!(sales_range(&doc), (0, 0, 5, 2));
+    assert!(doc.undo());
+
+    // Fill-handle drag of the last data row (A4:C4) down by one row: the formula is copied.
+    doc.fill_series(S0, cr(3, 0, 3, 2), cr(3, 0, 4, 2), FillMode::Copy)
+        .unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 4, 2));
+    expect(&mut doc, S0, 4, 2, "30");
+    assert!(doc.undo());
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+
+    // Ctrl+D on the row below (copies the row above into it) is a fill too.
+    doc.fill_copy(S0, cr(4, 0, 4, 2), vg_doc::FillDir::Down)
+        .unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 4, 2));
+    assert!(doc.undo());
+
+    // Fill Right over the full height: column D takes the Total column's cells.
+    doc.fill_right(S0, cr(0, 2, 3, 3)).unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 3, 3));
+    assert_eq!(column_names(&doc), ["Qty", "Price", "Total", "Column1"]);
+    assert_eq!(text(&doc, S0, 0, 3), "Column1");
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    assert_eq!(column_names(&doc), ["Qty", "Price", "Total"]);
+    assert_eq!(text(&doc, S0, 0, 3), "");
+}
+
+/// A paste or fill that would run into another table, cross a merged cell, or does not span the
+/// table (or sits below a totals row) leaves the table alone; the paste/fill itself still works.
+#[test]
+fn bulk_edits_do_not_grow_a_table_into_another_table_or_a_merge() {
+    use vg_doc::{FillMode, MergeKind};
+    let dir = tempfile::tempdir().unwrap();
+    // `Other` starts two rows below `Sales` (A6:B7), with a free row between.
+    let other = list_object("Other", S0, (5, 0, 6, 1), &["X", "Y"]);
+    let mut doc = growing_book(dir.path(), std::slice::from_ref(&other));
+    // Rows 4..5 (A5:B6) would take over Other's header row.
+    doc.paste_tsv(S0, (4, 0), "1\t2\t3\n4\t5\t6").unwrap();
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    assert_eq!(doc.tables()[1].range, other.range);
+    assert_eq!(text(&doc, S0, 4, 0), "1");
+    assert!(doc.undo());
+    // Same for a fill down over Other.
+    doc.fill_down(S0, cr(3, 0, 5, 2)).unwrap();
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    assert!(doc.undo());
+    // One row only fits (A5:B5, the free row): growth is fine there.
+    doc.paste_tsv(S0, (4, 0), "1\t2\t3").unwrap();
+    assert_eq!(doc.tables()[0].range.r1, 4);
+    assert!(doc.undo());
+    assert_eq!(doc.tables()[0].range.r1, 3);
+
+    // A merged cell straddling the edge of the new area (C5:D5 reaches past the table's last
+    // column): neither a paste nor a fill that writes C5 grows the table.
+    doc.merge(S0, cr(4, 2, 4, 3), MergeKind::Merge).unwrap();
+    assert!(doc.paste_tsv(S0, (4, 0), "1\t2\t3").is_ok());
+    assert_eq!(
+        doc.tables()[0].range.r1,
+        3,
+        "the merge crosses the new row's edge"
+    );
+    assert!(doc.undo());
+    doc.fill_series(S0, cr(3, 0, 3, 2), cr(3, 0, 4, 2), FillMode::Copy)
+        .unwrap();
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    assert_eq!(text(&doc, S0, 4, 0), "3", "the fill itself still happened");
+    assert!(doc.undo());
+}
+
+/// A table with a totals row does not grow downwards from a paste either; one column wider is
+/// fine.
+#[test]
+fn pasting_below_a_totals_row_does_not_grow_a_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.xlsx");
+    let mut t = lt((0, 0, 3, 0), &[("Qty", None)], 1);
+    t.columns[0].totals_function = Some("sum".into());
+    write_book(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![None],
+                vec![Some(C::Num(1.0))],
+                vec![Some(C::Num(2.0))],
+                vec![Some(C::F("SUBTOTAL(109,Sales[Qty])", Some(3.0)))],
+            ],
+        )],
+        &[],
+        std::slice::from_ref(&t),
+    );
+    let mut doc = open_ready(&path);
+    doc.paste_tsv(S0, (4, 0), "5\n6").unwrap();
+    assert_eq!(doc.tables()[0].range.r1, 3);
+    assert_eq!(text(&doc, S0, 5, 0), "6");
+    doc.paste_tsv(S0, (0, 1), "N\n1\n2\n3").unwrap();
+    assert_eq!(doc.tables()[0].range.c1, 1);
 }

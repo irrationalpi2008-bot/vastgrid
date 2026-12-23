@@ -3,20 +3,22 @@
 //!
 //! What is kept: the name (`displayName`, which formulas use), the range, header and totals
 //! row counts, every column's name, calculated-column formula and totals-row function, label
-//! and formula, whether the table has an AutoFilter with its filter and sort settings
-//! (`filterColumn`, `sortState`: kept as XML text, attached to column indices that follow
-//! column edits), and its table style (`tableStyleInfo`). What is not: filter settings with
-//! extensions (`extLst`) or that name a column the table does not have, column formatting
-//! (`dxf`s), XML mappings and query tables (tables fed by a data connection are not exposed
-//! at all); these are reported by `dropped_on_save`.
+//! and formula, the `dxf` ids of its column and table formatting (`dataDxfId`,
+//! `headerRowDxfId`, `totalsRowDxfId` and the table-level border ids; the `<dxf>` styles they
+//! name are kept with the conditional formats' ones, see `KeptParts::dxfs`), whether the table
+//! has an AutoFilter with its filter and sort settings (`filterColumn`, `sortState`: kept as XML
+//! text, attached to column indices that follow column edits), and its table style
+//! (`tableStyleInfo`). What is not: filter settings with extensions (`extLst`) or that name a
+//! column the table does not have, XML mappings and query tables (tables fed by a data
+//! connection are not exposed at all); these are reported by `dropped_on_save`.
 use crate::opc::{attr, truthy, xml_err, xml_reader};
 use crate::shift::{restore_xlfn, skip_bracket, strip_xlfn};
 use crate::util::{decode_text, decode_x_escapes, push_ooxml_text, push_xml_attr};
 use quick_xml::events::{BytesStart, Event};
 use std::io::Read;
 use vg_core::{
-    CellRange, FilterColumn, ListColumn, ListObject, ListStyle, Result, SheetId, SortCondition,
-    SortState,
+    CellRange, FilterColumn, ListColumn, ListDxfs, ListObject, ListStyle, Result, SheetId,
+    SortCondition, SortState,
 };
 
 /// The attributes of `e` except `skip`, unescaped, in file order. Namespace declarations and
@@ -138,6 +140,18 @@ pub(crate) fn parse_range(s: &str) -> Option<CellRange> {
     })
 }
 
+/// A `dxfId` attribute value: the index of a `<dxf>`; None when absent or not a number.
+fn dxf_id(v: Option<String>) -> Option<u32> {
+    v.and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+/// ` name="id"` for a differential format that the workbook has (`id < dxf_count`).
+fn push_dxf(out: &mut Vec<u8>, name: &str, id: Option<u32>, dxf_count: usize) {
+    if let Some(id) = id.filter(|&i| (i as usize) < dxf_count) {
+        out.extend_from_slice(format!(" {name}=\"{id}\"").as_bytes());
+    }
+}
+
 fn count(v: Option<String>, default: u32) -> u32 {
     v.and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(default)
@@ -170,6 +184,7 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
         filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
+        dxfs: Default::default(),
     };
     let mut kind: Option<String> = None;
     let mut range_ok = false;
@@ -201,6 +216,15 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
                         t.header_rows = count(attr(e, b"headerRowCount"), 1);
                         t.totals_rows = count(attr(e, b"totalsRowCount"), 0);
                         kind = attr(e, b"tableType");
+                        let d = |k: &[u8]| dxf_id(attr(e, k));
+                        t.dxfs = ListDxfs {
+                            header_row: d(b"headerRowDxfId"),
+                            data: d(b"dataDxfId"),
+                            totals_row: d(b"totalsRowDxfId"),
+                            header_row_border: d(b"headerRowBorderDxfId"),
+                            table_border: d(b"tableBorderDxfId"),
+                            totals_row_border: d(b"totalsRowBorderDxfId"),
+                        };
                     }
                     b"autoFilter" => t.auto_filter = true,
                     b"filterColumn" => {
@@ -247,6 +271,9 @@ pub(crate) fn read_table<R: Read>(r: R, sheet: SheetId) -> Result<ReadTable> {
                             .map(|s| decode_x_escapes(&s).into_owned()),
                         totals_formula: None,
                         aliases: Vec::new(),
+                        header_dxf: dxf_id(attr(e, b"headerRowDxfId")),
+                        data_dxf: dxf_id(attr(e, b"dataDxfId")),
+                        totals_dxf: dxf_id(attr(e, b"totalsRowDxfId")),
                     }),
                     b"calculatedColumnFormula" if start => {
                         inside = In::Calc;
@@ -373,7 +400,10 @@ fn push_formula(out: &mut Vec<u8>, f: &str, table: &str) {
 }
 
 /// The XML of table part number `id` for `t` (whose column names are final).
-pub(crate) fn table_xml(t: &ListObject, id: usize) -> Vec<u8> {
+///
+/// `dxf_count` is how many `<dxf>` formats the output's styles part has: the table's `dxfId`
+/// attributes are written when they name one of them and dropped otherwise.
+pub(crate) fn table_xml(t: &ListObject, id: usize, dxf_count: usize) -> Vec<u8> {
     let mut b = Vec::with_capacity(512 + 64 * t.columns.len());
     b.extend_from_slice(
         b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
@@ -394,6 +424,17 @@ pub(crate) fn table_xml(t: &ListObject, id: usize) -> Vec<u8> {
         b.extend_from_slice(b" totalsRowCount=\"1\"");
     } else {
         b.extend_from_slice(b" totalsRowShown=\"0\"");
+    }
+    let d = &t.dxfs;
+    for (name, v) in [
+        ("headerRowDxfId", d.header_row),
+        ("dataDxfId", d.data),
+        ("totalsRowDxfId", d.totals_row),
+        ("headerRowBorderDxfId", d.header_row_border),
+        ("tableBorderDxfId", d.table_border),
+        ("totalsRowBorderDxfId", d.totals_row_border),
+    ] {
+        push_dxf(&mut b, name, v, dxf_count);
     }
     b.push(b'>');
     if t.auto_filter && t.header_rows > 0 {
@@ -465,7 +506,12 @@ pub(crate) fn table_xml(t: &ListObject, id: usize) -> Vec<u8> {
         b.extend_from_slice(b"\" name=\"");
         push_name_attr(&mut b, &c.name);
         b.push(b'"');
+        push_dxf(&mut b, "dataDxfId", c.data_dxf, dxf_count);
+        if t.header_rows > 0 {
+            push_dxf(&mut b, "headerRowDxfId", c.header_dxf, dxf_count);
+        }
         if t.totals_rows > 0 {
+            push_dxf(&mut b, "totalsRowDxfId", c.totals_dxf, dxf_count);
             if let Some(f) = &c.totals_function {
                 b.extend_from_slice(b" totalsRowFunction=\"");
                 push_xml_attr(&mut b, f);
@@ -699,7 +745,7 @@ mod tests {
         assert_eq!(st.name.as_deref(), Some("TableStyleMedium2"));
         assert!(st.row_stripes && !st.first_column);
         // Written back, it reads the same.
-        let out = table_xml(&t, 7);
+        let out = table_xml(&t, 7, 0);
         let ReadTable::Table { table: back, lost } = read_table(&out[..], SheetId(2)).unwrap()
         else {
             panic!("dropped")
@@ -744,7 +790,7 @@ mod tests {
         let s = t.filter.sort.clone().unwrap();
         assert_eq!(s.conditions[0].col, 1);
         assert_eq!(s.attrs, vec![("caseSensitive".into(), "1".into())]);
-        let out = table_xml(&t, 1);
+        let out = table_xml(&t, 1, 0);
         let (back, lost) = read(std::str::from_utf8(&out).unwrap());
         assert!(lost.is_empty());
         assert_eq!(back, t);
@@ -779,7 +825,7 @@ mod tests {
             t.filter.columns[0].attrs,
             vec![("hiddenButton".into(), "1".into())]
         );
-        let out = String::from_utf8(table_xml(&t, 1)).unwrap();
+        let out = String::from_utf8(table_xml(&t, 1, 0)).unwrap();
         for bad in ["xlrd2", "uid=", " xr=", "xmlns:"] {
             assert!(!out.contains(bad), "{bad}: {out}");
         }
@@ -801,7 +847,7 @@ mod tests {
             t.filter.columns[0].xml,
             "<filters><filter val=\"a\"/></filters>"
         );
-        let out = String::from_utf8(table_xml(&t, 1)).unwrap();
+        let out = String::from_utf8(table_xml(&t, 1, 0)).unwrap();
         assert!(!out.contains("x:"), "{out}");
         let (back, lost) = read(&out);
         assert!(lost.is_empty());
