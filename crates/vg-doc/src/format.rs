@@ -410,9 +410,20 @@ impl Document {
         let src_rows = data.src_rows();
         let layer = &data.overlay.style;
         let mut ch = StyleChange::default();
+        // Past the source, with no row, column or sheet formats anywhere, a cell without an
+        // entry has the default format: no need to look it up.
+        let plain = layer.rows.is_empty()
+            && layer.cols.is_empty()
+            && layer.all.is_none()
+            && defaults.is_empty()
+            && data.overlay.rows_map.is_none();
         for (&(r, c), &new) in items {
             let old = layer.cells.get(&(r, c)).copied();
-            let cur = data.style_with(src_rows, r, c, Some(&defaults));
+            let cur = if plain && old.is_none() && r >= src_rows {
+                0
+            } else {
+                data.style_with(src_rows, r, c, Some(&defaults))
+            };
             let changes = match old {
                 Some(o) => o != new,
                 None => cur != new,

@@ -99,6 +99,17 @@ pub struct SheetState {
 impl SheetState {
     /// Applies `f` to a copy-on-write overlay and publishes a new snapshot.
     pub fn update_overlay(&mut self, f: impl FnOnce(&mut Overlay)) {
+        // Nobody else holds the snapshot: edit it in place (a copy of an overlay of millions
+        // of cells is what a bulk edit followed by another one would pay for otherwise).
+        if let Some(t) = Arc::get_mut(&mut self.data) {
+            if let Some(o) = Arc::get_mut(&mut t.overlay) {
+                f(o);
+                let base =
+                    (o.appended > 0).then(|| t.append_base.unwrap_or_else(|| t.src.info().rows));
+                *t = LogicalTable::new(t.src.clone(), t.overlay.clone(), base);
+                return;
+            }
+        }
         let mut o: Overlay = (*self.data.overlay).clone();
         f(&mut o);
         let base = if o.appended > 0 {

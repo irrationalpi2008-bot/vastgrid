@@ -248,6 +248,7 @@ fn table_references() {
         filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
+        dxfs: Default::default(),
     };
     let run = |a1: &str, src: &str| {
         let mut e = legacy();

@@ -271,19 +271,29 @@ pub fn set_cells(
         // Whether the engine holds a formula there that the new content replaces: an overlay
         // formula, or a source formula it registered.
         let tracks = calc.f.tracks_source();
+        // Targets that only change the number format leave the content (and so the engine)
+        // alone: table growth and format fills touch millions of such cells.
+        let same: Vec<bool> = targets
+            .iter()
+            .map(|(k, e, _)| st.data.edit(k.0, k.1) == e.as_ref())
+            .collect();
         let prev: Vec<bool> = targets
             .iter()
-            .map(|(k, _, _)| {
-                st.data.edit(k.0, k.1).is_some_and(|e| e.formula)
-                    || (tracks && calc.f.array_mode(sheet, cell(*k)).is_some())
+            .zip(&same)
+            .map(|((k, _, _), same)| {
+                !same
+                    && (st.data.edit(k.0, k.1).is_some_and(|e| e.formula)
+                        || (tracks && calc.f.array_mode(sheet, cell(*k)).is_some()))
             })
             .collect();
         st.update_overlay(|o| {
-            for (k, e, f) in &targets {
-                match e {
-                    Some(e) => o.cells.insert(*k, e.clone()),
-                    None => o.cells.remove(k),
-                };
+            for ((k, e, f), same) in targets.iter().zip(&same) {
+                if !same {
+                    match e {
+                        Some(e) => o.cells.insert(*k, e.clone()),
+                        None => o.cells.remove(k),
+                    };
+                }
                 match f {
                     Some(f) => o.fmt.insert(*k, f.clone()),
                     None => o.fmt.remove(k),
@@ -292,9 +302,18 @@ pub fn set_cells(
             if let Some(a) = appended {
                 o.appended = a;
             }
-            o.forget_calc(targets.iter().map(|t| t.0));
+            o.forget_calc(
+                targets
+                    .iter()
+                    .zip(&same)
+                    .filter(|(_, same)| !**same)
+                    .map(|(t, _)| t.0),
+            );
         });
-        for ((k, e, _), was_formula) in targets.iter().zip(prev) {
+        for (((k, e, _), was_formula), same) in targets.iter().zip(prev).zip(&same) {
+            if *same {
+                continue;
+            }
             match e {
                 Some(e) if e.formula => {
                     register_edit(&mut calc, sheet, cell(*k), e);
