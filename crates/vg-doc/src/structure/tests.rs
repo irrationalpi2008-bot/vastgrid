@@ -1287,6 +1287,7 @@ fn table() -> ListObject {
             })
             .collect(),
         auto_filter: true,
+        filter: Default::default(),
         removed_columns: Vec::new(),
         style: None,
     }
@@ -1392,4 +1393,49 @@ fn tables_follow_column_edits() {
         adjust_tables(&[table()], S0, ax(false, false, 1, 3)).unwrap(),
         Some(Vec::new())
     );
+}
+
+#[test]
+fn filter_settings_follow_column_edits_and_report_deleted_ones() {
+    use vg_core::{FilterColumn, SortCondition, SortState};
+    let fc = |col| FilterColumn {
+        col,
+        attrs: Vec::new(),
+        xml: "<filters/>".into(),
+    };
+    let mut t = table();
+    t.filter.columns = vec![fc(0), fc(2)];
+    t.filter.sort = Some(SortState {
+        attrs: Vec::new(),
+        conditions: vec![SortCondition {
+            col: 2,
+            attrs: Vec::new(),
+        }],
+    });
+    // A column inserted inside moves the settings of the columns after it.
+    let n = adjust_tables(&[t.clone()], S0, ax(false, true, 2, 1))
+        .unwrap()
+        .unwrap();
+    let cols: Vec<u32> = n[0].filter.columns.iter().map(|f| f.col).collect();
+    assert_eq!(cols, [0, 3]);
+    assert_eq!(n[0].filter.sort.as_ref().unwrap().conditions[0].col, 3);
+    assert!(n[0].filter.lost.is_empty());
+    // Deleting a column before them moves them too; the deleted column's filter is dropped
+    // and reported, and a sort by it goes.
+    let n = adjust_tables(&[t.clone()], S0, ax(false, false, 2, 1))
+        .unwrap()
+        .unwrap();
+    let cols: Vec<u32> = n[0].filter.columns.iter().map(|f| f.col).collect();
+    assert_eq!(cols, [0, 1]);
+    assert_eq!(n[0].filter.sort.as_ref().unwrap().conditions[0].col, 1);
+    let n = adjust_tables(&[t], S0, ax(false, false, 2, 1))
+        .unwrap()
+        .unwrap();
+    let n = adjust_tables(&n, S0, ax(false, false, 2, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(n[0].filter.columns.len(), 1);
+    assert!(n[0].filter.sort.is_none());
+    assert_eq!(n[0].filter.lost.len(), 2, "{:?}", n[0].filter.lost);
+    assert!(n[0].filter.lost[0].contains("'C'"));
 }

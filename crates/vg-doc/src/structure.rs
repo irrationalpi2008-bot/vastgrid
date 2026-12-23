@@ -44,6 +44,9 @@
 //!   deleted name is held this way (until the file is saved and reopened, which rewrites the
 //!   text), a header edit giving another column that name gets a number instead (`Qty2`,
 //!   shown in the cell), so references written with it never silently change meaning.
+//!   A table's filter and sort settings follow their columns (`vg_core::ListFilter`); those of
+//!   a deleted column are dropped and listed by `Document::dropped_on_save`.
+//!   Typing next to a table grows it (see `crate::autoexpand`).
 //!   Everything that shows or hands out formula text (formula bar, find/replace in
 //!   formulas, copy) and saving read it with the current names; edits inside the session
 //!   (fill, moves) may keep the earlier names, which still resolve.
@@ -1669,6 +1672,7 @@ pub(crate) fn adjust_tables(
             }
             if !ax.rows && ax.at > lo {
                 let pos = (ax.at - lo) as usize;
+                nt.filter.insert_columns(pos as u32, ax.n as u32);
                 for i in 0..ax.n as usize {
                     let name = fresh_column_name(&nt);
                     let col = vg_core::ListColumn {
@@ -1716,6 +1720,10 @@ pub(crate) fn adjust_tables(
                 if first <= last && last < nt.columns.len() {
                     // References to a deleted column (by any of its names) are #REF! now.
                     let gone: Vec<vg_core::ListColumn> = nt.columns.drain(first..=last).collect();
+                    // Filter and sort settings of those columns go with them (reported on
+                    // save); the later ones follow their columns.
+                    let names: Vec<String> = gone.iter().map(|c| c.name.clone()).collect();
+                    nt.filter.delete_columns(first as u32, last as u32, &names);
                     for c in gone {
                         nt.removed_columns.push(c.name);
                         nt.removed_columns.extend(c.aliases);
