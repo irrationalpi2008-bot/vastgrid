@@ -39,6 +39,18 @@ pub struct DisplayCell {
     pub flags: CellFlags,
     pub color: Option<[u8; 3]>,
     pub fill: Option<[u8; 3]>,
+    /// Index into [`CellWindow::xfs`] of the cell's full format; 0 = the default format (the
+    /// common case: nothing beyond `flags`, `color` and `fill` to draw).
+    pub xf: u32,
+}
+
+/// A merged range of the window and what its top-left cell shows (the merged cell draws that
+/// text over the whole range). Coordinates are VIEW coordinates, like the window's.
+#[derive(Clone, Debug)]
+pub struct MergedDisplay {
+    pub range: crate::addr::CellRange,
+    pub text: String,
+    pub cell: DisplayCell,
 }
 
 /// Row-major block of preformatted cells; all strings live in one arena (no per-cell allocs).
@@ -48,6 +60,10 @@ pub struct CellWindow {
     pub cols: Range<Col>,
     pub text: String,
     pub cells: Vec<DisplayCell>,
+    /// Formats cells refer to by `DisplayCell::xf`; entry 0 is always the default format.
+    pub xfs: Vec<crate::styles::CellXf>,
+    /// Merged ranges that intersect the window (empty for a sorted or filtered view).
+    pub merges: Vec<MergedDisplay>,
 }
 
 impl CellWindow {
@@ -57,11 +73,31 @@ impl CellWindow {
             cols,
             text: String::new(),
             cells: Vec::new(),
+            xfs: vec![crate::styles::CellXf::default()],
+            merges: Vec::new(),
         }
     }
     pub fn clear(&mut self) {
         self.text.clear();
         self.cells.clear();
+        self.xfs.truncate(1);
+        if self.xfs.is_empty() {
+            self.xfs.push(crate::styles::CellXf::default());
+        }
+        self.merges.clear();
+    }
+    /// The full format of a cell of this window; `None` for the default format.
+    pub fn xf(&self, cell: &DisplayCell) -> Option<&crate::styles::CellXf> {
+        if cell.xf == 0 {
+            return None;
+        }
+        self.xfs.get(cell.xf as usize)
+    }
+    /// The merged range containing the view cell, if any.
+    pub fn merge_at(&self, row: u64, col: Col) -> Option<&MergedDisplay> {
+        self.merges.iter().find(|m| {
+            m.range.r0 <= row && row <= m.range.r1 && m.range.c0 <= col && col <= m.range.c1
+        })
     }
     /// Append the next cell in row-major order.
     pub fn push(&mut self, text: &str, flags: CellFlags) {

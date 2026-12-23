@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 pub type StyleId = u32;
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HAlign {
     #[default]
     General,
@@ -11,8 +11,74 @@ pub enum HAlign {
     Right,
 }
 
+/// Vertical alignment (XLSX `alignment/@vertical`; Excel's default is bottom).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VAlign {
+    Top,
+    Center,
+    #[default]
+    Bottom,
+}
+
+/// Font underline.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+}
+
+/// Border line style (XLSX `border/*/@style`, the common subset).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BorderStyle {
+    #[default]
+    None,
+    Thin,
+    Medium,
+    Thick,
+    Dashed,
+    Dotted,
+    Double,
+    Hair,
+}
+
+/// One cell edge: a style and a colour (`None` = automatic, black).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Border {
+    pub style: BorderStyle,
+    pub color: Option<[u8; 3]>,
+}
+
+impl Border {
+    pub fn new(style: BorderStyle, color: Option<[u8; 3]>) -> Border {
+        Border { style, color }
+    }
+    pub fn is_none(&self) -> bool {
+        self.style == BorderStyle::None
+    }
+}
+
+/// The four cell edges.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Borders {
+    pub left: Border,
+    pub right: Border,
+    pub top: Border,
+    pub bottom: Border,
+}
+
+impl Borders {
+    pub fn is_none(&self) -> bool {
+        self.left.is_none() && self.right.is_none() && self.top.is_none() && self.bottom.is_none()
+    }
+}
+
+/// Default font size in half-points (11 pt), what `CellXf::font_size == 0` means.
+pub const DEFAULT_FONT_HALF_PTS: u16 = 22;
+
 /// One cell format (an XLSX `cellXfs` entry, deduplicated).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CellXf {
     /// Built-in id (<164, resolved by vg_numfmt::Format::builtin) or a key of `custom_numfmts`.
     pub numfmt_id: u32,
@@ -22,6 +88,28 @@ pub struct CellXf {
     pub wrap: bool,
     pub font_color: Option<[u8; 3]>,
     pub fill: Option<[u8; 3]>,
+    pub underline: Underline,
+    pub strike: bool,
+    /// Font size in half-points (22 = 11 pt); 0 = the default size.
+    pub font_size: u16,
+    /// Font family; `None` = the default font.
+    pub font_name: Option<Arc<str>>,
+    pub borders: Borders,
+    pub valign: VAlign,
+    /// Indent level (XLSX `alignment/@indent`), 0 = none.
+    pub indent: u8,
+}
+
+impl CellXf {
+    /// Font size in points (the default when unset).
+    pub fn size_pt(&self) -> f32 {
+        let h = if self.font_size == 0 {
+            DEFAULT_FONT_HALF_PTS
+        } else {
+            self.font_size
+        };
+        h as f32 / 2.0
+    }
 }
 
 #[derive(Clone, Debug, Default)]
