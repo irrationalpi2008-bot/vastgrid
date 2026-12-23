@@ -754,6 +754,133 @@ fn part_of_a_multi_cell_legacy_array_cannot_be_changed() {
     assert_eq!(text(&doc2, S0, 1, 1), "2");
 }
 
+fn range(r0: u64, c0: Col, r1: u64, c1: Col) -> vg_core::CellRange {
+    vg_core::CellRange { r0, c0, r1, c1 }
+}
+
+fn is_part_of_array<T: std::fmt::Debug>(r: Result<T, vg_doc::DocError>) -> bool {
+    matches!(r, Err(vg_doc::DocError::PartOfArray))
+}
+
+#[test]
+fn filling_into_part_of_a_legacy_array_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fill.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    // Ctrl+D / Ctrl+R / the fill handle write into B2 (and C-column cells) of {=A1:A3*10}.
+    assert!(is_part_of_array(doc.fill_down(S0, range(0, 1, 1, 1))));
+    assert!(is_part_of_array(doc.fill_copy(
+        S0,
+        range(1, 1, 1, 1),
+        vg_doc::FillDir::Down
+    )));
+    assert!(is_part_of_array(doc.fill_right(S0, range(0, 0, 0, 1))));
+    assert!(is_part_of_array(doc.fill_series(
+        S0,
+        range(1, 0, 1, 0),
+        range(1, 0, 1, 2),
+        vg_doc::FillMode::Copy
+    )));
+    assert!(!doc.is_dirty(), "nothing was written");
+    // Filling over the whole array (column B of rows 1..3) is allowed.
+    doc.fill_right(S0, range(0, 0, 2, 1)).unwrap();
+}
+
+#[test]
+fn cutting_or_pasting_over_part_of_a_legacy_array_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cut.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open_ready(&path);
+    assert!(is_part_of_array(doc.cut(S0, range(1, 1, 1, 1))), "a member");
+    assert!(
+        is_part_of_array(doc.cut(S0, range(0, 0, 1, 1))),
+        "half of it"
+    );
+    // Pasting a copy over a member.
+    let clip = doc.copy(S0, range(0, 0, 0, 0)).unwrap();
+    assert!(is_part_of_array(doc.paste(
+        S0,
+        range(1, 1, 1, 1),
+        &clip,
+        vg_doc::PasteMode::All
+    )));
+    // Moving cells over a member.
+    let cut = doc.cut(S0, range(1, 0, 1, 0)).unwrap();
+    assert!(is_part_of_array(doc.paste(
+        S0,
+        range(2, 1, 2, 1),
+        &cut,
+        vg_doc::PasteMode::All
+    )));
+    // The whole array can be cut.
+    doc.cut(S0, range(0, 1, 2, 1)).unwrap();
+}
+
+#[test]
+fn inserting_or_deleting_through_a_legacy_array_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.xlsx");
+    // {=A1:B2*10} over C1:D2 (rows 0..1, columns 2..3) and a cell below it.
+    write(
+        &path,
+        vec![(
+            "S",
+            vec![
+                vec![
+                    Some(C::Num(1.0)),
+                    Some(C::Num(2.0)),
+                    Some(C::A("A1:B2*10", 10.0, (1, 3), false)),
+                    Some(C::Num(20.0)),
+                ],
+                vec![
+                    Some(C::Num(3.0)),
+                    Some(C::Num(4.0)),
+                    Some(C::Num(30.0)),
+                    Some(C::Num(40.0)),
+                ],
+                vec![Some(C::Num(5.0))],
+            ],
+        )],
+    );
+    let mut doc = open_ready(&path);
+    // Inside the array: one row / column in the middle.
+    assert!(is_part_of_array(doc.insert_rows(S0, 1, 1)));
+    assert!(is_part_of_array(doc.insert_cols(S0, 3, 1)));
+    // Through part of it.
+    assert!(is_part_of_array(doc.delete_rows(S0, 1, 1)));
+    assert!(is_part_of_array(doc.delete_rows(S0, 1, 2)));
+    assert!(is_part_of_array(doc.delete_cols(S0, 3, 1)));
+    assert!(is_part_of_array(doc.delete_cols(S0, 0, 3)));
+    assert!(!doc.is_dirty(), "nothing changed");
+    // Beside it, and around it, everything is allowed.
+    doc.insert_rows(S0, 0, 1).unwrap(); // above
+    doc.insert_rows(S0, 3, 1).unwrap(); // between the array's last row and the next
+    doc.insert_cols(S0, 2, 1).unwrap(); // left of it
+    doc.delete_rows(S0, 4, 1).unwrap(); // a row below it
+                                        // Deleting all of it (its rows) is allowed.
+    doc.delete_rows(S0, 1, 2).unwrap();
+}
+
+#[test]
+fn edits_before_the_formulas_are_registered_are_guarded_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("early-array.xlsx");
+    array_kinds_source(&path);
+    let mut doc = open(&path);
+    // Loaded, but not polled: the file's arrays have not been registered or published.
+    wait_loaded(&doc);
+    assert!(!doc.source_formulas_ready());
+    assert!(is_part_of_array(doc.set_cell(S0, 1, 1, "5")));
+    assert!(is_part_of_array(doc.insert_rows(S0, 1, 1)));
+    assert!(is_part_of_array(doc.clear_range(S0, range(2, 1, 2, 1))));
+    assert!(is_part_of_array(doc.paste_tsv(S0, (1, 1), "7")));
+    assert!(!doc.is_dirty());
+    // And a cell outside the array is not blocked.
+    doc.set_cell(S0, 5, 5, "1").unwrap();
+}
+
 #[test]
 fn single_cell_dynamic_array_from_a_file_stays_an_array_on_save() {
     let dir = tempfile::tempdir().unwrap();
@@ -2322,10 +2449,6 @@ fn find_in_formulas(doc: &mut Document, text: &str) -> Vec<(u64, Col)> {
         .iter()
         .map(|h| (h.row, h.col))
         .collect()
-}
-
-fn range(r0: u64, c0: Col, r1: u64, c1: Col) -> vg_core::CellRange {
-    vg_core::CellRange { r0, c0, r1, c1 }
 }
 
 /// Copying a formula after a rename copies what the formula bar shows: pasted after the

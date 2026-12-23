@@ -27,6 +27,7 @@ use vg_core::{
 };
 use vg_numfmt::Entry;
 
+mod arrays;
 mod autoexpand;
 mod backend;
 mod calc;
@@ -333,33 +334,12 @@ fn empty_source() -> Arc<dyn TableSource> {
     Arc::new(MemTable::from_rows(None, Vec::new()))
 }
 
-/// Refuses an edit of `rows` (logical) x `cols` that touches part of a multi-cell legacy array
-/// formula without covering all of it, as Excel does ("You can't change part of an array").
-/// Dynamic arrays (spills) and single-cell arrays are not affected.
-fn guard_arrays(
-    data: &overlay::LogicalTable,
-    rows: &[Row],
-    cols: std::ops::RangeInclusive<Col>,
-) -> Result<(), DocError> {
-    let spill = &data.overlay.spill;
-    for (&(r0, c0), &(r1, c1)) in &spill.anchors {
-        if (r0, c0) == (r1, c1) || !spill.fixed.contains(&(r0, c0)) {
-            continue;
-        }
-        let col_hit = *cols.start() <= c1 && c0 <= *cols.end();
-        if !col_hit || !rows.iter().any(|r| (r0..=r1).contains(r)) {
-            continue;
-        }
-        let covers =
-            *cols.start() <= c0 && c1 <= *cols.end() && (r0..=r1).all(|r| rows.contains(&r));
-        if !covers {
-            return Err(DocError::PartOfArray);
-        }
-    }
-    Ok(())
-}
-
 impl Document {
+    /// Whether the source's array formulas are not published yet (see `arrays`).
+    pub(crate) fn array_scan(&self) -> bool {
+        !self.source_formulas_ready()
+    }
+
     /// By extension + magic. CSV/TSV return immediately (index continues in background).
     pub fn open(path: &Path, notify: Arc<dyn Notifier>) -> Result<Document, DocError> {
         Self::open_with(Arc::new(RealBackend::default()), path, notify)
@@ -745,7 +725,7 @@ impl Document {
             let r = st.logical_row(view_row);
             (st.data.clone(), r, st.block_at(r, col).is_some())
         };
-        guard_arrays(&data, &[r], col..=col)?;
+        arrays::guard(&data, self.array_scan(), &[r], col..=col)?;
         let input = &*self.with_link_numbers(&data, (r, col), input)?;
         let appended = self.appended_for(&data, r)?;
         let (new, new_fmt) = self.make_edit(&data, (r, col), input, in_block);
@@ -813,7 +793,7 @@ impl Document {
         };
         let width = grid.iter().map(|l| l.len()).max().unwrap_or(0) as Col;
         if width > 0 {
-            guard_arrays(&data, &rows, at.1..=at.1 + width - 1)?;
+            arrays::guard(&data, self.array_scan(), &rows, at.1..=at.1 + width - 1)?;
         }
         let mut appended = data.overlay.appended;
         for &r in &rows {
@@ -884,7 +864,7 @@ impl Document {
         if rows.is_empty() {
             return Ok(());
         }
-        guard_arrays(&data, &rows, range.c0..=range.c1)?;
+        arrays::guard(&data, self.array_scan(), &rows, range.c0..=range.c1)?;
         // Formula blocks inside the cleared area are removed as a whole.
         let contiguous = rows.windows(2).all(|w| w[1] == w[0] + 1);
         let (rmin, rmax) = (rows[0], rows[rows.len() - 1]);
@@ -975,6 +955,15 @@ impl Document {
             };
             (st.data.clone(), identity, top, rows, st.blocks.clone())
         };
+        {
+            // The cells written: the rows below the seed (a filled column writes them all).
+            let written: Vec<Row> = if rows.is_empty() {
+                (top + 1..=top + n).collect()
+            } else {
+                rows.clone()
+            };
+            arrays::guard(&data, self.array_scan(), &written, range.c0..=range.c1)?;
+        }
         let last_needed = if rows.is_empty() {
             top + n
         } else {

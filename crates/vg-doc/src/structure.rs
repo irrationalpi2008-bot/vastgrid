@@ -181,6 +181,7 @@ impl Document {
         let (edata, eblocks) = snaps
             .get(sheet.0 as usize)
             .ok_or_else(|| DocError::Unsupported(format!("no sheet {}", sheet.0)))?;
+        crate::arrays::guard_structural(edata, self.array_scan(), ax)?;
         if ax.rows && !edata.src.info().done {
             return Err(DocError::Unsupported(
                 "rows can be inserted or deleted once the file has finished loading".into(),
