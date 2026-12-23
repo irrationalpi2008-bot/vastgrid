@@ -366,6 +366,13 @@ pub trait DocumentHost {
     fn dropped_before_save(&self, _kind: SaveKind) -> Option<Vec<String>> {
         None
     }
+    /// What an XLSX save would split into several worksheets because a sheet has more rows
+    /// than Excel's 1,048,576 ("Sheet1 has 3,200,000 rows; it will be saved as 4 worksheets"),
+    /// and the formulas that split cannot keep right; empty for CSV, when nothing is split, or
+    /// when not known yet (the file is still loading).
+    fn split_before_save(&self, _kind: SaveKind) -> Vec<String> {
+        Vec::new()
+    }
     /// [`DocumentHost::save`] after the user accepted that rows the file has but that were
     /// not loaded will be missing from the saved file. Writing over the open file is still
     /// refused (the caller must pick another name). Defaults to a plain save.
@@ -2045,6 +2052,12 @@ pub mod doc {
             }
             Some(d)
         }
+        fn split_before_save(&self, kind: SaveKind) -> Vec<String> {
+            if kind == SaveKind::Csv || !self.all_loaded() {
+                return Vec::new();
+            }
+            self.doc.split_on_save()
+        }
         fn save(&mut self, path: &Path, kind: SaveKind) {
             self.start_save(path, kind, false);
         }
@@ -2710,6 +2723,40 @@ pub mod doc {
             // A CSV holds values only: no chart warning, but the file's formats are named.
             let csv = h.dropped_before_save(SaveKind::Csv).unwrap();
             assert!(csv.iter().all(|e| e.contains("formatting")), "{csv:?}");
+        }
+
+        #[test]
+        fn xlsx_save_of_a_big_sheet_names_the_split_before_saving() {
+            let (_d, mut h) = open_csv("big.csv", "a,b\n1,2\n3,4\n5,6\n7,8\n9,10\n");
+            // Fits one worksheet: nothing to confirm.
+            assert!(h.split_before_save(SaveKind::Xlsx).is_empty());
+            h.doc.set_xlsx_row_limit(3);
+            assert_eq!(
+                h.split_before_save(SaveKind::Xlsx),
+                vec!["big has 5 rows; it will be saved as 3 worksheets"]
+            );
+            // A CSV is one file of any length.
+            assert!(h.split_before_save(SaveKind::Csv).is_empty());
+            // The split is not a lost feature: the "will not keep" list stays empty.
+            assert!(h
+                .dropped_before_save(SaveKind::Xlsx)
+                .is_some_and(|d| d.is_empty()));
+        }
+
+        #[test]
+        fn xlsx_save_of_a_big_sheet_splits_and_reopens_as_several_sheets() {
+            let (dir, mut h) = open_csv("big.csv", "a,b\n1,2\n3,4\n5,6\n7,8\n9,10\n");
+            h.doc.set_xlsx_row_limit(3);
+            h.save(&dir.path().join("out.xlsx"), SaveKind::Xlsx);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut saved = false;
+            while !saved && Instant::now() < deadline {
+                saved = h.poll().iter().any(|e| matches!(e, HostEvent::Saved(_)));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(saved, "the save finished");
+            let names: Vec<String> = h.doc.sheets().into_iter().map(|m| m.name).collect();
+            assert_eq!(names, vec!["big", "big (2)", "big (3)"]);
         }
 
         #[test]

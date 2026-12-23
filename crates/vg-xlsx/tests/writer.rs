@@ -909,3 +909,139 @@ fn a_table_named_like_a_defined_name_is_dropped() {
     let bytes = std::fs::read(&p).unwrap();
     assert!(!part(&bytes, "xl/worksheets/sheet1.xml").contains("tableParts"));
 }
+
+/// Writes `feeds` with a split at `max_rows` rows per sheet; returns the sheet names written.
+fn split_write(feeds: &[&dyn SheetFeed], max_rows: u64) -> (tempfile::TempDir, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("split.xlsx");
+    let st = StyleSheet::default();
+    let wbk = WriteBook {
+        sheets: feeds,
+        styles: &st,
+        names: &[],
+        tables: &[],
+        keep: None,
+    };
+    let opts = WriteOptions {
+        split_over_limit: true,
+        max_rows,
+        ..Default::default()
+    };
+    let r = write_workbook_report(&p, &wbk, &opts, &Cancel::new(), &|_| {}).unwrap();
+    let listed: Vec<String> = vg_xlsx::list_sheets(&p)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    assert_eq!(listed, r.sheets, "report and workbook agree on the names");
+    (dir, listed)
+}
+
+#[test]
+fn small_limit_splits_and_repeats_the_header() {
+    // Limit 5 = header + 4 data rows per sheet: 10 data rows make 4, 4 and 2.
+    let f = GenFeed {
+        name: "Data".into(),
+        rows: 10,
+        cols: 2,
+        header: true,
+    };
+    let (dir, names) = split_write(&[&f], 5);
+    assert_eq!(names, vec!["Data", "Data (2)", "Data (3)"]);
+    let b = open_all(std::fs::read(dir.path().join("split.xlsx")).unwrap());
+    for (i, (rows, first)) in [(5, 0.0), (5, 8.0), (3, 16.0)].into_iter().enumerate() {
+        let s = b.sheet(i);
+        assert_eq!(s.info().rows, rows, "part {i}");
+        assert_eq!(cell(&*s, 0, 0), text("H0"), "header repeated on part {i}");
+        assert_eq!(cell(&*s, 0, 1), text("H1"));
+        assert_eq!(cell(&*s, 1, 0), n(first), "first data row of part {i}");
+    }
+}
+
+#[test]
+fn small_limit_without_header_fills_every_row() {
+    let f = GenFeed {
+        name: "Data".into(),
+        rows: 9,
+        cols: 1,
+        header: false,
+    };
+    let (dir, names) = split_write(&[&f], 4);
+    assert_eq!(names, vec!["Data", "Data (2)", "Data (3)"]);
+    let b = open_all(std::fs::read(dir.path().join("split.xlsx")).unwrap());
+    assert_eq!(b.sheet(0).info().rows, 4);
+    assert_eq!(b.sheet(1).info().rows, 4);
+    assert_eq!(b.sheet(2).info().rows, 1);
+    assert_eq!(cell(&*b.sheet(1), 0, 0), n(4.0));
+    assert_eq!(cell(&*b.sheet(2), 0, 0), n(8.0));
+}
+
+#[test]
+fn exactly_one_full_sheet_is_not_split() {
+    let f = GenFeed {
+        name: "Data".into(),
+        rows: 4,
+        cols: 1,
+        header: true,
+    };
+    let (_d, names) = split_write(&[&f], 5);
+    assert_eq!(names, vec!["Data"]);
+}
+
+#[test]
+fn split_names_skip_sheets_that_already_have_them() {
+    // "Big" needs three parts; "Big (2)" is another sheet of the workbook (any case), so the
+    // continuation takes the next free numbers, in sheet order or not.
+    let big = GenFeed {
+        name: "Big".into(),
+        rows: 9,
+        cols: 1,
+        header: false,
+    };
+    let other = MemFeed::values("BIG (2)", vec![vec![n(1.0)]]);
+    let (_d, names) = split_write(&[&big, &other], 4);
+    assert_eq!(names, vec!["Big", "Big (3)", "Big (4)", "BIG (2)"]);
+    let (_d, names) = split_write(&[&other, &big], 4);
+    assert_eq!(names, vec!["BIG (2)", "Big", "Big (3)", "Big (4)"]);
+}
+
+#[test]
+fn split_names_stay_within_31_characters() {
+    let long = "L".repeat(40);
+    let f = GenFeed {
+        name: long,
+        rows: 30,
+        cols: 1,
+        header: false,
+    };
+    // 12 parts: the suffixes " (2)" .. " (9)" and " (10)" .. " (12)" all fit.
+    let (_d, names) = split_write(&[&f], 3);
+    assert_eq!(names.len(), 10);
+    assert_eq!(names[0], "L".repeat(31));
+    assert_eq!(names[1], format!("{} (2)", "L".repeat(27)));
+    assert_eq!(names[9], format!("{} (10)", "L".repeat(26)));
+    assert!(names.iter().all(|n| n.chars().count() <= 31));
+    let mut lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    lower.sort();
+    lower.dedup();
+    assert_eq!(lower.len(), names.len(), "unique");
+}
+
+#[test]
+fn two_split_sheets_with_the_same_name_stay_unique() {
+    let a = GenFeed {
+        name: "Data".into(),
+        rows: 6,
+        cols: 1,
+        header: false,
+    };
+    let b = GenFeed {
+        name: "data".into(),
+        rows: 6,
+        cols: 1,
+        header: false,
+    };
+    // The second is "data (2)" before any part is named, so its parts continue from (3).
+    let (_d, names) = split_write(&[&a, &b], 3);
+    assert_eq!(names, vec!["Data", "Data (3)", "data (2)", "data (2) (2)"]);
+}
