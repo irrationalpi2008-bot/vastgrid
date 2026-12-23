@@ -796,9 +796,12 @@ impl Document {
                             .clone()
                             .or_else(|| general_over(self, &data, r, c))
                     };
-                    if mode == PasteMode::Formats || cell.spill == SpillPart::WithAnchor {
+                    if mode == PasteMode::Formats
+                        || (cell.spill == SpillPart::WithAnchor && mode != PasteMode::Values)
+                    {
                         // A spilled cell whose anchor was copied too: the pasted anchor
-                        // re-spills, so only formats (if asked for) are applied.
+                        // re-spills, so only formats (if asked for) are applied. Paste Values
+                        // pastes the anchor as a constant, so every cell keeps its value.
                         let formats = mode == PasteMode::Formats;
                         changes.push(Change {
                             key,

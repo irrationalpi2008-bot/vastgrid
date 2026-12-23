@@ -77,6 +77,20 @@ pub(crate) fn arrays_of(data: &LogicalTable, scan: Scan<'_>, single: bool) -> Ve
             out.push((a, l));
         }
     }
+    // Arrays of the file whose text a structural edit or a replace rewrote now live in the
+    // edits (with their kind and extent); the published anchors are stale until the next
+    // recalculation republishes them, so they must not be needed.
+    for (&k, e) in &ov.cells {
+        if let Some(a) = e
+            .array
+            .filter(|a| !a.dynamic && (single || a.rows + a.cols > 0))
+        {
+            let last = (k.0 + u64::from(a.rows), k.1 + a.cols);
+            if !out.iter().any(|(x, _)| *x == k) {
+                out.push((k, last));
+            }
+        }
+    }
     let inv = ov.src_inverse();
     let mut add = |anchor: (Row, Col), last: (Row, Col)| {
         if anchor == last && !single {
