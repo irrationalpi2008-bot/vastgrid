@@ -144,6 +144,26 @@ pub trait TableSource: Send + Sync {
     fn style(&self, _row: Row, _col: Col) -> StyleId {
         0
     }
+    /// Merged ranges of the sheet (each at least two cells, non-overlapping), in this source's
+    /// coordinates. Only complete once the source finished loading (XLSX stores them after the
+    /// cell data); empty for sources without merged cells.
+    fn merges(&self) -> Vec<CellRange> {
+        Vec::new()
+    }
+    /// Default styles of whole columns, as `(first, last, style)` runs (XLSX `<cols>`): the
+    /// style of the cells of that column that have none of their own. Empty when none.
+    fn col_styles(&self) -> Vec<(Col, Col, StyleId)> {
+        Vec::new()
+    }
+    /// Default styles of whole rows (XLSX `<row s= customFormat=1>`), ascending by row.
+    fn row_styles(&self) -> Vec<(Row, StyleId)> {
+        Vec::new()
+    }
+    /// Widths the file sets for columns, as `(first, last, width in characters)` runs (XLSX
+    /// `<col width customWidth>`); complete once the source finished loading.
+    fn col_widths(&self) -> Vec<(Col, Col, f32)> {
+        Vec::new()
+    }
     /// Raw-byte accelerated search (CSV memmem over the mmap). None = unsupported, caller scans.
     fn byte_search(
         &self,
@@ -593,6 +613,23 @@ pub trait SheetFeed: Send + Sync {
     }
     fn col_width(&self, _col: Col) -> Option<f32> {
         None
+    }
+    /// Widths to write as `(first, last, width)` runs: tells the writer how far to look for
+    /// `col_width` (columns past the data can have widths too). Empty = only the data columns.
+    fn col_widths(&self) -> Vec<(Col, Col, f32)> {
+        Vec::new()
+    }
+    /// Merged ranges to write (output coordinates).
+    fn merges(&self) -> Vec<CellRange> {
+        Vec::new()
+    }
+    /// Whole-column default styles to write, as `(first, last, style)` runs.
+    fn col_styles(&self) -> Vec<(Col, Col, StyleId)> {
+        Vec::new()
+    }
+    /// Whole-row default styles to write, ascending by output row.
+    fn row_styles(&self) -> Vec<(Row, StyleId)> {
+        Vec::new()
     }
     /// Streams all rows in output order. Must check `cancel` regularly.
     fn for_each_row(&self, cancel: &Cancel, f: &mut dyn FnMut(Row, &[OutCell<'_>])) -> Result<()>;

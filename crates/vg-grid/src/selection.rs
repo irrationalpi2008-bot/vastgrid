@@ -90,6 +90,59 @@ impl Selection {
         self.cursor.unwrap_or(self.anchor)
     }
 
+    /// One cell is selected.
+    pub fn is_single(&self) -> bool {
+        self.extra.is_empty() && self.anchor == self.active && self.cursor.is_none()
+    }
+
+    /// Makes the selection respect merged cells: a single selected cell inside a merge moves
+    /// to its top-left cell; a larger selection grows to cover every merge it touches.
+    pub fn fit_merges(&mut self, merges: &[CellRange]) {
+        if merges.is_empty() {
+            return;
+        }
+        let hit = |m: &CellRange, c: Cursor| {
+            (m.r0..=m.r1).contains(&c.row) && (m.c0..=m.c1).contains(&c.col)
+        };
+        let single = self.extra.is_empty() && self.anchor == self.active && self.cursor.is_none();
+        if single {
+            if let Some(m) = merges.iter().find(|m| hit(m, self.anchor)) {
+                if (m.r0, m.c0) != (self.anchor.row, self.anchor.col) {
+                    *self = Selection::cell(m.r0, m.c0);
+                }
+            }
+            return;
+        }
+        let (mut a, mut b) = self.bounds();
+        let before = (a, b);
+        loop {
+            let mut changed = false;
+            for m in merges {
+                let touches = m.r0 <= b.row && a.row <= m.r1 && m.c0 <= b.col && a.col <= m.c1;
+                if touches {
+                    let (na, nb) = (
+                        Cursor::new(a.row.min(m.r0), a.col.min(m.c0)),
+                        Cursor::new(b.row.max(m.r1), b.col.max(m.c1)),
+                    );
+                    if (na, nb) != (a, b) {
+                        (a, b) = (na, nb);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if (a, b) != before {
+            let act = self.active_cell();
+            self.anchor = a;
+            self.active = b;
+            self.cursor = (act != a).then_some(act);
+            self.settle_cursor();
+        }
+    }
+
     /// Drops `cursor` when it left the primary range or coincides with `anchor`.
     fn settle_cursor(&mut self) {
         if let Some(c) = self.cursor {
@@ -434,6 +487,37 @@ impl Selection {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_snaps_to_merged_cells() {
+        let m = CellRange {
+            r0: 2,
+            c0: 1,
+            r1: 4,
+            c1: 2,
+        };
+        let mut s = Selection::cell(3, 2);
+        s.fit_merges(&[m]);
+        assert_eq!(
+            s,
+            Selection::cell(2, 1),
+            "a click inside goes to the top-left cell"
+        );
+        let mut s = Selection::cell(0, 0);
+        s.fit_merges(&[m]);
+        assert_eq!(s, Selection::cell(0, 0));
+        // A range touching a merge grows to cover it (repeatedly, for chained merges).
+        let m2 = CellRange {
+            r0: 4,
+            c0: 2,
+            r1: 6,
+            c1: 4,
+        };
+        let mut s = Selection::cell(0, 0);
+        s.active = Cursor::new(2, 1);
+        s.fit_merges(&[m, m2]);
+        assert_eq!(s.bounds(), (Cursor::new(0, 0), Cursor::new(6, 4)));
+    }
+
     use super::*;
 
     fn shape() -> Shape {

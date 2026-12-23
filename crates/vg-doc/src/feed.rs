@@ -1,7 +1,7 @@
 //! Save pipeline input: a `SheetFeed` over (source + overlay + view + computed formula values).
 use crate::backend::Backend;
 use crate::calc::{Calc, Provider};
-use crate::overlay::LogicalTable;
+use crate::overlay::{LogicalTable, SrcDefaults};
 use crate::shared::{Block, TableText};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -24,6 +24,8 @@ pub enum Order {
 pub struct OutStyles {
     pub styles: StyleSheet,
     by_code: FxHashMap<Arc<str>, StyleId>,
+    /// Number-format code applied over a cell's own format.
+    by_style_code: FxHashMap<(StyleId, Arc<str>), StyleId>,
 }
 
 impl OutStyles {
@@ -35,7 +37,45 @@ impl OutStyles {
         OutStyles {
             styles,
             by_code: FxHashMap::default(),
+            by_style_code: FxHashMap::default(),
         }
+    }
+
+    /// Registers number-format `code` applied over the format `base` (a cell with its own
+    /// format whose number format the user changed keeps the rest of `base`).
+    pub fn add_over(&mut self, base: StyleId, code: &Arc<str>, backend: &dyn Backend) -> StyleId {
+        if base == 0 {
+            return self.add(code, backend);
+        }
+        if let Some(&s) = self.by_style_code.get(&(base, code.clone())) {
+            return s;
+        }
+        let numfmt_id = {
+            let plain = self.add(code, backend);
+            self.styles.xf(plain).numfmt_id
+        };
+        let mut xf = self.styles.xf(base);
+        xf.numfmt_id = numfmt_id;
+        let sid = match self.styles.xfs.iter().position(|x| *x == xf) {
+            Some(i) => i as StyleId,
+            None => {
+                self.styles.xfs.push(xf);
+                (self.styles.xfs.len() - 1) as StyleId
+            }
+        };
+        self.by_style_code.insert((base, code.clone()), sid);
+        sid
+    }
+
+    /// The output format of number-format `code` over `base`, if registered.
+    pub fn get_over(&self, base: StyleId, code: &Arc<str>) -> Option<StyleId> {
+        if base == 0 {
+            return self.get(code);
+        }
+        self.by_style_code
+            .get(&(base, code.clone()))
+            .copied()
+            .or_else(|| self.get(code))
     }
 
     /// Registers a number-format code (built-in codes reuse their id).
@@ -234,6 +274,8 @@ impl SaveFeed<'_> {
         out_row: Row,
         r: Row,
         cells: &[Raw<'_>],
+        defaults: Option<&SrcDefaults>,
+        infer: Option<&dyn Fn(Col) -> StyleId>,
         f: &mut dyn FnMut(Row, &[OutCell<'_>]),
     ) {
         let mut row: Vec<OutCell<'_>> = Vec::with_capacity(cells.len());
@@ -242,10 +284,18 @@ impl SaveFeed<'_> {
         let src_rows = self.data.src_rows();
         for (k, raw) in cells.iter().enumerate() {
             let c = k as Col;
-            let style = match (self.styles, self.data.fmt_override(r, c)) {
-                (Some(s), Some(code)) => s.get(code).unwrap_or(0),
-                _ => self.data.style_in(src_rows, r, c),
+            let own = self.data.style_with(src_rows, r, c, defaults);
+            let mut style = match (self.styles, self.data.fmt_override(r, c)) {
+                (Some(s), Some(code)) => s.get_over(own, code).unwrap_or(0),
+                _ => own,
             };
+            // Past the data an empty cell with the format a reader infers for it (its row's
+            // `s`, else its column's) is not written.
+            if let Some(infer) = infer {
+                if matches!(raw, Raw::Empty) && infer(c) == style {
+                    style = 0;
+                }
+            }
             let at = CellRef { row: r, col: c };
             let block = if !self.blocks.is_empty() && self.data.edit(r, c).is_none() {
                 self.blocks.iter().rev().find(|b| b.range.contains(at))
@@ -337,6 +387,64 @@ impl SaveFeed<'_> {
     }
 }
 
+impl SaveFeed<'_> {
+    /// Maps a source column to its logical column (columns inserted or deleted since the file
+    /// was read move it); None when it was deleted.
+    fn logical_cols(&self) -> impl Fn(Col) -> Option<Col> {
+        let inv = self.data.overlay.cols_map.as_ref().map(|m| m.inverse());
+        move |sc| match &inv {
+            None => Some(sc),
+            Some(i) => i.get(sc as u64).map(|c| c as Col),
+        }
+    }
+
+    /// Maps a source row to its logical row (None when deleted).
+    fn logical_rows(&self) -> impl Fn(Row) -> Option<Row> {
+        let inv = self.data.overlay.rows_map.as_ref().map(|m| m.inverse());
+        move |sr| match &inv {
+            None => Some(sr),
+            Some(i) => i.get(sr),
+        }
+    }
+
+    /// Rows and columns the user's cell formats and number formats reach (past the data they
+    /// are written as empty cells; whole-column and whole-row formats are not cells). Like
+    /// Excel's used range this is deliberate, and a CSV save writes the empty rows and columns
+    /// up to it.
+    fn styled_extent(&self) -> (u64, Col) {
+        if !matches!(self.order, Order::All) {
+            return (0, 0);
+        }
+        let o = &self.data.overlay;
+        let keys = o.style.cells.keys().chain(o.fmt.keys());
+        let (mut rows, mut cols) = (0u64, 0 as Col);
+        for &(r, c) in keys {
+            rows = rows.max(r + 1);
+            cols = cols.max(c + 1);
+        }
+        // A row format and a column format meet in cells (past the data too) that carry both.
+        if !o.style.cols.is_empty() {
+            // Rows the file styled (and the user's) meet the user's columns in cells that carry
+            // both formats.
+            let mut line_rows = o.style.rows.keys().max().map_or(0, |r| r + 1);
+            let to_logical = self.logical_rows();
+            for (r, _) in self.data.src.row_styles() {
+                if let Some(r) = to_logical(r) {
+                    line_rows = line_rows.max(r + 1);
+                }
+            }
+            if line_rows > 0 {
+                rows = rows.max(line_rows);
+                cols = cols.max(o.style.cols.keys().max().map_or(0, |c| c + 1));
+            }
+        }
+        (
+            rows.min(vg_formula::MAX_ROW + 1),
+            cols.min(vg_formula::MAX_COL as Col + 1),
+        )
+    }
+}
+
 impl SheetFeed for SaveFeed<'_> {
     fn name(&self) -> &str {
         &self.name
@@ -354,11 +462,11 @@ impl SheetFeed for SaveFeed<'_> {
         self.data.src_rich(self.logical(row), col)
     }
     fn cols(&self) -> Col {
-        self.data.cols()
+        self.data.cols().max(self.styled_extent().1)
     }
     fn rows(&self) -> u64 {
         match &self.order {
-            Order::All => self.data.rows(),
+            Order::All => self.data.rows().max(self.styled_extent().0),
             Order::View(m) => m.len(),
         }
     }
@@ -372,9 +480,119 @@ impl SheetFeed for SaveFeed<'_> {
                 .collect(),
         )
     }
+    fn col_width(&self, col: Col) -> Option<f32> {
+        if !matches!(self.order, Order::All) {
+            return None;
+        }
+        // The width the file gave the column (it follows the column through inserts and
+        // deletes).
+        let sc = self.data.src_col(col)?;
+        self.data
+            .src
+            .col_widths()
+            .into_iter()
+            .find(|&(a, b, _)| a <= sc && sc <= b)
+            .map(|r| r.2)
+    }
+    fn col_widths(&self) -> Vec<(Col, Col, f32)> {
+        if !matches!(self.order, Order::All) {
+            return Vec::new();
+        }
+        let to_logical = self.logical_cols();
+        let mut out: Vec<(Col, Col, f32)> = Vec::new();
+        for (a, b, w) in self.data.src.col_widths() {
+            for sc in a..=b.min(a.saturating_add(vg_formula::MAX_COL as Col)) {
+                if let Some(c) = to_logical(sc) {
+                    out.push((c, c, w));
+                }
+            }
+        }
+        out.sort_by_key(|r| r.0);
+        out
+    }
+    fn merges(&self) -> Vec<vg_core::CellRange> {
+        match self.order {
+            Order::All => self.data.merges().to_vec(),
+            // An exported view has its rows in another order: merges no longer apply.
+            Order::View(_) => Vec::new(),
+        }
+    }
+    fn col_styles(&self) -> Vec<(Col, Col, StyleId)> {
+        if !matches!(self.order, Order::All) {
+            return Vec::new();
+        }
+        let mut by_col: std::collections::BTreeMap<Col, StyleId> = Default::default();
+        let to_logical = self.logical_cols();
+        for (a, b, s) in self.data.src.col_styles() {
+            for sc in a..=b.min(a.saturating_add(vg_formula::MAX_COL as Col)) {
+                if let Some(c) = to_logical(sc) {
+                    by_col.insert(c, s);
+                }
+            }
+        }
+        let layer = &self.data.overlay.style;
+        if let Some(all) = &layer.all {
+            // The whole sheet: a style on every column.
+            for c in 0..=vg_formula::MAX_COL as Col {
+                let base = by_col.get(&c).copied().unwrap_or(0);
+                by_col.insert(
+                    c,
+                    crate::overlay::apply_lines(None, layer.cols.get(&c), Some(all), base),
+                );
+            }
+        } else {
+            for (&c, l) in &layer.cols {
+                let base = by_col.get(&c).copied().unwrap_or(0);
+                by_col.insert(c, l.apply(base));
+            }
+        }
+        let mut runs: Vec<(Col, Col, StyleId)> = Vec::new();
+        for (c, s) in by_col {
+            match runs.last_mut() {
+                Some(l) if l.1 + 1 == c && l.2 == s => l.1 = c,
+                _ => runs.push((c, c, s)),
+            }
+        }
+        // Style 0 (explicitly default) only matters over a non-default source style; keep it
+        // simple: runs of 0 are dropped.
+        runs.retain(|r| r.2 != 0);
+        runs
+    }
+    fn row_styles(&self) -> Vec<(Row, StyleId)> {
+        if !matches!(self.order, Order::All) {
+            return Vec::new();
+        }
+        let mut by_row: std::collections::BTreeMap<Row, StyleId> = Default::default();
+        let to_logical = self.logical_rows();
+        for (r, s) in self.data.src.row_styles() {
+            if let Some(r) = to_logical(r) {
+                by_row.insert(r, s);
+            }
+        }
+        // A row's `s` holds the sheet-wide operations and the row's own (a reader applies it to
+        // every empty cell of the row), the source's rows too; not the columns', which are
+        // written where they meet the row.
+        let layer = &self.data.overlay.style;
+        let all = layer.all.as_ref();
+        let rows: Vec<Row> = by_row
+            .keys()
+            .chain(layer.rows.keys())
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for r in rows {
+            let base = by_row.get(&r).copied().unwrap_or(0);
+            let id = crate::overlay::apply_lines(layer.rows.get(&r), None, all, base);
+            by_row.insert(r, id);
+        }
+        by_row.into_iter().filter(|r| r.1 != 0).collect()
+    }
     fn for_each_row(&self, cancel: &Cancel, f: &mut dyn FnMut(Row, &[OutCell<'_>])) -> Result<()> {
         let n = self.rows();
         let cols = 0..self.cols();
+        let defaults = SrcDefaults::new(&*self.data.src);
+        let defaults = (!defaults.is_empty()).then_some(defaults);
         let mut i = 0u64;
         while i < n {
             if cancel.is_cancelled() {
@@ -395,12 +613,37 @@ impl SheetFeed for SaveFeed<'_> {
                     start..start + len,
                     cols.clone(),
                     &mut |r, cells| {
-                        self.emit_row(base_out + (r - start), r, cells, f);
+                        self.emit_row(base_out + (r - start), r, cells, defaults.as_ref(), None, f);
                     },
                 )?;
                 k += len;
             }
             i = end;
+        }
+        // Formatted cells below the data: empty cells that carry their formats.
+        let data_rows = self.data.rows();
+        if matches!(self.order, Order::All) && n > data_rows {
+            let empty = vec![Raw::Empty; self.cols() as usize];
+            let col_s: std::collections::BTreeMap<Col, StyleId> = self
+                .col_styles()
+                .into_iter()
+                .flat_map(|(a, b, s)| (a..=b).map(move |c| (c, s)))
+                .collect();
+            let row_s: std::collections::BTreeMap<Row, StyleId> =
+                self.row_styles().into_iter().collect();
+            for r in data_rows..n {
+                if r % 4096 == 0 && cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                let infer = |c: Col| {
+                    row_s
+                        .get(&r)
+                        .or_else(|| col_s.get(&c))
+                        .copied()
+                        .unwrap_or(0)
+                };
+                self.emit_row(r, r, &empty, defaults.as_ref(), Some(&infer), f);
+            }
         }
         Ok(())
     }

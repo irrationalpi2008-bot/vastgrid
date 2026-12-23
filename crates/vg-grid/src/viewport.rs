@@ -7,6 +7,7 @@
 //! `(gutter_w, header_h)`. `Viewport::size_px` is the size of the whole widget (excluding any
 //! scrollbars, which the caller lays out outside of it).
 use std::ops::Range;
+use std::sync::Arc;
 use vg_core::{Col, Shape};
 
 /// Scroll position without f32 precision loss: 100M rows x 20 px = 2e9 px does not fit an f32.
@@ -23,9 +24,79 @@ pub struct Viewport {
     pub size_px: (f32, f32),
 }
 
+/// Rows taller than `GridMetrics::row_h` (auto-fit to a larger font or wrapped text): sparse,
+/// sorted by row, with prefix sums so any row's top is found in O(log k) for k tall rows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RowExtras {
+    rows: Vec<u64>,
+    extra: Vec<f32>,
+    /// `prefix[i]` = sum of `extra[..i]`.
+    prefix: Vec<f64>,
+}
+
+impl RowExtras {
+    /// From `(row, extra px)` pairs in any order (non-positive extras are dropped; a row given
+    /// twice keeps the last).
+    pub fn new(mut pairs: Vec<(u64, f32)>) -> RowExtras {
+        pairs.retain(|p| p.1 > 0.0 && p.1.is_finite());
+        pairs.sort_by_key(|p| p.0);
+        pairs.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            if same {
+                a.1 = b.1;
+            }
+            same
+        });
+        let mut prefix = Vec::with_capacity(pairs.len() + 1);
+        let mut acc = 0.0f64;
+        prefix.push(0.0);
+        for p in &pairs {
+            acc += p.1 as f64;
+            prefix.push(acc);
+        }
+        RowExtras {
+            rows: pairs.iter().map(|p| p.0).collect(),
+            extra: pairs.iter().map(|p| p.1).collect(),
+            prefix,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Extra height of `row` in px.
+    pub fn of(&self, row: u64) -> f32 {
+        match self.rows.binary_search(&row) {
+            Ok(i) => self.extra[i],
+            Err(_) => 0.0,
+        }
+    }
+
+    /// Total extra height of the rows before `row`.
+    pub fn before(&self, row: u64) -> f64 {
+        if self.rows.is_empty() {
+            return 0.0;
+        }
+        self.prefix[self.rows.partition_point(|&r| r < row)]
+    }
+
+    /// The `(row, extra)` pairs.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, f32)> + '_ {
+        self.rows.iter().copied().zip(self.extra.iter().copied())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GridMetrics {
+    /// Height of a default row; rows may be taller (see `extras`).
     pub row_h: f32,
+    /// Taller rows (auto-fit).
+    pub extras: Arc<RowExtras>,
     pub header_h: f32,
     pub gutter_w: f32,
     /// Width in px per column (grows lazily; missing = default).
@@ -43,6 +114,7 @@ impl Default for GridMetrics {
     fn default() -> Self {
         GridMetrics {
             row_h: 22.0,
+            extras: Arc::default(),
             header_h: 24.0,
             gutter_w: 64.0,
             col_w: Vec::new(),
@@ -53,6 +125,45 @@ impl Default for GridMetrics {
 }
 
 impl GridMetrics {
+    /// Height of row `r` in px.
+    pub fn row_height(&self, r: u64) -> f32 {
+        self.row_h + self.extras.of(r)
+    }
+
+    /// Distance from the top of row 0 to the top of `row`, in px.
+    pub fn top_of(&self, row: u64) -> f64 {
+        row as f64 * self.row_h as f64 + self.extras.before(row)
+    }
+
+    /// Height of all `rows` rows, in px.
+    pub fn total_height(&self, rows: u64) -> f64 {
+        self.top_of(rows)
+    }
+
+    /// The row containing the pixel offset `p` from the top of row 0 and `p`'s distance below
+    /// that row's top (`p` below 0 is row 0, offset 0).
+    pub fn row_at(&self, p: f64) -> (u64, f32) {
+        let rh = self.row_h as f64;
+        if p <= 0.0 || rh <= 0.0 {
+            return (0, 0.0);
+        }
+        // Every row is at least `row_h` tall, so the row is at or before this guess.
+        let guess = (p / rh).floor() as u64;
+        if self.extras.is_empty() {
+            return (guess, (p - guess as f64 * rh) as f32);
+        }
+        let (mut lo, mut hi) = (0u64, guess);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if self.top_of(mid) <= p {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        (lo, (p - self.top_of(lo)) as f32)
+    }
+
     /// Width of column `c` in px (the default when it was never resized).
     pub fn col_width(&self, c: Col) -> f32 {
         self.col_w
@@ -126,7 +237,22 @@ impl Viewport {
             return 0..0;
         }
         let first = self.first_row.min(shape.rows);
-        let n = ((self.y_off as f64 + self.data_h(m) as f64) / m.row_h as f64).ceil() as u64;
+        let h = self.y_off as f64 + self.data_h(m) as f64;
+        let mut n = (h / m.row_h as f64).ceil() as u64;
+        if !m.extras.is_empty() {
+            // Taller rows: fewer rows fill the same height (binary search on the row count).
+            let base = m.top_of(first);
+            let (mut lo, mut hi) = (0u64, n);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if m.top_of(first.saturating_add(mid)) - base >= h {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            n = lo;
+        }
         first..first.saturating_add(n).min(shape.rows)
     }
 
@@ -160,8 +286,11 @@ impl Viewport {
     pub fn max_row_pos(&self, m: &GridMetrics, shape: Shape) -> (u64, f32) {
         let data_h = self.data_h(m) as f64;
         let row_h = m.row_h as f64;
-        if row_h <= 0.0 || shape.rows as f64 * row_h <= data_h {
+        if row_h <= 0.0 || m.total_height(shape.rows) <= data_h {
             return (0, 0.0);
+        }
+        if !m.extras.is_empty() {
+            return m.row_at(m.total_height(shape.rows) - data_h);
         }
         let full = (data_h / row_h).floor();
         let rem = data_h - full * row_h;
@@ -194,7 +323,7 @@ impl Viewport {
         if !self.y_off.is_finite() || self.y_off < 0.0 {
             self.y_off = 0.0;
         }
-        if m.row_h > 0.0 && self.y_off >= m.row_h {
+        if m.row_h > 0.0 && self.y_off >= m.row_height(self.first_row) {
             self.y_off = 0.0;
         }
         let (mr, mo) = self.max_row_pos(m, shape);
@@ -224,7 +353,12 @@ impl Viewport {
     /// Positive `dy` scrolls down (content moves up). The arithmetic is done relative to the
     /// current row in f64, so scrolling by 1 px moves exactly 1 px at any row index.
     pub fn scroll_by(&mut self, dx: f32, dy: f32, m: &GridMetrics, shape: Shape) {
-        if dy != 0.0 && dy.is_finite() && m.row_h > 0.0 {
+        if dy != 0.0 && dy.is_finite() && m.row_h > 0.0 && !m.extras.is_empty() {
+            let p = m.top_of(self.first_row) + self.y_off as f64 + dy as f64;
+            let (row, off) = m.row_at(p);
+            self.first_row = row;
+            self.y_off = off.min(m.row_height(row));
+        } else if dy != 0.0 && dy.is_finite() && m.row_h > 0.0 {
             let row_h = m.row_h as f64;
             let t = self.y_off as f64 + dy as f64;
             let d = (t / row_h).floor();
@@ -293,6 +427,14 @@ impl Viewport {
         if row < self.first_row || (row == self.first_row && self.y_off > 0.0) {
             self.first_row = row;
             self.y_off = 0.0;
+        } else if m.row_h > 0.0 && !m.extras.is_empty() {
+            let data_h = self.data_h(m) as f64;
+            let bottom = m.top_of(row + 1) - m.top_of(self.first_row) - self.y_off as f64;
+            if bottom > data_h {
+                let (r, off) = m.row_at((m.top_of(row + 1) - data_h).max(0.0));
+                self.first_row = r;
+                self.y_off = off;
+            }
         } else if m.row_h > 0.0 {
             let data_h = self.data_h(m) as f64;
             let row_h = m.row_h as f64;
@@ -357,7 +499,7 @@ impl Viewport {
     /// Scroll position in rows (fractional), from 0 to the maximum position.
     fn row_pos(&self, m: &GridMetrics) -> f64 {
         let frac = if m.row_h > 0.0 {
-            (self.y_off / m.row_h) as f64
+            (self.y_off / m.row_height(self.first_row)) as f64
         } else {
             0.0
         };
@@ -372,7 +514,7 @@ impl Viewport {
         track_len: f32,
         min_thumb: f32,
     ) -> ScrollbarGeom {
-        let total = shape.rows as f64 * m.row_h as f64;
+        let total = m.total_height(shape.rows);
         let data_h = self.data_h(m) as f64;
         let track = track_len.max(0.0) as f64;
         let len = if total <= data_h || total <= 0.0 {
@@ -383,7 +525,7 @@ impl Viewport {
         let (mr, mo) = self.max_row_pos(m, shape);
         let max = mr as f64
             + if m.row_h > 0.0 {
-                (mo / m.row_h) as f64
+                (mo / m.row_height(mr)) as f64
             } else {
                 0.0
             };
@@ -478,8 +620,12 @@ impl Viewport {
 
     /// Top y of `row` in widget coordinates (meaningful for visible rows).
     pub fn row_top(&self, m: &GridMetrics, row: u64) -> f32 {
-        let d = row as i128 - self.first_row as i128;
-        m.header_h + (d as f64 * m.row_h as f64 - self.y_off as f64) as f32
+        if m.extras.is_empty() {
+            let d = row as i128 - self.first_row as i128;
+            return m.header_h + (d as f64 * m.row_h as f64 - self.y_off as f64) as f32;
+        }
+        let d = m.top_of(row) - m.top_of(self.first_row);
+        m.header_h + (d - self.y_off as f64) as f32
     }
 
     /// Left x of `col` in widget coordinates: frozen columns are fixed, scrollable columns move
@@ -504,9 +650,12 @@ impl Viewport {
             return None;
         }
         let dy = (y - m.header_h) as f64 + self.y_off as f64;
-        let row = self
-            .first_row
-            .checked_add((dy / m.row_h as f64).floor() as u64)?;
+        let row = if m.extras.is_empty() {
+            self.first_row
+                .checked_add((dy / m.row_h as f64).floor() as u64)?
+        } else {
+            m.row_at(m.top_of(self.first_row) + dy).0
+        };
         Some((row, self.col_at_x(m, x)?))
     }
 
@@ -543,10 +692,12 @@ impl Viewport {
             None
         } else {
             let dy = (y - m.header_h) as f64 + self.y_off as f64;
-            Some(
+            Some(if m.extras.is_empty() {
                 self.first_row
-                    .saturating_add((dy / m.row_h as f64).floor() as u64),
-            )
+                    .saturating_add((dy / m.row_h as f64).floor() as u64)
+            } else {
+                m.row_at(m.top_of(self.first_row) + dy).0
+            })
         };
         let col = if in_gutter { None } else { self.col_at_x(m, x) };
         match (row, col) {
@@ -593,12 +744,105 @@ mod tests {
     fn metrics() -> GridMetrics {
         GridMetrics {
             row_h: 20.0,
+            extras: Default::default(),
             header_h: 20.0,
             gutter_w: 50.0,
             col_w: Vec::new(),
             default_col_w: 100.0,
             frozen_cols: 0,
         }
+    }
+
+    /// Rows 2 and 5 are 20 and 40 px taller than the 20 px default.
+    fn tall() -> GridMetrics {
+        GridMetrics {
+            extras: Arc::new(RowExtras::new(vec![(5, 40.0), (2, 20.0)])),
+            ..metrics()
+        }
+    }
+
+    #[test]
+    fn row_extras_prefix_sums() {
+        let e = RowExtras::new(vec![(5, 40.0), (2, 20.0), (9, 0.0), (2, 25.0)]);
+        assert_eq!(
+            e.len(),
+            2,
+            "zero extras are dropped, a repeated row keeps the last"
+        );
+        assert_eq!((e.of(2), e.of(5), e.of(3)), (25.0, 40.0, 0.0));
+        assert_eq!((e.before(0), e.before(3), e.before(6)), (0.0, 25.0, 65.0));
+    }
+
+    #[test]
+    fn tall_rows_positions_and_lookup() {
+        let m = tall();
+        assert_eq!(m.row_height(2), 40.0);
+        assert_eq!(m.top_of(3), 3.0 * 20.0 + 20.0);
+        assert_eq!(m.top_of(6), 6.0 * 20.0 + 60.0);
+        // Row at pixel offset: the boundaries and the inside of a tall row.
+        assert_eq!(m.row_at(0.0), (0, 0.0));
+        assert_eq!(m.row_at(39.0), (1, 19.0));
+        assert_eq!(m.row_at(40.0), (2, 0.0));
+        assert_eq!(m.row_at(79.0), (2, 39.0));
+        assert_eq!(m.row_at(80.0), (3, 0.0));
+        assert_eq!(m.row_at(m.top_of(6) + 3.0), (6, 3.0));
+        for r in 0..30u64 {
+            let (row, off) = m.row_at(m.top_of(r) + 0.5);
+            assert_eq!((row, off), (r, 0.5), "row {r}");
+        }
+        let mut v = vp();
+        assert_eq!(v.row_top(&m, 3), m.header_h + 80.0);
+        assert_eq!(v.hit_test(&m, 60.0, m.header_h + 70.0), Some((2, 0)));
+        assert_eq!(v.hit_test(&m, 60.0, m.header_h + 81.0), Some((3, 0)));
+        v.first_row = 2;
+        v.y_off = 10.0;
+        assert_eq!(v.row_top(&m, 3), m.header_h + 30.0);
+        assert_eq!(
+            v.hit_zone(&m, shape(100, 3), 10.0, m.header_h + 31.0),
+            Hit::RowHeader(3)
+        );
+    }
+
+    #[test]
+    fn tall_rows_scroll_and_fit() {
+        let m = tall();
+        let mut v = vp();
+        // Rows 0..=? fill 400 px of data: 20+20+40+20+20+60+... : fewer rows than uniform.
+        let vis = v.visible_rows(&m, shape(100, 3));
+        let uniform = v.visible_rows(&metrics(), shape(100, 3));
+        assert!(vis.end < uniform.end, "{vis:?} vs {uniform:?}");
+        let covered = m.top_of(vis.end) - m.top_of(vis.start);
+        assert!(covered >= 400.0 && m.top_of(vis.end - 1) < 400.0);
+        // Scrolling by pixels moves exactly that many pixels, through the tall rows.
+        v.scroll_by(0.0, 50.0, &m, shape(100, 3));
+        assert_eq!((v.first_row, v.y_off), (2, 10.0));
+        v.scroll_by(0.0, -10.0, &m, shape(100, 3));
+        assert_eq!((v.first_row, v.y_off), (2, 0.0));
+        v.scroll_by(0.0, -1.0, &m, shape(100, 3));
+        assert_eq!((v.first_row, v.y_off), (1, 19.0));
+        // The last row's bottom edge touches the bottom at the maximum position.
+        let sh = shape(100, 3);
+        let (mr, mo) = v.max_row_pos(&m, sh);
+        let mut end = Viewport {
+            first_row: mr,
+            y_off: mo,
+            ..vp()
+        };
+        end.clamp(&m, sh);
+        assert_eq!((end.first_row, end.y_off), (mr, mo));
+        let visible = m.top_of(100) - m.top_of(mr) - mo as f64;
+        assert!((visible - 400.0).abs() < 0.01, "{visible}");
+        // ensure_visible brings a row below the window into view, bottom edge aligned.
+        let mut v = vp();
+        v.ensure_visible(&m, sh, 20, 0);
+        let bottom = m.top_of(21) - m.top_of(v.first_row) - v.y_off as f64;
+        assert!((bottom - 400.0).abs() < 0.01, "{bottom}");
+        // The scrollbar covers the taller content.
+        let a = Viewport::default();
+        let g1 = vp().v_scrollbar(&metrics(), sh, 400.0, 10.0);
+        let g2 = vp().v_scrollbar(&m, sh, 400.0, 10.0);
+        assert!(g2.thumb_len < g1.thumb_len);
+        let _ = a;
     }
 
     fn vp() -> Viewport {

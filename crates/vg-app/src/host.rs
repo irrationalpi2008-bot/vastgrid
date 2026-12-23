@@ -61,6 +61,9 @@ pub enum HostEvent {
     /// tables, ...). Computed only once the save finished (it has loaded every sheet by then),
     /// never on the UI thread before or while saving.
     Dropped(Vec<String>),
+    /// Sent right after `Saved` of an XLSX save that changed or could not write something (a
+    /// text cut to Excel's length limit, too many cell formats, ...).
+    SaveWarnings(Vec<String>),
     /// Reported once the whole file has loaded, for a dismissible info bar: features this
     /// version cannot keep when saving (charts, pivot tables, ...) and formulas it cannot
     /// recalculate. At least one list is non-empty.
@@ -161,7 +164,7 @@ pub enum PasteKind {
     Values,
     /// Formulas and constants; formats untouched.
     Formulas,
-    /// Number formats only; contents untouched.
+    /// Formats only (number format, fonts, colours, borders, alignment); contents untouched.
     Formats,
 }
 
@@ -209,6 +212,17 @@ pub struct FindOptions {
     pub within: FindWithin,
     pub look_in: FindLookIn,
 }
+
+/// The format of one cell: everything but its content.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CellFormat {
+    pub xf: vg_core::CellXf,
+    /// Number-format code; `None` = General.
+    pub numfmt: Option<String>,
+}
+
+pub use vg_core::Border;
+pub use vg_doc::{BorderOp, MergeKind, StylePatch};
 
 /// A visible sheet of the open document (for the tab strip).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,6 +421,56 @@ pub trait DocumentHost {
     /// Deletes `count` columns starting at `at`. One undo step.
     fn delete_cols(&mut self, _at: Col, _count: Col) -> Result<(), String> {
         Err(unsupported(EditOp::InsertDelete))
+    }
+    /// Whether cells can be formatted (fonts, colours, borders, alignment, number formats,
+    /// merged cells); the formatting toolbar and the Format Cells dialog grey out otherwise.
+    fn supports_formatting(&self) -> bool {
+        false
+    }
+    /// The format of a view cell (what the toolbar buttons show for the active cell).
+    fn cell_format(&self, _row: u64, _col: Col) -> CellFormat {
+        CellFormat::default()
+    }
+    /// Applies a partial format to every range. One undo step.
+    fn format_cells(&mut self, _ranges: &[CellRange], _patch: &StylePatch) -> Result<(), String> {
+        Err("Formatting is not available for this document".into())
+    }
+    /// Draws or removes borders on every range.
+    fn format_borders(
+        &mut self,
+        _ranges: &[CellRange],
+        _op: BorderOp,
+        _border: Border,
+    ) -> Result<(), String> {
+        Err("Formatting is not available for this document".into())
+    }
+    /// Sets the number-format code of every range ("General" resets it).
+    fn format_number(&mut self, _ranges: &[CellRange], _code: &str) -> Result<(), String> {
+        Err("Formatting is not available for this document".into())
+    }
+    /// Whether `code` is a valid number-format code; the error says why not.
+    fn check_number_format(&self, _code: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Merges the cells of `range`.
+    fn merge_cells(&mut self, _range: CellRange, _kind: MergeKind) -> Result<(), String> {
+        Err("Merging cells is not available for this document".into())
+    }
+    /// Unmerges the merged cells `range` touches.
+    fn unmerge_cells(&mut self, _range: CellRange) -> Result<(), String> {
+        Err("Merging cells is not available for this document".into())
+    }
+    /// Whether `range` touches a merged cell (the Merge button shows as pressed).
+    fn is_merged(&self, _range: CellRange) -> bool {
+        false
+    }
+    /// Gives every range the whole format `fmt` (format painter).
+    fn paint_format(&mut self, _ranges: &[CellRange], _fmt: &CellFormat) -> Result<(), String> {
+        Err("Formatting is not available for this document".into())
+    }
+    /// Removes the formatting (not the contents) of every range.
+    fn clear_formats(&mut self, ranges: &[CellRange]) -> Result<(), String> {
+        self.paint_format(ranges, &CellFormat::default())
     }
     /// The most important running job, if any (shown with a progress bar and Cancel).
     fn job_status(&self) -> Option<JobStatus>;
@@ -1797,6 +1861,72 @@ pub mod doc {
         fn calculating(&self) -> bool {
             self.doc.is_recalculating()
         }
+        fn supports_formatting(&self) -> bool {
+            true
+        }
+        fn cell_format(&self, row: u64, col: Col) -> CellFormat {
+            CellFormat {
+                xf: self.doc.cell_xf(self.sheet, row, col),
+                numfmt: self
+                    .doc
+                    .cell_numfmt(self.sheet, row, col)
+                    .map(|c| c.to_string()),
+            }
+        }
+        fn format_cells(&mut self, ranges: &[CellRange], patch: &StylePatch) -> Result<(), String> {
+            self.doc
+                .set_style_ranges(self.sheet, ranges, patch)
+                .map_err(|e| e.to_string())
+        }
+        fn format_borders(
+            &mut self,
+            ranges: &[CellRange],
+            op: BorderOp,
+            border: Border,
+        ) -> Result<(), String> {
+            for r in ranges {
+                self.doc
+                    .set_borders(self.sheet, *r, op, border)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        fn format_number(&mut self, ranges: &[CellRange], code: &str) -> Result<(), String> {
+            for r in ranges {
+                self.doc
+                    .set_numfmt(self.sheet, *r, code)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        fn check_number_format(&self, code: &str) -> Result<(), String> {
+            self.doc.check_numfmt(code)
+        }
+        fn merge_cells(&mut self, range: CellRange, kind: MergeKind) -> Result<(), String> {
+            self.doc
+                .merge(self.sheet, range, kind)
+                .map_err(|e| e.to_string())
+        }
+        fn unmerge_cells(&mut self, range: CellRange) -> Result<(), String> {
+            self.doc
+                .unmerge(self.sheet, range)
+                .map_err(|e| e.to_string())
+        }
+        fn is_merged(&self, range: CellRange) -> bool {
+            self.doc.is_merged(self.sheet, range)
+        }
+        fn paint_format(&mut self, ranges: &[CellRange], fmt: &CellFormat) -> Result<(), String> {
+            self.doc
+                .set_xf_ranges(self.sheet, ranges, &fmt.xf)
+                .map_err(|e| e.to_string())?;
+            let code = fmt.numfmt.as_deref().unwrap_or("General");
+            for r in ranges {
+                self.doc
+                    .set_numfmt(self.sheet, *r, code)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
         fn supports_find_options(&self) -> bool {
             true
         }
@@ -1880,6 +2010,9 @@ pub mod doc {
             if kind == SaveKind::Csv {
                 // Charts and the like are not a CSV's business; lost rows are.
                 d.retain(|e| crate::save_guard::is_row_loss(e));
+                if self.doc.has_formatting() {
+                    d.push(crate::save_guard::CSV_FORMATTING_LOSS.to_string());
+                }
             }
             Some(d)
         }
@@ -2239,6 +2372,10 @@ pub mod doc {
                                 if xlsx_save {
                                     // The saved file is being reopened: ask once that is done.
                                     self.save_warn_pending = true;
+                                    let w = self.doc.take_save_warnings();
+                                    if !w.is_empty() {
+                                        out.push(HostEvent::SaveWarnings(w));
+                                    }
                                 }
                             }
                             JobResult::Failed(msg) => {
@@ -2477,7 +2614,9 @@ pub mod doc {
             assert!(h
                 .dropped_before_save(SaveKind::Xlsx)
                 .is_some_and(|d| d.iter().any(|f| f == "1 chart")));
-            assert_eq!(h.dropped_before_save(SaveKind::Csv), Some(Vec::new()));
+            // A CSV holds values only: no chart warning, but the file's formats are named.
+            let csv = h.dropped_before_save(SaveKind::Csv).unwrap();
+            assert!(csv.iter().all(|e| e.contains("formatting")), "{csv:?}");
         }
 
         #[test]
