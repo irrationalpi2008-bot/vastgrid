@@ -583,7 +583,7 @@ impl P<'_> {
 /// (vg-fn registry entries with a prefixed `file_name`, plus the evaluator's special forms).
 /// Only these lose the prefix when parsed; any other prefixed name (IMAGE, PY, ...) keeps it
 /// so the formula prints back unchanged.
-const KNOWN_PREFIXED: [&str; 155] = [
+const KNOWN_PREFIXED: [&str; 158] = [
     "ACOT",
     "ACOTH",
     "AGGREGATE",
@@ -645,6 +645,7 @@ const KNOWN_PREFIXED: [&str; 155] = [
     "GAMMA.INV",
     "GAMMALN.PRECISE",
     "GAUSS",
+    "GROUPBY",
     "HSTACK",
     "HYPGEOM.DIST",
     "IFNA",
@@ -682,10 +683,12 @@ const KNOWN_PREFIXED: [&str; 155] = [
     "PDURATION",
     "PERCENTILE.EXC",
     "PERCENTILE.INC",
+    "PERCENTOF",
     "PERCENTRANK.EXC",
     "PERCENTRANK.INC",
     "PERMUTATIONA",
     "PHI",
+    "PIVOTBY",
     "POISSON.DIST",
     "QUARTILE.EXC",
     "QUARTILE.INC",

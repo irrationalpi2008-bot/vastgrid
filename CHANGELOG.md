@@ -8,6 +8,18 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- `GROUPBY` and `PIVOTBY` group a table by one or more key columns and aggregate its values with
+  any function passed by name (`SUM`, `AVERAGE`, `PERCENTOF`, ...) or a `LAMBDA`, and spill the
+  result: `field_headers` (detected when omitted), grand totals and subtotals at the bottom or top
+  (`total_depth`, `row_total_depth`, `col_total_depth`), `sort_order` by key or value columns
+  (several, ascending or descending), `filter_array`, `field_relationship` (hierarchy or table) and,
+  for `PERCENTOF`, PIVOTBY's `relative_to`. Several functions can be given with `HSTACK(SUM, MAX)`.
+  The new `PERCENTOF(data_subset, data_all)` is also a worksheet function of its own. Layout details
+  Microsoft does not document (generated header labels, PIVOTBY's header rows) are marked
+  unverified in the test corpus.
+- A worksheet function passed by name as a lambda (`BYROW(A1:B2,MAX)`, `GROUPBY(A2:A9,B2:B9,SUM)`)
+  is saved with Excel's `_xleta.` prefix and read back without it, and such formulas loaded from
+  a file are recalculated instead of keeping their cached values.
 - Saving a sheet of more than 1,048,576 rows as XLSX now splits it into worksheets named `Name`,
   `Name (2)`, `Name (3)`, ... (at most 31 characters, unique in the workbook) instead of failing. A
   CSV opened with a header row repeats the header on every part (1,048,575 data rows each). The

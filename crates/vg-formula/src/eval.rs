@@ -1096,7 +1096,7 @@ impl<'a> Ev<'a> {
             "CHOOSE" => return self.f_choose(args, sc),
             "SWITCH" => return self.f_switch(args, sc),
             "LET" | "LAMBDA" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY"
-            | "ISOMITTED" => return self.lambda_form(name, args, sc),
+            | "ISOMITTED" | "GROUPBY" | "PIVOTBY" => return self.lambda_form(name, args, sc),
             "ANCHORARRAY" => return self.f_anchorarray(args),
             "SINGLE" => {
                 if args.len() != 1 {

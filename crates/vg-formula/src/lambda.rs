@@ -1,5 +1,5 @@
 //! LET, LAMBDA and the lambda helper functions (MAP, REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY,
-//! ISOMITTED). These are special forms: their arguments are evaluated lazily with name bindings
+//! ISOMITTED; GROUPBY and PIVOTBY are in `groupby.rs`). These are special forms: their arguments are evaluated lazily with name bindings
 //! in scope, so they live in the evaluator rather than in vg-fn.
 //!
 //! `vg_core::Value` has no lambda variant, so a lambda never flows through ordinary evaluation:
@@ -56,7 +56,7 @@ pub(crate) enum Closure {
 
 impl Closure {
     /// Can the closure be called with `n` arguments?
-    fn accepts(&self, n: usize) -> bool {
+    pub(crate) fn accepts(&self, n: usize) -> bool {
         match self {
             Closure::Lambda {
                 params, required, ..
@@ -67,7 +67,7 @@ impl Closure {
 }
 
 /// Names the evaluator handles itself (not in the vg-fn registry).
-const SPECIAL_FORMS: [&str; 19] = [
+const SPECIAL_FORMS: [&str; 21] = [
     "IF",
     "IFS",
     "IFERROR",
@@ -87,6 +87,8 @@ const SPECIAL_FORMS: [&str; 19] = [
     "BYCOL",
     "MAKEARRAY",
     "ISOMITTED",
+    "GROUPBY",
+    "PIVOTBY",
 ];
 
 /// Maximum number of nested lambda invocations (recursion through a lambda passed to itself).
@@ -96,7 +98,7 @@ const MAX_DEPTH: u32 = 1000;
 /// on a 2 MiB thread stack).
 const STACK_BUDGET: usize = 1024 * 1024;
 /// Largest MAKEARRAY / helper result (cells).
-const MAX_CELLS: u64 = 10_000_000;
+pub(crate) const MAX_CELLS: u64 = 10_000_000;
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -157,7 +159,7 @@ fn strip_ci<'s>(s: &'s str, p: &str) -> Option<&'s str> {
 }
 
 /// Name without its file prefixes (`_xlpm.x`, `_xlfn.LAMBDA`, `_xleta.SUM`).
-fn bare(name: &str) -> &str {
+pub(crate) fn bare(name: &str) -> &str {
     let mut n = name;
     loop {
         match ["_xlpm.", "_xlfn.", "_xlws.", "_xleta."]
@@ -237,7 +239,7 @@ fn array(rows: u32, cols: u32, data: Vec<Value>) -> R {
     R::V(Value::Array(Arc::new(ArrayVal { rows, cols, data })))
 }
 
-fn one(v: Value) -> Bound {
+pub(crate) fn one(v: Value) -> Bound {
     Bound::Val(R::V(v))
 }
 
@@ -307,7 +309,7 @@ impl Ev<'_> {
         }
     }
 
-    /// LET, LAMBDA, MAP, REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY, ISOMITTED.
+    /// LET, LAMBDA, MAP, REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY, ISOMITTED, GROUPBY, PIVOTBY.
     pub(crate) fn lambda_form(&self, name: &str, args: &[Expr], sc: bool) -> R {
         match name {
             "LET" => to_r(self.let_any(args, sc)),
@@ -319,6 +321,8 @@ impl Ev<'_> {
             "BYROW" => self.f_by(args, true),
             "BYCOL" => self.f_by(args, false),
             "MAKEARRAY" => self.f_makearray(args),
+            "GROUPBY" => self.f_groupby(args),
+            "PIVOTBY" => self.f_pivotby(args),
             _ => R::V(err(ErrorKind::Name)),
         }
     }
@@ -547,7 +551,7 @@ impl Ev<'_> {
 
     /// Invokes a closure. Fewer arguments than required parameters or more than all parameters
     /// => #VALUE!; too deep recursion => #NUM!.
-    fn apply(&self, c: &Closure, vals: Vec<Bound>, sc: bool) -> Bound {
+    pub(crate) fn apply(&self, c: &Closure, vals: Vec<Bound>, sc: bool) -> Bound {
         if !c.accepts(vals.len()) {
             return verr(ErrorKind::Value);
         }
@@ -617,7 +621,7 @@ impl Ev<'_> {
     }
 
     /// An array argument of a helper function (a scalar is a 1x1 array).
-    fn array_arg(&self, e: &Expr) -> Result<Arc<ArrayVal>, ErrorKind> {
+    pub(crate) fn array_arg(&self, e: &Expr) -> Result<Arc<ArrayVal>, ErrorKind> {
         let v = match self.eval_any(e, false) {
             Bound::Val(R::V(v)) => v,
             Bound::Val(R::Ref(sr)) => self.ref_array_full(&sr),
@@ -641,7 +645,7 @@ impl Ev<'_> {
     /// A single value computed by a lambda for one cell of a helper's result: a 1x1 result is
     /// its element. A larger array or a lambda makes the whole helper #CALC! (nested arrays are
     /// not supported).
-    fn cell_of(&self, b: Bound) -> Result<Value, ErrorKind> {
+    pub(crate) fn cell_of(&self, b: Bound) -> Result<Value, ErrorKind> {
         let v = match b {
             Bound::Val(R::V(v)) => v,
             Bound::Val(R::Ref(sr)) => self.ref_array_full(&sr),
@@ -659,7 +663,7 @@ impl Ev<'_> {
     }
 
     /// A whole-number scalar argument (MAKEARRAY's rows/cols).
-    fn count_arg(&self, e: &Expr) -> Result<f64, ErrorKind> {
+    pub(crate) fn count_arg(&self, e: &Expr) -> Result<f64, ErrorKind> {
         let v = match self.eval_any(e, false) {
             Bound::Val(R::V(v)) => first_of(v),
             Bound::Val(R::Ref(sr)) => first_of(self.ref_array_full(&sr)),
@@ -929,6 +933,51 @@ fn collect_bindings(e: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// Checks the arguments of a call of `name`. A worksheet function passed by name where a
+/// lambda is expected (`BYROW(A1:B2, SUM)`, `GROUPBY(A2:A9, B2:B9, HSTACK(SUM, MAX))`) is
+/// calculable unless a LET/LAMBDA or defined name of that name shadows it. `in_agg` is set for
+/// HSTACK/VSTACK in the function position of GROUPBY or PIVOTBY.
+fn check_args(
+    name: &str,
+    args: &[Expr],
+    in_agg: bool,
+    reg: &vg_core::Registry,
+    bound: &[String],
+    defined: DefinedCheck<'_>,
+    out: &mut Option<crate::Unsupported>,
+) {
+    let up = bare(name).to_ascii_uppercase();
+    let takes = in_agg
+        || matches!(
+            up.as_str(),
+            "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" | "GROUPBY" | "PIVOTBY"
+        );
+    for a in args {
+        if out.is_some() {
+            return;
+        }
+        match a {
+            Expr::Name(n)
+                if takes
+                    && !bound.iter().any(|b| key_eq(b, n))
+                    && defined(n).is_none()
+                    && reg.get(&bare(n).to_ascii_uppercase()).is_some() => {}
+            Expr::Call {
+                name: inner,
+                args: inner_args,
+            } if matches!(up.as_str(), "GROUPBY" | "PIVOTBY")
+                && matches!(
+                    bare(inner).to_ascii_uppercase().as_str(),
+                    "HSTACK" | "VSTACK"
+                ) =>
+            {
+                check_args(inner, inner_args, true, reg, bound, defined, out)
+            }
+            a => check(a, reg, bound, defined, out),
+        }
+    }
+}
+
 fn check(
     e: &Expr,
     reg: &vg_core::Registry,
@@ -970,7 +1019,7 @@ fn check(
                     Some(Ok(())) => {}
                 }
             }
-            args.iter().for_each(|a| check(a, reg, bound, defined, out));
+            check_args(name, args, false, reg, bound, defined, out);
         }
         Expr::Unary(_, a) | Expr::Percent(a) => check(a, reg, bound, defined, out),
         Expr::Binary(op, a, b) => {
@@ -1014,12 +1063,12 @@ fn check(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use vg_core::{Cancel, CellProvider, CellRange, CellRef, DateSystem, SheetId};
 
     /// A sheet whose cells A1:A3 hold 1, 2, 3.
-    struct Col;
+    pub(crate) struct Col;
 
     impl CellProvider for Col {
         fn value(&self, _s: SheetId, at: CellRef) -> Value {

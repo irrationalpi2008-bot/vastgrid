@@ -107,7 +107,8 @@ What works today on `main`:
 - Excel 365 dynamic arrays: `SEQUENCE`, `FILTER`, `SORT`, `SORTBY`, `UNIQUE` and friends spill into
   the cells below and to the right, and report `#SPILL!` when the target is blocked; saving to
   XLSX writes them back as dynamic-array formulas, so Excel spills them again. `LET`,
-  `LAMBDA` and the lambda helpers (`MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, `MAKEARRAY`) work.
+  `LAMBDA` and the lambda helpers (`MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, `MAKEARRAY`) work,
+  and so do `GROUPBY` and `PIVOTBY` (with `PERCENTOF`).
 - Workbook- and sheet-scoped defined names (references, constants, formulas, `LAMBDA`s) are read
   from XLSX, evaluated, adjusted by row/column inserts and deletes, and saved again.
 - Excel tables and structured references (`Sales[Amount]`, `[@Qty]`, `Sales[[#Totals],[Qty]]`)
@@ -184,7 +185,9 @@ shaping of complex scripts).
   or 64 KiB per string are not; whatever does not fit is saved as plain text and the save warning
   counts it. Phonetic (furigana) runs are not kept.
 - LET and LAMBDA parameter names are shown as typed and written with Excel's `_xlpm.` prefix on
-  save (including inside MAP, REDUCE, SCAN, BYROW, BYCOL and MAKEARRAY lambdas).
+  save (including inside MAP, REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY, GROUPBY and PIVOTBY
+  lambdas); a worksheet function passed by name (`GROUPBY(A2:A9,B2:B9,SUM)`) is written with
+  Excel's `_xleta.` prefix.
 - Copy and cut of up to 100,000 cells are built on the UI thread (so formulas and formats can be
   pasted back); larger copies are built on a worker as plain text.
 - The first rows of a big XLSX appear without waiting for all of its shared strings: a sheet waits
