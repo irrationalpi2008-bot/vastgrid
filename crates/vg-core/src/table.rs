@@ -235,9 +235,11 @@ impl ListObject {
     /// cell was just typed over. Columns not edited keep their cell's text (an empty one
     /// its current name) and claim their names first; an edited column takes its text, or
     /// `ColumnN` when emptied, and yields to the others: a duplicate gets a numeric suffix
-    /// (`Price2`), ignoring case, and so does a name another column had before it was renamed
-    /// ([`ListColumn::aliases`]) or a deleted column had ([`ListObject::removed_columns`]):
-    /// formulas written with it keep meaning what they did. Writers and editors use the
+    /// (`Price2`), ignoring case, and so does a name another column has before this edit
+    /// (even one it gives up in the same edit), had before it was renamed
+    /// ([`ListColumn::aliases`]), or a deleted column had ([`ListObject::removed_columns`]):
+    /// formulas written with it keep meaning what they did. A name moves to another column
+    /// only once the file is saved (and reopened without aliases). Writers and editors use the
     /// same rule, so a saved table matches the document's.
     pub fn header_names(&self, cells: &[Option<String>], edited: &[bool]) -> Vec<String> {
         let n = self.columns.len();
@@ -260,16 +262,19 @@ impl ListObject {
                     (None, false) if !col.name.is_empty() => col.name.clone(),
                     (None, _) => format!("Column{}", i + 1),
                 };
-                // An edited column does not take a name that still means another column
-                // (its earlier name) or a deleted one: references written with it would
-                // silently change meaning.
+                // An edited column does not take a name that still means another column (its
+                // name before this edit, even one it gives up now, or an earlier one) or a
+                // deleted one: references written with it would silently change meaning.
                 let held = |n: &str| {
                     pass && (self
                         .removed_columns
                         .iter()
                         .any(|r| r.eq_ignore_ascii_case(n))
                         || self.columns.iter().enumerate().any(|(j, c)| {
-                            j != i && c.aliases.iter().any(|a| a.eq_ignore_ascii_case(n))
+                            j != i
+                                && std::iter::once(&c.name)
+                                    .chain(&c.aliases)
+                                    .any(|a| a.eq_ignore_ascii_case(n))
                         }))
                 };
                 let mut name = base.clone();

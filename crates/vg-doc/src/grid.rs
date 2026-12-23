@@ -319,18 +319,12 @@ impl GridModel for Sheet {
         // Formula text written before table columns were renamed or deleted reads with
         // their current names (`TableText`).
         let at = CellRef { row: r, col };
+        let tt = doc.table_text_of(self.id);
         let show = |f: &str| -> String {
-            let tt = doc.table_text.read().map(|t| t.clone()).unwrap_or_default();
-            if !tt.is_empty() {
-                let ctx = vg_formula::ParseCtx {
-                    sheet: self.id,
-                    sheet_names: doc.names.read().map(|n| n.clone()).unwrap_or_default(),
-                };
-                if let Some(t) = tt.rewrite(f, &ctx, at) {
-                    return format!("={t}");
-                }
+            match &tt {
+                Some((tt, ctx)) => format!("={}", tt.show(f, ctx, at)),
+                None => format!("={f}"),
             }
-            format!("={f}")
         };
         if let Some(e) = data.edit(r, col) {
             return match e.input.strip_prefix('=').filter(|_| e.formula) {

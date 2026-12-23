@@ -43,6 +43,19 @@ impl TableText {
         self.edits.is_empty()
     }
 
+    /// `text` as [`Self::rewrite`] gives it, or as it is.
+    pub fn show<'t>(
+        &self,
+        text: &'t str,
+        ctx: &vg_formula::ParseCtx,
+        at: vg_core::CellRef,
+    ) -> std::borrow::Cow<'t, str> {
+        match self.rewrite(text, ctx, at) {
+            Some(t) => std::borrow::Cow::Owned(t),
+            None => std::borrow::Cow::Borrowed(text),
+        }
+    }
+
     /// `text` (formula without '=', of cell `at` of sheet `ctx.sheet`) with references to
     /// renamed columns by their current names and to deleted ones as `#REF!`; None when it
     /// stays as it is.
@@ -187,6 +200,20 @@ pub struct DocShared {
 }
 
 impl DocShared {
+    /// How formula text of `sheet` reads now (see [`TableText`]), with the context to parse
+    /// it; None when it reads as written.
+    pub fn table_text_of(&self, sheet: SheetId) -> Option<(Arc<TableText>, vg_formula::ParseCtx)> {
+        let tt = self.table_text.read().ok()?.clone();
+        if tt.is_empty() {
+            return None;
+        }
+        let ctx = vg_formula::ParseCtx {
+            sheet,
+            sheet_names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
+        };
+        Some((tt, ctx))
+    }
+
     pub fn sheet_list(&self) -> Vec<Arc<Sheet>> {
         self.sheets.read().map(|s| s.clone()).unwrap_or_default()
     }

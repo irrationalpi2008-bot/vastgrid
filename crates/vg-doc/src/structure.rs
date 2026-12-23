@@ -44,6 +44,9 @@
 //!   deleted name is held this way (until the file is saved and reopened, which rewrites the
 //!   text), a header edit giving another column that name gets a number instead (`Qty2`,
 //!   shown in the cell), so references written with it never silently change meaning.
+//!   Everything that shows or hands out formula text (formula bar, find/replace in
+//!   formulas, copy) and saving read it with the current names; edits inside the session
+//!   (fill, moves) may keep the earlier names, which still resolve.
 //!
 //! A formula that cannot be parsed and is affected (on the edited sheet, or mentioning it)
 //! makes the edit fail with a message naming the cell, rather than being left silently wrong.
@@ -231,8 +234,11 @@ impl Document {
     /// Follows an edit of table header cells (`cmd`, just applied): when the header row of a
     /// table now names its columns differently (see `vg_core::ListObject::header_names`),
     /// the columns are renamed, as Excel does. A typed name another column has gets a number
-    /// (`Price2`) and an emptied header cell names its column `ColumnN`; the cell then shows
-    /// that name. Returns the applied change (recorded with `cmd` as one undo step), None
+    /// (`Price2`), as does a name another column has or had in this session (even one it
+    /// gives up in the same edit), and an emptied header cell names its column `ColumnN`;
+    /// the cell then shows that name. A formula typed into a header cell is replaced by its
+    /// result as static text, as in Excel (an empty result by the formula's text). Only
+    /// changes of what a cell holds count, not of its format. Returns the applied change (recorded with `cmd` as one undo step), None
     /// when no column name changes.
     ///
     /// Only the tables change: a renamed column keeps its old names as aliases, so formulas
@@ -279,20 +285,51 @@ impl Document {
                 row: t.range.r0,
                 col: t.range.c0 + i,
             };
-            let texts: Vec<Option<String>> = (0..n)
-                .map(|i| match data.value(cell(i).row, cell(i).col) {
-                    Value::Text(s) if !s.is_empty() => Some(s.to_string()),
-                    Value::Number(x) => Some(vg_core::header_number_text(x)),
-                    Value::Bool(b) => Some((if b { "TRUE" } else { "FALSE" }).to_string()),
-                    _ => None,
-                })
-                .collect();
             let edited: Vec<bool> = (0..n)
                 .map(|i| hits.iter().any(|r| r.contains(cell(i))))
                 .collect();
+            // A formula typed into a header cell becomes its result as static text, as in
+            // Excel (evaluated once, here); an empty result keeps the formula's text.
+            let typed_formula = |i: Col| {
+                let at = cell(i);
+                data.edit(at.row, at.col)
+                    .filter(|e| e.formula && edited[i as usize])
+                    .map(|e| e.input[1..].to_string())
+            };
+            let mut formulas = vec![false; n as usize];
+            let texts: Vec<Option<String>> = (0..n)
+                .map(|i| {
+                    let at = cell(i);
+                    let value = match typed_formula(i) {
+                        Some(f) => {
+                            formulas[i as usize] = true;
+                            let v = match self.shared.calc.lock() {
+                                Ok(mut calc) => {
+                                    let p = self.shared.provider();
+                                    calc.f.ensure(&p, t.sheet, at)
+                                }
+                                Err(_) => Value::Empty,
+                            };
+                            match v {
+                                Value::Empty => Value::Text(f.as_str().into()),
+                                Value::Text(s) if s.is_empty() => Value::Text(f.as_str().into()),
+                                Value::Error(e) => Value::Text(e.as_str().into()),
+                                v => v,
+                            }
+                        }
+                        None => data.value(at.row, at.col),
+                    };
+                    match value {
+                        Value::Text(s) if !s.is_empty() => Some(s.to_string()),
+                        Value::Number(x) => Some(vg_core::header_number_text(x)),
+                        Value::Bool(b) => Some((if b { "TRUE" } else { "FALSE" }).to_string()),
+                        _ => None,
+                    }
+                })
+                .collect();
             let names = t.header_names(&texts, &edited);
             for (i, (c, name)) in t.columns.iter_mut().zip(names).enumerate() {
-                if edited[i] && texts[i].as_deref() != Some(name.as_str()) {
+                if edited[i] && (formulas[i] || texts[i].as_deref() != Some(name.as_str())) {
                     let at = cell(i as Col);
                     shown.push((t.sheet, (at.row, at.col), name.clone()));
                 }
@@ -313,7 +350,7 @@ impl Document {
             t.removed_columns
                 .retain(|r| !current.contains(&r.to_uppercase()));
         }
-        if !changed {
+        if !changed && shown.is_empty() {
             return None;
         }
         let mut cmds = Vec::new();
@@ -355,11 +392,13 @@ impl Document {
                 appended: (data.overlay.appended, data.overlay.appended),
             });
         }
-        cmds.push(Command::Structure(Arc::new(StructureChange {
-            sheets: Vec::new(),
-            names: None,
-            tables: Some((self.tables.clone(), new_tables)),
-        })));
+        if changed {
+            cmds.push(Command::Structure(Arc::new(StructureChange {
+                sheets: Vec::new(),
+                names: None,
+                tables: Some((self.tables.clone(), new_tables)),
+            })));
+        }
         let change = Command::Group(cmds);
         self.apply(&change, true);
         self.after_apply(&change, true);
@@ -1709,7 +1748,13 @@ pub(crate) fn adjust_tables(
 fn touched_ranges(cmd: &Command, out: &mut Vec<(SheetId, CellRange)>) {
     match cmd {
         Command::Cells { sheet, changes, .. } => {
-            out.extend(changes.iter().map(|c| (*sheet, single(c.key))));
+            // Only what a cell holds names a column (not its number format).
+            out.extend(
+                changes
+                    .iter()
+                    .filter(|c| c.old != c.new)
+                    .map(|c| (*sheet, single(c.key))),
+            );
         }
         Command::Block { sheet, block, .. } => out.push((*sheet, block.range)),
         Command::Group(v) => v.iter().for_each(|c| touched_ranges(c, out)),
