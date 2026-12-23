@@ -869,3 +869,32 @@ fn default_font_is_kept_and_long_names_are_clamped() {
         "{xml}"
     );
 }
+
+/// Only the formats the sheets use are written: a style sheet of thousands of formats that a
+/// document never shows does not grow the file past Excel's limit.
+#[test]
+fn only_referenced_formats_are_written() {
+    let xfs: Vec<CellXf> = (0..6000u32)
+        .map(|i| CellXf {
+            font_size: 10 + (i % 300) as u16,
+            font_color: Some([(i % 256) as u8, (i / 256) as u8, 1]),
+            ..CellXf::default()
+        })
+        .collect();
+    let st = sheet_of(&xfs);
+    let mut f = FmtFeed::new("S", 1, 3);
+    f.styles = vec![(0, 0, 17), (0, 1, 4000), (0, 2, 17)];
+    let feeds: [&dyn SheetFeed; 1] = [&f];
+    let (_d, p) = write(&feeds, &st);
+    let xml = part(&std::fs::read(&p).unwrap(), "xl/styles.xml");
+    let n: usize = xml
+        .split("<cellXfs count=\"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .and_then(|n| n.parse().ok())
+        .expect("cellXfs count");
+    assert!(n <= 4, "cellXfs count {n}");
+    let b = read(&p);
+    assert_eq!(xf_at(&b, 0, 0, 0), xfs[16]);
+    assert_eq!(xf_at(&b, 0, 0, 1), xfs[3999]);
+}

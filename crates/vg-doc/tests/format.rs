@@ -240,3 +240,38 @@ fn a_whole_column_italic_keeps_the_formats_of_styled_cells_through_a_save() {
         "empty cells follow the column"
     );
 }
+
+#[test]
+fn stacked_row_and_column_formats_survive_a_save() {
+    use vg_doc::{MAX_SHEET_COL, MAX_SHEET_ROW};
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::new_empty(noop());
+    for r in 0..2 {
+        for c in 0..2 {
+            doc.set_cell(S0, r, c, "1").unwrap();
+        }
+    }
+    let p = |bold: bool, italic: bool| StylePatch {
+        bold: bold.then_some(true),
+        italic: italic.then_some(true),
+        ..StylePatch::default()
+    };
+    doc.set_style(S0, rng(0, 1, MAX_SHEET_ROW, 1), &p(true, false)).unwrap();
+    doc.set_style(S0, rng(0, 8, MAX_SHEET_ROW, 8), &p(true, false)).unwrap();
+    doc.set_style(S0, rng(1, 0, 1, MAX_SHEET_COL), &p(false, true)).unwrap();
+    doc.set_style(S0, rng(4, 0, 4, MAX_SHEET_COL), &p(false, true)).unwrap();
+    let out = dir.path().join("stack.xlsx");
+    save(&mut doc, &out, SaveFormat::Xlsx);
+    let d2 = reopen(&out);
+    // A data cell where they meet, and empty cells past the data where they meet.
+    for (r, c) in [(1, 1), (4, 8)] {
+        let x = d2.cell_xf(S0, r, c);
+        assert!(x.bold && x.italic, "({r},{c}) {x:?}");
+    }
+    let x = d2.cell_xf(S0, 1, 0);
+    assert!(x.italic && !x.bold);
+    let x = d2.cell_xf(S0, 30, 8);
+    assert!(x.bold && !x.italic);
+    let x = d2.cell_xf(S0, 4, 3);
+    assert!(x.italic && !x.bold);
+}

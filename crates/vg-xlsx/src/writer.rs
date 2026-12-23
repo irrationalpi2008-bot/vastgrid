@@ -229,11 +229,24 @@ struct StyleOut {
     fills: Vec<[u8; 3]>,
     borders: Vec<Borders>,
     xfs: Vec<XfKey>,
-    map: Vec<u32>,
+    /// Output format of each style id, filled on first use: only the formats the sheets
+    /// refer to are written (a document may hold thousands it never shows).
+    map: Vec<Option<u32>>,
+    src: Vec<CellXf>,
     header_xf: u32,
     /// Carried-over `<dxf>` elements (conditional formats refer to them by index).
     dxfs: Arc<Vec<Vec<u8>>>,
+    id_map: FxHashMap<u32, u32>,
+    default_name: Arc<str>,
+    default_half: u16,
+    xf_index: FxHashMap<XfKey, u32>,
+    font_index: FxHashMap<FontKey, u32>,
+    fill_index: FxHashMap<[u8; 3], u32>,
+    border_index: FxHashMap<Borders, u32>,
 }
+
+/// Most cell formats Excel opens without repairing the file.
+const MAX_XFS_XLSX: usize = 64_000;
 
 impl StyleOut {
     fn build(st: &StyleSheet) -> StyleOut {
@@ -269,82 +282,113 @@ impl StyleOut {
             fills: Vec::new(),
             borders: vec![Borders::default()],
             xfs: vec![xf0],
-            map: Vec::with_capacity(st.xfs.len()),
+            map: vec![None; st.xfs.len()],
+            src: st.xfs.clone(),
             header_xf: 0,
             dxfs: Arc::default(),
+            id_map,
+            default_name,
+            default_half,
+            xf_index: FxHashMap::default(),
+            font_index: FxHashMap::default(),
+            fill_index: FxHashMap::default(),
+            border_index: FxHashMap::default(),
         };
-        let mut xf_index: FxHashMap<XfKey, u32> = FxHashMap::default();
-        xf_index.insert(xf0, 0);
-        let mut font_index: FxHashMap<FontKey, u32> = FxHashMap::default();
-        font_index.insert(font0, 0);
-        let mut fill_index: FxHashMap<[u8; 3], u32> = FxHashMap::default();
-        let mut border_index: FxHashMap<Borders, u32> = FxHashMap::default();
-        border_index.insert(Borders::default(), 0);
-        let mut intern = |s: &mut StyleOut, xf: &CellXf| -> u32 {
-            let numfmt = match id_map.get(&xf.numfmt_id) {
-                Some(&o) => o,
-                None if xf.numfmt_id < 164 => xf.numfmt_id,
-                None => 0,
-            };
-            let fk: FontKey = (
-                xf.bold,
-                xf.italic,
-                xf.underline,
-                xf.strike,
-                if xf.font_size == 0 {
-                    default_half
-                } else {
-                    xf.font_size
-                },
-                xf.font_color,
-                xf.font_name
-                    .as_deref()
-                    .map(clamp_font_name)
-                    .unwrap_or_else(|| default_name.clone()),
-            );
-            let font = *font_index.entry(fk.clone()).or_insert_with(|| {
-                s.fonts.push(fk);
-                (s.fonts.len() - 1) as u32
-            });
-            let fill = match xf.fill {
-                None => 0,
-                Some(c) => *fill_index.entry(c).or_insert_with(|| {
-                    s.fills.push(c);
-                    (s.fills.len() + 1) as u32
-                }),
-            };
-            // Colours of absent edges carry no meaning: normalise so equal borders share an entry.
-            let mut bk = xf.borders;
-            for e in [&mut bk.left, &mut bk.right, &mut bk.top, &mut bk.bottom] {
-                if e.is_none() {
-                    e.color = None;
-                }
-            }
-            let border = *border_index.entry(bk).or_insert_with(|| {
-                s.borders.push(bk);
-                (s.borders.len() - 1) as u32
-            });
-            let key = (
-                numfmt, font, fill, border, xf.halign, xf.valign, xf.wrap, xf.indent,
-            );
-            *xf_index.entry(key).or_insert_with(|| {
-                s.xfs.push(key);
-                (s.xfs.len() - 1) as u32
-            })
-        };
-        for xf in &st.xfs {
-            let o = intern(&mut s, xf);
-            s.map.push(o);
-        }
+        s.xf_index.insert(xf0, 0);
+        s.font_index.insert(font0, 0);
+        s.border_index.insert(Borders::default(), 0);
         let mut header = st.xfs.first().cloned().unwrap_or_default();
         header.bold = true;
-        s.header_xf = intern(&mut s, &header);
+        s.header_xf = s.intern(&header);
         s
     }
 
-    #[inline]
-    fn get(&self, id: StyleId) -> u32 {
-        self.map.get(id as usize).copied().unwrap_or(0)
+    /// The output format for `xf`, added to the tables when new.
+    fn intern(&mut self, xf: &CellXf) -> u32 {
+        let numfmt = match self.id_map.get(&xf.numfmt_id) {
+            Some(&o) => o,
+            None if xf.numfmt_id < 164 => xf.numfmt_id,
+            None => 0,
+        };
+        let fk: FontKey = (
+            xf.bold,
+            xf.italic,
+            xf.underline,
+            xf.strike,
+            if xf.font_size == 0 {
+                self.default_half
+            } else {
+                xf.font_size
+            },
+            xf.font_color,
+            xf.font_name
+                .as_deref()
+                .map(clamp_font_name)
+                .unwrap_or_else(|| self.default_name.clone()),
+        );
+        let font = match self.font_index.get(&fk) {
+            Some(&i) => i,
+            None => {
+                self.fonts.push(fk.clone());
+                let i = (self.fonts.len() - 1) as u32;
+                self.font_index.insert(fk, i);
+                i
+            }
+        };
+        let fill = match xf.fill {
+            None => 0,
+            Some(c) => match self.fill_index.get(&c) {
+                Some(&i) => i,
+                None => {
+                    self.fills.push(c);
+                    let i = (self.fills.len() + 1) as u32;
+                    self.fill_index.insert(c, i);
+                    i
+                }
+            },
+        };
+        // Colours of absent edges carry no meaning: normalise so equal borders share an entry.
+        let mut bk = xf.borders;
+        for e in [&mut bk.left, &mut bk.right, &mut bk.top, &mut bk.bottom] {
+            if e.is_none() {
+                e.color = None;
+            }
+        }
+        let border = match self.border_index.get(&bk) {
+            Some(&i) => i,
+            None => {
+                self.borders.push(bk);
+                let i = (self.borders.len() - 1) as u32;
+                self.border_index.insert(bk, i);
+                i
+            }
+        };
+        let key = (
+            numfmt, font, fill, border, xf.halign, xf.valign, xf.wrap, xf.indent,
+        );
+        match self.xf_index.get(&key) {
+            Some(&i) => i,
+            None => {
+                self.xfs.push(key);
+                let i = (self.xfs.len() - 1) as u32;
+                self.xf_index.insert(key, i);
+                i
+            }
+        }
+    }
+
+    /// The output format of style `id` (added on first use).
+    fn get(&mut self, id: StyleId) -> u32 {
+        match self.map.get(id as usize).copied() {
+            Some(Some(o)) => o,
+            Some(None) => {
+                let xf = self.src[id as usize].clone();
+                let o = self.intern(&xf);
+                self.map[id as usize] = Some(o);
+                o
+            }
+            None => 0,
+        }
     }
 
     fn xml(&self) -> Vec<u8> {
@@ -1529,6 +1573,12 @@ fn write_inner(
     }
     w.zip.write_all(b"</sst>")?;
 
+    if w.styles.xfs.len() > MAX_XFS_XLSX {
+        let n = w.styles.xfs.len();
+        w.warn(format!(
+            "the workbook has {n} distinct cell formats; Excel opens at most {MAX_XFS_XLSX} without repairing the file"
+        ));
+    }
     let styles = w.styles.xml();
     w.small("xl/styles.xml", &styles)?;
 
@@ -1826,16 +1876,18 @@ mod tests {
             ],
             default_font: None,
         };
-        let s = StyleOut::build(&st);
+        let mut s = StyleOut::build(&st);
         assert_eq!(s.numfmts, vec![(164, "0.000".into()), (165, "yyyy".into())]);
-        assert_eq!(s.get(1), s.get(2));
+        let (g1, g2) = (s.get(1), s.get(2));
+        assert_eq!(g1, g2);
         assert_eq!(s.get(0), 0);
         assert_eq!(s.get(5), 0, "unknown custom id falls back to General");
+        let (g3, g4) = (s.get(3), s.get(4));
         assert_eq!(
-            s.xfs[s.get(3) as usize],
+            s.xfs[g3 as usize],
             (14, 1, 0, 0, HAlign::General, VAlign::Bottom, false, 0)
         );
-        assert_eq!(s.xfs[s.get(4) as usize].2, 2);
+        assert_eq!(s.xfs[g4 as usize].2, 2);
         let xml = String::from_utf8(s.xml()).unwrap();
         let order = [
             "<numFmts",

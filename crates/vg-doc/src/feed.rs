@@ -518,5 +518,7 @@ pub fn resolve_line_formats(
             sheet_names: Vec::new(),
         },
     };
+    // The column and row defaults the writer asks for resolve formats too.
+    let _ = (feed.col_styles(), feed.row_styles());
     feed.for_each_row(cancel, &mut |_, _| {})
 }
