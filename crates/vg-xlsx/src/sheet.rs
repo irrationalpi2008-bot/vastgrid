@@ -3,7 +3,7 @@
 use crate::book::MAX_TEXT_BYTES;
 use crate::budget::{BudgetStop, ESTIMATE_PER_CELL, ESTIMATE_PER_FORMULA, RESERVE_STEP};
 use crate::datefmt::iso8601_to_serial;
-use crate::keep::{RawCapture, MAX_CF_BYTES};
+use crate::keep::{Capture, RawCapture, CF_STOP, MAX_CF_BYTES};
 use crate::opc::{xml_err, xml_reader, Package};
 use crate::reader::BookShared;
 use crate::shift::{shared_formula_shift, strip_xlfn};
@@ -810,16 +810,19 @@ impl<'a> Parser<'a> {
         loop {
             let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
             if self.cf_cap.is_some() {
-                self.cf_event(&ev);
-                buf.clear();
-                continue;
+                // An abandoned capture (malformed or truncated input) falls through: the event
+                // that ended it is handled like any other, so nothing after it is missed.
+                if self.cf_event(&ev) != Capture::Abort {
+                    buf.clear();
+                    continue;
+                }
             }
             match ev {
                 Event::Start(ref e)
                     if self.ext_depth == 0
                         && e.local_name().as_ref() == b"conditionalFormatting" =>
                 {
-                    let mut c = RawCapture::new(MAX_CF_BYTES);
+                    let mut c = RawCapture::new(MAX_CF_BYTES, CF_STOP);
                     c.feed(&ev);
                     self.cf_cap = Some(c);
                 }
@@ -1029,21 +1032,34 @@ impl<'a> Parser<'a> {
     }
 
     /// Feeds one event to the running `<conditionalFormatting>` capture; stores it when done.
-    fn cf_event(&mut self, ev: &Event<'_>) {
+    /// An abandoned capture drops the sheet's conditional formats (and reports it).
+    fn cf_event(&mut self, ev: &Event<'_>) -> Capture {
         let Some(cap) = self.cf_cap.as_mut() else {
-            return;
+            return Capture::Abort;
         };
-        if !cap.feed(ev) {
-            return;
+        let res = cap.feed(ev);
+        match res {
+            Capture::More => {}
+            Capture::Abort => {
+                self.cf_cap = None;
+                self.keep.cf_overflow = true;
+                self.feature("conditional formatting");
+            }
+            Capture::Done => {
+                let cap = self
+                    .cf_cap
+                    .take()
+                    .unwrap_or_else(|| RawCapture::new(0, CF_STOP));
+                let cf = self.keep.cond_formats.get_or_insert_with(Vec::new);
+                if cap.overflow || cf.len() + cap.out.len() > MAX_CF_BYTES {
+                    self.keep.cf_overflow = true;
+                    self.feature("conditional formatting");
+                } else {
+                    cf.extend_from_slice(&cap.out);
+                }
+            }
         }
-        let cap = self.cf_cap.take().unwrap_or_else(|| RawCapture::new(0));
-        let cf = self.keep.cond_formats.get_or_insert_with(Vec::new);
-        if cap.overflow || cf.len() + cap.out.len() > MAX_CF_BYTES {
-            self.keep.cf_overflow = true;
-            self.feature("conditional formatting");
-        } else {
-            cf.extend_from_slice(&cap.out);
-        }
+        res
     }
 
     fn begin_row(&mut self, e: &BytesStart<'_>) -> PResult {

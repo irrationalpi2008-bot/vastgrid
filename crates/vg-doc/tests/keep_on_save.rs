@@ -31,6 +31,17 @@ fn write_source_ext(
     ct: &str,
     parts: &[(&str, &str)],
 ) {
+    write_source_full(path, data_validation, ct, parts, CF);
+}
+
+/// Like [`write_source_ext`], with `cf_b` as sheet B's conditional formatting.
+fn write_source_full(
+    path: &std::path::Path,
+    data_validation: &str,
+    ct: &str,
+    parts: &[(&str, &str)],
+    cf_b: &str,
+) {
     let sheet = format!(
         r#"<worksheet xmlns="{NS}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row></sheetData>{CF}{data_validation}<legacyDrawing r:id="rId1"/></worksheet>"#
     );
@@ -59,7 +70,7 @@ fn write_source_ext(
         ("xl/_rels/workbook.xml.rels", wb_rels),
         ("xl/styles.xml", STYLES.to_string()),
         ("xl/worksheets/sheet1.xml", sheet.clone()),
-        ("xl/worksheets/sheet2.xml", sheet),
+        ("xl/worksheets/sheet2.xml", sheet.replace(CF, cf_b)),
         ("xl/worksheets/_rels/sheet1.xml.rels", rels(1)),
         ("xl/worksheets/_rels/sheet2.xml.rels", rels(2)),
         ("xl/comments1.xml", COMMENTS.to_string()),
@@ -236,4 +247,48 @@ fn what_cannot_be_carried_over_is_listed_before_saving() {
             .any(|f| f.contains("comments") || f.contains("conditional")),
         "{d:?}"
     );
+}
+
+#[test]
+fn undoing_a_structural_edit_gives_the_comments_and_formats_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.xlsx");
+    write_source(&src);
+    let mut doc = Document::open(&src, noop()).unwrap();
+    wait_loaded(&doc, 0);
+    wait_loaded(&doc, 1);
+    doc.insert_rows(SheetId(0), 0, 1).unwrap();
+    assert!(!doc.dropped_on_save().is_empty());
+    doc.undo();
+    assert!(
+        doc.dropped_on_save().is_empty(),
+        "{:?}",
+        doc.dropped_on_save()
+    );
+    doc.redo();
+    assert!(!doc.dropped_on_save().is_empty());
+}
+
+#[test]
+fn a_format_that_mentions_another_sheet_is_dropped_when_that_sheet_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.xlsx");
+    let cross = CF.replace("<formula>1</formula>", "<formula>A!$B$5&gt;0</formula>");
+    write_source_full(&src, "", "", &[], &cross);
+    let mut doc = Document::open(&src, noop()).unwrap();
+    wait_loaded(&doc, 0);
+    wait_loaded(&doc, 1);
+    assert!(doc.dropped_on_save().is_empty());
+    doc.insert_rows(SheetId(0), 0, 1).unwrap();
+    let d = doc.dropped_on_save();
+    assert!(
+        d.iter()
+            .any(|f| f.starts_with("conditional formatting on B (it refers to another sheet")),
+        "{d:?}"
+    );
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    let k = kept(&out);
+    assert!(!k.has_cond_formats(1), "B's format mentions A");
+    assert!(k.has_comments(1), "B's comments are untouched");
 }

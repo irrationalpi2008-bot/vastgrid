@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use vg_core::{
     Cancel, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign, OutCell, Raw, Result, SheetFeed,
     StyleId, StyleSheet, TableSource, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
@@ -210,7 +211,7 @@ struct StyleOut {
     map: Vec<u32>,
     header_xf: u32,
     /// Carried-over `<dxf>` elements (conditional formats refer to them by index).
-    dxfs: Vec<Vec<u8>>,
+    dxfs: Arc<Vec<Vec<u8>>>,
 }
 
 impl StyleOut {
@@ -233,7 +234,7 @@ impl StyleOut {
             xfs: vec![(0, 0, 0, 0, false)],
             map: Vec::with_capacity(st.xfs.len()),
             header_xf: 0,
-            dxfs: Vec::new(),
+            dxfs: Arc::default(),
         };
         let mut xf_index: FxHashMap<XfKey, u32> = FxHashMap::default();
         xf_index.insert(s.xfs[0], 0);
@@ -365,7 +366,7 @@ impl StyleOut {
             o.extend_from_slice(b"<dxfs count=\"0\"/>");
         } else {
             o.extend_from_slice(format!("<dxfs count=\"{}\">", self.dxfs.len()).as_bytes());
-            for d in &self.dxfs {
+            for d in self.dxfs.iter() {
                 o.extend_from_slice(d);
             }
             o.extend_from_slice(b"</dxfs>");
@@ -971,7 +972,7 @@ fn write_inner(
     };
     w.styles.dxfs = match book.keep {
         Some(k) if k.any_cond_formats() => k.dxfs.clone(),
-        _ => Vec::new(),
+        _ => Arc::default(),
     };
     let feeds: &[&dyn SheetFeed] = book.sheets;
     for (fi, feed) in feeds.iter().enumerate() {

@@ -408,7 +408,10 @@ impl Document {
             names: opened.names,
             dropped: opened.dropped,
             keep: opened.keep,
-            xlsx: opened.xlsx,
+            xlsx: {
+                warm_kept(&opened.xlsx);
+                opened.xlsx
+            },
             undo: Vec::new(),
             redo: Vec::new(),
             clean: Some(0),
@@ -450,25 +453,36 @@ impl Document {
             v.extend(book.dropped_on_save());
         }
         // The reader assumes comments and conditional formats are carried over. They are tied
-        // to cell addresses, so a sheet whose rows or columns were inserted or deleted loses
-        // them (see `save_job`).
+        // to cell addresses, so what `save_job` drops is listed here.
         if let Some(book) = &self.xlsx {
             let kept = book.kept_parts();
+            let mut edited = vec![false; kept.sheets.len()];
             for sh in self.shared.sheet_list() {
                 let i = sh.id.0 as usize;
-                let moved = sh.state.read().is_ok_and(|st| {
-                    st.data.overlay.rows_map.is_some() || st.data.overlay.cols_map.is_some()
-                });
-                if !moved {
-                    continue;
+                let e = sh
+                    .state
+                    .read()
+                    .is_ok_and(|st| st.data.overlay.structurally_edited());
+                if let Some(slot) = edited.get_mut(i) {
+                    *slot = e;
                 }
-                let name = self.meta.get(i).map_or("", |m| m.name.as_str());
+            }
+            let left = filter_kept(&kept, &edited);
+            for (i, m) in self.meta.iter().enumerate().take(kept.sheets.len()) {
+                let name = m.name.as_str();
                 const WHY: &str = "rows or columns were inserted or deleted";
-                if kept.has_comments(i) {
+                if kept.has_comments(i) && !left.has_comments(i) {
                     v.push(format!("comments on {name} ({WHY})"));
                 }
-                if kept.has_cond_formats(i) {
-                    v.push(format!("conditional formatting on {name} ({WHY})"));
+                if kept.has_cond_formats(i) && !left.has_cond_formats(i) {
+                    if edited[i] {
+                        v.push(format!("conditional formatting on {name} ({WHY})"));
+                    } else {
+                        v.push(format!(
+                            "conditional formatting on {name} (it refers to another sheet, \
+                             and rows or columns were inserted or deleted in the workbook)"
+                        ));
+                    }
                 }
             }
         }
@@ -1614,6 +1628,7 @@ impl Document {
             s.bump();
         }
         self.keep = opened.keep.or(p.keep);
+        warm_kept(&opened.xlsx);
         self.xlsx = opened.xlsx.or(p.xlsx);
         for (id, sheet) in p.jobs {
             self.launch_view(sheet, id);
@@ -1708,6 +1723,7 @@ impl Document {
         self.names = opened.names;
         self.dropped = opened.dropped;
         self.keep = opened.keep;
+        warm_kept(&opened.xlsx);
         self.xlsx = opened.xlsx;
         self.undo.clear();
         self.redo.clear();
@@ -1985,6 +2001,31 @@ struct Parked {
     xlsx: Option<Arc<vg_xlsx::XlsxBook>>,
 }
 
+/// What of the opened file's comments and conditional formats a save may carry over, given per
+/// sheet whether its rows or columns were inserted/deleted. A conditional format of an
+/// untouched sheet can still mention a moved sheet (`=A!$B$5>0`), so once any sheet moved those
+/// that mention another sheet go too.
+fn filter_kept(kept: &vg_xlsx::KeptParts, edited: &[bool]) -> vg_xlsx::KeptParts {
+    let k = kept.retain_sheets(|i| edited.get(i).is_some_and(|e| !e));
+    if edited.iter().any(|e| *e) {
+        k.without_cross_sheet_cond_formats()
+    } else {
+        k
+    }
+}
+
+/// Collects the carried-over parts of a freshly opened XLSX on a background thread, so that
+/// asking what a save drops (on the UI thread) finds them ready.
+fn warm_kept(xlsx: &Option<Arc<vg_xlsx::XlsxBook>>) {
+    if let Some(x) = xlsx.clone() {
+        let _ = std::thread::Builder::new()
+            .name("vg-keep".into())
+            .spawn(move || {
+                let _ = x.kept_parts();
+            });
+    }
+}
+
 /// Position of a source row in a view (identity views accept every row).
 fn view_position(view: &RowMap, row: Row) -> Option<u64> {
     match view {
@@ -2130,7 +2171,7 @@ fn save_job(
             .state
             .read()
             .map_err(|_| CoreError::Unsupported("poisoned".into()))?;
-        moved.push(st.data.overlay.rows_map.is_some() || st.data.overlay.cols_map.is_some());
+        moved.push(st.data.overlay.structurally_edited());
         let order = match (scope, &st.view) {
             (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
             _ => feed::Order::All,
@@ -2147,12 +2188,12 @@ fn save_job(
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));
     }
     // Comments and conditional formats are tied to cell addresses: carried over only for a
-    // whole-sheet save, and only for sheets whose rows and columns did not move.
+    // whole-sheet save, and only for sheets whose rows and columns did not move (and, for
+    // conditional formats, only while no sheet's did, if they mention another sheet).
     let kept = match (format, xlsx, scope) {
-        (SaveFormat::Xlsx, Some(book), SaveScope::WholeSheet) => Some(
-            book.kept_parts()
-                .retain_sheets(|i| moved.get(i).is_some_and(|m| !m)),
-        ),
+        (SaveFormat::Xlsx, Some(book), SaveScope::WholeSheet) => {
+            Some(filter_kept(&book.kept_parts(), &moved))
+        }
         _ => None,
     };
     let any_blocks = parts.iter().any(|p| !p.3.is_empty());

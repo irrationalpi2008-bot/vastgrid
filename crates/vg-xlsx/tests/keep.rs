@@ -156,7 +156,7 @@ fn prefixed_and_extended_conditional_formats() {
     let b = open_all(Book::new().sheet("Data", sheet_with(after)).build());
     let kept = b.kept_parts();
     assert_eq!(
-        String::from_utf8(kept.sheets[0].cond_formats.clone().unwrap()).unwrap(),
+        String::from_utf8(kept.sheets[0].cond_formats.as_ref().unwrap().to_vec()).unwrap(),
         r#"<conditionalFormatting sqref="A1"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule></conditionalFormatting>"#
     );
     let d = b.dropped_on_save();

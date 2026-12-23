@@ -2,7 +2,7 @@
 //! sharedStrings.xml.
 use crate::budget::Budget;
 use crate::datefmt::numfmt_is_date;
-use crate::keep::{RawCapture, MAX_CF_BYTES};
+use crate::keep::{Capture, RawCapture, DXF_STOP, MAX_CF_BYTES};
 use crate::opc::{attr, truthy, xml_err, xml_reader, Package, Rel};
 use crate::shift::strip_xlfn;
 use crate::store::StringPool;
@@ -271,23 +271,37 @@ pub(crate) fn read_styles<R: Read>(r: R) -> Result<Styles> {
     loop {
         let ev = x.read_event_into(&mut buf).map_err(xml_err)?;
         if let Some(c) = dxf_cap.as_mut() {
-            if c.feed(&ev) {
-                let c = dxf_cap.take().unwrap_or_else(|| RawCapture::new(0));
-                dxf_bytes += c.out.len();
-                // Over the cap: an empty placeholder keeps the later indices right.
-                dxfs.push(if c.overflow || dxf_bytes > MAX_CF_BYTES {
-                    b"<dxf/>".to_vec()
-                } else {
-                    c.out
-                });
+            match c.feed(&ev) {
+                Capture::More => {
+                    buf.clear();
+                    continue;
+                }
+                Capture::Done => {
+                    let c = dxf_cap
+                        .take()
+                        .unwrap_or_else(|| RawCapture::new(0, DXF_STOP));
+                    dxf_bytes += c.out.len();
+                    // Over the cap: an empty placeholder keeps the later indices right.
+                    dxfs.push(if c.overflow || dxf_bytes > MAX_CF_BYTES {
+                        b"<dxf/>".to_vec()
+                    } else {
+                        c.out
+                    });
+                    buf.clear();
+                    continue;
+                }
+                Capture::Abort => {
+                    // Malformed or truncated: an empty placeholder, then the event is handled
+                    // as usual (at the end of the file that ends the loop).
+                    dxf_cap = None;
+                    dxfs.push(b"<dxf/>".to_vec());
+                }
             }
-            buf.clear();
-            continue;
         }
         if in_dxfs {
             match &ev {
                 Event::Start(e) if e.local_name().as_ref() == b"dxf" => {
-                    let mut c = RawCapture::new(MAX_CF_BYTES);
+                    let mut c = RawCapture::new(MAX_CF_BYTES, DXF_STOP);
                     c.feed(&ev);
                     dxf_cap = Some(c);
                     buf.clear();

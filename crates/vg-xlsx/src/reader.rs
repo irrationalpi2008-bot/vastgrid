@@ -3,12 +3,13 @@ use crate::book::{
     read_dynamic_cm, read_sst, read_structure, read_styles, SheetEntry, SheetKind, Styles,
 };
 use crate::budget::{Budget, BudgetStop};
-use crate::keep::{KeptComments, KeptParts, KeptSheet};
+use crate::keep::{KeptComments, KeptParts, KeptSheet, MAX_KEPT_TOTAL};
 use crate::opc::{Package, Source};
 use crate::sheet::{spawn_load, LoadErr, XlsxSheet};
 use crate::store::StringPool;
 use crate::ReadOptions;
 use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
@@ -48,7 +49,16 @@ pub struct XlsxBook {
     pkg_features: Vec<String>,
     /// Per sheet: features known from its relationships (comments).
     rel_features: Vec<Vec<&'static str>>,
-    kept: OnceLock<Arc<KeptParts>>,
+    kept: OnceLock<KeptState>,
+    /// Bytes of kept comment/VML/conditional-format parts, charged to the budget.
+    kept_bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// The carried-over parts plus what was found but could not be kept.
+struct KeptState {
+    parts: Arc<KeptParts>,
+    /// Per sheet: it has conditional formats that were dropped for want of room.
+    cf_capped: Vec<bool>,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -139,23 +149,88 @@ fn package_features(pkg: &Package) -> Vec<String> {
 /// Largest comments / VML part carried over.
 const MAX_KEPT_PART: u64 = 16 << 20;
 
-fn read_all(pkg: &mut Package, part: &str) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let (r, size) = pkg.open_part(part, None).ok()??;
-    if size > MAX_KEPT_PART {
-        return None;
+/// Collection of the kept parts of one workbook: parts are shared between the sheets that point
+/// at them, and all of them together stay within [`MAX_KEPT_TOTAL`] and the memory budget.
+struct KeptCx<'a> {
+    budget: &'a Budget,
+    parts: HashMap<String, Option<Arc<[u8]>>>,
+    total: u64,
+    charged: usize,
+}
+
+impl KeptCx<'_> {
+    /// Room for `n` more bytes; charges them when granted.
+    fn admit(&mut self, n: u64) -> bool {
+        if self.total.saturating_add(n) > MAX_KEPT_TOTAL {
+            return false;
+        }
+        let Ok(b) = usize::try_from(n) else {
+            return false;
+        };
+        if !self.budget.try_reserve(b) {
+            return false;
+        }
+        self.budget.settle(b, b as isize);
+        self.total += n;
+        self.charged += b;
+        true
     }
-    let mut v = Vec::with_capacity(size as usize);
-    r.take(MAX_KEPT_PART + 1).read_to_end(&mut v).ok()?;
-    (v.len() as u64 <= MAX_KEPT_PART).then_some(v)
+
+    fn read(&mut self, pkg: &mut Package, part: &str) -> Option<Arc<[u8]>> {
+        use std::io::Read as _;
+        if let Some(c) = self.parts.get(part) {
+            return c.clone();
+        }
+        let got = (|| {
+            let (r, size) = pkg.open_part(part, None).ok()??;
+            if size > MAX_KEPT_PART || !self.admit(size) {
+                return None;
+            }
+            let mut v = Vec::with_capacity(size as usize);
+            r.take(MAX_KEPT_PART + 1).read_to_end(&mut v).ok()?;
+            (v.len() as u64 <= MAX_KEPT_PART).then(|| Arc::from(v))
+        })();
+        self.parts.insert(part.to_string(), got.clone());
+        got
+    }
+}
+
+/// Whether the part's root element is in the transitional spreadsheetml namespace (Strict
+/// files use another one, which the writer's own parts do not match).
+fn is_transitional_main(xml: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    const MAIN: &[u8] = b"http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut r = quick_xml::Reader::from_reader(xml);
+    let mut buf = Vec::new();
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = e.name();
+                let want: Vec<u8> = match name.as_ref().iter().position(|&c| c == b':') {
+                    Some(i) => [b"xmlns:".as_slice(), &name.as_ref()[..i]].concat(),
+                    None => b"xmlns".to_vec(),
+                };
+                return e
+                    .attributes()
+                    .with_checks(false)
+                    .flatten()
+                    .any(|a| a.key.as_ref() == want.as_slice() && a.value.as_ref() == MAIN);
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+        buf.clear();
+    }
 }
 
 /// A sheet's legacy comments and their VML drawing, if they can be carried over unchanged:
 /// no threaded comments (they need parts the writer does not produce), the VML is the one the
 /// sheet's `<legacyDrawing>` points at, has no relationships of its own (pictures) and holds
-/// nothing but note shapes (no form controls).
+/// nothing but note shapes (no form controls), and the comments are in the transitional
+/// namespace.
 fn read_comments(
     pkg: &mut Package,
+    cx: &mut KeptCx<'_>,
     sheet_part: &str,
     legacy_rid: Option<&str>,
 ) -> Option<KeptComments> {
@@ -174,7 +249,7 @@ fn read_comments(
     if !pkg.rels(&v.target).ok()?.is_empty() {
         return None;
     }
-    let vml = read_all(pkg, &v.target)?;
+    let vml = cx.read(pkg, &v.target)?;
     let lower = String::from_utf8_lossy(&vml).to_ascii_lowercase();
     let types = lower.matches("objecttype=").count();
     let notes =
@@ -182,7 +257,10 @@ fn read_comments(
     if types == 0 || types != notes {
         return None;
     }
-    let comments = read_all(pkg, &c.target)?;
+    let comments = cx.read(pkg, &c.target)?;
+    if !is_transitional_main(&comments) {
+        return None;
+    }
     Some(KeptComments { comments, vml })
 }
 
@@ -296,6 +374,7 @@ impl XlsxBook {
             pkg_features,
             rel_features,
             kept: OnceLock::new(),
+            kept_bytes: std::sync::atomic::AtomicUsize::new(0),
         };
         if !book.entries.is_empty() {
             let s0 = book.sheet_table(0);
@@ -337,33 +416,53 @@ impl XlsxBook {
     /// so this loads and waits for all sheets not loaded yet (once; the answer is cached). A sheet
     /// that failed to load keeps nothing.
     pub fn kept_parts(&self) -> Arc<KeptParts> {
-        self.kept
-            .get_or_init(|| Arc::new(self.collect_kept()))
-            .clone()
+        self.kept_state().parts.clone()
     }
 
-    fn collect_kept(&self) -> KeptParts {
+    fn kept_state(&self) -> &KeptState {
+        self.kept.get_or_init(|| self.collect_kept())
+    }
+
+    fn collect_kept(&self) -> KeptState {
         let mut sheets = Vec::with_capacity(self.entries.len());
+        let mut cf_capped = vec![false; self.entries.len()];
         let mut pkg = Package::open(&self.shared.src).ok();
+        let mut cx = KeptCx {
+            budget: &self.shared.budget,
+            parts: HashMap::new(),
+            total: 0,
+            charged: 0,
+        };
         for (i, e) in self.entries.iter().enumerate() {
             let t = self.sheet_table(i);
             let loaded = t.wait_loaded().is_ok() && t.truncated().is_none();
             let info = t.keep_info();
             let mut k = KeptSheet::default();
             if loaded && !info.cf_overflow {
-                k.cond_formats = info.cond_formats.filter(|c| !c.is_empty());
+                if let Some(cf) = info.cond_formats.filter(|c| !c.is_empty()) {
+                    if cx.admit(cf.len() as u64) {
+                        k.cond_formats = Some(Arc::from(cf));
+                    } else {
+                        cf_capped[i] = true;
+                    }
+                }
             }
             if let (Some(pkg), Some(part)) = (pkg.as_mut(), e.part.as_deref()) {
-                k.comments = read_comments(pkg, part, info.legacy_rid.as_deref());
+                k.comments = read_comments(pkg, &mut cx, part, info.legacy_rid.as_deref());
             }
             sheets.push(k);
         }
+        self.kept_bytes
+            .fetch_add(cx.charged, std::sync::atomic::Ordering::AcqRel);
         let dxfs = if sheets.iter().any(|s| s.cond_formats.is_some()) {
-            self.shared.styles.dxfs.clone()
+            Arc::new(self.shared.styles.dxfs.clone())
         } else {
-            Vec::new()
+            Arc::default()
         };
-        KeptParts { sheets, dxfs }
+        KeptState {
+            parts: Arc::new(KeptParts { sheets, dxfs }),
+            cf_capped,
+        }
     }
 
     /// Loads every sheet (one at a time, so at most one extra loader thread runs) and waits for
@@ -380,6 +479,7 @@ impl XlsxBook {
     pub fn memory_bytes(&self) -> usize {
         self.shared.pool.read().bytes()
             + self.shared.sst.capacity() * 4
+            + self.kept_bytes.load(std::sync::atomic::Ordering::Acquire)
             + self
                 .tables
                 .iter()
@@ -509,8 +609,12 @@ impl WorkbookSource for XlsxBook {
             if let Some(stop) = t.truncated() {
                 v.push(stop.dropped());
             }
-            let kept = self.kept_parts();
+            let state = self.kept_state();
+            let kept = &state.parts;
             let mut feats = self.rel_features[i].clone();
+            if state.cf_capped[i] {
+                feats.push("conditional formatting");
+            }
             // Carried over by the writer (see `kept_parts`).
             feats.retain(|f| *f != "comments" || !kept.has_comments(i));
             for f in t.features() {

@@ -7,14 +7,16 @@
 //! names, so a caller that inserts or deletes rows/columns, reorders rows or renames sheets
 //! must drop the affected sheets first ([`KeptParts::retain_sheets`], [`KeptParts::without_cond_formats`]).
 use quick_xml::events::{BytesStart, Event};
+use std::sync::Arc;
 
 /// Cell comments of one sheet, as stored in the file.
 #[derive(Clone, Debug)]
 pub struct KeptComments {
-    /// The comments part (`xl/commentsN.xml`), verbatim.
-    pub comments: Vec<u8>,
+    /// The comments part (`xl/commentsN.xml`), verbatim. Shared between the sheets that point at
+    /// the same part and between copies of [`KeptParts`].
+    pub comments: Arc<[u8]>,
     /// The VML drawing part (`xl/drawings/vmlDrawingN.vml`) holding the note shapes, verbatim.
-    pub vml: Vec<u8>,
+    pub vml: Arc<[u8]>,
 }
 
 /// What of one sheet is carried over.
@@ -24,7 +26,7 @@ pub struct KeptSheet {
     pub comments: Option<KeptComments>,
     /// The sheet's `<conditionalFormatting>` elements, serialised without namespace prefixes
     /// (ready to be placed after `</sheetData>` of a default-namespace worksheet).
-    pub cond_formats: Option<Vec<u8>>,
+    pub cond_formats: Option<Arc<[u8]>>,
 }
 
 /// Everything [`crate::XlsxBook::kept_parts`] found, one entry per sheet of the workbook.
@@ -34,7 +36,7 @@ pub struct KeptParts {
     pub sheets: Vec<KeptSheet>,
     /// The `<dxf>` elements of styles.xml in file order: conditional-format rules refer to
     /// them by index, so they are written back as a whole whenever any sheet keeps a format.
-    pub dxfs: Vec<Vec<u8>>,
+    pub dxfs: Arc<Vec<Vec<u8>>>,
 }
 
 impl KeptParts {
@@ -77,6 +79,18 @@ impl KeptParts {
         k
     }
 
+    /// A copy without the conditional formats whose rules mention another sheet (a `!` in a
+    /// rule): they go stale when rows or columns of that sheet move.
+    pub fn without_cross_sheet_cond_formats(&self) -> KeptParts {
+        let mut k = self.clone();
+        for s in &mut k.sheets {
+            if s.cond_formats.as_ref().is_some_and(|c| c.contains(&b'!')) {
+                s.cond_formats = None;
+            }
+        }
+        k
+    }
+
     pub(crate) fn any_cond_formats(&self) -> bool {
         self.sheets.iter().any(|s| s.cond_formats.is_some())
     }
@@ -85,29 +99,107 @@ impl KeptParts {
 /// Most bytes of conditional formatting kept per sheet; more is dropped (and reported).
 pub(crate) const MAX_CF_BYTES: usize = 8 << 20;
 
+/// Most bytes of comments / VML parts kept across the whole workbook; more is dropped (and
+/// reported).
+pub(crate) const MAX_KEPT_TOTAL: u64 = 64 << 20;
+
+/// Deepest element nesting a capture follows before it gives up.
+const MAX_CAPTURE_DEPTH: usize = 64;
+
+/// Elements that can only be worksheet-level siblings, never part of a conditional format:
+/// meeting one means the capture ran past its element's end.
+pub(crate) const CF_STOP: &[&[u8]] = &[
+    b"worksheet",
+    b"sheetPr",
+    b"dimension",
+    b"sheetViews",
+    b"sheetFormatPr",
+    b"cols",
+    b"sheetData",
+    b"row",
+    b"c",
+    b"sheetCalcPr",
+    b"sheetProtection",
+    b"autoFilter",
+    b"mergeCells",
+    b"phoneticPr",
+    b"conditionalFormatting",
+    b"dataValidations",
+    b"hyperlinks",
+    b"printOptions",
+    b"pageMargins",
+    b"pageSetup",
+    b"headerFooter",
+    b"rowBreaks",
+    b"colBreaks",
+    b"drawing",
+    b"legacyDrawing",
+    b"tableParts",
+];
+
+/// The same for a `<dxf>` element of styles.xml.
+pub(crate) const DXF_STOP: &[&[u8]] = &[
+    b"styleSheet",
+    b"dxfs",
+    b"dxf",
+    b"numFmts",
+    b"fonts",
+    b"fills",
+    b"borders",
+    b"cellStyleXfs",
+    b"cellXfs",
+    b"cellStyles",
+    b"xf",
+    b"colors",
+    b"tableStyles",
+];
+
+/// How a [`RawCapture`] fared after an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Capture {
+    /// Needs more events.
+    More,
+    /// The root element is complete.
+    Done,
+    /// The input is not what a well-formed element looks like (ended early, mismatched end tag,
+    /// ran into a sibling that cannot be nested here, too deep): nothing usable was captured.
+    /// The event that said so was NOT consumed; the caller handles it as usual.
+    Abort,
+}
+
 /// Re-serialises one XML element subtree from a pull parser without namespace prefixes
 /// (element and attribute prefixes and `xmlns` declarations are dropped) and without any
 /// `extLst` (extension content is not understood, so it is not carried over).
+///
+/// The reader does not check end-tag names, so this does: the output is well-formed or the
+/// capture is abandoned.
 pub(crate) struct RawCapture {
     pub out: Vec<u8>,
-    depth: usize,
+    /// Local names of the open elements (the root first).
+    stack: Vec<Vec<u8>>,
     skip: usize,
     limit: usize,
+    stop: &'static [&'static [u8]],
+    /// Over the limit: nothing is buffered any more, only the nesting is followed.
     pub overflow: bool,
 }
 
 impl RawCapture {
-    pub fn new(limit: usize) -> RawCapture {
+    pub fn new(limit: usize, stop: &'static [&'static [u8]]) -> RawCapture {
         RawCapture {
             out: Vec::new(),
-            depth: 0,
+            stack: Vec::new(),
             skip: 0,
             limit,
+            stop,
             overflow: false,
         }
     }
 
     fn open(&mut self, e: &BytesStart<'_>, empty: bool) {
+        if self.overflow {
+            return;
+        }
         self.out.push(b'<');
         self.out.extend_from_slice(e.local_name().as_ref());
         for a in e.attributes().with_checks(false).flatten() {
@@ -130,49 +222,87 @@ impl RawCapture {
         self.out.extend_from_slice(if empty { b"/>" } else { b">" });
     }
 
-    /// Feeds the next event (the first must be the root's start or empty tag). True once the
-    /// root element is complete.
-    pub fn feed(&mut self, ev: &Event<'_>) -> bool {
-        if self.out.len() > self.limit {
+    fn forbidden(&self, name: &[u8]) -> bool {
+        // The root itself is the first element; every later one must not be a stop element.
+        !self.stack.is_empty() && self.stop.contains(&name)
+    }
+
+    /// Feeds the next event (the first must be the root's start or empty tag).
+    pub fn feed(&mut self, ev: &Event<'_>) -> Capture {
+        let r = self.feed_inner(ev);
+        if self.out.len() > self.limit && !self.overflow {
             self.overflow = true;
+            self.out = Vec::new();
         }
+        r
+    }
+
+    fn feed_inner(&mut self, ev: &Event<'_>) -> Capture {
         match ev {
+            Event::Eof => Capture::Abort,
             Event::Start(e) => {
-                if self.skip > 0 || e.local_name().as_ref() == b"extLst" {
+                let ln = e.local_name();
+                let name = ln.as_ref();
+                if self.stack.len() >= MAX_CAPTURE_DEPTH {
+                    return Capture::Abort;
+                }
+                if self.skip > 0 || (name == b"extLst" && !self.stack.is_empty()) {
                     self.skip += 1;
+                } else if self.forbidden(name) {
+                    return Capture::Abort;
                 } else {
                     self.open(e, false);
-                    self.depth += 1;
                 }
-                false
+                self.stack.push(name.to_vec());
+                Capture::More
             }
             Event::Empty(e) => {
-                if self.skip == 0 && e.local_name().as_ref() != b"extLst" {
+                let ln = e.local_name();
+                let name = ln.as_ref();
+                if self.skip == 0 && !(name == b"extLst" && !self.stack.is_empty()) {
+                    if self.forbidden(name) {
+                        return Capture::Abort;
+                    }
                     self.open(e, true);
                 }
-                self.depth == 0
+                if self.stack.is_empty() {
+                    Capture::Done
+                } else {
+                    Capture::More
+                }
             }
             Event::End(e) => {
+                let ln = e.local_name();
+                match self.stack.last() {
+                    Some(top) if top.as_slice() == ln.as_ref() => {}
+                    _ => return Capture::Abort,
+                }
+                self.stack.pop();
                 if self.skip > 0 {
                     self.skip -= 1;
-                    return false;
+                    return Capture::More;
                 }
-                self.out.extend_from_slice(b"</");
-                self.out.extend_from_slice(e.local_name().as_ref());
-                self.out.push(b'>');
-                self.depth = self.depth.saturating_sub(1);
-                self.depth == 0
+                if !self.overflow {
+                    self.out.extend_from_slice(b"</");
+                    self.out.extend_from_slice(ln.as_ref());
+                    self.out.push(b'>');
+                }
+                if self.stack.is_empty() {
+                    Capture::Done
+                } else {
+                    Capture::More
+                }
             }
-            Event::Text(t) if self.skip == 0 => {
+            Event::Text(t) if self.skip == 0 && !self.overflow => {
                 self.out.extend_from_slice(t.as_ref());
-                false
+                Capture::More
             }
-            Event::CData(t) if self.skip == 0 => {
+            Event::CData(t) if self.skip == 0 && !self.overflow => {
                 let esc = quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref()));
                 self.out.extend_from_slice(esc.as_bytes());
-                false
+                Capture::More
             }
-            _ => false,
+            _ => Capture::More,
         }
     }
 }
@@ -183,18 +313,21 @@ mod tests {
     use quick_xml::Reader;
 
     fn capture(xml: &str) -> String {
+        capture_with(xml, 1 << 20).0
+    }
+
+    fn capture_with(xml: &str, limit: usize) -> (String, Capture, bool) {
         let mut r = Reader::from_str(xml);
-        let mut c = RawCapture::new(1 << 20);
-        loop {
+        r.config_mut().check_end_names = false;
+        let mut c = RawCapture::new(limit, CF_STOP);
+        let res = loop {
             let ev = r.read_event().expect("xml");
-            if matches!(ev, Event::Eof) {
-                break;
+            match c.feed(&ev) {
+                Capture::More => {}
+                other => break other,
             }
-            if c.feed(&ev) {
-                break;
-            }
-        }
-        String::from_utf8(c.out).expect("utf8")
+        };
+        (String::from_utf8(c.out).expect("utf8"), res, c.overflow)
     }
 
     #[test]
@@ -214,17 +347,55 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_end_tag_aborts() {
+        let (_, r, _) = capture_with("<cf><cfRule><formula>1</fomula></cfRule></cf>", 1 << 20);
+        assert_eq!(r, Capture::Abort);
+    }
+
+    #[test]
+    fn eof_and_sibling_abort() {
+        let (_, r, _) = capture_with("<cf><cfRule><formula>1", 1 << 20);
+        assert_eq!(r, Capture::Abort);
+        let (_, r, _) = capture_with("<cf><cfRule><sheetData/></cf>", 1 << 20);
+        assert_eq!(r, Capture::Abort);
+        let (_, r, _) = capture_with("<cf><cfRule></cf>", 1 << 20);
+        assert_eq!(r, Capture::Abort);
+    }
+
+    #[test]
+    fn overflow_stops_buffering_but_follows_nesting() {
+        let x = format!(
+            "<cf><cfRule><formula>{}</formula></cfRule></cf>",
+            "1".repeat(500)
+        );
+        let (out, r, over) = capture_with(&x, 100);
+        assert_eq!(r, Capture::Done);
+        assert!(over);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn retain_and_drop() {
         let s = KeptSheet {
             comments: None,
-            cond_formats: Some(b"<c/>".to_vec()),
+            cond_formats: Some(Arc::from(&b"<c/>"[..])),
         };
         let k = KeptParts {
             sheets: vec![s.clone(), s],
-            dxfs: vec![],
+            dxfs: Default::default(),
         };
         assert!(k.retain_sheets(|i| i == 1).has_cond_formats(1));
         assert!(!k.retain_sheets(|i| i == 1).has_cond_formats(0));
         assert!(!k.without_cond_formats().any_cond_formats());
+        assert!(k.without_cross_sheet_cond_formats().any_cond_formats());
+        let x = KeptSheet {
+            comments: None,
+            cond_formats: Some(Arc::from(&b"<c><f>A!$B$5&gt;0</f></c>"[..])),
+        };
+        let k = KeptParts {
+            sheets: vec![x],
+            dxfs: Default::default(),
+        };
+        assert!(!k.without_cross_sheet_cond_formats().any_cond_formats());
     }
 }
