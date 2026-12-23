@@ -316,18 +316,148 @@ impl Document {
                 },
             );
         }
+        // New cells inherit the formats of the row above (new row) or the column to the left
+        // (new column).
+        let pairs: Vec<((Row, Col), (Row, Col))> = if is_row {
+            let last = t.data_rows().map(|(_, last)| last);
+            (nt.range.c0..=nt.range.c1)
+                .filter_map(|col| last.map(|l| ((nt.range.r1, col), (l, col))))
+                .collect()
+        } else {
+            (nt.range.r0..=nt.range.r1)
+                .map(|row| ((row, nt.range.c1), (row, nt.range.c1 - 1)))
+                .collect()
+        };
+        self.finish_growth(sheet, data, changes, pairs.into_iter(), &mut out);
+        Ok(out)
+    }
+}
+
+impl Document {
+    /// The formats the new cells of a grown table inherit, as Excel copies a table's formats
+    /// into new rows and columns: `pairs` are (new cell, cell it copies), logical coordinates,
+    /// read from `data` (the document after the typed or pasted edit). Cells that already
+    /// carry a format entry (typed number formats, formats a paste brought) keep it.
+    /// Returns the per-cell number formats to merge into the cell changes, and the style
+    /// (font, fill, ...) change.
+    /// Adds the inherited number formats `fmts` to `changes` (new entries leave the cell's
+    /// contents as they are).
+    fn merge_fmts(
+        data: &crate::overlay::LogicalTable,
+        changes: &mut Vec<Change>,
+        fmts: Vec<CellFmt>,
+    ) {
+        let at: rustc_hash::FxHashMap<(Row, Col), usize> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.key, i))
+            .collect();
+        for (key, f) in fmts {
+            match at.get(&key) {
+                Some(&i) => changes[i].new_fmt = Some(f),
+                None => {
+                    let old = data.edit(key.0, key.1).cloned();
+                    changes.push(Change {
+                        key,
+                        new: old.clone(),
+                        old,
+                        old_fmt: data.overlay.fmt.get(&key).cloned(),
+                        new_fmt: Some(f),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Applies the inherited formats of `pairs` (see [`Self::inherited_formats`]) together
+    /// with the cell `changes` of a growth; the applied commands are added to `out`.
+    fn finish_growth(
+        &mut self,
+        sheet: SheetId,
+        data: Arc<crate::overlay::LogicalTable>,
+        mut changes: Vec<Change>,
+        pairs: impl Iterator<Item = ((Row, Col), (Row, Col))>,
+        out: &mut Vec<Command>,
+    ) {
+        let (fmts, style) = self.inherited_formats(&data, pairs);
+        Self::merge_fmts(&data, &mut changes, fmts);
+        let appended = data.overlay.appended;
+        // Let go of the snapshot so that the edits below can be made in place.
+        drop(data);
         if !changes.is_empty() {
             let cmd = Command::Cells {
                 sheet,
                 changes,
-                appended: (data.overlay.appended, data.overlay.appended),
+                appended: (appended, appended),
             };
             self.apply(&cmd, true);
             out.push(cmd);
         }
-        Ok(out)
+        if !style.cells.is_empty() {
+            let cmd = Command::Style {
+                sheet,
+                change: style,
+            };
+            self.apply(&cmd, true);
+            out.push(cmd);
+        }
+    }
+
+    fn inherited_formats(
+        &self,
+        data: &crate::overlay::LogicalTable,
+        pairs: impl Iterator<Item = ((Row, Col), (Row, Col))>,
+    ) -> (Vec<CellFmt>, crate::format::StyleChange) {
+        use crate::format::StyleChange;
+        let defaults = crate::overlay::SrcDefaults::new(&*data.src);
+        let src_rows = data.src_rows();
+        let layer = &data.overlay.style;
+        // Cells past the source with no row, column or sheet formats have the default format,
+        // so the entry can be written without looking at what is there.
+        let plain = layer.rows.is_empty()
+            && layer.cols.is_empty()
+            && layer.all.is_none()
+            && defaults.is_empty();
+        let mut fmts = Vec::new();
+        let mut slow: rustc_hash::FxHashMap<(Row, Col), vg_core::StyleId> = Default::default();
+        let mut fast = StyleChange::default();
+        // A source cell serves a whole run of new cells: its format is read once.
+        let mut seen: rustc_hash::FxHashMap<(Row, Col), SrcFormat> = Default::default();
+        for (dst, src) in pairs {
+            let (sid, sfmt) = seen.entry(src).or_insert_with(|| {
+                (
+                    data.style_with(src_rows, src.0, src.1, Some(&defaults)),
+                    data.fmt_override(src.0, src.1).cloned(),
+                )
+            });
+            if !layer.cells.contains_key(&dst) {
+                if plain && dst.0 >= src_rows {
+                    if *sid != 0 {
+                        fast.cells.push((dst, None, Some(*sid)));
+                    }
+                } else {
+                    slow.insert(dst, *sid);
+                }
+            }
+            if let Some(f) = sfmt {
+                if !data.overlay.fmt.contains_key(&dst)
+                    && data.fmt_override(dst.0, dst.1) != Some(&*f)
+                {
+                    fmts.push((dst, f.clone()));
+                }
+            }
+        }
+        let mut style = self.style_assign(data, &slow);
+        style.cells.extend(fast.cells);
+        style.cells.sort_by_key(|c| c.0);
+        (fmts, style)
     }
 }
+
+/// A number format given to a cell.
+type CellFmt = ((Row, Col), Arc<str>);
+/// The format of a source cell: style id and number format override.
+type SrcFormat = (vg_core::StyleId, Option<Arc<str>>);
 
 fn replace(tables: &[ListObject], at: usize, new: ListObject) -> Vec<ListObject> {
     let mut v = tables.to_vec();
@@ -347,6 +477,9 @@ pub(crate) struct BulkGrowth {
     /// The cells the table gains (all new rows across its width, or all new columns down its
     /// height), in logical coordinates.
     area: CellRange,
+    /// Whether the new cells inherit the table's formats; false when the paste brought formats
+    /// of its own.
+    pub(crate) inherit: bool,
 }
 
 impl Document {
@@ -421,6 +554,7 @@ impl Document {
                     table: i,
                     rows,
                     area,
+                    inherit: true,
                 });
             }
         }
@@ -613,15 +747,19 @@ impl Document {
                 },
             );
         }
-        if !changes.is_empty() {
-            let cmd = Command::Cells {
-                sheet,
-                changes,
-                appended: (data.overlay.appended, data.overlay.appended),
-            };
-            self.apply(&cmd, true);
-            out.push(cmd);
-        }
+        let area = g.area;
+        let last = t.data_rows().map(|(_, last)| last);
+        let src_col = t.range.c1;
+        let (rows, inherit) = (g.rows, g.inherit);
+        let pairs = (area.r0..=area.r1)
+            .filter(|_| inherit)
+            .flat_map(move |row| {
+                (area.c0..=area.c1).filter_map(move |col| {
+                    let src = if rows { (last?, col) } else { (row, src_col) };
+                    Some(((row, col), src))
+                })
+            });
+        self.finish_growth(sheet, data, changes, pairs, &mut out);
         Ok(out)
     }
 }

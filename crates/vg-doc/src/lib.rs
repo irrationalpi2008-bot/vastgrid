@@ -1087,6 +1087,7 @@ impl Document {
                 rows.clone()
             };
             let top_style = vg_core::TableSource::style(&*data, top, c);
+            let mut constant: Option<(Option<CellEdit>, Option<Arc<str>>)> = None;
             for &r in &rows_here {
                 style_items.insert((r, c), top_style);
                 let text = match &formula {
@@ -1098,7 +1099,18 @@ impl Document {
                     ),
                     None => input.clone(),
                 };
-                let (new, new_fmt) = self.make_edit(&data, (r, c), &text, false);
+                // The same constant in every row parses once (rows with a format entry of their
+                // own are looked at on their own).
+                let (new, new_fmt) = if formula.is_none()
+                    && !text.is_empty()
+                    && !data.overlay.fmt.contains_key(&(r, c))
+                {
+                    constant
+                        .get_or_insert_with(|| self.make_edit(&data, (r, c), &text, false))
+                        .clone()
+                } else {
+                    self.make_edit(&data, (r, c), &text, false)
+                };
                 changes.push(Change {
                     key: (r, c),
                     old: data.edit(r, c).cloned(),
@@ -1141,6 +1153,8 @@ impl Document {
         }
         let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
+        // Let go of the snapshot so that a table growth can edit the overlay in place.
+        drop(data);
         self.record_with_growth(sheet, growth, cmd)
     }
 

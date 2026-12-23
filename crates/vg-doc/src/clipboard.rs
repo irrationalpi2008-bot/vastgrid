@@ -941,6 +941,11 @@ impl Document {
         if !change.cells.is_empty() {
             cmds.push(Command::Style { sheet, change });
         }
+        let mut growth = growth;
+        if let Some(g) = growth.as_mut() {
+            // Formats the paste brings win over the table's.
+            g.inherit = xfs.is_empty();
+        }
         let cmd = Command::Group(cmds);
         self.apply(&cmd, true);
         self.record_with_growth(sheet, growth, cmd)?;

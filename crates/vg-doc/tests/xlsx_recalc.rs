@@ -3687,3 +3687,176 @@ fn pasting_below_a_totals_row_does_not_grow_a_table() {
     doc.paste_tsv(S0, (0, 1), "N\n1\n2\n3").unwrap();
     assert_eq!(doc.tables()[0].range.c1, 1);
 }
+
+// ------------------------------------------------------- table growth inherits formats
+
+/// Italic on B2:B4 and "0.00" on C2:C4 of `growing_book`.
+fn formatted_growing_book(dir: &Path) -> Document {
+    let mut doc = growing_book(dir, &[]);
+    doc.set_style(
+        S0,
+        cr(1, 1, 3, 1),
+        &vg_doc::StylePatch {
+            italic: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    doc.set_numfmt(S0, cr(1, 2, 3, 2), "0.00").unwrap();
+    doc
+}
+
+fn assert_inherited(doc: &Document, row: u64) {
+    assert!(doc.cell_xf(S0, row, 1).italic, "B{} italic", row + 1);
+    assert!(!doc.cell_xf(S0, row, 0).italic, "A{} not italic", row + 1);
+    assert_eq!(
+        doc.cell_numfmt(S0, row, 2).as_deref(),
+        Some("0.00"),
+        "C{}",
+        row + 1
+    );
+}
+
+/// A full-width paste below the table keeps the table's formats on the new row; one undo.
+#[test]
+fn pasted_table_row_inherits_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = formatted_growing_book(dir.path());
+    doc.paste_external(
+        S0,
+        cr(4, 0, 4, 0),
+        Some("7\t8\t"),
+        None,
+        vg_doc::PasteMode::All,
+    )
+    .unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 4, 2));
+    assert_eq!(text(&doc, S0, 4, 1), "8");
+    assert_inherited(&doc, 4);
+    assert!(doc.undo());
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    assert!(!doc.cell_xf(S0, 4, 1).italic);
+    assert_eq!(
+        doc.cell_numfmt(S0, 4, 2).as_deref().unwrap_or("General"),
+        "General"
+    );
+    assert_eq!(text(&doc, S0, 4, 0), "");
+}
+
+/// Same for TSV paste, several rows, and a paste of cells that carry their own formats.
+#[test]
+fn paste_tsv_and_paste_all_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = formatted_growing_book(dir.path());
+    doc.paste_tsv(S0, (4, 0), "1\t2\t\n3\t4\t\n").unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 5, 2));
+    assert_inherited(&doc, 4);
+    assert_inherited(&doc, 5);
+    assert!(doc.undo());
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+
+    // Paste All of cells from the document brings its own formats: they win.
+    doc.set_style(
+        S0,
+        cr(0, 5, 0, 7),
+        &vg_doc::StylePatch {
+            bold: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    doc.set_cell(S0, 0, 5, "1").unwrap();
+    doc.set_cell(S0, 0, 6, "2").unwrap();
+    doc.set_cell(S0, 0, 7, "3").unwrap();
+    let clip = doc.copy(S0, cr(0, 5, 0, 7)).unwrap();
+    doc.paste(S0, cr(4, 0, 4, 0), &clip, vg_doc::PasteMode::All)
+        .unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 4, 2));
+    assert!(doc.cell_xf(S0, 4, 1).bold && !doc.cell_xf(S0, 4, 1).italic);
+    assert!(doc.undo());
+    // Paste Values from the document does not bring formats: the table's apply.
+    doc.paste(S0, cr(4, 0, 4, 0), &clip, vg_doc::PasteMode::Values)
+        .unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 4, 2));
+    assert_inherited(&doc, 4);
+    assert!(!doc.cell_xf(S0, 4, 1).bold);
+}
+
+/// Fill Down and a fill-handle drag past the table's edge.
+#[test]
+fn filled_table_rows_inherit_formats() {
+    use vg_doc::FillMode;
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = formatted_growing_book(dir.path());
+    doc.fill_down(S0, cr(3, 0, 5, 2)).unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 5, 2));
+    assert_inherited(&doc, 4);
+    assert_inherited(&doc, 5);
+    assert!(doc.undo());
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    assert!(!doc.cell_xf(S0, 4, 1).italic);
+    doc.fill_series(S0, cr(3, 0, 3, 2), cr(3, 0, 4, 2), FillMode::Copy)
+        .unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 4, 2));
+    assert_inherited(&doc, 4);
+}
+
+/// Typing below the table, and in the column to its right; each one undo step.
+#[test]
+fn typed_table_growth_inherits_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = formatted_growing_book(dir.path());
+    doc.set_cell(S0, 4, 0, "5").unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 4, 2));
+    assert_inherited(&doc, 4);
+    assert!(doc.undo());
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    assert!(!doc.cell_xf(S0, 4, 1).italic);
+    assert_eq!(text(&doc, S0, 4, 0), "");
+
+    // A new column takes the formats of the column to its left.
+    doc.set_cell(S0, 0, 3, "Extra").unwrap();
+    settle(&mut doc);
+    assert_eq!(sales_range(&doc), (0, 0, 3, 3));
+    assert_eq!(doc.cell_numfmt(S0, 2, 3).as_deref(), Some("0.00"));
+    assert!(doc.undo());
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    assert_eq!(
+        doc.cell_numfmt(S0, 2, 3).as_deref().unwrap_or("General"),
+        "General"
+    );
+}
+
+/// Dragging the fill handle of the last data row to the last sheet row grows the table over
+/// the whole sheet height (formats and calculated column included) in a few seconds.
+/// Timed; run in release: `cargo test --release -p vg-doc --test xlsx_recalc -- --ignored fill_series_to_last_row`.
+#[test]
+#[ignore = "timing run, release builds only"]
+fn fill_series_to_last_row_grows_table_fast() {
+    use vg_doc::FillMode;
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = formatted_growing_book(dir.path());
+    let last = 1_048_575;
+    let t0 = Instant::now();
+    doc.fill_series(S0, cr(3, 0, 3, 2), cr(3, 0, last, 2), FillMode::Copy)
+        .unwrap();
+    let fill = t0.elapsed();
+    assert_eq!(sales_range(&doc), (0, 0, last, 2));
+    assert_inherited(&doc, last);
+    eprintln!("fill_series to row 1,048,576: {fill:?}");
+    let t1 = Instant::now();
+    assert!(doc.undo());
+    eprintln!("undo: {:?}", t1.elapsed());
+    assert_eq!(sales_range(&doc), (0, 0, 3, 2));
+    assert!(
+        fill < Duration::from_secs(3),
+        "fill took {fill:?} (budget 3 s)"
+    );
+}
