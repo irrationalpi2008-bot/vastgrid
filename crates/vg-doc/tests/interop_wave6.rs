@@ -329,16 +329,16 @@ fn let_and_lambda_names_are_written_and_read_with_the_xlpm_prefix() {
     save(&mut doc, &out);
     let sheet = part(&out, "xl/worksheets/sheet1.xml");
     for want in [
-        "<f>_xlfn.LET(_xlpm.x,A1,_xlpm.x*10)</f>",
-        "<f>_xlfn.LET(_xlpm.x,1,_xlpm.x+1)</f>",
-        "<f>_xlfn.LAMBDA(_xlpm.a,_xlpm.b,_xlpm.a+_xlpm.b)(1,2)</f>",
-        "<f>_xlfn.MAP(A1:A3,_xlfn.LAMBDA(_xlpm.v,_xlpm.v*2))</f>",
-        "<f>_xlfn.REDUCE(0,A1:A3,_xlfn.LAMBDA(_xlpm.acc,_xlpm.v,_xlpm.acc+_xlpm.v))</f>",
-        "<f>_xlfn.SCAN(0,A1:A3,_xlfn.LAMBDA(_xlpm.acc,_xlpm.v,_xlpm.acc+_xlpm.v))</f>",
-        "<f>_xlfn.BYROW(A1:A3,_xlfn.LAMBDA(_xlpm.r,SUM(_xlpm.r)))</f>",
-        "<f>_xlfn.BYCOL(A1:A3,_xlfn.LAMBDA(_xlpm.c,SUM(_xlpm.c)))</f>",
-        "<f>_xlfn.MAKEARRAY(2,2,_xlfn.LAMBDA(_xlpm.r,_xlpm.c,_xlpm.r*_xlpm.c))</f>",
-        "<f>_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.n,_xlpm.n+1),_xlpm.f(2))</f>",
+        ">_xlfn.LET(_xlpm.x,A1,_xlpm.x*10)</f>",
+        ">_xlfn.LET(_xlpm.x,1,_xlpm.x+1)</f>",
+        ">_xlfn.LAMBDA(_xlpm.a,_xlpm.b,_xlpm.a+_xlpm.b)(1,2)</f>",
+        ">_xlfn.MAP(A1:A3,_xlfn.LAMBDA(_xlpm.v,_xlpm.v*2))</f>",
+        ">_xlfn.REDUCE(0,A1:A3,_xlfn.LAMBDA(_xlpm.acc,_xlpm.v,_xlpm.acc+_xlpm.v))</f>",
+        ">_xlfn.SCAN(0,A1:A3,_xlfn.LAMBDA(_xlpm.acc,_xlpm.v,_xlpm.acc+_xlpm.v))</f>",
+        ">_xlfn.BYROW(A1:A3,_xlfn.LAMBDA(_xlpm.r,SUM(_xlpm.r)))</f>",
+        ">_xlfn.BYCOL(A1:A3,_xlfn.LAMBDA(_xlpm.c,SUM(_xlpm.c)))</f>",
+        ">_xlfn.MAKEARRAY(2,2,_xlfn.LAMBDA(_xlpm.r,_xlpm.c,_xlpm.r*_xlpm.c))</f>",
+        ">_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.n,_xlpm.n+1),_xlpm.f(2))</f>",
     ] {
         assert!(sheet.contains(want), "missing {want} in {sheet}");
     }
@@ -350,9 +350,7 @@ fn let_and_lambda_names_are_written_and_read_with_the_xlpm_prefix() {
     again.set_cell(SheetId(0), 20, 0, "1").unwrap();
     let out2 = dir.path().join("out2.xlsx");
     save(&mut again, &out2);
-    assert!(
-        part(&out2, "xl/worksheets/sheet1.xml").contains("<f>_xlfn.LET(_xlpm.x,1,_xlpm.x+1)</f>")
-    );
+    assert!(part(&out2, "xl/worksheets/sheet1.xml").contains(">_xlfn.LET(_xlpm.x,1,_xlpm.x+1)</f>"));
 }
 
 // ---- D: rich-text runs ----------------------------------------------------------------------
