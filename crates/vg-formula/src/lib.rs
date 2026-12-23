@@ -5,7 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use vg_core::{
-    Cancel, CellProvider, CellRange, CellRef, DefinedName, ErrorKind, Registry, SheetId, Value,
+    Cancel, CellProvider, CellRange, CellRef, DefinedName, ErrorKind, ListObject, Registry,
+    SheetId, Value,
 };
 
 mod adjust;
@@ -18,9 +19,52 @@ mod parse;
 mod scalar_params;
 mod shift;
 mod spill_index;
+mod tables;
 
-pub use adjust::{adjust_name_refs, adjust_refs, RefEdit};
+pub use adjust::{
+    adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, ColumnEdit, RefEdit,
+};
 pub use parse::{MAX_ARGS, MAX_COL, MAX_FORMULA_LEN, MAX_NESTING, MAX_ROW, MAX_TREE_DEPTH};
+pub use tables::{TableArea, TableRef};
+
+/// Whether `e` has a structured reference (`Sales[Qty]`, `[@Qty]`).
+pub fn has_table_refs(e: &Expr) -> bool {
+    !tables::table_refs(e).is_empty()
+}
+
+/// Whether `e` reads an Excel table: it has a structured reference, or uses a name for
+/// which `reads_table` is true (a table name, or a defined name defined through one; checked
+/// case-insensitively by the caller). A name bound by LET or LAMBDA counts too: the answer
+/// errs on the side of yes.
+pub fn reads_tables(e: &Expr, reads_table: &dyn Fn(&str) -> bool) -> bool {
+    if has_table_refs(e) {
+        return true;
+    }
+    let mut st = vec![e];
+    while let Some(e) = st.pop() {
+        match e {
+            Expr::Name(n) if reads_table(n) => return true,
+            Expr::Call { name, args } => {
+                if reads_table(name) {
+                    return true;
+                }
+                st.extend(args.iter());
+            }
+            Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
+            Expr::Binary(_, a, b) => {
+                st.push(a);
+                st.push(b);
+            }
+            Expr::Array(rows) => st.extend(rows.iter().flatten()),
+            Expr::Invoke(f, args) => {
+                st.push(f);
+                st.extend(args.iter());
+            }
+            _ => {}
+        }
+    }
+    false
+}
 
 /// Intersection of two ranges.
 pub(crate) fn util_intersect(a: CellRange, b: CellRange) -> Option<CellRange> {
@@ -75,8 +119,7 @@ pub enum BinOp {
 /// A construct of a formula the engine cannot calculate ([`Engine::unsupported`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Unsupported {
-    /// The text does not parse (structured table references `Table1[Col]`, external workbook
-    /// references `[1]Sheet!A1`, ...).
+    /// The text does not parse (external workbook references `[1]Sheet!A1`, ...).
     Syntax,
     /// A name that is neither a LET/LAMBDA name nor a workbook defined name of the engine
     /// ([`Engine::set_names`]), or a defined name that refers to itself.
@@ -87,16 +130,19 @@ pub enum Unsupported {
     /// A 3D reference (`Sheet1:Sheet3!A1`, `Sheet1!A1:Sheet2!B2`) or a reference to a sheet
     /// the workbook does not have.
     Reference,
+    /// A structured reference to a table the engine does not know ([`Engine::set_tables`]).
+    Table,
 }
 
 impl Unsupported {
     /// Short description for messages ("defined names", ...).
     pub fn describe(self) -> &'static str {
         match self {
-            Unsupported::Syntax => "structured, external or other unsupported references",
+            Unsupported::Syntax => "external or other unsupported references",
             Unsupported::DefinedName => "undefined or circular names",
             Unsupported::Function => "unsupported functions",
             Unsupported::Reference => "3D or unresolvable sheet references",
+            Unsupported::Table => "references to unknown tables",
         }
     }
 }
@@ -152,6 +198,9 @@ pub enum Expr {
     Bool(bool),
     Err(ErrorKind),
     Ref(RefExpr),
+    /// A structured reference to an Excel table (`Sales[Amount]`, `[@Qty]`), resolved
+    /// against the engine's tables when evaluated; printed exactly as written.
+    Table(Box<TableRef>),
     /// A name as written: a LET/LAMBDA name, or `[name]` (brackets included) for an optional
     /// LAMBDA parameter.
     Name(String),
@@ -434,6 +483,14 @@ impl Engine {
     /// When the names change, every formula that mentions a name is recalculated.
     pub fn set_names(&mut self, names: &[DefinedName]) {
         self.inner.set_names(names)
+    }
+    /// Replaces the Excel tables structured references (`Sales[Amount]`, `[@Qty]`,
+    /// `Sales[#Totals]`) and bare table names (`SUM(Sales)`) refer to. Table and column names
+    /// are case-insensitive; see the `tables` module for the semantics of each specifier.
+    /// When the tables change, every formula with a structured reference or a name is
+    /// recalculated.
+    pub fn set_tables(&mut self, tables: &[ListObject]) {
+        self.inner.set_tables(tables)
     }
     /// Input cells of `range` changed: dirty their dependents (like [`Engine::mark_changed`]
     /// for every cell of the range, in one step).

@@ -64,6 +64,7 @@ fn rewrite(book: &XlsxBook, keep: Option<&KeptParts>) -> Vec<u8> {
             sheets: &refs,
             styles: &book.styles(),
             names: &[],
+            tables: &[],
             keep,
         },
         &WriteOptions::default(),
@@ -299,6 +300,7 @@ fn caller_can_drop_sheets_and_headers_block_carrying_over() {
             sheets: &feeds,
             styles: &StyleSheet::default(),
             names: &[],
+            tables: &[],
             keep: Some(&kept),
         },
         &WriteOptions::default(),
@@ -330,4 +332,83 @@ fn embedded_objects_are_reported() {
         .push(("xl/embeddings/oleObject1.bin".into(), b"x".to_vec()));
     let b = open_all(book.build());
     assert!(b.dropped_on_save().iter().any(|f| f == "1 embedded object"));
+}
+
+#[test]
+fn comments_and_an_excel_table_share_the_sheet_relationships() {
+    let b = open_all(commented(VML, ""));
+    let kept = b.kept_parts();
+    assert!(kept.has_comments(0));
+    let metas = b.sheets();
+    let src = b.sheet(0);
+    let feed = vg_xlsx::TableFeed::new(&*src, metas[0].name.clone());
+    let refs: Vec<&dyn vg_core::SheetFeed> = vec![&feed];
+    let table = vg_core::ListObject {
+        name: "T".into(),
+        sheet: vg_core::SheetId(0),
+        range: vg_core::CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 1,
+            c1: 1,
+        },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: ["7", "1"]
+            .iter()
+            .map(|n| vg_core::ListColumn {
+                name: n.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        auto_filter: true,
+        removed_columns: Vec::new(),
+        style: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.xlsx");
+    write_workbook(
+        &p,
+        &WriteBook {
+            sheets: &refs,
+            styles: &b.styles(),
+            names: &[],
+            tables: std::slice::from_ref(&table),
+            keep: Some(&kept),
+        },
+        &WriteOptions::default(),
+        &Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+    let out = std::fs::read(&p).unwrap();
+    let s1 = part(&out, "xl/worksheets/sheet1.xml");
+    // CT_Worksheet order: legacyDrawing before tableParts, each with its own relationship.
+    let (ld, tp) = (
+        s1.find(r#"<legacyDrawing r:id="rId1"/>"#).unwrap(),
+        s1.find(r#"<tablePart r:id="rId3"/>"#).unwrap(),
+    );
+    assert!(ld < tp, "{s1}");
+    let rels = part(&out, "xl/worksheets/_rels/sheet1.xml.rels");
+    for want in [
+        r#"Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing""#,
+        r#"Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments""#,
+        r#"Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table""#,
+    ] {
+        assert!(rels.contains(want), "{rels}");
+    }
+    let ct = part(&out, "[Content_Types].xml");
+    assert_eq!(ct.matches("/xl/tables/table1.xml").count(), 1, "{ct}");
+    assert_eq!(ct.matches("/xl/comments1.xml").count(), 1, "{ct}");
+    // Both read back.
+    let b2 = open_all(out);
+    assert!(b2.kept_parts().has_comments(0));
+    let t = b2.tables();
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0], table);
+    assert!(
+        !b2.dropped_on_save().iter().any(|f| f.contains("table")),
+        "{:?}",
+        b2.dropped_on_save()
+    );
 }

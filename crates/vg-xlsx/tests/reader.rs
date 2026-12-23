@@ -347,14 +347,18 @@ fn dropped_features_are_reported() {
         "xl/pivotCache/pivotCacheDefinition1.xml",
         "xl/comments1.xml",
         "xl/externalLinks/externalLink1.xml",
-        "xl/tables/table1.xml",
         "xl/media/image1.png",
     ] {
         book.extra_parts.push((p.to_string(), b"<x/>".to_vec()));
     }
+    // Excel tables are kept, except those fed by a data connection.
+    book.extra_parts.push((
+        "xl/tables/table1.xml".to_string(),
+        br#"<table id="1" name="Q" displayName="Q" ref="A1:B3" tableType="queryTable"><tableColumns count="2"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/></tableColumns></table>"#.to_vec(),
+    ));
     book.sheet_rels.push((
         0,
-        format!(r#"<Relationship Id="rId1" Type="{NS_R}/drawing" Target="../drawings/drawing1.xml"/><Relationship Id="rId2" Type="{NS_R}/comments" Target="../comments1.xml"/>"#),
+        format!(r#"<Relationship Id="rId1" Type="{NS_R}/drawing" Target="../drawings/drawing1.xml"/><Relationship Id="rId2" Type="{NS_R}/comments" Target="../comments1.xml"/><Relationship Id="rId3" Type="{NS_R}/table" Target="../tables/table1.xml"/>"#),
     ));
     let b = open(book.build()).unwrap();
     let d = b.dropped_on_save();
@@ -363,7 +367,7 @@ fn dropped_features_are_reported() {
         "1 image",
         "1 pivot table",
         "1 external link",
-        "1 Excel table",
+        "query table 'Q' on Data",
         "comments on Data",
         "merged cells on Data",
         "data validation on Data",

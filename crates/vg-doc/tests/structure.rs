@@ -220,6 +220,7 @@ fn write_book(path: &std::path::Path) {
             sheets: &refs,
             styles: &StyleSheet::default(),
             names: &[],
+            tables: &[],
             keep: None,
         },
         &vg_xlsx::WriteOptions::default(),

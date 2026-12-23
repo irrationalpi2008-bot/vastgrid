@@ -49,6 +49,7 @@ fn run(input: &str, output: &str) -> vg_core::Result<()> {
     let refs: Vec<&dyn SheetFeed> = feeds.iter().map(|f| f as &dyn SheetFeed).collect();
     let styles = book.styles();
     let names = book.defined_names();
+    let list_objects = book.tables();
     let props = book.props();
     let opts = WriteOptions {
         date_system: props.date_system,
@@ -62,6 +63,7 @@ fn run(input: &str, output: &str) -> vg_core::Result<()> {
             sheets: &refs,
             styles: &styles,
             names: &names,
+            tables: &list_objects,
             keep: Some(&kept),
         },
         &opts,

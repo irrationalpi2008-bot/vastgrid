@@ -256,11 +256,12 @@ impl Ev<'_> {
     }
 
     /// Value of a bare name: a LET/LAMBDA binding in scope, else a workbook defined name,
-    /// else #NAME?. A name bound to a lambda is `#CALC!` when used as a value.
+    /// else the data body of the table of that name, else #NAME?. A name bound to a lambda is
+    /// `#CALC!` when used as a value.
     pub(crate) fn name_value(&self, name: &str, sc: bool) -> R {
         match self.lookup(name).or_else(|| self.defined_name(name, sc)) {
             Some(b) => to_r(b),
-            None => R::V(err(ErrorKind::Name)),
+            None => self.table_name(name).unwrap_or(R::V(err(ErrorKind::Name))),
         }
     }
 
@@ -328,6 +329,10 @@ impl Ev<'_> {
             Expr::Name(n) => match self.lookup(n).or_else(|| self.defined_name(n, sc)) {
                 Some(b) => b,
                 None => {
+                    // A bare table name: its data body (`LET(x, Sales, ROWS(x))`).
+                    if let Some(r) = self.table_name(n) {
+                        return Bound::Val(r);
+                    }
                     // Eta-reduced worksheet function: `BYROW(A1:C3, SUM)`.
                     let up = bare(n).to_ascii_uppercase();
                     if self.reg.get(&up).is_some() {
@@ -1131,7 +1136,9 @@ mod tests {
         assert_eq!(ev("LAMBDA([A1],1)()"), e(ErrorKind::Value));
         assert_eq!(ev("LAMBDA([x],[_xlpm.x],1)()"), e(ErrorKind::Value));
         assert_eq!(ev("LET([x],1,2)"), e(ErrorKind::Value));
-        assert_eq!(ev("[x]"), e(ErrorKind::Name));
+        // Outside a LAMBDA's parameters `[x]` is a structured reference (here outside every
+        // table).
+        assert_eq!(ev("[x]"), e(ErrorKind::Ref));
         // Helpers accept a lambda whose extra parameters are optional.
         assert_eq!(ev("REDUCE(0,A1:A3,LAMBDA(a,b,[c],a+b))"), n(6.0));
         assert_eq!(ev("MAKEARRAY(1,1,LAMBDA(r,[c],[d],r))"), n(1.0));

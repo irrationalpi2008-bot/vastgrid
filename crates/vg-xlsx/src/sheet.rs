@@ -1236,7 +1236,7 @@ impl<'a> Parser<'a> {
             b"autoFilter" => self.feature("autofilter"),
             b"sheetProtection" | b"protectedRanges" => self.feature("sheet protection"),
             b"sparklineGroups" => self.feature("sparklines"),
-            b"tableParts" => self.feature("Excel tables"),
+            // Excel tables are read from their parts and written back (`crate::tables`).
             _ => {}
         }
         Ok(())

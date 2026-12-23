@@ -29,7 +29,24 @@
 //!   Unchanged source formulas keep reading through the maps, so a later save writes correct
 //!   formulas, and are re-registered in their new coordinates with the result they had
 //!   (`crate::undo::resync`);
-//! - workbook defined names are rewritten too.
+//! - workbook defined names are rewritten too;
+//! - Excel tables on the edited sheet move with their cells ([`adjust_tables`]): an insert
+//!   inside a table's body grows it (columns inserted inside get blank `ColumnN` columns), a
+//!   delete shrinks it and drops its deleted columns, and a delete covering a whole table
+//!   removes it. Structured references name tables and columns, not cells: only references to
+//!   a deleted column change, to `#REF!` as in Excel. The table remembers the deleted names
+//!   (`vg_core::ListObject::removed_columns`), so no formula is parsed for it: the engine
+//!   evaluates them to `#REF!`, and the formula bar and saving show them as `#REF!`
+//!   (`crate::shared::TableText`). References to a table deleted whole are left as they are
+//!   and evaluate to `#REF!`. The engine gets the new tables and recalculates the formulas
+//!   whose references resolve differently. Typing over a table's header cell renames the
+//!   column the same way, keeping the old name as an alias (`Document::header_followup`) While an earlier or
+//!   deleted name is held this way (until the file is saved and reopened, which rewrites the
+//!   text), a header edit giving another column that name gets a number instead (`Qty2`,
+//!   shown in the cell), so references written with it never silently change meaning.
+//!   Everything that shows or hands out formula text (formula bar, find/replace in
+//!   formulas, copy) and saving read it with the current names; edits inside the session
+//!   (fill, moves) may keep the earlier names, which still resolve.
 //!
 //! A formula that cannot be parsed and is affected (on the edited sheet, or mentioning it)
 //! makes the edit fail with a message naming the cell, rather than being left silently wrong.
@@ -62,6 +79,7 @@
 //! - Inserted rows and columns are blank and unformatted (Excel copies the formatting of the
 //!   row above / column to the left; not done here). Whole-column number formats move with
 //!   their columns.
+//! - Deleting a table's header or totals row, or all its data rows, without the rest of it.
 //! - Running or finished-but-undelivered searches, statistics and find/replace jobs are
 //!   cancelled (their results would be in the old coordinates).
 use crate::backend::SourceKind;
@@ -75,8 +93,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use vg_core::{Cancel, CellRange, CellRef, Col, DefinedName, Row, SheetId, TableSource, Value};
-use vg_formula::{Axis, Expr, ParseCtx, RefKind};
+use vg_core::{
+    Cancel, CellRange, CellRef, Col, DefinedName, ListObject, Row, SheetId, TableSource, Value,
+};
+use vg_formula::{Axis, ColumnEdit, Expr, ParseCtx, RefKind};
 
 /// Largest source (rows x columns of one sheet) scanned for stored formulas; sources that may
 /// store formulas and are larger refuse structural edits.
@@ -179,6 +199,7 @@ impl Document {
                 )));
             }
         }
+        let tables = adjust_tables(&self.tables, sheet, ax)?.map(|new| (self.tables.clone(), new));
         let src_formulas = self.source_formulas(&sheets, &snaps)?;
         let mut budget = MAX_CELL_OP;
         let mut deltas = Vec::new();
@@ -202,6 +223,7 @@ impl Document {
         let cmd = Command::Structure(Arc::new(StructureChange {
             sheets: deltas,
             names: defined,
+            tables,
         }));
         self.apply(&cmd, true);
         self.after_apply(&cmd, true);
@@ -209,9 +231,184 @@ impl Document {
         Ok(())
     }
 
+    /// Follows an edit of table header cells (`cmd`, just applied): when the header row of a
+    /// table now names its columns differently (see `vg_core::ListObject::header_names`),
+    /// the columns are renamed, as Excel does. A typed name another column has gets a number
+    /// (`Price2`), as does a name another column has or had in this session (even one it
+    /// gives up in the same edit), and an emptied header cell names its column `ColumnN`;
+    /// the cell then shows that name. A formula typed into a header cell is replaced by its
+    /// result as static text, as in Excel (an empty result by the formula's text). Only
+    /// changes of what a cell holds count, not of its format. Returns the applied change (recorded with `cmd` as one undo step), None
+    /// when no column name changes.
+    ///
+    /// Only the tables change: a renamed column keeps its old names as aliases, so formulas
+    /// written with them still mean it (the engine resolves them; nothing is recalculated)
+    /// and they are rewritten when shown or saved (`shared::TableText`). This costs nothing
+    /// per formula and needs no formula scan.
+    pub(crate) fn header_followup(&mut self, cmd: &Command) -> Option<Command> {
+        if self.tables.is_empty() {
+            return None;
+        }
+        let mut touched: Vec<(SheetId, CellRange)> = Vec::new();
+        touched_ranges(cmd, &mut touched);
+        let mut new_tables = self.tables.clone();
+        let mut changed = false;
+        // Header cells to show their column's name: (sheet, cell, name).
+        let mut shown: Vec<(SheetId, Key, String)> = Vec::new();
+        for t in new_tables.iter_mut().filter(|t| t.header_rows > 0) {
+            let header = CellRange {
+                r1: t.range.r0,
+                ..t.range
+            };
+            let hits: Vec<CellRange> = touched
+                .iter()
+                .filter(|(s, _)| *s == t.sheet)
+                .filter_map(|(_, r)| {
+                    let x = CellRange {
+                        r0: r.r0.max(header.r0),
+                        c0: r.c0.max(header.c0),
+                        r1: r.r1.min(header.r1),
+                        c1: r.c1.min(header.c1),
+                    };
+                    (x.r0 <= x.r1 && x.c0 <= x.c1).then_some(x)
+                })
+                .collect();
+            if hits.is_empty() {
+                continue;
+            }
+            let Some(sh) = self.shared.sheet(t.sheet) else {
+                continue;
+            };
+            let data = sh.data();
+            let n = t.columns.len() as Col;
+            let cell = |i: Col| CellRef {
+                row: t.range.r0,
+                col: t.range.c0 + i,
+            };
+            let edited: Vec<bool> = (0..n)
+                .map(|i| hits.iter().any(|r| r.contains(cell(i))))
+                .collect();
+            // A formula typed into a header cell becomes its result as static text, as in
+            // Excel (evaluated once, here); an empty result keeps the formula's text.
+            let typed_formula = |i: Col| {
+                let at = cell(i);
+                data.edit(at.row, at.col)
+                    .filter(|e| e.formula && edited[i as usize])
+                    .map(|e| e.input[1..].to_string())
+            };
+            let mut formulas = vec![false; n as usize];
+            let texts: Vec<Option<String>> = (0..n)
+                .map(|i| {
+                    let at = cell(i);
+                    let value = match typed_formula(i) {
+                        Some(f) => {
+                            formulas[i as usize] = true;
+                            let v = match self.shared.calc.lock() {
+                                Ok(mut calc) => {
+                                    let p = self.shared.provider();
+                                    calc.f.ensure(&p, t.sheet, at)
+                                }
+                                Err(_) => Value::Empty,
+                            };
+                            match v {
+                                Value::Empty => Value::Text(f.as_str().into()),
+                                Value::Text(s) if s.is_empty() => Value::Text(f.as_str().into()),
+                                Value::Error(e) => Value::Text(e.as_str().into()),
+                                v => v,
+                            }
+                        }
+                        None => data.value(at.row, at.col),
+                    };
+                    match value {
+                        Value::Text(s) if !s.is_empty() => Some(s.to_string()),
+                        Value::Number(x) => Some(vg_core::header_number_text(x)),
+                        Value::Bool(b) => Some((if b { "TRUE" } else { "FALSE" }).to_string()),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let names = t.header_names(&texts, &edited);
+            for (i, (c, name)) in t.columns.iter_mut().zip(names).enumerate() {
+                if edited[i] && (formulas[i] || texts[i].as_deref() != Some(name.as_str())) {
+                    let at = cell(i as Col);
+                    shown.push((t.sheet, (at.row, at.col), name.clone()));
+                }
+                if c.name != name {
+                    let old = std::mem::replace(&mut c.name, name);
+                    if !c.aliases.iter().any(|a| a.eq_ignore_ascii_case(&old)) {
+                        c.aliases.push(old);
+                    }
+                    changed = true;
+                }
+            }
+            // A name a column has now means that column only.
+            let current: FxHashSet<String> =
+                t.columns.iter().map(|c| c.name.to_uppercase()).collect();
+            for c in &mut t.columns {
+                c.aliases.retain(|a| !current.contains(&a.to_uppercase()));
+            }
+            t.removed_columns
+                .retain(|r| !current.contains(&r.to_uppercase()));
+        }
+        if !changed && shown.is_empty() {
+            return None;
+        }
+        let mut cmds = Vec::new();
+        for sheet in shown
+            .iter()
+            .map(|x| x.0)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let data = self.shared.sheet(sheet)?.data();
+            let changes = shown
+                .iter()
+                .filter(|x| x.0 == sheet)
+                .map(|(_, k, name)| {
+                    let plain = matches!(
+                        self.shared.backend.parse_entry(name, self.shared.date_system()),
+                        vg_numfmt::Entry::Text(ref t) if t == name
+                    );
+                    let fmt = data.overlay.fmt.get(k).cloned();
+                    crate::undo::Change {
+                        key: *k,
+                        old: data.edit(k.0, k.1).cloned(),
+                        new: Some(CellEdit {
+                            input: if plain {
+                                name.as_str().into()
+                            } else {
+                                format!("'{name}").into()
+                            },
+                            value: Value::Text(name.as_str().into()),
+                            formula: false,
+                        }),
+                        old_fmt: fmt.clone(),
+                        new_fmt: fmt,
+                    }
+                })
+                .collect();
+            cmds.push(Command::Cells {
+                sheet,
+                changes,
+                appended: (data.overlay.appended, data.overlay.appended),
+            });
+        }
+        if changed {
+            cmds.push(Command::Structure(Arc::new(StructureChange {
+                sheets: Vec::new(),
+                names: None,
+                tables: Some((self.tables.clone(), new_tables)),
+            })));
+        }
+        let change = Command::Group(cmds);
+        self.apply(&change, true);
+        self.after_apply(&change, true);
+        Some(change)
+    }
+
     /// Document-level follow-up of applying `cmd` (do, undo or redo): structural edits swap the
-    /// defined names, cancel jobs whose results are in the old coordinates (running or finished
-    /// but not yet delivered) and clear the sort/filter of the edited sheet.
+    /// defined names and the Excel tables, cancel jobs whose results are in the old coordinates
+    /// (running or finished but not yet delivered) and clear the sort/filter of the edited
+    /// sheet.
     pub(crate) fn after_apply(&mut self, cmd: &Command, forward: bool) {
         match cmd {
             Command::Group(v) => {
@@ -231,6 +428,17 @@ impl Document {
                         }
                         self.recalc.kick();
                     }
+                }
+                if let Some((before, after)) = &ch.tables {
+                    // The engine already has them (`apply_change`).
+                    self.tables = if forward { after } else { before }.clone();
+                    self.tables_changed();
+                    self.recalc.kick();
+                }
+                // Only moved cells make results in document coordinates stale (renaming a
+                // table column moves nothing).
+                if ch.sheets.iter().all(|d| d.shift.is_none()) {
+                    return;
                 }
                 for k in COORD_JOBS {
                     self.supersede(k);
@@ -316,7 +524,7 @@ impl Document {
     }
 
     /// Formulas stored in the workbook that this version cannot calculate (undefined or
-    /// circular names, functions it does not implement, 3D, structured or external
+    /// circular names, unknown tables, functions it does not implement, 3D or external
     /// references): they keep showing the values saved in the file and are not recalculated
     /// when their inputs change. One message per sheet and reason, e.g. "Sheet1: 3 formulas
     /// use unsupported functions ...". Known once [`Document::source_formulas_ready`] (empty
@@ -746,6 +954,8 @@ pub struct StructureChange {
     pub sheets: Vec<SheetDelta>,
     /// Workbook defined names (before, after) when any of them was rewritten.
     pub names: Option<(Vec<DefinedName>, Vec<DefinedName>)>,
+    /// Excel tables (before, after) when the edit moved, resized or removed any of them.
+    pub tables: Option<(Vec<ListObject>, Vec<ListObject>)>,
 }
 
 impl PartialEq for StructureChange {
@@ -861,6 +1071,11 @@ pub(crate) fn apply_change(doc: &DocShared, ch: &StructureChange, forward: bool)
         let Ok(mut calc) = doc.calc.lock() else {
             return;
         };
+        if let Some((before, after)) = &ch.tables {
+            // Before re-registering the moved formulas: structured references resolve against
+            // the new table ranges (the document's copy is swapped in `Document::after_apply`).
+            calc.f.set_tables(if forward { after } else { before });
+        }
         for d in &ch.sheets {
             let Some(sh) = doc.sheet(d.sheet) else {
                 continue;
@@ -980,7 +1195,7 @@ impl SheetJob<'_> {
         self.id == self.target
     }
 
-    /// Whether a formula of this sheet can be affected at all (textual filter).
+    /// Whether a formula of this sheet can be affected (textual filter).
     fn relevant(&self, text: &str) -> bool {
         self.edited()
             || self
@@ -1410,6 +1625,213 @@ fn rewrite_names(
         })
         .collect();
     changed.then_some(out)
+}
+
+/// Excel tables after the edit on sheet `target`, or None when none of them changes. A table
+/// below/right of an insert moves; one whose body an insert falls inside (after its first row
+/// or column) grows, gaining blank columns named `ColumnN` for an insert of columns. A delete
+/// shrinks the tables it cuts (dropping their deleted columns) and removes the ones it covers
+/// whole. Refused when it would delete a table's header or totals row, or all its data rows
+/// (Excel refuses those too).
+pub(crate) fn adjust_tables(
+    tables: &[ListObject],
+    target: SheetId,
+    ax: AxisEdit,
+) -> Result<Option<Vec<ListObject>>, DocError> {
+    let mut changed = false;
+    let mut out = Vec::with_capacity(tables.len());
+    for t in tables {
+        if t.sheet != target {
+            out.push(t.clone());
+            continue;
+        }
+        let (lo, hi) = if ax.rows {
+            (t.range.r0, t.range.r1)
+        } else {
+            (t.range.c0 as u64, t.range.c1 as u64)
+        };
+        let end = ax.at.saturating_add(ax.n - 1);
+        let mut nt = t.clone();
+        let (nlo, nhi) = if ax.insert {
+            if ax.at > hi {
+                out.push(nt);
+                continue;
+            }
+            let nlo = if ax.at <= lo { lo + ax.n } else { lo };
+            let nhi = hi + ax.n;
+            if nhi > ax.max() {
+                return Err(DocError::Unsupported(format!(
+                    "inserting {} {} would push table '{}' off the end of the sheet",
+                    ax.n,
+                    ax.what(),
+                    t.name
+                )));
+            }
+            if !ax.rows && ax.at > lo {
+                let pos = (ax.at - lo) as usize;
+                for i in 0..ax.n as usize {
+                    let name = fresh_column_name(&nt);
+                    let col = vg_core::ListColumn {
+                        name,
+                        ..Default::default()
+                    };
+                    nt.columns.insert((pos + i).min(nt.columns.len()), col);
+                }
+            }
+            (nlo, nhi)
+        } else {
+            if ax.at > hi {
+                out.push(nt);
+                continue;
+            }
+            if ax.at <= lo && end >= hi {
+                // The whole table goes.
+                changed = true;
+                continue;
+            }
+            let gone = |i: u64| i >= ax.at && i <= end;
+            if ax.rows {
+                let header = t.header_rows > 0 && gone(t.range.r0);
+                let totals = t.totals_rows > 0 && gone(t.range.r1);
+                if header || totals {
+                    return Err(DocError::Unsupported(format!(
+                        "deleting these rows would delete the {} row of table '{}'; delete the \
+                         whole table or other rows",
+                        if header { "header" } else { "totals" },
+                        t.name
+                    )));
+                }
+                if let Some((d0, d1)) = t.data_rows() {
+                    if ax.at <= d0 && end >= d1 {
+                        return Err(DocError::Unsupported(format!(
+                            "deleting these rows would delete every data row of table '{}'",
+                            t.name
+                        )));
+                    }
+                }
+            } else if end >= lo {
+                // The delete reaches into the table (one entirely left of it only moves it).
+                let first = (ax.at.max(lo) - lo) as usize;
+                let last = (end.min(hi) - lo) as usize;
+                if first <= last && last < nt.columns.len() {
+                    // References to a deleted column (by any of its names) are #REF! now.
+                    let gone: Vec<vg_core::ListColumn> = nt.columns.drain(first..=last).collect();
+                    for c in gone {
+                        nt.removed_columns.push(c.name);
+                        nt.removed_columns.extend(c.aliases);
+                    }
+                }
+            }
+            // Each bound moves up by the deleted indices before it (the first) or up to it (the
+            // last; `ax.at <= hi` here). A deleted first row/column leaves the next one first.
+            let below_lo = if lo <= ax.at {
+                0
+            } else {
+                end.min(lo - 1) - ax.at + 1
+            };
+            (lo - below_lo, hi - (end.min(hi) - ax.at + 1))
+        };
+        if ax.rows {
+            nt.range.r0 = nlo;
+            nt.range.r1 = nhi;
+        } else {
+            nt.range.c0 = nlo as Col;
+            nt.range.c1 = nhi as Col;
+        }
+        changed |= nt != *t;
+        out.push(nt);
+    }
+    Ok(changed.then_some(out))
+}
+
+/// The cell ranges an edit command writes, per sheet (structural edits excluded).
+fn touched_ranges(cmd: &Command, out: &mut Vec<(SheetId, CellRange)>) {
+    match cmd {
+        Command::Cells { sheet, changes, .. } => {
+            // Only what a cell holds names a column (not its number format).
+            out.extend(
+                changes
+                    .iter()
+                    .filter(|c| c.old != c.new)
+                    .map(|c| (*sheet, single(c.key))),
+            );
+        }
+        Command::Block { sheet, block, .. } => out.push((*sheet, block.range)),
+        Command::Group(v) => v.iter().for_each(|c| touched_ranges(c, out)),
+        Command::ColFmt { .. } | Command::Structure(_) => {}
+    }
+}
+
+/// Rewrites the structured references of defined names for `cols` (in place; a definition
+/// that cannot be parsed keeps its text).
+pub(crate) fn rewrite_name_columns(
+    defined: &mut [DefinedName],
+    sheet_names: &[String],
+    cols: &[ColumnEdit],
+) {
+    if cols.is_empty() {
+        return;
+    }
+    for d in defined {
+        let (eq, body) = match d.refers_to.strip_prefix('=') {
+            Some(b) => ("=", b),
+            None => ("", d.refers_to.as_str()),
+        };
+        let pctx = ParseCtx {
+            sheet: d.scope.unwrap_or(SheetId(u32::MAX)),
+            sheet_names: sheet_names.to_vec(),
+        };
+        if let Ok(Some(t)) = vg_formula::adjust_table_columns(body, &pctx, None, cols) {
+            d.refers_to = format!("{eq}{t}");
+        }
+    }
+}
+
+/// Rewrites the calculated-column and totals-row formulas of `tables` for `cols`.
+pub(crate) fn rewrite_table_formulas(
+    tables: &mut [ListObject],
+    sheet_names: &[String],
+    cols: &[ColumnEdit],
+) {
+    if cols.is_empty() {
+        return;
+    }
+    for t in tables.iter_mut() {
+        let pctx = ParseCtx {
+            sheet: t.sheet,
+            sheet_names: sheet_names.to_vec(),
+        };
+        let name = t.name.clone();
+        for c in &mut t.columns {
+            for f in [&mut c.formula, &mut c.totals_formula]
+                .into_iter()
+                .flatten()
+            {
+                let body = f.strip_prefix('=').unwrap_or(f);
+                if let Ok(Some(new)) =
+                    vg_formula::adjust_table_columns(body, &pctx, Some(&name), cols)
+                {
+                    *f = new;
+                }
+            }
+        }
+    }
+}
+
+/// `ColumnN` with the smallest N not naming a column of `t` yet, nor having named one
+/// (ignoring case): references written with an earlier name keep meaning what they did.
+fn fresh_column_name(t: &ListObject) -> String {
+    let taken = |n: &str| {
+        t.columns
+            .iter()
+            .flat_map(|c| std::iter::once(&c.name).chain(&c.aliases))
+            .chain(&t.removed_columns)
+            .any(|x| x.eq_ignore_ascii_case(n))
+    };
+    (1..)
+        .map(|k| format!("Column{k}"))
+        .find(|n| !taken(n))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

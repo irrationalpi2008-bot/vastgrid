@@ -47,7 +47,7 @@
 //!   (`sml.xsd`, `opc-contentTypes.xsd`, `opc-relationships.xsd`, ...), which the maintainer's
 //!   conformance workflow downloads; it exits non-zero on the first invalid part.
 use std::path::{Path, PathBuf};
-use vg_core::{Cancel, DateSystem, DefinedName, Result, SheetFeed, StyleSheet};
+use vg_core::{Cancel, DateSystem, DefinedName, ListObject, Result, SheetFeed, StyleSheet};
 
 mod book;
 mod budget;
@@ -60,6 +60,7 @@ mod sheet;
 mod shift;
 mod sst;
 mod store;
+mod tables;
 mod util;
 mod writer;
 mod zipout;
@@ -69,6 +70,11 @@ pub use keep::{KeptComments, KeptParts, KeptSheet};
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
 pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};
+
+/// Whether two ranges share a cell.
+pub(crate) fn tables_overlap(a: vg_core::CellRange, b: vg_core::CellRange) -> bool {
+    a.r0 <= b.r1 && b.r0 <= a.r1 && a.c0 <= b.c1 && b.c0 <= a.c1
+}
 
 /// Default value of [`ReadOptions::memory_budget`]: 2 GiB.
 ///
@@ -169,6 +175,12 @@ pub struct WriteBook<'a> {
     pub sheets: &'a [&'a dyn SheetFeed],
     pub styles: &'a StyleSheet,
     pub names: &'a [DefinedName],
+    /// Excel tables to write; `ListObject::sheet` indexes `sheets`, rows count from the first
+    /// row written for that feed (its `header()` row, if any). A table header cell is written
+    /// as text (empty ones take the column's name) and the column names follow those texts,
+    /// as Excel requires. Tables that do not fit the first part of their sheet, overlap an
+    /// earlier one or repeat a name are left out with a warning.
+    pub tables: &'a [ListObject],
     /// Comments and conditional formats of the opened file to carry over
     /// ([`XlsxBook::kept_parts`], filtered by the caller for sheets it changed structurally);
     /// indexed like `sheets`. `None` writes none. A sheet whose feed has a header row, and the
