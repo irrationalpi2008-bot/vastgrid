@@ -1157,22 +1157,45 @@ fn f_amorlinc(c: &CallCtx<'_>, args: &[Arg]) -> Value {
     })
 }
 
-/// Shared inputs of ODDLPRICE / ODDLYIELD: the odd last coupon period measured in coupon periods
-/// (`dc` = last interest -> maturity, `dsc` = settlement -> maturity, `a` = last interest ->
-/// settlement), as year fractions times the frequency.
+/// Shared inputs of ODDLPRICE / ODDLYIELD, as in Excel's documentation: the odd last period is
+/// cut into quasi-coupon periods counted forward from `last_interest` (the last one is cut short
+/// at maturity). Each is measured against its normal length `NLi` (the actual length for basis 1,
+/// else `360/freq`, or `365/freq` for basis 3). Returns `(Σ DCi/NLi, Σ DSCi/NLi, Σ Ai/NLi, freq)`
+/// with `DCi` the days of period `i` up to maturity, `DSCi` the days of it after settlement and
+/// `Ai` the days of it before settlement.
 fn oddl_terms(c: &CallCtx<'_>, v: &[Value]) -> R<(f64, f64, f64, f64)> {
     let settle = date(c, &v[0])?;
     let mat = date(c, &v[1])?;
     let last = date(c, &v[2])?;
-    let freq = freq_check(nv(v, 6)?)? as f64;
+    let fq = freq_check(nv(v, 6)?)?;
     let basis = basis_check(if v.len() > 7 { nv(v, 7)? } else { 0.0 })?;
     guard(last < settle && settle < mat, Num)?;
-    Ok((
-        year_frac(last, mat, basis)? * freq,
-        year_frac(settle, mat, basis)? * freq,
-        year_frac(last, settle, basis)? * freq,
-        freq,
-    ))
+    let anchor = day_to_civil(last).ok_or(Num)?;
+    let eom = anchor.d == days_in_month(anchor.y, anchor.m);
+    let step = 12 / fq;
+    let (mut dc, mut dsc, mut a) = (0.0, 0.0, 0.0);
+    let mut lo = last;
+    let mut i = 0;
+    while lo < mat {
+        i += 1;
+        guard(i <= 100_000, Num)?;
+        let hi = shift_months(anchor, i * step, eom);
+        let nl = match basis {
+            1 => (hi - lo) as f64,
+            3 => 365.0 / fq as f64,
+            _ => 360.0 / fq as f64,
+        };
+        let end = hi.min(mat);
+        dc += days_between(lo, end, basis)? / nl;
+        if settle > lo {
+            a += days_between(lo, settle.min(end), basis)? / nl;
+        }
+        if settle < end {
+            dsc += days_between(settle.max(lo), end, basis)? / nl;
+        }
+        lo = hi;
+    }
+    Ok((dc, dsc, a, fq as f64))
 }
 
 /// ODDLPRICE(settlement, maturity, last_interest, rate, yld, redemption, frequency, [basis]).
@@ -1902,6 +1925,38 @@ mod tests {
         );
         let y = oddl("ODDLYIELD", 99.875);
         assert!(matches!(y, Value::Number(_)));
+        // Basis 1 with an odd last period longer than one coupon period (quasi-coupon sum):
+        // DC = 1.33333, A = 0.62842, DSC = 0.70492 => 99.87917.
+        let oddl_b = |f: &str, x: f64, basis: f64| {
+            m.call(
+                f,
+                &[
+                    d(2008, 2, 7),
+                    d(2008, 6, 15),
+                    d(2007, 10, 15),
+                    n(0.0375),
+                    n(x),
+                    n(100.0),
+                    n(2.0),
+                    n(basis),
+                ],
+            )
+        };
+        close(oddl_b("ODDLPRICE", 0.0405, 1.0), 99.87917, 1e-5);
+        // Every basis: ODDLYIELD inverts ODDLPRICE, and the price falls as the yield rises.
+        for basis in 0..=4 {
+            let basis = basis as f64;
+            let Value::Number(p) = oddl_b("ODDLPRICE", 0.0405, basis) else {
+                panic!("basis {basis}")
+            };
+            assert!((99.8..100.0).contains(&p), "basis {basis}: {p}");
+            close(oddl_b("ODDLYIELD", p, basis), 0.0405, 1e-9);
+            let Value::Number(hi) = oddl_b("ODDLPRICE", 0.06, basis) else {
+                panic!()
+            };
+            assert!(hi < p);
+        }
+        assert_eq!(oddl_b("ODDLPRICE", 0.0405, 5.0), ve(ErrorKind::Num));
         assert_eq!(
             m.call(
                 "ODDLPRICE",

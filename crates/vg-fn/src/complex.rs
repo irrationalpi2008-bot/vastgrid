@@ -112,7 +112,11 @@ fn parse_real(s: &str) -> R<f64> {
     {
         return Err(Num);
     }
-    s.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or(Num)
+    s.parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite())
+        .map(|x| x + 0.0) // -0 => +0
+        .ok_or(Num)
 }
 
 /// Coefficient of the imaginary unit: `""`, `"+"` and `"-"` are ±1.
@@ -302,6 +306,9 @@ fn cosh(z: Cx) -> Cx {
 
 fn f_complex(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     lifted(c, a, &|v| {
+        if matches!(v[0], Value::Bool(_)) || matches!(v[1], Value::Bool(_)) {
+            return Err(VErr);
+        }
         let re = to_num(&v[0])?;
         let im = to_num(&v[1])?;
         let suf = match v.get(2) {
@@ -385,28 +392,6 @@ fn f_improduct(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     })
 }
 
-/// `z^n` by repeated squaring for integer `n` (exact for small Gaussian integers, unlike the
-/// polar form); `None` when `n` is not an integer of moderate size.
-fn int_power(z: Cx, n: f64) -> Option<Cx> {
-    if n.fract() != 0.0 || n.abs() > 1024.0 {
-        return None;
-    }
-    let mul = |p: Cx, q: Cx| Cx::new(p.re * q.re - p.im * q.im, p.re * q.im + p.im * q.re);
-    let (mut base, mut acc, mut k) = (z, ONE, n.abs() as u32);
-    while k > 0 {
-        if k & 1 == 1 {
-            acc = mul(acc, base);
-        }
-        base = mul(base, base);
-        k >>= 1;
-    }
-    if n < 0.0 {
-        div(ONE, acc).ok()
-    } else {
-        Some(acc)
-    }
-}
-
 fn f_impower(c: &CallCtx<'_>, a: &[Arg]) -> Value {
     lifted(c, a, &|v| {
         let z = parse_val(&v[0])?;
@@ -421,11 +406,11 @@ fn f_impower(c: &CallCtx<'_>, a: &[Arg]) -> Value {
                 return Err(Num);
             }
         } else {
-            int_power(z, n).unwrap_or_else(|| {
-                let m = libm::pow(abs(z), n);
-                let t = libm::atan2(z.im, z.re) * n;
-                Cx::new(m * libm::cos(t), m * libm::sin(t))
-            })
+            // Polar form for every exponent, integers included: this reproduces Excel's rounding
+            // noise (`IMPOWER("2+3i",3)` = `-46+9.00000000000001i`).
+            let m = libm::pow(abs(z), n);
+            let t = libm::atan2(z.im, z.re) * n;
+            Cx::new(m * libm::cos(t), m * libm::sin(t))
         };
         format(r.re, r.im, z.suf)
     })
@@ -470,6 +455,8 @@ mod tests {
         assert_eq!(m.call("COMPLEX", &[n(1.0), n(1.0), t("k")]), ve(Value));
         assert_eq!(m.call("COMPLEX", &[n(1.0), n(1.0), t("I")]), ve(Value));
         assert_eq!(m.call("COMPLEX", &[t("x"), n(1.0)]), ve(Value));
+        assert_eq!(m.call("COMPLEX", &[b(true), n(1.0)]), ve(Value));
+        assert_eq!(m.call("COMPLEX", &[n(1.0), b(false)]), ve(Value));
     }
 
     #[test]
@@ -486,6 +473,8 @@ mod tests {
         assert_eq!(m.call("IMARGUMENT", &[n(0.0)]), ve(Div0));
         assert_eq!(s(&m, "IMCONJUGATE", &[t("3+4i")]), "3-4i");
         assert_eq!(s(&m, "IMCONJUGATE", &[t("-j")]), "j");
+        // A negative zero part is a plain zero: the argument of -1-0i is +pi.
+        assert_num(m.call("IMARGUMENT", &[t("-1-0i")]), std::f64::consts::PI);
     }
 
     #[test]
@@ -515,7 +504,15 @@ mod tests {
         assert_eq!(s(&m, "IMPRODUCT", &[t("3+4i"), t("5-3i")]), "27+11i");
         assert_eq!(s(&m, "IMPRODUCT", &[t("1+2i"), n(30.0)]), "30+60i");
         assert_eq!(s(&m, "IMDIV", &[t("-238+240i"), t("10+24i")]), "5+12i");
-        assert_eq!(s(&m, "IMPOWER", &[t("2+3i"), n(3.0)]), "-46+9i");
+        // The Excel documentation shows the polar-form rounding noise: -46+9.00000000000001i.
+        assert_eq!(
+            s(&m, "IMPOWER", &[t("2+3i"), n(3.0)]),
+            "-46+9.00000000000001i"
+        );
+        assert_eq!(
+            s(&m, "IMPOWER", &[t("i"), n(2.0)]),
+            "-1+1.22464679914735E-16i"
+        );
         assert_eq!(m.call("IMDIV", &[t("1+i"), n(0.0)]), ve(Num));
         assert_eq!(m.call("IMPOWER", &[n(0.0), n(0.0)]), ve(Num));
         assert_eq!(s(&m, "IMPOWER", &[n(0.0), n(2.0)]), "0");
