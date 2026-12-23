@@ -170,6 +170,7 @@ const TEXT: &[&str] = &[
     "FIND",
     "FINDB",
     "FIXED",
+    "HYPERLINK",
     "LEFT",
     "LEFTB",
     "LEN",

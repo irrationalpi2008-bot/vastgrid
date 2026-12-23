@@ -419,7 +419,7 @@ fn unsupported_follows_name_definitions() {
     let (mut e, p) = sales();
     e.set_names(&[
         name("Rate", "Sheet1!$C$1"),
-        name("Web", "HYPERLINK(\"x\")"),
+        name("Web", "WEBSERVICE(\"x\")"),
         name("Ext", "[1]Sheet1!$A$1"),
         name("Gone", "Missing!$A$1"),
         name("Broken", "Sheet1!#REF!"),
