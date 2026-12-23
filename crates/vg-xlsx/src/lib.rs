@@ -48,6 +48,7 @@ mod opc;
 mod reader;
 mod sheet;
 mod shift;
+mod sst;
 mod store;
 mod util;
 mod writer;
@@ -123,6 +124,13 @@ pub struct ReadOptions {
     /// conservative, so up to ~2 MiB of the budget may stay unused. The budget is per workbook
     /// and is released when it is dropped.
     pub memory_budget: Option<usize>,
+    /// sharedStrings.xml parts up to this many (uncompressed) bytes are parsed before the open
+    /// returns, so a corrupt one fails it and the memory budget's verdict is known to every
+    /// sheet. Bigger parts are parsed on a background thread while the first rows load (a sheet
+    /// waits for the strings it uses); then a corrupt part surfaces as a warning and as the load
+    /// error of the sheets that need the missing strings. Default 4 MiB; tuning knob for tests.
+    #[doc(hidden)]
+    pub sst_inline_limit: u64,
 }
 
 impl Default for ReadOptions {
@@ -131,6 +139,7 @@ impl Default for ReadOptions {
             max_cells: None,
             spill_dir: None,
             memory_budget: Some(DEFAULT_MEMORY_BUDGET),
+            sst_inline_limit: sst::DEFAULT_INLINE_LIMIT,
         }
     }
 }
