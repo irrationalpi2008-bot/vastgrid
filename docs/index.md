@@ -71,7 +71,11 @@ filtering, `PERCENTOF`), defined names, Excel tables and structured references, 
 an XLSX save drops unsupported content (comments, threaded comments, conditional formatting,
 data validation and hyperlinks are kept and follow inserted or deleted rows and columns), saving a
 sheet of more than 1,048,576 rows as several XLSX worksheets (with a confirmation naming the split,
-and the header row repeated on every part), and fallback fonts for CJK and emoji.
+and the header row repeated on every part), fallback fonts for CJK and emoji, and screen-reader support through AccessKit (VoiceOver, NVDA,
+JAWS, Orca): the grid is a table with the sheet's row and column counts, the visible cells carry
+their address, formatted value and selection state, the active cell also announces its formula,
+and column and row headers, the name box, formula bar, sheet tabs and dialogs are labelled. Only
+the visible cells publish nodes, so a sheet of millions of rows costs no more than a small one.
 
 Still open:
 - Removing links that no formula reads any more; external 3D references (`[1]Sheet1:Sheet3!A1`).
@@ -81,7 +85,8 @@ Still open:
 - Rejoining the worksheets of a split save when the file is reopened (each part opens as its own
   sheet); keeping formula references, defined names, comments and conditional formats correct
   across the parts of a split sheet (they are reported and left out today).
-- Native macOS menu bar; better screen-reader support; colour emoji.
+- Native macOS menu bar; colour emoji; screen-reader announcements of whole selected ranges
+  (the active cell is announced, other selected cells are only marked as selected).
 - Pivot table objects (kept from XLSX, editable) and charts.
 - Code-signed and notarized builds.
 

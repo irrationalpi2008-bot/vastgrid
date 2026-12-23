@@ -718,6 +718,9 @@ impl VastgridApp {
             .show(ctx, |ui| {
                 if let Some(svc) = &self.svc {
                     let rect = ui.available_rect_before_wrap();
+                    if let Some((c, _, text)) = &self.formula {
+                        self.grid.set_active_formula(*c, text);
+                    }
                     self.grid.show(ui, rect, svc, &pal, &mut self.actions);
                 } else {
                     self.empty_state(ui);
@@ -1874,6 +1877,7 @@ impl VastgridApp {
                         .desired_width(110.0)
                         .font(egui::TextStyle::Monospace),
                 );
+                crate::a11y::set_label(ctx, r.id, "Name box");
                 r.clone()
                     .on_hover_text("Name box: type a cell like B12 and press Enter");
                 if r.lost_focus() {
@@ -1898,7 +1902,8 @@ impl VastgridApp {
                 }
                 match editor {
                     Some(ed) => {
-                        ui.add(field(&mut ed.text, bar_id, width));
+                        let r = ui.add(field(&mut ed.text, bar_id, width));
+                        crate::a11y::set_label(ctx, r.id, "Formula bar");
                     }
                     None => {
                         // A reused buffer, refilled only when the text changes (no per-frame
@@ -1911,6 +1916,7 @@ impl VastgridApp {
                             formula_buf.push_str(fresh);
                         }
                         let r = ui.add_enabled(ready, field(formula_buf, bar_id, width));
+                        crate::a11y::set_label(ctx, r.id, "Formula bar");
                         if r.gained_focus() || r.changed() {
                             start_edit = Some((formula_buf.clone(), fresh.to_owned()));
                         }
@@ -2112,8 +2118,11 @@ impl VastgridApp {
         egui::TopBottomPanel::bottom("sheet-tabs").show(ctx, |ui| {
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    crate::a11y::set_tab_list(ctx, ui.id(), "Sheets");
                     for t in &tabs {
-                        if ui.selectable_label(t.id == active, &t.name).clicked() {
+                        let r = ui.selectable_label(t.id == active, &t.name);
+                        crate::a11y::set_tab(ctx, r.id, t.id == active);
+                        if r.clicked() {
                             chosen = Some(t.id);
                         }
                     }
