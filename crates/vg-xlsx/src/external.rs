@@ -78,7 +78,16 @@ pub(crate) fn read_links(pkg: &mut Package, parts: &[Option<String>]) -> Links {
             Some((xml, rels))
         });
         match loaded {
-            Some((xml, rels)) => {
+            Some((xml, mut rels)) => {
+                // `<externalBook r:id>` must point at a relationship: a link without its
+                // relationships part gets a placeholder one (an unknown target).
+                if rels.is_none() && book_rid(&xml).is_some() {
+                    out.warnings.push(format!(
+                        "external link {} has no target; it is saved with a placeholder one",
+                        i + 1
+                    ));
+                    rels = Some(Arc::from(PLACEHOLDER_RELS.as_bytes()));
+                }
                 let target = rels
                     .as_deref()
                     .map(|r| link_target(r, &xml))
@@ -89,14 +98,15 @@ pub(crate) fn read_links(pkg: &mut Package, parts: &[Option<String>]) -> Links {
             }
             None => {
                 out.warnings.push(format!(
-                    "external link {} could not be read (missing, too large or corrupt)",
+                    "external link {} could not be read (missing or too large); it is saved \
+                     as an empty link so the numbering of the others holds",
                     i + 1
                 ));
                 out.books.push(ExternalBook::default());
-                // Keep the numbering: an empty part stands in for the unreadable one.
+                // Keep the numbering: a schema-valid empty link stands in for it.
                 out.kept.push(KeptExternalLink {
                     part: Arc::from(EMPTY_LINK.as_bytes()),
-                    rels: None,
+                    rels: Some(Arc::from(PLACEHOLDER_RELS.as_bytes())),
                 });
             }
         }
@@ -104,30 +114,33 @@ pub(crate) fn read_links(pkg: &mut Package, parts: &[Option<String>]) -> Links {
     out
 }
 
-const EMPTY_LINK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><externalBook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetNames/></externalBook></externalLink>";
+/// A schema-valid link with no cached data (`r:id` and one sheet name are required) and the
+/// relationships part it needs.
+const EMPTY_LINK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<externalLink xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><externalBook r:id=\"rId1\"><sheetNames><sheetName val=\"Sheet1\"/></sheetNames></externalBook></externalLink>";
+const PLACEHOLDER_RELS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"unavailable.xlsx\" TargetMode=\"External\"/></Relationships>";
+
+/// The `r:id` of the link's `<externalBook>`.
+fn book_rid(link: &[u8]) -> Option<String> {
+    let mut x = quick_xml::Reader::from_reader(link);
+    let mut buf = Vec::new();
+    loop {
+        match x.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == b"externalBook" =>
+            {
+                return attr(&e, b"id");
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
 
 /// The `Target` of the relationship the link's `<externalBook r:id>` names (the first
 /// relationship when the id is missing).
 fn link_target(rels: &[u8], link: &[u8]) -> String {
-    let want = {
-        let mut x = quick_xml::Reader::from_reader(link);
-        let mut buf = Vec::new();
-        let mut id = None;
-        loop {
-            match x.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) | Ok(Event::Empty(e))
-                    if e.local_name().as_ref() == b"externalBook" =>
-                {
-                    id = attr(&e, b"id");
-                    break;
-                }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-            buf.clear();
-        }
-        id
-    };
+    let want = book_rid(link);
     let mut x = quick_xml::Reader::from_reader(rels);
     let mut buf = Vec::new();
     let mut first = None;

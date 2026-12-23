@@ -130,7 +130,7 @@ fn stored_external_formulas_show_cached_values_and_the_linked_file_name() {
         edit_text(&doc, 1, 0),
         "='C:\\data\\[Book2.xlsx]My Sheet'!A1&\"!\""
     );
-    assert_eq!(edit_text(&doc, 0, 3), "='C:\\data\\[Book2.xlsx]'!Rate*A1");
+    assert_eq!(edit_text(&doc, 0, 3), "='C:\\data\\Book2.xlsx'!Rate*A1");
     // They are registered with the engine, not left as unsupported.
     assert!(
         doc.formulas_not_recalculated().is_empty(),
@@ -235,4 +235,59 @@ fn save_keeps_links_and_writes_formulas_back_as_stored() {
     set(&mut again, S0, 0, 0, "8");
     expect(&mut again, S0, 0, 3, "2");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn the_formula_bar_text_of_a_name_in_a_linked_file_reads_back() {
+    let mut doc = open_ready(&fixture());
+    let shown = edit_text(&doc, 0, 3);
+    assert_eq!(shown, "='C:\\data\\Book2.xlsx'!Rate*A1");
+    // Confirming it unchanged stores the same formula (it used to stop parsing).
+    set(&mut doc, S0, 0, 3, &shown);
+    expect(&mut doc, S0, 0, 3, "1.25");
+    assert_eq!(edit_text(&doc, 0, 3), shown);
+}
+
+#[test]
+fn paste_turns_file_names_into_link_numbers_or_refuses_the_whole_paste() {
+    let mut doc = open_ready(&fixture());
+    doc.paste_tsv(
+        S0,
+        (3, 0),
+        "=[Book2.xlsx]Sheet1!A2\t=[book2.xlsx]Sheet1!A1+1",
+    )
+    .unwrap();
+    expect(&mut doc, S0, 3, 0, "20");
+    expect(&mut doc, S0, 3, 1, "11");
+    let dir = std::env::temp_dir().join(format!("vg-ext-p-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.xlsx");
+    save_xlsx(&mut doc, &out);
+    let sheet = String::from_utf8(raw(&out, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+    assert!(
+        sheet.contains("<f>[1]Sheet1!A2</f>") && sheet.contains("<f>[1]Sheet1!A1+1</f>"),
+        "{sheet}"
+    );
+    assert!(!sheet.contains("Book2.xlsx"), "{sheet}");
+    std::fs::remove_dir_all(&dir).ok();
+    // A file the workbook has no link to: nothing at all is pasted.
+    let before = text(&doc, S0, 5, 0);
+    let e = doc.paste_tsv(S0, (5, 0), "7\t=[Nope.xlsx]Sheet1!A1");
+    assert!(e.is_err());
+    assert_eq!(text(&doc, S0, 5, 0), before);
+}
+
+#[test]
+fn text_formatted_cells_keep_what_was_typed() {
+    let mut doc = open_ready(&fixture());
+    let cell = vg_core::CellRange {
+        r0: 3,
+        c0: 0,
+        r1: 3,
+        c1: 0,
+    };
+    doc.set_numfmt(S0, cell, "@").unwrap();
+    // No lookup, no error: the text stays as typed.
+    doc.set_cell(S0, 3, 0, "=[Nope.xlsx]Sheet1!A1").unwrap();
+    assert_eq!(edit_text(&doc, 3, 0), "=[Nope.xlsx]Sheet1!A1");
 }

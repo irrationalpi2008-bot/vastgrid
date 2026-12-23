@@ -645,9 +645,24 @@ impl Document {
 
     /// `input` with the linked files a formula names (`[Book2.xlsx]Sheet1!A1`) turned into
     /// the `[n]` of the existing link, the form formulas are stored in. Typing a formula never
-    /// creates a link: naming a file the workbook has no link to is an error.
-    fn with_link_numbers<'a>(&self, input: &'a str) -> Result<std::borrow::Cow<'a, str>, DocError> {
-        let Some(f) = input.strip_prefix('=').filter(|f| f.contains('[')) else {
+    /// creates a link: naming a file the workbook has no link to is an error. A cell
+    /// formatted as Text (`key`, logical) keeps what was typed.
+    fn with_link_numbers<'a>(
+        &self,
+        data: &overlay::LogicalTable,
+        key: Key,
+        input: &'a str,
+    ) -> Result<std::borrow::Cow<'a, str>, DocError> {
+        let text_cell = data
+            .overlay
+            .fmt
+            .get(&key)
+            .or_else(|| data.overlay.col_fmt.get(&key.1))
+            .is_some_and(|f| &**f == "@");
+        let Some(f) = input
+            .strip_prefix('=')
+            .filter(|f| !text_cell && (f.contains('[') || f.contains('!')))
+        else {
             return Ok(input.into());
         };
         let books = self.shared.externals();
@@ -666,13 +681,13 @@ impl Document {
         col: Col,
         input: &str,
     ) -> Result<(), DocError> {
-        let input = &*self.with_link_numbers(input)?;
         let sh = self.sheet(sheet)?;
         let (data, r, in_block) = {
             let st = sh.state.read().map_err(|_| poisoned())?;
             let r = st.logical_row(view_row);
             (st.data.clone(), r, st.block_at(r, col).is_some())
         };
+        let input = &*self.with_link_numbers(&data, (r, col), input)?;
         let appended = self.appended_for(&data, r)?;
         let (new, new_fmt) = self.make_edit(&data, (r, col), input, in_block);
         if let Some(e) = new.as_ref().filter(|e| e.formula) {
@@ -737,8 +752,10 @@ impl Document {
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
             for (line, &r) in grid.iter().zip(&rows) {
                 for (j, text) in line.iter().enumerate() {
-                    let text = &*self.with_link_numbers(text).unwrap_or_else(|_| text.into());
+                    // File-form names are turned into link numbers, or the paste is refused
+                    // as a whole (nothing has been applied yet).
                     let c = at.1 + j as Col;
+                    let text = &*self.with_link_numbers(&data, (r, c), text)?;
                     let in_block = blocks
                         .iter()
                         .any(|b| b.range.contains(CellRef { row: r, col: c }));

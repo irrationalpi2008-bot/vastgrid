@@ -61,6 +61,43 @@ fn raw(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
     Some(v)
 }
 
+fn part_or_none(bytes: &[u8], name: &str) -> Option<String> {
+    raw(bytes, name).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+#[test]
+fn a_link_without_relationships_gets_a_placeholder_target() {
+    let mut b = Book::new().sheet(
+        "S",
+        sheet_xml(r#"<row r="1"><c r="A1"><v>1</v></c></row>"#, ""),
+    );
+    b.defined_names =
+        r#"<externalReferences><externalReference r:id="rIdE1"/></externalReferences>"#.into();
+    b.extra_wb_rels = format!(
+        r#"<Relationship Id="rIdE1" Type="{NS_R}/externalLink" Target="externalLinks/externalLink1.xml"/>"#
+    );
+    b.extra_overrides = format!(
+        r#"<Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="{CT_LINK}"/>"#
+    );
+    b.extra_parts = vec![(
+        "xl/externalLinks/externalLink1.xml".into(),
+        LINK2.as_bytes().to_vec(),
+    )];
+    let book = open_all(b.build());
+    assert!(
+        book.warnings().iter().any(|w| w.contains("no target")),
+        "{:?}",
+        book.warnings()
+    );
+    let out = rewrite(&book);
+    let rels =
+        part_or_none(&out, "xl/externalLinks/_rels/externalLink1.xml.rels").expect("rels part");
+    assert!(
+        rels.contains("Id=\"rId1\"") && rels.contains("TargetMode=\"External\""),
+        "{rels}"
+    );
+}
+
 fn rewrite(book: &XlsxBook) -> Vec<u8> {
     let metas = book.sheets();
     let tables: Vec<_> = (0..metas.len()).map(|i| book.sheet(i)).collect();
