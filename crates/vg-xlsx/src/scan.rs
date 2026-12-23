@@ -45,48 +45,53 @@ impl Pipe {
     pub(crate) fn spawn<'s, 'e, R: Read + Send + 's>(
         scope: &'s std::thread::Scope<'s, 'e>,
         mut src: R,
-    ) -> Pipe {
+        size_hint: u64,
+    ) -> io::Result<Pipe> {
+        // Small parts get small chunks (the buffers are allocated per sheet).
+        let chunk = (size_hint.min(PIPE_CHUNK as u64) as usize).max(4096);
         let (tx, rx) = sync_channel::<io::Result<Vec<u8>>>(PIPE_DEPTH);
         let (rtx, rrx) = sync_channel::<Vec<u8>>(PIPE_DEPTH + 2);
-        scope.spawn(move || loop {
-            let mut buf = rrx.try_recv().unwrap_or_default();
-            buf.clear();
-            buf.resize(PIPE_CHUNK, 0);
-            // Fill the chunk completely (a ZIP entry reader may return short reads).
-            let mut n = 0;
-            let mut err = None;
-            while n < buf.len() {
-                match src.read(&mut buf[n..]) {
-                    Ok(0) => break,
-                    Ok(k) => n += k,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        err = Some(e);
-                        break;
+        std::thread::Builder::new()
+            .name("vg-xlsx-inflate".into())
+            .spawn_scoped(scope, move || loop {
+                let mut buf = rrx.try_recv().unwrap_or_default();
+                buf.clear();
+                buf.resize(chunk, 0);
+                // Fill the chunk completely (a ZIP entry reader may return short reads).
+                let mut n = 0;
+                let mut err = None;
+                while n < buf.len() {
+                    match src.read(&mut buf[n..]) {
+                        Ok(0) => break,
+                        Ok(k) => n += k,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
                     }
                 }
-            }
-            buf.truncate(n);
-            let eof = n < PIPE_CHUNK && err.is_none();
-            // Deliver what was read before an error, then the error itself.
-            if (n > 0 || eof) && tx.send(Ok(buf)).is_err() {
-                return;
-            }
-            if let Some(e) = err {
-                let _ = tx.send(Err(e));
-                return;
-            }
-            if eof {
-                return;
-            }
-        });
-        Pipe {
+                buf.truncate(n);
+                let eof = n < chunk && err.is_none();
+                // Deliver what was read before an error, then the error itself.
+                if (n > 0 || eof) && tx.send(Ok(buf)).is_err() {
+                    return;
+                }
+                if let Some(e) = err {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+                if eof {
+                    return;
+                }
+            })?;
+        Ok(Pipe {
             rx,
             recycle: rtx,
             cur: Vec::new(),
             off: 0,
             done: false,
-        }
+        })
     }
 }
 
@@ -122,13 +127,32 @@ impl Read for Pipe {
     }
 }
 
-/// Splits a byte stream into markup units and text runs.
-pub(crate) struct Scanner<R> {
-    r: R,
-    buf: Vec<u8>,
-    pos: usize,
-    end: usize,
-    eof: bool,
+/// Why scanning stopped.
+#[derive(Debug)]
+pub(crate) enum ScanError {
+    /// The input failed to read.
+    Io(io::Error),
+    /// The markup is unusable (a unit longer than [`MAX_MARKUP`], an unterminated CDATA section).
+    Syntax(&'static str),
+}
+
+impl From<io::Error> for ScanError {
+    fn from(e: io::Error) -> ScanError {
+        ScanError::Io(e)
+    }
+}
+
+type SResult<T> = Result<T, ScanError>;
+
+/// What a [`Unit`] holds.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Kind {
+    /// A run of character data (raw, entities not resolved).
+    Text,
+    /// One tag, comment, processing instruction or declaration.
+    Markup,
+    /// The content (without delimiters) of a CDATA section, or one piece of it.
+    CData,
 }
 
 /// Extent of one unit, relative to the buffer; resolve it with [`Scanner::slice`].
@@ -136,25 +160,41 @@ pub(crate) struct Scanner<R> {
 pub(crate) struct Unit {
     start: usize,
     end: usize,
+    pub kind: Kind,
 }
 
-fn bad(msg: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+/// Splits a byte stream into markup units and text runs.
+pub(crate) struct Scanner<R> {
+    r: R,
+    buf: Vec<u8>,
+    pos: usize,
+    end: usize,
+    eof: bool,
+    /// Inside a CDATA section (its content is delivered as [`Kind::CData`] pieces).
+    in_cdata: bool,
+    /// A read error that arrived while bytes were still buffered: reported once those have been
+    /// consumed, so everything read before the failure is parsed first.
+    err: Option<io::Error>,
 }
 
 impl<R: Read> Scanner<R> {
-    pub(crate) fn new(r: R) -> Scanner<R> {
+    /// `size_hint` is the expected input size; it only limits how much is allocated up front.
+    pub(crate) fn new(r: R, size_hint: u64) -> Scanner<R> {
+        let n = (size_hint.min(SCAN_BUF as u64) as usize).max(2 * LOOKAHEAD);
         Scanner {
             r,
-            buf: vec![0; SCAN_BUF],
+            buf: vec![0; n],
             pos: 0,
             end: 0,
             eof: false,
+            in_cdata: false,
+            err: None,
         }
     }
 
     /// Reads more input after the data at `pos..end`, compacting or growing the buffer first.
-    /// Returns false at the end of the input.
+    /// Returns false at the end of the input (or at a read error that has to wait until the
+    /// buffered bytes are consumed).
     fn refill(&mut self) -> io::Result<bool> {
         if self.eof {
             return Ok(false);
@@ -165,7 +205,7 @@ impl<R: Read> Scanner<R> {
             self.pos = 0;
         }
         if self.end == self.buf.len() {
-            let n = (self.buf.len() * 2).max(SCAN_BUF);
+            let n = (self.buf.len() * 2).max(2 * LOOKAHEAD);
             self.buf.resize(n, 0);
         }
         loop {
@@ -179,6 +219,11 @@ impl<R: Read> Scanner<R> {
                     return Ok(true);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if self.end > 0 => {
+                    self.eof = true;
+                    self.err = Some(e);
+                    return Ok(false);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -207,16 +252,23 @@ impl<R: Read> Scanner<R> {
         self.end - self.pos
     }
 
+    fn too_long(&self) -> SResult<()> {
+        if self.avail() > MAX_MARKUP {
+            Err(ScanError::Syntax("markup unit too long"))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Finds `b` at a relative offset >= `from`, reading more input as needed.
-    fn find_byte(&mut self, mut from: usize, b: u8) -> io::Result<Option<usize>> {
+    fn find_byte(&mut self, mut from: usize, b: u8) -> SResult<Option<usize>> {
         loop {
-            if let Some(i) = memchr(b, &self.buf[self.pos + from.min(self.avail())..self.end]) {
-                return Ok(Some(from.min(self.avail()) + i));
+            let start = from.min(self.avail());
+            if let Some(i) = memchr(b, &self.buf[self.pos + start..self.end]) {
+                return Ok(Some(start + i));
             }
             from = self.avail();
-            if self.avail() > MAX_MARKUP {
-                return Err(bad("xml: markup unit too long"));
-            }
+            self.too_long()?;
             if !self.refill()? {
                 return Ok(None);
             }
@@ -224,7 +276,7 @@ impl<R: Read> Scanner<R> {
     }
 
     /// Finds `needle` at a relative offset >= `from`; returns the offset just past it.
-    fn find_seq(&mut self, mut from: usize, needle: &[u8]) -> io::Result<Option<usize>> {
+    fn find_seq(&mut self, mut from: usize, needle: &[u8]) -> SResult<Option<usize>> {
         loop {
             let start = from.min(self.avail());
             if let Some(i) = memmem::find(&self.buf[self.pos + start..self.end], needle) {
@@ -232,9 +284,7 @@ impl<R: Read> Scanner<R> {
             }
             // A match may straddle the refill boundary.
             from = self.avail().saturating_sub(needle.len() - 1);
-            if self.avail() > MAX_MARKUP {
-                return Err(bad("xml: markup unit too long"));
-            }
+            self.too_long()?;
             if !self.refill()? {
                 return Ok(None);
             }
@@ -243,7 +293,7 @@ impl<R: Read> Scanner<R> {
 
     /// Relative end of a start/end/empty tag at `pos`: just past its `>`, skipping over quoted
     /// attribute values (which may contain `>`). `None` when the input ends first.
-    fn find_tag_end(&mut self) -> io::Result<Option<usize>> {
+    fn find_tag_end(&mut self) -> SResult<Option<usize>> {
         let mut from = 1;
         loop {
             let start = from.min(self.avail());
@@ -251,9 +301,7 @@ impl<R: Read> Scanner<R> {
             match memchr3(b'>', b'"', b'\'', hay) {
                 None => {
                     from = self.avail();
-                    if self.avail() > MAX_MARKUP {
-                        return Err(bad("xml: markup unit too long"));
-                    }
+                    self.too_long()?;
                     if !self.refill()? {
                         return Ok(None);
                     }
@@ -274,51 +322,131 @@ impl<R: Read> Scanner<R> {
         }
     }
 
-    /// Returns the next unit and advances past it; `None` at the end of the input. The unit is
-    /// either a run of text (up to the next `<`) or one markup construct. Input that ends in the
-    /// middle of a construct yields the rest as one unit (the parser then reports the error).
-    pub(crate) fn next_unit(&mut self) -> io::Result<Option<Unit>> {
+    /// Relative end of a `<!DOCTYPE ...>` (or other `<!` declaration): the first `>` outside
+    /// quotes and outside an internal subset in `[...]`, as quick-xml balances them.
+    fn find_decl_end(&mut self) -> SResult<Option<usize>> {
+        let (mut i, mut depth, mut quote) = (2usize, 0u32, 0u8);
+        loop {
+            while i < self.avail() {
+                let c = self.buf[self.pos + i];
+                i += 1;
+                if quote != 0 {
+                    if c == quote {
+                        quote = 0;
+                    }
+                    continue;
+                }
+                match c {
+                    b'"' | b'\'' => quote = c,
+                    b'[' => depth += 1,
+                    b']' => depth = depth.saturating_sub(1),
+                    b'>' if depth == 0 => return Ok(Some(i)),
+                    _ => {}
+                }
+            }
+            self.too_long()?;
+            if !self.refill()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn unit(&mut self, kind: Kind, skip: usize, len: usize) -> Unit {
+        let u = Unit {
+            start: self.pos + skip,
+            end: self.pos + skip + len,
+            kind,
+        };
+        self.pos += skip + len;
+        u
+    }
+
+    /// Returns the next unit and advances past it; `None` at the end of the input. A unit is a
+    /// run of text (up to the next `<`), one markup construct, or (for CDATA) a piece of the
+    /// section's content; text and CDATA content are delivered in pieces when absurdly long.
+    /// Input that ends in the middle of a construct yields the rest as one markup unit (the
+    /// parser then reports the error), unless a read error is pending: that is returned.
+    pub(crate) fn next_unit(&mut self) -> SResult<Option<Unit>> {
+        if self.in_cdata {
+            return self.cdata_piece().map(Some);
+        }
         while self.avail() < 9 && self.refill()? {}
         if self.avail() == 0 {
-            return Ok(None);
+            return match self.err.take() {
+                Some(e) => Err(e.into()),
+                None => Ok(None),
+            };
         }
-        let len = if self.buf[self.pos] != b'<' {
-            // Text. Delivered in pieces when absurdly long.
+        if self.buf[self.pos] != b'<' {
+            // Text.
             let mut from = 0;
-            loop {
+            let len = loop {
                 let hay = &self.buf[self.pos + from..self.end];
                 if let Some(i) = memchr(b'<', hay) {
                     break from + i;
                 }
                 from = self.avail();
-                if from >= MAX_TEXT_PIECE {
-                    break from;
-                }
-                if !self.refill()? {
+                if from >= MAX_TEXT_PIECE || !self.refill()? {
                     break self.avail();
                 }
-            }
-        } else {
-            let head = &self.buf[self.pos..self.end];
-            let end = if head.starts_with(b"<!--") {
-                self.find_seq(4, b"-->")?
-            } else if head.starts_with(b"<![CDATA[") {
-                self.find_seq(9, b"]]>")?
-            } else if head.starts_with(b"<!") {
-                self.find_byte(2, b'>')?.map(|i| i + 1)
-            } else if head.starts_with(b"<?") {
-                self.find_seq(2, b"?>")?
-            } else {
-                self.find_tag_end()?
             };
-            end.unwrap_or(self.avail())
+            return Ok(Some(self.unit(Kind::Text, 0, len)));
+        }
+        let head = &self.buf[self.pos..self.end];
+        if head.starts_with(b"<![CDATA[") {
+            self.pos += 9;
+            self.in_cdata = true;
+            return self.cdata_piece().map(Some);
+        }
+        let end = if head.starts_with(b"<!--") {
+            self.find_seq(4, b"-->")?
+        } else if head.starts_with(b"<!") {
+            self.find_decl_end()?
+        } else if head.starts_with(b"<?") {
+            self.find_seq(2, b"?>")?
+        } else {
+            self.find_tag_end()?
         };
-        let u = Unit {
-            start: self.pos,
-            end: self.pos + len,
-        };
-        self.pos += len;
-        Ok(Some(u))
+        if end.is_none() {
+            if let Some(e) = self.err.take() {
+                return Err(e.into());
+            }
+        }
+        let len = end.unwrap_or(self.avail());
+        Ok(Some(self.unit(Kind::Markup, 0, len)))
+    }
+
+    /// The next piece of CDATA content (the delimiters are consumed, not returned).
+    fn cdata_piece(&mut self) -> SResult<Unit> {
+        let mut from = 0;
+        loop {
+            let start = from.min(self.avail());
+            if let Some(i) = memmem::find(&self.buf[self.pos + start..self.end], b"]]>") {
+                let len = start + i;
+                let u = self.unit(Kind::CData, 0, len);
+                self.pos += 3;
+                self.in_cdata = false;
+                return Ok(u);
+            }
+            // Not terminated within the buffer: hand out a long run (keeping back a possible
+            // partial `]]>`, and cutting on a character boundary), else read more.
+            if self.avail() >= MAX_TEXT_PIECE {
+                let mut len = self.avail() - 2;
+                while len > 0 && (self.buf[self.pos + len] & 0xC0) == 0x80 {
+                    len -= 1;
+                }
+                if len > 0 {
+                    return Ok(self.unit(Kind::CData, 0, len));
+                }
+            }
+            from = self.avail().saturating_sub(2);
+            if !self.refill()? {
+                return match self.err.take() {
+                    Some(e) => Err(e.into()),
+                    None => Err(ScanError::Syntax("unterminated CDATA section")),
+                };
+            }
+        }
     }
 }
 
@@ -338,7 +466,7 @@ mod tests {
     }
 
     fn units(data: &[u8], step: usize) -> Vec<Vec<u8>> {
-        let mut s = Scanner::new(Trickle(data, step));
+        let mut s = Scanner::new(Trickle(data, step), u64::MAX);
         let mut out = Vec::new();
         while let Some(u) = s.next_unit().unwrap() {
             out.push(s.slice(u).to_vec());
@@ -354,7 +482,7 @@ mod tests {
             b"<a x=\"1>2\" y='<'>",
             b" hi &amp; ",
             b"<!-- c > -->",
-            b"<![CDATA[a]]b>]]>",
+            b"a]]b>",
             b"<b/>",
             b"</a>",
         ];
@@ -393,7 +521,7 @@ mod tests {
     fn pipe_delivers_everything_in_order() {
         let data: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
         let got = std::thread::scope(|s| {
-            let mut p = Pipe::spawn(s, Trickle(&data, 70_000));
+            let mut p = Pipe::spawn(s, Trickle(&data, 70_000), u64::MAX).unwrap();
             let mut v = Vec::new();
             p.read_to_end(&mut v).unwrap();
             v
@@ -415,7 +543,7 @@ mod tests {
             }
         }
         std::thread::scope(|s| {
-            let mut p = Pipe::spawn(s, Fail(false));
+            let mut p = Pipe::spawn(s, Fail(false), 1 << 20).unwrap();
             let mut v = Vec::new();
             let e = p.read_to_end(&mut v).unwrap_err();
             assert_eq!(v, b"abc");
@@ -434,10 +562,68 @@ mod tests {
             }
         }
         std::thread::scope(|s| {
-            let mut p = Pipe::spawn(s, Endless);
+            let mut p = Pipe::spawn(s, Endless, u64::MAX).unwrap();
             let mut b = [0u8; 10];
             p.read_exact(&mut b).unwrap();
             drop(p);
         });
+    }
+
+    #[test]
+    fn everything_read_before_an_error_is_delivered_first() {
+        struct Then<'a>(&'a [u8], bool);
+        impl Read for Then<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    self.1 = true;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "crc"));
+                }
+                let n = self.0.len().min(out.len());
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let mut s = Scanner::new(Then(b"<a>x</a><b", false), u64::MAX);
+        // The window lookahead hits the error, yet the complete units still come out.
+        assert_eq!(s.window().unwrap(), b"<a>x</a><b");
+        let mut got = Vec::new();
+        let err = loop {
+            match s.next_unit() {
+                Ok(Some(u)) => got.push(s.slice(u).to_vec()),
+                Ok(None) => panic!("error lost"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(got, vec![b"<a>".to_vec(), b"x".to_vec(), b"</a>".to_vec()]);
+        assert!(matches!(err, ScanError::Io(_)));
+    }
+
+    #[test]
+    fn long_cdata_is_streamed_in_pieces() {
+        let mut xml = b"<![CDATA[".to_vec();
+        for _ in 0..(3 * MAX_TEXT_PIECE / 3 + 7) {
+            xml.extend_from_slice("\u{e9}x".as_bytes());
+        }
+        xml.extend_from_slice(b"]]><z/>");
+        let mut s = Scanner::new(Trickle(&xml, 50_000), u64::MAX);
+        let mut content = Vec::new();
+        let mut pieces = 0;
+        while let Some(u) = s.next_unit().unwrap() {
+            if u.kind == Kind::CData {
+                std::str::from_utf8(s.slice(u)).unwrap();
+                content.extend_from_slice(s.slice(u));
+                pieces += 1;
+            }
+        }
+        assert!(pieces > 1);
+        assert_eq!(content.len(), xml.len() - 9 - 7);
+    }
+
+    #[test]
+    fn doctype_with_internal_subset_is_one_unit() {
+        let u = units(b"<!DOCTYPE w [<!ENTITY e \"a>b\">]><w/>", 3);
+        assert_eq!(u[0], b"<!DOCTYPE w [<!ENTITY e \"a>b\">]>".to_vec());
+        assert_eq!(u[1], b"<w/>".to_vec());
     }
 }

@@ -6,13 +6,13 @@ use crate::datefmt::iso8601_to_serial;
 use crate::keep::{Capture, RawCapture, CF_STOP, MAX_CF_BYTES};
 use crate::opc::{xml_err, Package};
 use crate::reader::BookShared;
-use crate::scan::{Pipe, Scanner};
+use crate::scan::{Kind, Pipe, ScanError, Scanner};
 use crate::shift::{shared_formula_shift, strip_xlfn};
 use crate::sst::Lookup;
 use crate::store::{unkey, Cell, FormulaRef, SheetData, StringPool, CHUNK, EMPTY};
 use crate::util::{decode_text, parse_cell_ref, utf16_len};
 use parking_lot::{Condvar, Mutex, RwLock};
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesCData, BytesStart, BytesText, Event};
 use quick_xml::Reader;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
@@ -34,6 +34,8 @@ const WAKE_EVERY: Duration = Duration::from_millis(33);
 /// Once the memory budget is exhausted, sheet parts at least this big are not read at all;
 /// smaller ones are parsed (cheap) so that an empty sheet is not reported as lost.
 const TINY_PART: u64 = 2048;
+/// Sheet parts smaller than this are inflated on the parsing thread.
+const INLINE_PART: u64 = 256 * 1024;
 
 /// Error kept by a finished load (CoreError is not Clone).
 #[derive(Clone, Debug)]
@@ -550,8 +552,16 @@ fn load(sheet: &Arc<XlsxSheet>, part: &str) -> Result<Option<BudgetStop>> {
         }));
     }
     let mut p = Parser::new(sheet);
-    // Inflate on its own thread so decompression overlaps with parsing.
-    std::thread::scope(|sc| p.run(Pipe::spawn(sc, r)))
+    if size < INLINE_PART {
+        // Small part: not worth a thread (or the buffers).
+        return p.run(r, size);
+    }
+    // Inflate on its own thread so decompression overlaps with parsing. A failure to start the
+    // thread is an error of this sheet (never a hang).
+    std::thread::scope(|sc| {
+        let pipe = Pipe::spawn(sc, r, size).map_err(CoreError::Io)?;
+        p.run(pipe, size)
+    })
 }
 
 /// Why the parser stopped early: an error, or the memory budget (a clean truncation).
@@ -719,6 +729,13 @@ fn cell_type(v: &[u8]) -> CellT {
 }
 
 /// An I/O error from the input, in the shape `xml_err` gives quick-xml's.
+fn scan_err(e: ScanError) -> Stop {
+    match e {
+        ScanError::Io(e) => io_err(e),
+        ScanError::Syntax(m) => CoreError::Parse(format!("xml: {m}")).into(),
+    }
+}
+
 fn io_err(e: std::io::Error) -> Stop {
     xml_err(quick_xml::Error::Io(Arc::new(e))).into()
 }
@@ -803,8 +820,8 @@ impl<'a> Parser<'a> {
     /// features are recorded, so the sheet holds everything read before the failure. When the
     /// memory budget refuses a batch, the rows committed before it stay and the stop is returned
     /// as `Ok(Some(..))`.
-    pub(crate) fn run<R: Read>(&mut self, r: R) -> Result<Option<BudgetStop>> {
-        let res = match self.parse(r).and_then(|()| self.commit()) {
+    pub(crate) fn run<R: Read>(&mut self, r: R, size_hint: u64) -> Result<Option<BudgetStop>> {
+        let res = match self.parse(r, size_hint).and_then(|()| self.commit()) {
             Ok(()) => Ok(None),
             Err(Stop::Budget) => {
                 self.discard();
@@ -854,8 +871,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse<R: Read>(&mut self, r: R) -> PResult {
-        let mut sc = Scanner::new(r);
+    fn parse<R: Read>(&mut self, r: R, size_hint: u64) -> PResult {
+        let mut sc = Scanner::new(r, size_hint);
+        // Open elements (start tags not yet closed), for the unmatched-end-tag check.
+        let mut depth = 0usize;
         loop {
             // Fast path: the common cell element is recognised directly in the buffer.
             if self.cf_cap.is_none() && !self.in_cell && self.cap == Cap::None {
@@ -867,21 +886,55 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            // Everything else goes through quick-xml, one unit at a time, so its handling of
-            // entities, CDATA, namespaces and malformed input is unchanged.
-            let Some(unit) = sc.next_unit().map_err(io_err)? else {
+            let Some(unit) = sc.next_unit().map_err(scan_err)? else {
                 return Ok(());
             };
-            let mut x = Reader::from_reader(sc.slice(unit));
-            let c = x.config_mut();
-            c.trim_text(false);
-            c.check_end_names = false;
-            c.check_comments = false;
-            // Each unit is read by a fresh reader, so it has no open start tags to match.
-            c.allow_unmatched_ends = true;
-            let ev = x.read_event().map_err(xml_err)?;
-            self.event(ev)?;
+            let bytes = sc.slice(unit);
+            match unit.kind {
+                // Character data is used as is (entities are resolved later, per cell), so no
+                // reader is needed; a reader would also strip a leading byte order mark.
+                Kind::Text => {
+                    if self.cf_cap.is_some() {
+                        let t = BytesText::from_escaped(String::from_utf8_lossy(bytes));
+                        self.event(Event::Text(t))?;
+                    } else if self.cap != Cap::None {
+                        self.push_text(bytes);
+                    }
+                }
+                Kind::CData => {
+                    if self.cf_cap.is_some() {
+                        let t = BytesCData::new(String::from_utf8_lossy(bytes));
+                        self.event(Event::CData(t))?;
+                    } else if self.cap != Cap::None {
+                        self.cdata_text(bytes);
+                    }
+                }
+                // Markup goes through quick-xml, one unit at a time, so its handling of
+                // attributes, namespaces and malformed input is unchanged.
+                Kind::Markup => {
+                    let mut x = Reader::from_reader(bytes);
+                    let c = x.config_mut();
+                    c.trim_text(false);
+                    c.check_end_names = false;
+                    c.check_comments = false;
+                    // A fresh reader knows no open elements: say when an end tag is stray.
+                    c.allow_unmatched_ends = depth > 0;
+                    let ev = x.read_event().map_err(xml_err)?;
+                    match ev {
+                        Event::Start(_) => depth += 1,
+                        Event::End(_) => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    self.event(ev)?;
+                }
+            }
         }
+    }
+
+    /// Appends CDATA content to the captured text, escaped like the rest of the raw text.
+    fn cdata_text(&mut self, content: &[u8]) {
+        let esc = quick_xml::escape::escape(String::from_utf8_lossy(content)).into_owned();
+        self.push_text(esc.as_bytes());
     }
 
     /// Handles one XML event.
@@ -924,11 +977,7 @@ impl<'a> Parser<'a> {
                     self.push_text(t.as_ref());
                 }
             }
-            Event::CData(ref t) if self.cap != Cap::None => {
-                let esc =
-                    quick_xml::escape::escape(String::from_utf8_lossy(t.as_ref())).into_owned();
-                self.push_text(esc.as_bytes());
-            }
+            Event::CData(ref t) if self.cap != Cap::None => self.cdata_text(t.as_ref()),
             _ => {}
         }
         Ok(())

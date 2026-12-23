@@ -29,7 +29,7 @@ const DICT: usize = 32 * 1024;
 /// Entries with an estimated size below this are compressed inline.
 const PARALLEL_FROM: u64 = 1 << 20;
 /// Entries estimated at least this large get ZIP64 fields in their local header.
-const LARGE_FROM: u64 = 1 << 28;
+const LARGE_FROM: u64 = 1 << 30;
 const MAX_WORKERS: usize = 8;
 
 /// Per-entry options.
@@ -119,23 +119,24 @@ impl Pool {
                             _ => return,
                         };
                         let mut out = Vec::with_capacity(job.data.len() / 2 + 1024);
-                        c.reset();
-                        let mut err = None;
-                        if !job.dict.is_empty() {
-                            if let Err(e) = c.set_dictionary(&job.dict) {
-                                err = Some(e.to_string());
+                        // A panic must not leave the writer waiting for this block forever.
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            c.reset();
+                            if !job.dict.is_empty() {
+                                c.set_dictionary(&job.dict).map_err(|e| e.to_string())?;
                             }
-                        }
-                        if err.is_none() {
                             let f = if job.last {
                                 FlushCompress::Finish
                             } else {
                                 FlushCompress::Sync
                             };
-                            if let Err(e) = deflate(&mut c, &job.data, &mut out, f) {
-                                err = Some(e.to_string());
-                            }
-                        }
+                            deflate(&mut c, &job.data, &mut out, f).map_err(|e| e.to_string())
+                        }));
+                        let err = match r {
+                            Ok(Ok(())) => None,
+                            Ok(Err(e)) => Some(e),
+                            Err(_) => Some("deflate worker panicked".to_string()),
+                        };
                         let done = Done {
                             seq: job.seq,
                             out,
@@ -433,7 +434,7 @@ impl ZipOut {
         }
         let cur = self.cur.take().expect("entry open");
         let crc = cur.crc.finalize();
-        if !cur.large && (cur.usize > u32::MAX as u64 || cur.csize > u32::MAX as u64) {
+        if !cur.large && (cur.usize >= u32::MAX as u64 || cur.csize >= u32::MAX as u64) {
             return Err(io_err(format!(
                 "zip entry '{}' is larger than 4 GiB but was not sized as a large file",
                 cur.name
@@ -480,8 +481,9 @@ impl ZipOut {
         let cd_off = self.pos;
         let mut cd = Vec::new();
         for e in &self.entries {
-            let z_us = e.usize >= u32::MAX as u64;
-            let z_cs = e.csize >= u32::MAX as u64;
+            // An entry with a ZIP64 local extra gets one here too (sizes as 8 bytes).
+            let z_us = e.large || e.usize >= u32::MAX as u64;
+            let z_cs = e.large || e.csize >= u32::MAX as u64;
             let z_off = e.offset >= u32::MAX as u64;
             let mut extra = Vec::new();
             if z_us || z_cs || z_off {
@@ -499,7 +501,7 @@ impl ZipOut {
                 le16(&mut extra, data.len() as u16);
                 extra.extend_from_slice(&data);
             }
-            let zip64 = !extra.is_empty() || e.large;
+            let zip64 = !extra.is_empty();
             le32(&mut cd, 0x0201_4b50);
             le16(&mut cd, (3 << 8) | 45); // made by: Unix, 4.5
             le16(&mut cd, if zip64 { 45 } else { 20 });
@@ -693,5 +695,169 @@ mod tests {
         let f = File::create(dir.path().join("t.zip")).unwrap();
         let mut z = ZipOut::new(BufWriter::new(f));
         assert!(z.write_all(b"x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    //! Spec-level checks of the writer's output (the heavy ones are `#[ignore]`d).
+    use super::*;
+    use std::io::Read;
+
+    /// Output path inside a fresh temporary directory (kept alive by the returned guard).
+    fn out_path(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(name);
+        (d, p)
+    }
+
+    /// Entries starting past 4 GiB: simulated with a sparse file and a pre-set position.
+    /// Writes a 5 GiB sparse file: run explicitly (`--ignored`) on a filesystem with holes.
+    #[test]
+    #[ignore]
+    fn offsets_past_4gib() {
+        let (_dir, p) = out_path("off4g.zip");
+        let mut f = File::create(&p).unwrap();
+        let base = 5u64 << 30;
+        f.seek(SeekFrom::Start(base)).unwrap();
+        let mut z = ZipOut::new(BufWriter::new(f)).with_workers(2);
+        z.pos = base;
+        z.start_file("a.xml", EntryOpts { est_bytes: 0 }).unwrap();
+        z.write_all(b"hello").unwrap();
+        z.start_file(
+            "b.xml",
+            EntryOpts {
+                est_bytes: PARALLEL_FROM,
+            },
+        )
+        .unwrap();
+        z.write_all(&vec![b'x'; 3 * BLOCK + 5]).unwrap();
+        z.start_file(
+            "c.xml",
+            EntryOpts {
+                est_bytes: LARGE_FROM,
+            },
+        )
+        .unwrap();
+        z.write_all(b"large flagged").unwrap();
+        z.finish().unwrap();
+        let mut ar = zip::ZipArchive::new(File::open(&p).unwrap()).unwrap();
+        assert_eq!(ar.len(), 3);
+        for i in 0..3 {
+            let mut e = ar.by_index(i).unwrap();
+            let mut v = Vec::new();
+            e.read_to_end(&mut v).unwrap();
+        }
+    }
+
+    /// Exactly 65535 and 70000 entries.
+    #[test]
+    fn many_entries() {
+        for n in [65_534usize, 65_535, 70_000] {
+            let (_dir, p) = out_path(&format!("many{n}.zip"));
+            let mut z = ZipOut::new(BufWriter::new(File::create(&p).unwrap())).with_workers(0);
+            for i in 0..n {
+                z.start_file(format!("e{i}"), EntryOpts { est_bytes: 0 })
+                    .unwrap();
+                z.write_all(b"x").unwrap();
+            }
+            z.finish().unwrap();
+            let ar = zip::ZipArchive::new(File::open(&p).unwrap()).unwrap();
+            assert_eq!(ar.len(), n);
+        }
+    }
+
+    /// A single entry over 4 GiB uncompressed.
+    #[test]
+    #[ignore]
+    fn entry_over_4gib() {
+        let (_dir, p) = out_path("big.zip");
+        let mut z = ZipOut::new(BufWriter::new(File::create(&p).unwrap())).with_workers(3);
+        z.start_file(
+            "big.xml",
+            EntryOpts {
+                est_bytes: LARGE_FROM,
+            },
+        )
+        .unwrap();
+        let chunk = corpus_like(8 << 20);
+        let total = (4u64 << 30) + 12345;
+        let mut done = 0u64;
+        while done < total {
+            let k = ((total - done) as usize).min(chunk.len());
+            z.write_all(&chunk[..k]).unwrap();
+            done += k as u64;
+        }
+        z.start_file("after.xml", EntryOpts { est_bytes: 0 })
+            .unwrap();
+        z.write_all(b"after").unwrap();
+        z.finish().unwrap();
+        let mut ar = zip::ZipArchive::new(File::open(&p).unwrap()).unwrap();
+        let e = ar.by_name("big.xml").unwrap();
+        assert_eq!(e.size(), total);
+        drop(e);
+        let mut e = ar.by_name("after.xml").unwrap();
+        let mut v = Vec::new();
+        e.read_to_end(&mut v).unwrap();
+        assert_eq!(v, b"after");
+    }
+
+    fn corpus_like(n: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n);
+        let mut i = 0u64;
+        while v.len() < n {
+            v.extend_from_slice(format!("<c r=\"A{i}\"><v>{}</v></c>", i % 1013).as_bytes());
+            i += 1;
+        }
+        v.truncate(n);
+        v
+    }
+
+    /// Many entry shapes (block edges, non-ASCII name, ZIP64-flagged, empty) read back intact.
+    #[test]
+    fn many_shapes_read_back() {
+        let (_dir, p) = out_path("sample.zip");
+        let mut z = ZipOut::new(BufWriter::new(File::create(&p).unwrap())).with_workers(3);
+        let sizes = [
+            0usize,
+            1,
+            BLOCK - 1,
+            BLOCK,
+            BLOCK + 1,
+            2 * BLOCK,
+            7 * BLOCK + 3,
+        ];
+        for (i, &n) in sizes.iter().enumerate() {
+            z.start_file(
+                format!("p/e{i}.xml"),
+                EntryOpts {
+                    est_bytes: PARALLEL_FROM,
+                },
+            )
+            .unwrap();
+            z.write_all(&corpus_like(n)).unwrap();
+        }
+        z.start_file("ünï.xml", EntryOpts { est_bytes: 0 }).unwrap();
+        z.write_all(b"u").unwrap();
+        z.start_file(
+            "l.xml",
+            EntryOpts {
+                est_bytes: LARGE_FROM,
+            },
+        )
+        .unwrap();
+        z.write_all(&corpus_like(3 * BLOCK)).unwrap();
+        z.start_file("empty_inline", EntryOpts { est_bytes: 0 })
+            .unwrap();
+        z.finish().unwrap();
+        let mut ar = zip::ZipArchive::new(File::open(&p).unwrap()).unwrap();
+        assert_eq!(ar.len(), sizes.len() + 3);
+        for i in 0..ar.len() {
+            let mut v = Vec::new();
+            ar.by_index(i).unwrap().read_to_end(&mut v).unwrap(); // verifies the CRC
+        }
+        let mut v = Vec::new();
+        ar.by_name("l.xml").unwrap().read_to_end(&mut v).unwrap();
+        assert_eq!(v, corpus_like(3 * BLOCK));
     }
 }
