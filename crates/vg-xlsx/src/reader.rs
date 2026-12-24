@@ -103,6 +103,10 @@ pub struct XlsxBook {
     pkg_features: Vec<String>,
     /// Per sheet: features known from its relationships (comments).
     rel_features: Vec<Vec<&'static str>>,
+    /// Per sheet: the charts of its drawing that the writer carries over.
+    charts: Vec<Vec<Arc<crate::FileChart>>>,
+    /// Per sheet: what of its drawing is not carried over (shapes), as `dropped_on_save` words.
+    drawing_lost: Vec<Option<String>>,
     /// Workbooks the formulas link to (`xl/externalLinks`), in file order.
     external: Vec<vg_core::ExternalBook>,
     /// The link parts and their relationships, verbatim (written back on save).
@@ -133,8 +137,9 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// `linked`: external-link parts the workbook lists (and the writer carries over): only the
-/// others count as lost.
-fn package_features(pkg: &Package, linked: usize) -> Vec<String> {
+/// others count as lost. So do `charts` chart parts and `drawings` drawing parts (those that
+/// hold the charts carried over).
+fn package_features(pkg: &Package, linked: usize, charts: usize, drawings: usize) -> Vec<String> {
     let count = |suffix: &str| {
         pkg.part_names()
             .filter(|n| {
@@ -144,12 +149,12 @@ fn package_features(pkg: &Package, linked: usize) -> Vec<String> {
             .count()
     };
     let mut v = Vec::new();
-    let charts = count("drawingml.chart+xml");
+    let charts = count("drawingml.chart+xml").saturating_sub(charts);
     let images = pkg
         .part_names()
         .filter(|n| n.starts_with("xl/media/"))
         .count();
-    let drawings = count("drawing+xml");
+    let drawings = count("drawing+xml").saturating_sub(drawings);
     if charts > 0 {
         v.push(plural(charts, "chart", "charts"));
     }
@@ -402,7 +407,33 @@ impl XlsxBook {
         };
         let budget = Budget::new(opts.memory_budget);
         let links = read_links(&mut pkg, &st.external_parts);
-        let mut pkg_features = package_features(&pkg, links.kept.len());
+        // Charts of the worksheets' drawings (small parts, read now so they show at once).
+        let mut cap = crate::chart::ReadCap {
+            left: MAX_KEPT_TOTAL,
+        };
+        let mut charts = Vec::with_capacity(st.sheets.len());
+        let mut drawing_lost = Vec::with_capacity(st.sheets.len());
+        for e in &st.sheets {
+            let mut sc = crate::chart::SheetCharts::default();
+            if let (Some(p), SheetKind::Work) = (&e.part, e.kind) {
+                let rels = pkg.rels(p)?;
+                if let Some(d) = rels.iter().find(|r| r.is("drawing") && !r.external) {
+                    sc = crate::chart::read_sheet_charts(&mut pkg, &d.target, &mut cap);
+                }
+            }
+            drawing_lost.push((sc.lost_shapes > 0 && !sc.charts.is_empty()).then(|| {
+                format!(
+                    "{} on {}",
+                    plural(sc.lost_shapes, "drawing shape", "drawing shapes"),
+                    e.name
+                )
+            }));
+            charts.push(sc.charts);
+        }
+        let kept_charts = charts.iter().map(Vec::len).sum();
+        let kept_drawings = charts.iter().filter(|c| !c.is_empty()).count();
+        let mut pkg_features =
+            package_features(&pkg, links.kept.len(), kept_charts, kept_drawings);
         pkg_features.extend(styles.features.iter().cloned());
         let shared = Arc::new(BookShared {
             src,
@@ -474,6 +505,8 @@ impl XlsxBook {
             list_objects,
             pkg_features,
             rel_features,
+            charts,
+            drawing_lost,
             external: links.books,
             external_kept: Arc::new(links.kept),
             kept: OnceLock::new(),
@@ -528,6 +561,19 @@ impl XlsxBook {
         self.kept_state().parts.clone()
     }
 
+    /// The charts of sheet `index` that a save carries over (read when the file was opened, so
+    /// this never waits), in drawing order, at their places in the file.
+    pub fn sheet_charts(&self, index: usize) -> Vec<crate::SheetChart> {
+        self.charts.get(index).map_or_else(Vec::new, |v| {
+            v.iter()
+                .map(|f| crate::SheetChart {
+                    model: f.model.clone(),
+                    file: Some(f.clone()),
+                })
+                .collect()
+        })
+    }
+
     /// Whether [`XlsxBook::kept_parts`] (and so `dropped_on_save`) answers without waiting.
     pub fn kept_ready(&self) -> bool {
         self.kept.get().is_some()
@@ -576,7 +622,10 @@ impl XlsxBook {
             let t = self.sheet_table(i);
             let loaded = loaded[i];
             let info = t.keep_info();
-            let mut k = KeptSheet::default();
+            let mut k = KeptSheet {
+                charts: self.sheet_charts(i),
+                ..KeptSheet::default()
+            };
             if loaded && !info.cf_overflow {
                 if let Some(cf) = info.cond_formats.filter(|c| !c.is_empty()) {
                     if cx.admit(cf.len() as u64) {
@@ -915,6 +964,9 @@ impl WorkbookSource for XlsxBook {
             }
             for f in feats {
                 v.push(format!("{f} on {}", e.name));
+            }
+            if let Some(d) = &self.drawing_lost[i] {
+                v.push(d.clone());
             }
         }
         v

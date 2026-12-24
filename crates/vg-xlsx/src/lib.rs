@@ -55,6 +55,7 @@ use vg_core::{Cancel, DateSystem, DefinedName, ListObject, Result, SheetFeed, St
 mod anchored;
 mod book;
 mod budget;
+mod chart;
 mod datefmt;
 mod external;
 mod keep;
@@ -73,6 +74,7 @@ mod xlpm;
 mod zipout;
 
 pub use budget::BudgetStop;
+pub use chart::{FileChart, SheetChart};
 pub use external::{write_link, KeptExternalLink};
 pub use keep::{
     AxisRemap, FormulaEdit, KeptComments, KeptHyperlink, KeptParts, KeptSheet, KeptValidation, Rect,
