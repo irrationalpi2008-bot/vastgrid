@@ -1025,8 +1025,30 @@ impl GridView {
     ) {
         let ctx = ui.ctx();
         let act = self.sel.active_cell();
-        let act_visible =
-            shape.rows > 0 && rows.contains(&act.row) && self.segs.iter().any(|s| s.col == act.col);
+        let segs: Vec<ColSeg> = self.segs.clone();
+        // A merge is published as one cell at its anchor. When the anchor is scrolled off (above
+        // or to the left) the cell is published at the first visible position of the merge instead,
+        // so the merge stays reachable; its row/column index and address still name the anchor.
+        let anchor_visible = |mg: &vg_core::MergedDisplay| {
+            rows.contains(&mg.range.r0) && segs.iter().any(|s| s.col == mg.range.c0)
+        };
+        let first_visible_col = |mg: &vg_core::MergedDisplay| {
+            segs.iter()
+                .map(|s| s.col)
+                .find(|c| (mg.range.c0..=mg.range.c1).contains(c))
+        };
+        let merge_shown = |mg: &vg_core::MergedDisplay| {
+            let rows_in = mg.range.r0.max(rows.start)
+                <= mg.range.r1.min(rows.end.saturating_sub(1))
+                && !rows.is_empty();
+            rows_in && first_visible_col(mg).is_some()
+        };
+        let act_visible = shape.rows > 0
+            && ((rows.contains(&act.row) && segs.iter().any(|s| s.col == act.col))
+                || win
+                    .merges
+                    .iter()
+                    .any(|mg| (mg.range.r0, mg.range.c0) == (act.row, act.col) && merge_shown(mg)));
         let tree = crate::a11y::GridTree {
             grid: Self::id(),
             label: "Spreadsheet grid",
@@ -1041,13 +1063,19 @@ impl GridView {
         let header_h = m.header_h;
         let gutter_w = m.gutter_w;
         let top = grid_rect.min.y;
-        let segs: Vec<ColSeg> = self.segs.clone();
-        let headers = &mut self.headers;
+        // Fill the header-name cache first so the names can be borrowed while publishing.
+        for s in &segs {
+            Self::header_name(&mut self.headers, svc, s.col);
+        }
+        let headers = &self.headers;
         tree.within(ctx, || {
             tree.column_headers(
                 ctx,
                 segs.iter().map(|s| {
-                    let name = Self::header_name(headers, svc, s.col).to_owned();
+                    let name = headers
+                        .get(s.col as usize)
+                        .and_then(|h| h.as_deref())
+                        .unwrap_or("");
                     let r = Rect::from_min_size(pos2(s.left, top), vec2(s.width, header_h));
                     (s.col, name, r.intersect(grid_rect))
                 }),
@@ -1064,32 +1092,45 @@ impl GridView {
                 let hdr = Rect::from_min_size(pos2(grid_rect.min.x, y), vec2(gutter_w, h));
                 tree.row(ctx, r, hdr.intersect(grid_rect), || {
                     for s in &segs {
-                        let (text, span) = match win.merge_at(r, s.col) {
-                            Some(mg) if (mg.range.r0, mg.range.c0) == (r, s.col) => (
-                                mg.text.as_str(),
+                        // (row, col, text, span) of the cell to publish for this position.
+                        let (cr, cc, text, span) = match win.merge_at(r, s.col) {
+                            Some(mg) => {
+                                let first_pos = if anchor_visible(mg) {
+                                    (r, s.col) == (mg.range.r0, mg.range.c0)
+                                } else {
+                                    r == mg.range.r0.max(rows.start)
+                                        && Some(s.col) == first_visible_col(mg)
+                                };
+                                if !first_pos {
+                                    continue; // covered by a merge published elsewhere
+                                }
                                 (
-                                    (mg.range.r1 - mg.range.r0 + 1) as usize,
-                                    (mg.range.c1 - mg.range.c0 + 1) as usize,
-                                ),
-                            ),
-                            Some(_) => continue, // covered by a merge anchored elsewhere
-                            None => (win.get(r, s.col).map_or("", |(t, _)| t), (1, 1)),
+                                    mg.range.r0,
+                                    mg.range.c0,
+                                    mg.text.as_str(),
+                                    (
+                                        (mg.range.r1 - mg.range.r0 + 1) as usize,
+                                        (mg.range.c1 - mg.range.c0 + 1) as usize,
+                                    ),
+                                )
+                            }
+                            None => (r, s.col, win.get(r, s.col).map_or("", |(t, _)| t), (1, 1)),
                         };
                         addr.clear();
-                        addr.push_str(&vg_core::a1(r, s.col));
+                        crate::a11y::write_a1(&mut addr, cr, cc);
                         let rect = Rect::from_min_size(pos2(s.left, y), vec2(s.width, h));
                         crate::a11y::cell(
                             ctx,
                             tree.grid,
                             &crate::a11y::CellInfo {
-                                row: r,
-                                col: s.col,
+                                row: cr,
+                                col: cc,
                                 address: &addr,
                                 text,
-                                formula: (r == act.row && s.col == act.col)
+                                formula: (cr == act.row && cc == act.col)
                                     .then_some(formula)
                                     .flatten(),
-                                selected: self.sel.contains(r, s.col),
+                                selected: self.sel.contains(cr, cc),
                                 bounds: rect.intersect(s.clip.intersect(grid_rect)),
                                 span,
                             },
