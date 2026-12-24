@@ -5,7 +5,8 @@
 # - workflow_dispatch, or a pull request touching packaging: dry run. Same builds and smoke tests,
 #   artifacts are uploaded to the workflow run only; no tag, no release.
 #
-# Signing is optional and off unless the secrets listed in docs/releasing.md exist.
+# Signing and notarization are optional: every signing step is skipped unless its secrets exist
+# (listed in docs/signing.md), and never runs for pull requests, so unsigned releases keep working.
 name: release
 on:
   push:
@@ -86,6 +87,8 @@ jobs:
   macos:
     needs: meta
     runs-on: macos-latest
+    outputs:
+      notarized: ${{ steps.notarize.outputs.done }}
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -108,7 +111,7 @@ jobs:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-        if: env.MACOS_CERT_P12_BASE64 != ''
+        if: github.event_name != 'pull_request' && env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_SIGN_IDENTITY != ''
         run: |
           kc="$RUNNER_TEMP/sign.keychain-db"; kcpw=$(openssl rand -hex 16)
           echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
@@ -121,17 +124,27 @@ jobs:
           echo "MACOS_SIGN_IDENTITY=$MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
       - name: Package (.app in .dmg and .zip)
         run: packaging/macos/package.sh target/universal/vastgrid "$VERSION" dist
-      - name: Notarize (only if secrets are set)
+      - name: Notarize and staple the .dmg (only if secrets are set)
+        id: notarize
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        if: env.APPLE_ID != '' && env.MACOS_SIGN_IDENTITY != ''
+        if: github.event_name != 'pull_request' && env.APPLE_ID != '' && env.APPLE_TEAM_ID != '' && env.APPLE_APP_PASSWORD != '' && env.MACOS_SIGN_IDENTITY != ''
         run: |
           dmg=$(ls dist/*.dmg)
           xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
-            --password "$APPLE_APP_PASSWORD" --wait
+            --password "$APPLE_APP_PASSWORD" --wait --output-format json | tee "$RUNNER_TEMP/notary.json"
+          status=$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$RUNNER_TEMP/notary.json")
+          if [ "$status" != "Accepted" ]; then
+            echo "::error::notarization finished with status '$status'"
+            id=$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$RUNNER_TEMP/notary.json")
+            [ -z "$id" ] || xcrun notarytool log "$id" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" || true
+            exit 1
+          fi
           xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          echo "done=true" >> "$GITHUB_OUTPUT"
       - name: Smoke test
         run: bash packaging/smoke/macos.sh dist "$VERSION"
       - uses: actions/upload-artifact@v4
@@ -143,6 +156,8 @@ jobs:
   windows:
     needs: meta
     runs-on: windows-latest
+    outputs:
+      signed: ${{ steps.method.outputs.signed }}
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
@@ -154,20 +169,75 @@ jobs:
         run: cargo build --release --locked -p vg-app --target x86_64-pc-windows-msvc
       - name: Install WiX
         run: dotnet tool install --global wix --version 5.0.2
-      - name: Decode signing certificate (only if secrets are set)
+      - name: Choose the signing method (pfx, azure or none)
+        id: method
         shell: pwsh
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-        if: env.WINDOWS_CERT_PFX_BASE64 != ''
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TS_ENDPOINT: ${{ secrets.AZURE_TS_ENDPOINT }}
+          AZURE_TS_ACCOUNT: ${{ secrets.AZURE_TS_ACCOUNT }}
+          AZURE_TS_PROFILE: ${{ secrets.AZURE_TS_PROFILE }}
         run: |
-          $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
-          "WINDOWS_SIGN_CERT_PFX=$pfx" >> $env:GITHUB_ENV
+          $method = 'none'
+          if ($env:GITHUB_EVENT_NAME -ne 'pull_request') {
+            if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) { $method = 'pfx' }
+            elseif ($env:AZURE_TENANT_ID -and $env:AZURE_CLIENT_ID -and $env:AZURE_CLIENT_SECRET -and
+                    $env:AZURE_TS_ENDPOINT -and $env:AZURE_TS_ACCOUNT -and $env:AZURE_TS_PROFILE) { $method = 'azure' }
+          }
+          "WINDOWS_SIGN_METHOD=$method" >> $env:GITHUB_ENV
+          "signed=$(if ($method -eq 'none') { 'false' } else { 'true' })" >> $env:GITHUB_OUTPUT
+          Write-Host "Windows signing method: $method"
+          if ($method -eq 'pfx') {
+            $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            "WINDOWS_SIGN_CERT_PFX=$pfx" >> $env:GITHUB_ENV
+          }
+      - name: Sign vastgrid.exe with Azure Trusted Signing (only if configured)
+        if: env.WINDOWS_SIGN_METHOD == 'azure'
+        uses: azure/trusted-signing-action@v0.5.11
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_TS_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TS_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TS_PROFILE }}
+          files-folder: target/x86_64-pc-windows-msvc/release
+          files-folder-filter: vastgrid.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
       - name: Package (.zip and .msi)
         shell: pwsh
         env:
           WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: ./packaging/windows/package.ps1 -Exe target/x86_64-pc-windows-msvc/release/vastgrid.exe -Version $env:VERSION -Out dist
+      - name: Sign the .msi with Azure Trusted Signing (only if configured)
+        if: env.WINDOWS_SIGN_METHOD == 'azure'
+        uses: azure/trusted-signing-action@v0.5.11
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_TS_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TS_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TS_PROFILE }}
+          files-folder: dist
+          files-folder-filter: msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify Authenticode signatures (only if signed)
+        if: env.WINDOWS_SIGN_METHOD != 'none'
+        shell: pwsh
+        run: |
+          $bad = Get-ChildItem dist -Filter *.msi | ForEach-Object { Get-AuthenticodeSignature $_.FullName } |
+            Where-Object { $_.Status -ne 'Valid' }
+          if ($bad) { $bad | Format-List Path, Status, StatusMessage; throw 'msi signature is not valid' }
       - name: Smoke test
         shell: pwsh
         run: ./packaging/smoke/windows.ps1 -Dist dist -Version $env:VERSION
@@ -184,6 +254,8 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.meta.outputs.version }}
+      MACOS_NOTARIZED: ${{ needs.macos.outputs.notarized }}
+      WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
@@ -212,8 +284,13 @@ jobs:
           ---
           Downloads: Windows `.msi` (installer) or `.zip` (portable); macOS `.dmg` or `.zip` (universal: Apple silicon and Intel);
           Linux `.AppImage`, `.deb` or `.tar.gz` (x86_64, glibc 2.35+). Verify with `sha256sum -c SHA256SUMS.txt`.
-          Binaries are currently unsigned: see the README's install section for the one-time OS prompts.
           EOF
+          unsigned=""
+          [ "$MACOS_NOTARIZED" = true ] || unsigned="macOS"
+          [ "$WINDOWS_SIGNED" = true ] || unsigned="${unsigned:+$unsigned and }Windows"
+          if [ -n "$unsigned" ]; then
+            echo "The $unsigned binaries in this release are unsigned: see the README's install section for the one-time OS prompts." >> notes.md
+          fi
           cat notes.md
       - name: Publish GitHub Release
         if: needs.meta.outputs.publish == 'true'

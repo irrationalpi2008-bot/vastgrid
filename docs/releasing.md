@@ -60,46 +60,12 @@ install a release candidate over an older one rather than over the final release
 If a platform job fails on a tag, nothing is published; fix it on `main`, delete the tag
 (`git push origin :vX.Y.Z`) and tag again.
 
-## Adding code signing later
+## Code signing
 
-Signing is wired in but off: each step runs only when its secrets exist
-(**Settings → Secrets and variables → Actions → New repository secret**). Without them the
-builds are unsigned (macOS ones ad-hoc signed, which Apple silicon requires).
-
-### Windows (Authenticode)
-
-| Secret | Value |
-|---|---|
-| `WINDOWS_CERT_PFX_BASE64` | The code-signing certificate and key as a `.pfx`, base64-encoded (`base64 -w0 cert.pfx`) |
-| `WINDOWS_CERT_PASSWORD` | The `.pfx` password |
-
-`packaging/windows/package.ps1` then signs `vastgrid.exe` (before it goes into the zip and the
-MSI) and the `.msi` with `signtool`, SHA-256, timestamped by DigiCert's public timestamp server.
-An OV certificate still builds SmartScreen reputation over time; an EV certificate or
-[Azure Trusted Signing](https://learn.microsoft.com/azure/trusted-signing/) avoids the warning
-sooner. Since 2023 most CAs ship OV/EV keys only on hardware tokens or cloud HSMs, which cannot
-be exported to a `.pfx`; in that case replace the `Sign-File` function with the provider's
-signing action (for Azure Trusted Signing: `azure/trusted-signing-action`) and keep the same two
-call sites.
-
-### macOS (Developer ID + notarization)
-
-Needs a paid Apple Developer account.
-
-| Secret | Value |
-|---|---|
-| `MACOS_CERT_P12_BASE64` | "Developer ID Application" certificate + private key exported from Keychain Access as `.p12`, base64-encoded |
-| `MACOS_CERT_PASSWORD` | The `.p12` export password |
-| `MACOS_SIGN_IDENTITY` | The identity name, e.g. `Developer ID Application: Jane Doe (TEAMID1234)` |
-| `APPLE_ID` | Apple ID email used for notarization |
-| `APPLE_TEAM_ID` | 10-character team ID |
-| `APPLE_APP_PASSWORD` | An [app-specific password](https://support.apple.com/102654) for that Apple ID |
-
-With the first three secrets the workflow imports the certificate into a temporary keychain and
-`packaging/macos/package.sh` signs the `.app` with the hardened runtime and a secure timestamp,
-then signs the `.dmg`. With all six it also submits the `.dmg` to `notarytool` and staples the
-ticket, so Gatekeeper opens it without a prompt. (The `.zip` contains the same signed app; for a
-stapled `.zip`, notarize the `.app` before zipping.)
+Signing is wired in but off: each step runs only when its secrets exist, and never for pull
+requests. Without them the builds are unsigned (macOS ones ad-hoc signed, which Apple silicon
+requires). The exact secrets and how to obtain them (Apple Developer ID and notarization, a
+Windows `.pfx` certificate, or Azure Trusted Signing) are in [Code signing and notarization](signing.md).
 
 ### Linux
 

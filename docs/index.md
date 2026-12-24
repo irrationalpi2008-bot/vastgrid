@@ -89,7 +89,8 @@ Still open:
 - Native macOS menu bar; colour emoji; screen-reader announcements of whole selected ranges
   (the active cell is announced, other selected cells are only marked as selected).
 - Pivot table objects (kept from XLSX, editable) and charts.
-- Code-signed and notarized builds.
+- Code-signed and notarized builds: the release workflow supports them, but they stay off until
+  the maintainer adds certificates (see [Code signing](signing.md)).
 
 ## Benchmarks
 
@@ -100,7 +101,8 @@ results are in the README's
 ## For contributors and maintainers
 
 - [Contributing guide](https://github.com/irrationalpi2008-bot/vastgrid/blob/main/CONTRIBUTING.md)
-- [Releasing and code signing](releasing.md)
+- [Releasing](releasing.md)
+- [Code signing and notarization](signing.md)
 - [Changelog](https://github.com/irrationalpi2008-bot/vastgrid/blob/main/CHANGELOG.md)
 
 vastgrid is licensed under MIT OR Apache-2.0. It is not affiliated with Microsoft; "Excel" is used
