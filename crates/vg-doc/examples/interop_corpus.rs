@@ -95,6 +95,10 @@ struct Case {
     names: Vec<(String, Option<String>, String)>,
     comments: Vec<(String, String, String)>,
     cond_formats: Vec<(String, String)>,
+    /// Extended (x14) conditional-format rules: (sheet, sqref, rule type, formulas).
+    ext_formats: Vec<(String, String, String, Vec<String>)>,
+    /// Data validations: (sheet, extended (x14), sqref, formulas).
+    validations: Vec<(String, bool, String, Vec<String>)>,
     /// Charts per sheet in drawing order: (sheet, openpyxl tag such as `barChart`, the value
     /// formula of each series).
     charts: Vec<(String, String, Vec<String>)>,
@@ -203,6 +207,32 @@ impl Case {
             .iter()
             .map(|(s, r)| format!("{{\"sheet\":{},\"sqref\":{}}}", jstr(s), jstr(r)))
             .collect();
+        let list = |v: &[String]| v.iter().map(|f| jstr(f)).collect::<Vec<_>>().join(",");
+        let ext: Vec<String> = self
+            .ext_formats
+            .iter()
+            .map(|(s, r, t, f)| {
+                format!(
+                    "{{\"sheet\":{},\"sqref\":{},\"type\":{},\"formulas\":[{}]}}",
+                    jstr(s),
+                    jstr(r),
+                    jstr(t),
+                    list(f)
+                )
+            })
+            .collect();
+        let dvs: Vec<String> = self
+            .validations
+            .iter()
+            .map(|(s, x, r, f)| {
+                format!(
+                    "{{\"sheet\":{},\"ext\":{x},\"sqref\":{},\"formulas\":[{}]}}",
+                    jstr(s),
+                    jstr(r),
+                    list(f)
+                )
+            })
+            .collect();
         let charts: Vec<String> = self
             .charts
             .iter()
@@ -229,7 +259,7 @@ impl Case {
             })
             .collect();
         format!(
-            "{{\"file\":{},\"big\":{},\"lo_values\":{},\"note\":{},\"sheets\":[{}],\"cells\":[\n{}\n],\"tables\":[{}],\"names\":[{}],\"comments\":[{}],\"cond_formats\":[{}],\"charts\":[{}],\"pivots\":[{}]}}",
+            "{{\"file\":{},\"big\":{},\"lo_values\":{},\"note\":{},\"sheets\":[{}],\"cells\":[\n{}\n],\"tables\":[{}],\"names\":[{}],\"comments\":[{}],\"cond_formats\":[{}],\"ext_formats\":[{}],\"validations\":[{}],\"charts\":[{}],\"pivots\":[{}]}}",
             jstr(&self.file),
             self.big,
             self.lo_values,
@@ -240,6 +270,8 @@ impl Case {
             names.join(","),
             comments.join(","),
             cfs.join(","),
+            ext.join(","),
+            dvs.join(","),
             charts.join(","),
             pivots.join(",")
         )
@@ -308,8 +340,12 @@ fn open_ready(path: &Path) -> Document {
 }
 
 fn save_doc(doc: &mut Document, out: &Path) {
+    save_as(doc, out, SaveScope::WholeSheet);
+}
+
+fn save_as(doc: &mut Document, out: &Path, scope: SaveScope) {
     wait_for(doc, "recalculated", |_| true);
-    let id = doc.save(out, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    let id = doc.save(out, SaveFormat::Xlsx, scope);
     let start = Instant::now();
     loop {
         for e in doc.poll() {
@@ -1126,6 +1162,115 @@ fn comments_cf(dir: &Path) -> Case {
     c
 }
 
+/// Extended (x14) conditional formats and validations of a loaded file, as Excel writes them,
+/// after rows and columns were inserted on their sheet and on the sheet their formulas read.
+fn x14_rules(dir: &Path) -> Case {
+    let src = dir.join("_src_x14_rules.xlsx");
+    let x14 = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+    let xm = "http://schemas.microsoft.com/office/excel/2006/main";
+    let bar = "{DA7ABA51-AAAA-BBBB-0001-000000000001}";
+    let rows = |f: &dyn Fn(u32) -> String| -> String {
+        (1..=5)
+            .map(|r| format!("<row r=\"{r}\">{}</row>", f(r)))
+            .collect()
+    };
+    let data = rows(&|r| {
+        ["A", "B", "C"]
+            .map(|c| format!("<c r=\"{c}{r}\"><v>{r}</v></c>"))
+            .concat()
+    });
+    let lists = rows(&|r| format!("<c r=\"A{r}\"><v>{}</v></c>", r * 10));
+    let after = format!(
+        concat!(
+            "<conditionalFormatting sqref=\"A1:A5\"><cfRule type=\"dataBar\" priority=\"1\"><dataBar><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"FF638EC6\"/></dataBar><extLst><ext xmlns:x14=\"{x14}\" uri=\"{{B025F937-C7B1-47D3-B67F-A62EFF666E3E}}\"><x14:id>{bar}</x14:id></ext></extLst></cfRule></conditionalFormatting>",
+            "<conditionalFormatting sqref=\"C1:C5\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"2\"><formula>C1&gt;Lists!$A$3</formula></cfRule></conditionalFormatting>",
+            "<dataValidations count=\"1\"><dataValidation type=\"list\" allowBlank=\"1\" sqref=\"D1:D5\"><formula1>Lists!$A$1:$A$5</formula1></dataValidation></dataValidations>",
+            "<extLst><ext uri=\"{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}\" xmlns:x14=\"{x14}\"><x14:conditionalFormattings>",
+            "<x14:conditionalFormatting xmlns:xm=\"{xm}\"><x14:cfRule type=\"dataBar\" id=\"{bar}\"><x14:dataBar minLength=\"0\" maxLength=\"100\" border=\"1\" gradient=\"0\"><x14:cfvo type=\"autoMin\"/><x14:cfvo type=\"autoMax\"/><x14:borderColor rgb=\"FF638EC6\"/><x14:negativeFillColor rgb=\"FFFF0000\"/><x14:axisColor rgb=\"FF000000\"/></x14:dataBar></x14:cfRule><xm:sqref>A1:A5</xm:sqref></x14:conditionalFormatting>",
+            "<x14:conditionalFormatting xmlns:xm=\"{xm}\"><x14:cfRule type=\"iconSet\" priority=\"3\" id=\"{{DA7ABA51-AAAA-BBBB-0001-000000000002}}\"><x14:iconSet iconSet=\"3Stars\"><x14:cfvo type=\"percent\"><xm:f>0</xm:f></x14:cfvo><x14:cfvo type=\"num\"><xm:f>$A$2</xm:f></x14:cfvo><x14:cfvo type=\"num\"><xm:f>$A$4</xm:f></x14:cfvo></x14:iconSet></x14:cfRule><xm:sqref>B1:B5</xm:sqref></x14:conditionalFormatting>",
+            "</x14:conditionalFormattings></ext><ext uri=\"{{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}}\" xmlns:x14=\"{x14}\"><x14:dataValidations count=\"1\" xmlns:xm=\"{xm}\"><x14:dataValidation type=\"list\" allowBlank=\"1\"><x14:formula1><xm:f>Lists!$A$2:$A$4</xm:f></x14:formula1><xm:sqref>E1:E5</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>"
+        ),
+        x14 = x14,
+        xm = xm,
+        bar = bar
+    );
+    let sheet = |rows: &str, after: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"{NS}\" xmlns:r=\"{NS_R}\"><sheetData>{rows}</sheetData>{after}</worksheet>"
+        )
+    };
+    raw_xlsx(
+        &src,
+        &[
+            ("Rules", sheet(&data, &after), None),
+            ("Lists", sheet(&lists, ""), None),
+        ],
+        &[],
+        "",
+    );
+    let mut doc = open_ready(&src);
+    doc.insert_rows(SheetId(0), 2, 2).expect("insert rows");
+    doc.insert_rows(SheetId(1), 0, 1).expect("insert rows");
+    doc.insert_cols(SheetId(1), 0, 1).expect("insert columns");
+    assert!(doc.dropped_on_save().is_empty(), "nothing is lost");
+    let mut c = case("x14_rules.xlsx", &["Rules", "Lists"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    c.cells.push(n("Rules", "A7", 5.0));
+    c.cells.push(n("Lists", "B6", 50.0));
+    let (r, l) = ("Rules".to_string(), |s: &str| s.to_string());
+    c.cond_formats.push((r.clone(), l("A1:A7")));
+    c.cond_formats.push((r.clone(), l("C1:C7")));
+    c.ext_formats
+        .push((r.clone(), l("A1:A7"), l("dataBar"), vec![]));
+    c.ext_formats.push((
+        r.clone(),
+        l("B1:B7"),
+        l("iconSet"),
+        vec![l("0"), l("$A$2"), l("$A$6")],
+    ));
+    c.validations
+        .push((r.clone(), false, l("D1:D7"), vec![l("Lists!$B$2:$B$6")]));
+    c.validations
+        .push((r, true, l("E1:E7"), vec![l("Lists!$B$3:$B$5")]));
+    c
+}
+
+/// The commented sheet of `comments_cf` exported while sorted: every comment is on the cell it
+/// was written for.
+fn comments_sorted(dir: &Path) -> Case {
+    let mut doc = open_ready(&dir.join("_src_comments_cf.xlsx"));
+    let key = vg_core::SortKey {
+        col: 0,
+        descending: true,
+        kind: Default::default(),
+    };
+    let id = doc.sort(SheetId(0), vec![key]);
+    let done = std::cell::Cell::new(false);
+    let start = Instant::now();
+    while !done.get() {
+        for e in doc.poll() {
+            if matches!(e, DocEvent::JobDone { id: i, .. } if i == id) {
+                done.set(true);
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "sort timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut c = case("comments_sorted.xlsx", &["Notes", "More Notes"]);
+    save_as(&mut doc, &dir.join(&c.file), SaveScope::CurrentView);
+    for (a, v) in [("A1", 3.0), ("A2", 2.0), ("A3", 1.0)] {
+        c.cells.push(n("Notes", a, v));
+    }
+    for (sh, first, third) in [("Notes", "A3", "A1"), ("More Notes", "A1", "A3")] {
+        c.comments
+            .push((sh.into(), first.into(), "First & note".into()));
+        c.comments
+            .push((sh.into(), third.into(), "Third note, ünïcode ".into()));
+    }
+    c.cond_formats.push(("More Notes".into(), "A1:A3".into()));
+    c
+}
+
 /// Charts: the repository's chart fixture (Excel-style parts with style and colours) after rows
 /// were inserted into its data, plus a new chart of every kind inserted from a selection.
 fn charts(dir: &Path) -> Case {
@@ -1537,6 +1682,8 @@ fn main() {
         names(&dir),
         tables(&dir),
         comments_cf(&dir),
+        comments_sorted(&dir),
+        x14_rules(&dir),
         charts(&dir),
         charts_edited(&dir, None, "charts_edited.xlsx"),
         charts_edited(

@@ -214,6 +214,58 @@ def check_pivots(name, validator, wb, expected):
             finding(name, validator, f"{sheet}: pivot tables {sorted(got)} != expected {sorted(want)}")
 
 
+X14 = "{http://schemas.microsoft.com/office/spreadsheetml/2009/9/main}"
+XM = "{http://schemas.microsoft.com/office/excel/2006/main}"
+MAIN = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+
+def sheet_rules(path):
+    """{sheet name: (extended formats, validations)} read from the package itself (openpyxl does
+    not read worksheet extensions): formats as (sqref, type, formulas), validations as
+    (extended, sqref, formulas)."""
+    out = {}
+    with zipfile.ZipFile(path) as z:
+        for name, ws in structure.worksheets(z):
+            formats, vals = [], []
+            for cf in ws.iter(X14 + "conditionalFormatting"):
+                sq = cf.findtext(XM + "sqref")
+                for r in cf.iter(X14 + "cfRule"):
+                    formats.append((sq, r.get("type"), [f.text for f in r.iter(XM + "f")]))
+            for dv in ws.iter(MAIN + "dataValidation"):
+                fs = [f.text for f in dv if f.tag in (MAIN + "formula1", MAIN + "formula2")]
+                vals.append((False, dv.get("sqref"), fs))
+            for dv in ws.iter(X14 + "dataValidation"):
+                vals.append((True, dv.findtext(XM + "sqref"), [f.text for f in dv.iter(XM + "f")]))
+            out[name] = (formats, vals)
+    return out
+
+
+def check_rules(name, path, case):
+    """Extended conditional formats and all validations, exactly, on each sheet that expects some."""
+    want = {}
+    for f in case.get("ext_formats", []):
+        want.setdefault(f["sheet"], ([], []))[0].append((f["sqref"], f["type"], f["formulas"]))
+    for v in case.get("validations", []):
+        want.setdefault(v["sheet"], ([], []))[1].append((v["ext"], v["sqref"], v["formulas"]))
+    if not want:
+        return
+    got = sheet_rules(path)
+    for sheet, (formats, vals) in want.items():
+        gf, gv = got.get(sheet, ([], []))
+        if gf != formats:
+            finding(name, "rules", f"{sheet}: extended formats {gf} != expected {formats}")
+        if gv != vals:
+            finding(name, "rules", f"{sheet}: validations {gv} != expected {vals}")
+
+
+def rule_summary(path, sheet):
+    """What LibreOffice must keep: areas and kinds of extended formats, areas and formulas of
+    validations (it chooses itself which of these are extended ones, and gives a list an unused
+    second formula, so only the first counts)."""
+    formats, vals = sheet_rules(path).get(sheet, ([], []))
+    return sorted((s, t) for s, t, _ in formats), sorted((s, f[:1]) for _, s, f in vals)
+
+
 def pivot_parts(path):
     """Number of pivot table parts in a package."""
     with zipfile.ZipFile(path) as z:
@@ -238,6 +290,9 @@ def openpyxl_check(path, case):
             finding(name, "openpyxl", f"load failed: {type(e).__name__}: {e}")
             return None
     for x in w:
+        # openpyxl says that it does not read worksheet extensions; `check_rules` does.
+        if (case.get("ext_formats") or case.get("validations")) and "extension is not supported" in str(x.message):
+            continue
         finding(name, "openpyxl", f"load warning: {x.category.__name__}: {x.message}")
     raws = raw_texts(path) if not big else {}
     if case["sheets"] and wb_v.sheetnames != case["sheets"]:
@@ -487,6 +542,12 @@ def lo_resave_check(bin_, prof, path, case, tmp, timeout, corpus_bin):
         for label, p in (("LibreOffice re-save", lo_xlsx), ("vastgrid re-save of it", again)):
             if p is not None and Path(p).exists() and pivot_parts(p) != want:
                 finding(name, "reload", f"{label}: {pivot_parts(p)} pivot tables != expected {want}")
+    for sheet in sorted({x["sheet"] for x in case.get("ext_formats", []) + case.get("validations", [])}):
+        # LibreOffice understood the extended rules, and vastgrid keeps those LibreOffice writes.
+        want = rule_summary(path, sheet)
+        for label, p in (("LibreOffice re-save", lo_xlsx), ("vastgrid re-save of it", again)):
+            if p is not None and Path(p).exists() and rule_summary(p, sheet) != want:
+                finding(name, "reload", f"{label}: rules of {sheet} {rule_summary(p, sheet)} != {want}")
     if case["big"]:
         return
     for label, p in (("LibreOffice re-save", lo_xlsx), ("vastgrid re-save of it", again)):
@@ -580,6 +641,7 @@ def main():
             continue
         for p in structure.check(str(path)):
             finding(case["file"], "structure", p)
+        check_rules(case["file"], path, case)
         openpyxl_check(path, case)
         if lo_ok and (not case["big"] or args.big):
             lo_csv_check(args.soffice, prof, path, case, tmp, args.timeout)

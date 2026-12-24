@@ -478,8 +478,13 @@ fn link_use(
             if let Some(c) = &s.cond_formats {
                 u.pin_text(&String::from_utf8_lossy(c));
             }
-            for v in &s.validations {
+            for v in s.validations.iter().chain(&s.ext_validations) {
                 u.pin_text(&String::from_utf8_lossy(&v.body));
+            }
+            for f in &s.ext_formats {
+                for t in f.formulas() {
+                    u.pin_text(t);
+                }
             }
         }
     }

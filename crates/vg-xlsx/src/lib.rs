@@ -36,7 +36,8 @@
 //! what was moved or edited is rewritten in them; new charts are generated from
 //! their model.
 //! [`XlsxBook::dropped_on_save`] assumes they are carried over and lists only what is lost anyway
-//! (extended conditional-format and validation rules, charts, ...).
+//! (sparklines, rules it cannot read, ...). Extended (x14) conditional formats and validations are
+//! carried over with the plain ones.
 //!
 //! # Writer
 //! [`write_workbook`] streams `SheetFeed`s into `<out>.tmp` and renames it over `out`. Memory is
@@ -77,6 +78,7 @@ mod store;
 mod tables;
 mod util;
 mod writer;
+mod x14;
 mod xlpm;
 mod xmltree;
 mod zipout;
@@ -90,7 +92,17 @@ pub use keep::{
 pub use pivot::{FilePivot, FilePivotCache, SheetPivot};
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
-pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};
+pub use writer::{
+    sanitize_sheet_name, write_workbook_report, written_sheet_names, TableFeed, WriteReport,
+};
+pub use x14::KeptExtFormat;
+
+/// A formula as files store it: functions newer than Excel 2007 and LET/LAMBDA parameters get the
+/// prefixes (`_xlfn.`, `_xlfn._xlws.`, `_xlpm.`) that parsing and printing a formula takes off.
+/// Prefixes that are there already stay.
+pub fn file_formula(text: &str) -> String {
+    shift::restore_xlfn(text)
+}
 
 /// Whether two ranges share a cell.
 pub(crate) fn tables_overlap(a: vg_core::CellRange, b: vg_core::CellRange) -> bool {
