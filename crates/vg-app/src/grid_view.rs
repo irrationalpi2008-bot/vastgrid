@@ -669,6 +669,9 @@ pub struct GridView {
     wheel_lines: f32,
     /// The grid ignores the keyboard this frame (a dialog has key priority).
     pub keys_blocked: bool,
+    /// Rows and columns the sheet can be scrolled to past its data (the floating charts
+    /// reach that far; set by the app every frame).
+    pub extent: (u64, Col),
     /// The user moved the selection or started editing: a pending Ctrl+Arrow jump is stale.
     cancel_jump: bool,
     /// An IME composition (non-empty preedit) is in progress in the editor: Enter, Tab,
@@ -727,6 +730,7 @@ impl GridView {
             pending_typed: String::new(),
             wheel_lines: 0.0,
             keys_blocked: false,
+            extent: (0, 0),
             cancel_jump: false,
             ime_composing: false,
         }
@@ -940,7 +944,13 @@ impl GridView {
         );
         self.grid_rect = grid_rect;
         self.vp.size_px = (grid_rect.width().max(0.0), grid_rect.height().max(0.0));
-        self.vp.clamp(&self.metrics, shape);
+        // Scrolling reaches past the data as far as the charts do.
+        let scroll = Shape {
+            rows: shape.rows.max(self.extent.0),
+            cols: shape.cols.max(self.extent.1),
+            ..shape
+        };
+        self.vp.clamp(&self.metrics, scroll);
 
         let id = Self::id();
         let response = ui.interact(grid_rect, id, Sense::click_and_drag());
@@ -961,7 +971,7 @@ impl GridView {
             });
         }
 
-        self.handle_scroll_input(ui, grid_rect, shape);
+        self.handle_scroll_input(ui, grid_rect, scroll);
         self.handle_pointer(ui, grid_rect, &response, svc, shape, actions);
         let vbar = Rect::from_min_max(
             pos2(grid_rect.max.x, rect.min.y + self.metrics.header_h),
@@ -971,7 +981,7 @@ impl GridView {
             pos2(rect.min.x + self.metrics.gutter_w, grid_rect.max.y),
             pos2(grid_rect.max.x, rect.max.y),
         );
-        self.scrollbars(ui, vbar, hbar, svc, shape, pal);
+        self.scrollbars(ui, vbar, hbar, svc, scroll, pal);
         if response.has_focus() && self.editor.is_none() && !self.keys_blocked {
             self.handle_keys(ui, shape, actions);
         }

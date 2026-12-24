@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{
-    Cancel, CellRange, Col, DateSystem, DefinedName, ErrorKind, ListColumn, ListObject, MemTable,
-    NoopNotifier, SheetFeed, SheetId, StyleSheet, Value,
+    Cancel, CellRange, ChartKind, Col, DateSystem, DefinedName, ErrorKind, ListColumn, ListObject,
+    MemTable, NoopNotifier, SheetFeed, SheetId, StyleSheet, Value,
 };
 use vg_doc::{DocEvent, Document, JobResult, SaveFormat, SaveScope};
 use vg_xlsx::{TableFeed, WriteBook, WriteOptions};
@@ -95,6 +95,9 @@ struct Case {
     names: Vec<(String, Option<String>, String)>,
     comments: Vec<(String, String, String)>,
     cond_formats: Vec<(String, String)>,
+    /// Charts per sheet in drawing order: (sheet, openpyxl tag such as `barChart`, the value
+    /// formula of each series).
+    charts: Vec<(String, String, Vec<String>)>,
     /// Too big for openpyxl's normal mode and LibreOffice by default.
     big: bool,
     /// Cells whose value must be present but that LibreOffice must not be asked about
@@ -198,8 +201,21 @@ impl Case {
             .iter()
             .map(|(s, r)| format!("{{\"sheet\":{},\"sqref\":{}}}", jstr(s), jstr(r)))
             .collect();
+        let charts: Vec<String> = self
+            .charts
+            .iter()
+            .map(|(s, t, v)| {
+                let vals: Vec<String> = v.iter().map(|f| jstr(f)).collect();
+                format!(
+                    "{{\"sheet\":{},\"type\":{},\"vals\":[{}]}}",
+                    jstr(s),
+                    jstr(t),
+                    vals.join(",")
+                )
+            })
+            .collect();
         format!(
-            "{{\"file\":{},\"big\":{},\"lo_values\":{},\"note\":{},\"sheets\":[{}],\"cells\":[\n{}\n],\"tables\":[{}],\"names\":[{}],\"comments\":[{}],\"cond_formats\":[{}]}}",
+            "{{\"file\":{},\"big\":{},\"lo_values\":{},\"note\":{},\"sheets\":[{}],\"cells\":[\n{}\n],\"tables\":[{}],\"names\":[{}],\"comments\":[{}],\"cond_formats\":[{}],\"charts\":[{}]}}",
             jstr(&self.file),
             self.big,
             self.lo_values,
@@ -209,7 +225,8 @@ impl Case {
             tables.join(","),
             names.join(","),
             comments.join(","),
-            cfs.join(",")
+            cfs.join(","),
+            charts.join(",")
         )
     }
 }
@@ -1094,6 +1111,70 @@ fn comments_cf(dir: &Path) -> Case {
     c
 }
 
+/// Charts: the repository's chart fixture (Excel-style parts with style and colours) after rows
+/// were inserted into its data, plus a new chart of every kind inserted from a selection.
+fn charts(dir: &Path) -> Case {
+    let src = dir.join("_src_charts.xlsx");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/charts.xlsx");
+    std::fs::copy(&fixture, &src).expect("copy the chart fixture");
+    let mut doc = open_ready(&src);
+    // Two blank rows inside the data: the series grow and the charts move down.
+    doc.insert_rows(SheetId(0), 3, 2).expect("insert rows");
+    set(&mut doc, 0, "A4", "Mid");
+    set(&mut doc, 0, "B4", "140");
+    set(&mut doc, 0, "C4", "=B4/2");
+    let sel = vg_core::CellRange {
+        r0: 0,
+        c0: 0,
+        r1: 12,
+        c1: 2,
+    };
+    for (k, kind) in [
+        ChartKind::Column,
+        ChartKind::Bar,
+        ChartKind::Line,
+        ChartKind::Area,
+        ChartKind::Pie,
+        ChartKind::Scatter,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let i = doc
+            .insert_chart(SheetId(0), kind, sel)
+            .expect("insert chart");
+        // Side by side below the file's charts.
+        let (row, col) = (34 + 16 * (k as u32 / 2), 4 + 8 * (k as u32 % 2));
+        doc.set_chart_anchor(i, vg_core::ChartAnchor::cells(row, col, 15, 7))
+            .expect("place chart");
+    }
+    let mut c = case("charts.xlsx", &["Data", "My Summary"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    c.cells.push(n("Data", "B4", 140.0));
+    c.cells.push(n("Data", "C4", 70.0).formula("B4/2"));
+    c.cells.push(n("Data", "B13", 210.0));
+    let two = |s: &str| vec![format!("{s}!$B$2:$B$13"), format!("{s}!$C$2:$C$13")];
+    for (t, vals) in [
+        ("barChart", two("Data")),
+        ("lineChart", vec!["Data!$B$2:$B$13".to_string()]),
+        ("barChart", two("Data")),
+        ("barChart", two("Data")),
+        ("lineChart", two("Data")),
+        ("areaChart", two("Data")),
+        ("pieChart", vec!["Data!$B$2:$B$13".to_string()]),
+        // A scatter chart takes its X values from the first column: B against A.
+        ("scatterChart", two("Data")),
+    ] {
+        c.charts.push(("Data".into(), t.into(), vals));
+    }
+    c.charts.push((
+        "My Summary".into(),
+        "pieChart".into(),
+        vec!["Data!$C$2:$C$13".into()],
+    ));
+    c
+}
+
 /// Sheet names that need quoting in formulas, with formulas across them.
 fn sheets(dir: &Path) -> Case {
     let src = dir.join("_src_sheets.xlsx");
@@ -1245,6 +1326,7 @@ fn main() {
         names(&dir),
         tables(&dir),
         comments_cf(&dir),
+        charts(&dir),
         sheets(&dir),
     ];
     cases.extend(wide_tall(&dir, big));

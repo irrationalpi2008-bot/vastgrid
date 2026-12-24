@@ -238,6 +238,8 @@ pub struct VastgridApp {
     summary_for: Option<u64>,
     toasts: Vec<Toast>,
     actions: Vec<GridAction>,
+    /// Charts of the active sheet, floating over the grid.
+    pub charts: crate::chart_view::ChartLayer,
     /// Formula-bar text: (cell, ticket it answered, text). Kept while a refresh for the same
     /// cell is pending, cleared when the app itself changes data.
     formula: Option<(Cursor, u64, String)>,
@@ -319,6 +321,7 @@ impl VastgridApp {
             summary_for: None,
             toasts: Vec::new(),
             actions: Vec::new(),
+            charts: Default::default(),
             formula: None,
             formula_req: None,
             name_box: String::new(),
@@ -491,6 +494,7 @@ impl VastgridApp {
         self.seeker = Some(EdgeSeeker::new(host.grid(), host.edge_fn(), notify));
         self.jump_since = None;
         self.host = Some(host);
+        self.charts.reset();
         self.grid.reset();
         self.find.reset_hits();
         self.find.note = None;
@@ -643,6 +647,61 @@ impl VastgridApp {
 
     /// A dialog that owns the keyboard is open (Go To, Filter, Sort, Insert/Delete, a
     /// confirmation): global shortcuts and grid keys wait until it closes.
+    /// Keeps the chart layer in step with the document; Delete removes the selected chart and
+    /// Esc deselects it (before the grid sees those keys).
+    fn chart_keys(&mut self, ctx: &Context) {
+        let notify: Arc<dyn Notifier> = self.notifier(ctx);
+        let Some(host) = self.host.as_deref() else {
+            return;
+        };
+        self.charts.sync(host, &notify);
+        let Some(index) = self.charts.selected_index() else {
+            return;
+        };
+        let grid_keys = ctx.memory(|m| m.focused().is_none_or(|f| f == GridView::id()));
+        if self.modal_open() || self.grid.editor.is_some() || !grid_keys {
+            return;
+        }
+        let (del, esc) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Delete)
+                    || i.consume_key(Modifiers::NONE, Key::Backspace),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if esc {
+            self.charts.deselect();
+        }
+        if del {
+            self.charts.deselect();
+            if let Some(h) = self.host.as_mut() {
+                if let Err(e) = h.delete_chart(index) {
+                    self.toast(e, true);
+                }
+            }
+        }
+    }
+
+    /// Insert > chart: a chart of `kind` over the selected cells.
+    fn insert_chart(&mut self, kind: vg_core::ChartKind) {
+        let Some(range) = selected_ranges(&self.grid.sel).into_iter().next() else {
+            return;
+        };
+        if range.rows() == 1 && range.cols() == 1 {
+            self.toast(
+                "Select the cells to chart first (with their headings)",
+                true,
+            );
+            return;
+        }
+        let Some(h) = self.host.as_mut() else {
+            return;
+        };
+        if let Err(e) = h.insert_chart(kind, range) {
+            self.toast(e, true);
+        }
+    }
+
     fn modal_open(&self) -> bool {
         self.goto.is_some()
             || self.filter.is_some()
@@ -716,6 +775,14 @@ impl VastgridApp {
         if self.stats.is_some() {
             self.stats_panel(ctx, &pal);
         }
+        self.chart_keys(ctx);
+        let view_active = self.host.as_ref().is_some_and(|h| h.view_active());
+        self.grid.extent = if view_active {
+            (0, 0)
+        } else {
+            self.charts.extent()
+        };
+        let dark = ctx.style().visuals.dark_mode;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(pal.bg))
             .show(ctx, |ui| {
@@ -725,6 +792,7 @@ impl VastgridApp {
                         self.grid.set_active_formula(*c, text);
                     }
                     self.grid.show(ui, rect, svc, &pal, &mut self.actions);
+                    self.charts.show(ui, &self.grid, view_active, dark);
                 } else {
                     self.empty_state(ui);
                 }
@@ -1732,6 +1800,29 @@ impl VastgridApp {
                     if let Some(cmd) = run {
                         ui.close_menu();
                         self.run_command(cmd, ctx);
+                    }
+                });
+                ui.menu_button("Insert", |ui| {
+                    let can = self
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.supports(EditOp::Charts));
+                    let mut run = None;
+                    for (kind, text) in [
+                        (vg_core::ChartKind::Column, "Column Chart"),
+                        (vg_core::ChartKind::Bar, "Bar Chart"),
+                        (vg_core::ChartKind::Line, "Line Chart"),
+                        (vg_core::ChartKind::Area, "Area Chart"),
+                        (vg_core::ChartKind::Pie, "Pie Chart"),
+                        (vg_core::ChartKind::Scatter, "Scatter Chart"),
+                    ] {
+                        if item(ui, can, text, "") {
+                            run = Some(kind);
+                        }
+                    }
+                    if let Some(kind) = run {
+                        ui.close_menu();
+                        self.insert_chart(kind);
                     }
                 });
                 ui.menu_button("Data", |ui| {

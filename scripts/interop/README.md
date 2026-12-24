@@ -34,7 +34,10 @@ trailing / only whitespace, CRLF, tabs, XML specials, control characters, `_x004
 returning dates), `formulas` (36 functions, error results), `shared_arrays` (shared formula groups,
 legacy single- and multi-cell array formulas, dynamic arrays `SEQUENCE`/`SORT`), `implicit_intersection` (formulas that need array evaluation, stored as single-cell dynamic arrays; plain legacy formulas of a loaded file, evaluated with implicit intersection and written back unchanged), `names` (workbook /
 sheet scoped names, constants, formula names), `tables` (Excel table + structured references),
-`comments_cf` (comments and conditional formats kept from a loaded file), `sheets` (12 sheets whose
+`comments_cf` (comments and conditional formats kept from a loaded file), `charts` (the
+repository's chart fixture after rows were inserted into its data, plus a new chart of every kind
+inserted from a selection: openpyxl must read every chart with its type and series formulas, and
+LibreOffice's re-save, and vastgrid's re-save of that, must keep all of them), `sheets` (12 sheets whose
 names need quoting), `wide` (all 16,384 columns), `tall` (1,048,576 rows; `--big`), `zip64_resave`
 (the repo's ZIP64 fixture, loaded and re-saved).
 

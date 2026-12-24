@@ -46,6 +46,7 @@
 pub mod a11y;
 pub mod app;
 pub mod args;
+pub mod chart_view;
 pub mod clipboard;
 pub mod clock;
 pub mod col_widths;
