@@ -622,6 +622,7 @@ impl XlsxBook {
                     model: f.model.clone(),
                     file: Some(f.clone()),
                     layout: None,
+                    carry: None,
                 })
                 .collect()
         })
@@ -750,8 +751,11 @@ impl XlsxBook {
         }
         self.kept_bytes
             .fetch_add(cx.charged, std::sync::atomic::Ordering::AcqRel);
-        // The `<dxf>` styles are kept for the conditional formats and the tables that use them.
-        let uses_dxfs = sheets.iter().any(|s| s.cond_formats.is_some())
+        // The `<dxf>` styles are kept for the conditional formats, tables and pivot tables that
+        // use them.
+        let uses_dxfs = sheets
+            .iter()
+            .any(|s| s.cond_formats.is_some() || s.pivots.iter().any(|p| p.uses_dxfs()))
             || self.list_objects.iter().any(ListObject::uses_dxfs);
         let dxfs = if uses_dxfs {
             Arc::new(self.shared.styles.dxfs.clone())

@@ -1725,9 +1725,7 @@ fn write_inner(
         rich_row: None,
     };
     w.styles.dxfs = match book.keep {
-        Some(k) if k.any_cond_formats() || book.tables.iter().any(ListObject::uses_dxfs) => {
-            k.dxfs.clone()
-        }
+        Some(k) if k.uses_dxfs() || book.tables.iter().any(ListObject::uses_dxfs) => k.dxfs.clone(),
         _ => Arc::default(),
     };
     let feeds: &[&dyn SheetFeed] = book.sheets;

@@ -17,6 +17,7 @@
 //! new pivots are written from their model and layout by `crate::pivot_write`.
 use crate::keep::Rect;
 use crate::opc::Package;
+use crate::pivot_carry::PivotCarry;
 use crate::pivot_spec::{parse_cache, parse_table, spec_of, CacheDef, Formats};
 use crate::pivot_write::{new_cache, new_table};
 use crate::util::push_xml_attr;
@@ -59,6 +60,8 @@ pub struct FilePivot {
     pub(crate) cache: Arc<FilePivotCache>,
     /// The pivot as read (file coordinates).
     pub model: Pivot,
+    /// Its style, when the file defines it (style definitions are not carried over).
+    pub custom_style: Option<String>,
 }
 
 /// One pivot of a sheet as a save writes it: `model` says where it is and what it reads; a
@@ -70,6 +73,20 @@ pub struct SheetPivot {
     pub file: Option<Arc<FilePivot>>,
     /// How a new pivot's cells are laid out; required when `file` is `None`.
     pub layout: Option<Arc<PivotLayout>>,
+    /// What a pivot that replaces one of the file keeps of it ([`FilePivot::carry`]).
+    pub carry: Option<Arc<PivotCarry>>,
+}
+
+impl SheetPivot {
+    /// Whether it has cell formats that refer to the workbook's differential formats.
+    pub(crate) fn uses_dxfs(&self) -> bool {
+        let formats = |b: &[u8]| memchr::memmem::find(b, b"dxfId=").is_some();
+        self.file.as_ref().is_some_and(|f| formats(&f.xml))
+            || self
+                .carry
+                .as_ref()
+                .is_some_and(|c| formats(c.formats.as_bytes()))
+    }
 }
 
 /// The pivot tables of one worksheet found when the file was opened.
@@ -224,7 +241,8 @@ fn read_one(
     let (cache, fields) = caches.get(&cache_part)?.clone()?;
     let location = rect_range(t.location?);
     let page_rows = if t.row_page_count > 0 {
-        (t.row_page_count + 1).min(location.r0 as u32)
+        let above = location.r0.min(u64::from(u32::MAX)) as u32;
+        t.row_page_count.saturating_add(1).min(above)
     } else {
         0
     };
@@ -245,6 +263,7 @@ fn read_one(
             spec,
             fields: names,
         },
+        custom_style: t.custom_style,
         cache,
     })
 }
@@ -434,7 +453,8 @@ impl PivotParts {
                 let layout = p.layout.as_deref()?;
                 let no = self.caches + 1;
                 let def = new_cache(&p.model, layout, ids.date)?.into_bytes();
-                let table = new_table(&p.model, layout, no, ids.id)?.into_bytes();
+                let table =
+                    new_table(&p.model, layout, p.carry.as_deref(), no, ids.id)?.into_bytes();
                 self.caches = no;
                 self.push_cache(no, def, Some((Some("rId1".to_string()), empty_records())));
                 Some((table, no))

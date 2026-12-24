@@ -647,6 +647,73 @@ fn cells_that_cannot_be_grouped() {
     assert!(try_run(&m, &spec).is_err());
 }
 
+/// Nothing to show (a heading-only source, or every item left out by a filter) in every
+/// combination of form, axes, values and totals.
+#[test]
+fn empty_pivots_have_a_layout() {
+    let heading = Mem(sales().0[..1].to_vec());
+    let hide_all = PivotFilter {
+        field: 2,
+        hidden: vec!["2020".into(), "2021".into()],
+    };
+    for (m, filters) in [(&heading, vec![]), (&sales(), vec![hide_all])] {
+        for bits in 0u32..32 {
+            for (form, nv) in PivotForm::ALL
+                .into_iter()
+                .flat_map(|f| [(f, 0), (f, 1), (f, 2)])
+            {
+                let on = |b: u32| bits & (1 << b) != 0;
+                let spec = PivotSpec {
+                    rows: if on(0) { vec![0] } else { vec![] },
+                    cols: if on(1) { vec![1] } else { vec![] },
+                    values: vec![PivotValue::new(3, PivotAgg::Sum); nv],
+                    filters: filters.clone(),
+                    form,
+                    options: subtotals(&[0, 1]),
+                    subtotals_below: on(4),
+                    hide_row_totals: on(2),
+                    hide_col_totals: on(3),
+                    ..Default::default()
+                };
+                if !spec.is_empty() {
+                    let o = run(m, &spec);
+                    assert!(o.cells.iter().all(|r| r.len() <= o.width as usize));
+                }
+            }
+        }
+    }
+}
+
+/// Bins start at the smallest value of the column, not of the rows a filter leaves.
+#[test]
+fn automatic_bins_ignore_filters() {
+    let row = |r: &str, age: f64| vec![t(r), n(age)];
+    let m = Mem(vec![
+        vec![t("Region"), t("Age")],
+        row("East", 18.0),
+        row("West", 23.0),
+        row("West", 30.0),
+        row("West", 41.0),
+    ]);
+    let mut spec = PivotSpec {
+        rows: vec![1],
+        values: vec![PivotValue::new(1, PivotAgg::Count)],
+        filters: vec![PivotFilter {
+            field: 0,
+            hidden: vec!["East".into()],
+        }],
+        ..Default::default()
+    };
+    spec.group_numbers(1, 10.0, None, None, 2);
+    let o = run(&m, &spec);
+    assert_eq!(
+        show(&o)[3..],
+        ["18-27|1", "28-37|1", "38-47|1", "Grand Total|3"]
+    );
+    let g = o.layout.items_of(1).unwrap().group.unwrap();
+    assert_eq!((g.start, g.end), (18.0, 41.0));
+}
+
 fn data() -> impl Strategy<Value = Vec<(u8, u8, u8, i32)>> {
     prop::collection::vec((0u8..3, 0u8..4, 0u8..3, -20i32..20), 1..80)
 }
@@ -660,6 +727,9 @@ fn naive(xs: &[f64], agg: PivotAgg) -> Value {
         PivotAgg::Var if xs.len() == 1 => Value::Error(ErrorKind::Div0),
         PivotAgg::Var => n(m2 / (k - 1.0)),
         PivotAgg::StdDevp => n((m2 / k).sqrt()),
+        PivotAgg::Min => n(xs.iter().copied().fold(f64::INFINITY, f64::min)),
+        PivotAgg::Max => n(xs.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
+        PivotAgg::Average => n(mean),
         _ => n(xs.iter().sum()),
     }
 }
@@ -683,7 +753,10 @@ proptest! {
         rows.extend(data.iter().map(|&(a, b, c, v)| {
             vec![n(f64::from(a)), n(f64::from(b)), n(f64::from(c)), n(f64::from(v))]
         }));
-        let aggs = [PivotAgg::Sum, PivotAgg::Var, PivotAgg::StdDevp];
+        let aggs = [
+            PivotAgg::Sum, PivotAgg::Var, PivotAgg::StdDevp, PivotAgg::Min, PivotAgg::Max,
+            PivotAgg::Average,
+        ];
         let sort = if by_value {
             PivotSort::Value { value: 0, descending: true }
         } else {
@@ -717,7 +790,7 @@ proptest! {
                         && col.items.iter().all(|&i| item(2, i) == d.2)
                 }).map(|d| f64::from(d.3)).collect();
                 for (k, &agg) in aggs.iter().enumerate() {
-                    let got = &row[l.label_cols as usize + ci * 3 + k];
+                    let got = &row[l.label_cols as usize + ci * aggs.len() + k];
                     let head = line.kind == PivotLineKind::Items && line.items.len() == 1;
                     let bare = head && (below || sub & 1 == 0);
                     let want = if bare { E } else { naive(&xs, agg) };

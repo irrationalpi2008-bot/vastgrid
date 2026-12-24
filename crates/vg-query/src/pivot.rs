@@ -16,7 +16,7 @@
 //! Dates are grouped as they are read. So are numbers when the first bin's start is given;
 //! otherwise it is the smallest value, known only at the end of the pass, so the distinct
 //! numbers are the groups until then (and count towards [`PIVOT_MAX_GROUPS`]).
-use crate::pivot_items::{group_items, plain_items, Slot, SlotKind};
+use crate::pivot_items::{group_items, plain_items, Column, Slot, SlotKind};
 use crate::pivot_layout::lay_out;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -47,50 +47,53 @@ pub fn pivot(
     })
 }
 
+/// What a summary function needs beyond the sum and the counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Need {
+    Sums,
+    Min,
+    Max,
+    Product,
+    /// Mean and sum of squared deviations.
+    Moments,
+}
+
+impl Need {
+    pub fn of(agg: PivotAgg) -> Need {
+        match agg {
+            PivotAgg::Sum | PivotAgg::Count | PivotAgg::CountNums | PivotAgg::Average => Need::Sums,
+            PivotAgg::Min => Need::Min,
+            PivotAgg::Max => Need::Max,
+            PivotAgg::Product => Need::Product,
+            PivotAgg::StdDev | PivotAgg::StdDevp | PivotAgg::Var | PivotAgg::Varp => Need::Moments,
+        }
+    }
+}
+
 /// Running summary of one value field in one group (mergeable, so totals are merges).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Acc {
     sum: f64,
-    product: f64,
-    /// Mean and sum of squared deviations (Welford).
-    mean: f64,
-    m2: f64,
-    min: f64,
-    max: f64,
+    /// As the function needs: the extreme, the product, or the mean and (`b`) the sum of
+    /// squared deviations (Welford). Meaningless while `nums` is 0.
+    a: f64,
+    b: f64,
     nums: u64,
     all: u64,
     err: Option<ErrorKind>,
 }
 
-impl Default for Acc {
-    fn default() -> Self {
-        Acc {
-            sum: 0.0,
-            product: 1.0,
-            mean: 0.0,
-            m2: 0.0,
-            min: f64::INFINITY,
-            max: f64::NEG_INFINITY,
-            nums: 0,
-            all: 0,
-            err: None,
-        }
-    }
-}
-
 impl Acc {
-    fn add(&mut self, v: &Raw<'_>) {
+    #[inline]
+    fn add(&mut self, v: &Raw<'_>, need: Need) {
         match v {
             Raw::Empty => return,
             Raw::Number(x) => {
-                self.min = self.min.min(*x);
-                self.max = self.max.max(*x);
                 self.sum += x;
-                self.product *= x;
                 self.nums += 1;
-                let d = x - self.mean;
-                self.mean += d / self.nums as f64;
-                self.m2 += d * (x - self.mean);
+                if need != Need::Sums {
+                    self.extend(*x, need);
+                }
             }
             Raw::Error(e) => {
                 self.err.get_or_insert(*e);
@@ -100,17 +103,40 @@ impl Acc {
         self.all += 1;
     }
 
-    pub(crate) fn merge(&mut self, o: &Acc) {
-        if o.nums > 0 {
-            let (a, b) = (self.nums as f64, o.nums as f64);
-            let d = o.mean - self.mean;
-            self.mean += d * b / (a + b);
-            self.m2 += o.m2 + d * d * a * b / (a + b);
+    /// Adds `x`, the `nums`th number, to `a` and `b`.
+    fn extend(&mut self, x: f64, need: Need) {
+        let first = self.nums == 1;
+        match need {
+            Need::Sums => {}
+            Need::Moments => {
+                let d = x - self.a;
+                self.a += d / self.nums as f64;
+                self.b += d * (x - self.a);
+            }
+            _ if first => self.a = x,
+            Need::Min => self.a = self.a.min(x),
+            Need::Max => self.a = self.a.max(x),
+            Need::Product => self.a *= x,
         }
-        self.min = self.min.min(o.min);
-        self.max = self.max.max(o.max);
+    }
+
+    pub(crate) fn merge(&mut self, o: &Acc, need: Need) {
+        if o.nums > 0 {
+            match need {
+                Need::Sums => {}
+                _ if self.nums == 0 => (self.a, self.b) = (o.a, o.b),
+                Need::Min => self.a = self.a.min(o.a),
+                Need::Max => self.a = self.a.max(o.a),
+                Need::Product => self.a *= o.a,
+                Need::Moments => {
+                    let (n, m) = (self.nums as f64, o.nums as f64);
+                    let d = o.a - self.a;
+                    self.a += d * m / (n + m);
+                    self.b += o.b + d * d * n * m / (n + m);
+                }
+            }
+        }
         self.sum += o.sum;
-        self.product *= o.product;
         self.nums += o.nums;
         self.all += o.all;
         if self.err.is_none() {
@@ -118,7 +144,8 @@ impl Acc {
         }
     }
 
-    /// The cell's value: blank when no row fell into the group.
+    /// The cell's value: blank when no row fell into the group. `agg` is the function whose
+    /// [`Need`] it was made for.
     pub(crate) fn value(&self, agg: PivotAgg) -> Value {
         if self.all == 0 {
             return Value::Empty;
@@ -146,14 +173,14 @@ impl Acc {
         match agg {
             PivotAgg::Sum => Value::Number(self.sum),
             PivotAgg::Average => ratio(self.sum, n),
-            PivotAgg::Var => ratio(self.m2, n - 1.0),
-            PivotAgg::Varp => ratio(self.m2, n),
-            PivotAgg::StdDev => root(ratio(self.m2, n - 1.0)),
-            PivotAgg::StdDevp => root(ratio(self.m2, n)),
-            _ if self.nums == 0 => Value::Number(0.0),
-            PivotAgg::Min => Value::Number(self.min),
-            PivotAgg::Max => Value::Number(self.max),
-            PivotAgg::Product => Value::Number(self.product),
+            PivotAgg::Var => ratio(self.b, n - 1.0),
+            PivotAgg::Varp => ratio(self.b, n),
+            PivotAgg::StdDev => root(ratio(self.b, n - 1.0)),
+            PivotAgg::StdDevp => root(ratio(self.b, n)),
+            PivotAgg::Min | PivotAgg::Max | PivotAgg::Product if self.nums == 0 => {
+                Value::Number(0.0)
+            }
+            PivotAgg::Min | PivotAgg::Max | PivotAgg::Product => Value::Number(self.a),
             PivotAgg::Count | PivotAgg::CountNums => unreachable!("counted above"),
         }
     }
@@ -239,14 +266,21 @@ fn scan(
             slots.push(Slot::new(f, spec, date));
         }
     }
-    // Groups of a column none of whose groups is on an axis: read for their items only.
-    let mut unused: Vec<usize> = Vec::new();
+    // Fields made by grouping that are not placed have items all the same (XLSX lists them).
     for g in &spec.groups {
         if !slots.iter().any(|s| s.field == g.id) {
-            let seen = slots.iter().any(|s| s.col == g.field as usize);
             slots.push(Slot::new(g.id, spec, date));
-            if !seen {
-                unused.push(slots.len() - 1);
+        }
+    }
+    // The grouped columns. Groups start and end where the column does, so every row counts
+    // for them, those a filter leaves out too.
+    let mut columns: Vec<Column> = Vec::new();
+    for slot in &mut slots {
+        if !matches!(slot.kind, SlotKind::Plain) {
+            let known = columns.iter().position(|c| c.col == slot.col);
+            slot.column = known.unwrap_or(columns.len());
+            if known.is_none() {
+                columns.push(Column::new(slot));
             }
         }
     }
@@ -271,7 +305,13 @@ fn scan(
         }
     }
     let nv = spec.values.len();
-    let value_cols: Vec<usize> = spec.values.iter().map(|v| v.field as usize).collect();
+    let needs: Vec<Need> = spec.values.iter().map(|v| Need::of(v.agg)).collect();
+    let value_cols: Vec<(usize, Need)> = spec
+        .values
+        .iter()
+        .zip(&needs)
+        .map(|(v, &n)| (v.field as usize, n))
+        .collect();
 
     let mut groups: FxHashMap<Box<[u32]>, u32> = FxHashMap::default();
     let mut accs: Vec<Acc> = Vec::new();
@@ -280,6 +320,7 @@ fn scan(
     let mut records = 0u64;
     let mut pending = 0u64;
     let mut overflow = false;
+    // A cell that cannot be grouped: its column.
     let mut misfit: Option<usize> = None;
     let stop = Cancel::new();
     ctl.set_total(range.r1 - range.r0);
@@ -302,25 +343,32 @@ fn scan(
                 return;
             }
             let at = |i: usize| cells.get(i).unwrap_or(&Raw::Empty);
+            for (i, c) in columns.iter_mut().enumerate() {
+                if !c.read(at(c.col), rows) {
+                    misfit = Some(i);
+                    stop.cancel();
+                    return;
+                }
+            }
             for &s in &filter_slots {
                 let slot = &mut slots[s];
                 let id = slot.items.id(at(slot.col), &mut buf);
+                if id as usize >= PIVOT_MAX_GROUPS {
+                    overflow = true;
+                    stop.cancel();
+                    return;
+                }
                 if slot.items.hidden[id as usize] {
                     return;
                 }
             }
             key.clear();
-            for (j, &s) in key_slots.iter().chain(&unused).enumerate() {
+            for &s in &key_slots {
                 let slot = &mut slots[s];
-                match slot.id(at(slot.col), rows, &mut buf) {
-                    Some(_) if j >= key_slots.len() => {}
-                    Some(id) => key.push(id),
-                    None => {
-                        misfit = Some(s);
-                        stop.cancel();
-                        return;
-                    }
-                }
+                key.push(match slot.kind {
+                    SlotKind::Plain => slot.items.id(at(slot.col), &mut buf),
+                    _ => slot.group_id(columns[slot.column].now, &mut buf),
+                });
             }
             let g = match groups.get(&key[..]) {
                 Some(&g) => g as usize,
@@ -336,8 +384,8 @@ fn scan(
                     g
                 }
             };
-            for (k, &c) in value_cols.iter().enumerate() {
-                accs[g * nv + k].add(at(c));
+            for (k, &(c, need)) in value_cols.iter().enumerate() {
+                accs[g * nv + k].add(at(c), need);
             }
         });
         ctl.add(pending);
@@ -351,15 +399,11 @@ fn scan(
                 "the PivotTable has more than {PIVOT_MAX_GROUPS} combinations of items{hint}"
             )));
         }
-        if let Some(s) = misfit {
+        if let Some(i) = misfit {
             return Err(bad(&format!(
                 "cannot group '{}': its column has cells that are not {}",
-                fields.get(slots[s].col).map_or("", String::as_str),
-                if matches!(slots[s].kind, SlotKind::Number { .. }) {
-                    "numbers"
-                } else {
-                    "dates"
-                }
+                fields.get(columns[i].col).map_or("", String::as_str),
+                if columns[i].dates { "dates" } else { "numbers" }
             )));
         }
         if ctl.cancelled() {
@@ -371,21 +415,14 @@ fn scan(
     // Each field's items in their order; rank[slot][id while reading] = item.
     let mut items: Vec<PivotItems> = Vec::with_capacity(slots.len());
     let mut rank: Vec<Vec<u32>> = Vec::with_capacity(slots.len());
-    // The groups of one column cover the same values, whether they were read or not.
-    for i in 0..slots.len() {
-        if !matches!(slots[i].kind, SlotKind::Plain) && !slots[i].read() {
-            let from = (0..slots.len()).find(|&j| slots[j].col == slots[i].col && slots[j].read());
-            if let Some(j) = from {
-                let covers = slots[j].covers();
-                slots[i].set_covers(covers);
-            }
-        }
-    }
     for slot in slots {
         let sort = spec.option(slot.field).sort;
         let (it, r) = match slot.kind {
             SlotKind::Plain => plain_items(slot, &sort),
-            _ => group_items(slot, &sort, date)?,
+            _ => {
+                let column = &columns[slot.column];
+                group_items(slot, column, &sort, date)?
+            }
         };
         items.push(it);
         rank.push(r);
@@ -420,7 +457,7 @@ fn scan(
             Some(&to) => {
                 for v in 0..nv {
                     let a = accs[g as usize * nv + v];
-                    accs[to as usize * nv + v].merge(&a);
+                    accs[to as usize * nv + v].merge(&a, needs[v]);
                 }
             }
             None => {

@@ -271,6 +271,7 @@ fn new_pivot() -> SheetPivot {
         },
         file: None,
         layout: Some(Arc::new(layout)),
+        carry: None,
     }
 }
 
@@ -375,4 +376,55 @@ fn a_source_larger_than_a_worksheet_is_not_written() {
     let m = models(&open_all(out), 1);
     assert_eq!(m.len(), 1);
     assert_eq!(m[0].name, "PivotTable2");
+}
+
+/// `zip` with the text of part `name` changed.
+fn patched(zip: &[u8], name: &str, f: impl Fn(String) -> String) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for n in parts(zip) {
+        out.start_file(n.as_str(), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let text = part(zip, &n);
+        let text = if n == name { f(text) } else { text };
+        out.write_all(text.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+#[test]
+fn absurd_filter_counts_do_not_overflow() {
+    let src = patched(&fixture(), "xl/pivotTables/pivotTable1.xml", |t| {
+        assert!(t.contains("rowPageCount=\"1\""));
+        t.replace("rowPageCount=\"1\"", "rowPageCount=\"4294967295\"")
+    });
+    let p = models(&open_all(src), 1);
+    // At most the rows there are above it.
+    assert_eq!((p[0].page_rows, p[0].extent().r0), (2, 0));
+}
+
+/// Pivot formats refer to the differential formats, which stay even when nothing else uses
+/// them.
+#[test]
+fn formats_keep_their_styles() {
+    let src = patched(&fixture(), "xl/pivotTables/pivotTable1.xml", |t| {
+        t.replace(
+            "<pivotTableStyleInfo",
+            "<formats count=\"1\"><format dxfId=\"0\"><pivotArea type=\"all\"/></format></formats><pivotTableStyleInfo",
+        )
+    });
+    let src = patched(&src, "xl/styles.xml", |s| {
+        let at = s
+            .find("<dxfs")
+            .unwrap_or_else(|| s.find("</styleSheet>").unwrap());
+        let rest = s[at..].find("</styleSheet>").unwrap() + at;
+        format!(
+            "{}<dxfs count=\"1\"><dxf><font><b/></font></dxf></dxfs>{}",
+            &s[..at],
+            &s[rest..]
+        )
+    });
+    let b = open_all(src);
+    let out = rewrite(&b, &b.kept_parts());
+    assert!(part(&out, "xl/styles.xml").contains("<dxfs count=\"1\"><dxf><font><b/>"));
 }

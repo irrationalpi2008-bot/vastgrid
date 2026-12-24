@@ -783,3 +783,183 @@ fn formats_follow_the_layout() {
         check(&d);
     }
 }
+
+fn zip_part(p: &Path, name: &str) -> String {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut z.by_name(name).unwrap(), &mut s).unwrap();
+    s
+}
+
+/// The fixture with the definition of PivotTable1 changed by `f`.
+fn fixture_with(dir: &Path, f: impl Fn(String) -> String) -> PathBuf {
+    use std::io::Write as _;
+    let mut z = zip::ZipArchive::new(std::fs::File::open(fixture()).unwrap()).unwrap();
+    let names: Vec<String> = z.file_names().map(String::from).collect();
+    drop(z.by_index(0));
+    let p = dir.join("options.xlsx");
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+    for n in names {
+        let mut text = zip_part(&fixture(), &n);
+        if n == "xl/pivotTables/pivotTable1.xml" {
+            text = f(text);
+        } else if n == "xl/styles.xml" {
+            text = text.replace(
+                "</styleSheet>",
+                "<dxfs count=\"1\"><dxf><font><b/></font></dxf></dxfs></styleSheet>",
+            );
+        }
+        out.start_file(n, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        out.write_all(text.as_bytes()).unwrap();
+    }
+    out.finish().unwrap();
+    p
+}
+
+/// A changed or refreshed pivot of a file keeps its options, style, alternative text and
+/// formats, these with their items renumbered; what cannot stay is named before the save.
+#[test]
+fn a_refresh_keeps_the_options_of_a_file_pivot() {
+    let dir = tempfile::tempdir().unwrap();
+    let area = |x: &str| {
+        format!("<pivotArea dataOnly=\"0\" labelOnly=\"1\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"0\" count=\"1\"><x v=\"{x}\"/></reference></references></pivotArea>")
+    };
+    let west = area("2");
+    let all = "<format dxfId=\"0\"><pivotArea type=\"all\" dataOnly=\"0\" outline=\"0\" fieldPosition=\"0\"/></format>";
+    let ext = "<extLst><ext uri=\"{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:pivotTableDefinition altText=\"Sales &amp; more\" hideValuesRow=\"1\"/></ext></extLst>";
+    let path = fixture_with(dir.path(), |t| {
+        let t = t
+            .replace("dataCaption=\"Values\"", "dataCaption=\"Figures\" enableDrill=\"0\"")
+            .replace("useAutoFormatting=\"1\"", "useAutoFormatting=\"0\"")
+            .replace("indent=\"0\"", "indent=\"3\" chartFormat=\"2\"")
+            .replace("hier=\"-1\"/>", "hier=\"-1\" cap=\"Goods\"/>")
+            .replace("PivotStyleLight16", "PivotStyleDark3")
+            .replace("showRowStripes=\"0\"", "showRowStripes=\"1\"")
+            .replace(
+                "<pivotTableStyleInfo",
+                &format!(
+                    "<formats count=\"2\">{all}<format dxfId=\"0\">{west}</format></formats><chartFormats count=\"1\"><chartFormat chart=\"1\" format=\"0\" series=\"1\"><pivotArea type=\"data\" outline=\"0\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"4294967294\" count=\"1\" selected=\"0\"><x v=\"0\"/></reference></references></pivotArea></chartFormat></chartFormats><pivotTableStyleInfo"
+                ),
+            );
+        t.replace(
+            "</pivotTableDefinition>",
+            &format!("{ext}</pivotTableDefinition>"),
+        )
+    });
+    let mut doc = open(&path);
+    // A new region sorted before West moves it from item 2 to 3.
+    doc.set_cell(SheetId(0), 1, 0, "South").unwrap();
+    let src = doc.pivots()[0].pivot.source.clone();
+    let spec = doc.pivots()[0].pivot.spec.clone().unwrap();
+    let out = compute(&doc, &src, &spec);
+    assert_eq!(cells(&doc, "Report!A6"), ["West"]);
+    doc.update_pivot(0, spec.clone(), &out).unwrap();
+    let d = doc.dropped_on_save();
+    assert!(!d.iter().any(|x| x.contains("pivot")), "{d:?}");
+    let saved = dir.path().join("kept.xlsx");
+    save(&mut doc, &saved);
+    let t = zip_part(&saved, "xl/pivotTables/pivotTable1.xml");
+    let now = area(
+        &out.layout
+            .items_of(0)
+            .unwrap()
+            .items
+            .iter()
+            .position(|v| *v == vg_core::Value::Text("West".into()))
+            .unwrap()
+            .to_string(),
+    );
+    assert!(now.contains("v=\"3\""), "{now}");
+    for want in [
+        "dataCaption=\"Figures\"",
+        "enableDrill=\"0\"",
+        "useAutoFormatting=\"0\"",
+        "indent=\"3\"",
+        "chartFormat=\"2\"",
+        "cap=\"Goods\"",
+        "PivotStyleDark3",
+        "showRowStripes=\"1\"",
+        ext,
+        all,
+        "<chartFormats count=\"1\"><chartFormat chart=\"1\"",
+    ] {
+        assert!(t.contains(want), "{want}\n{t}");
+    }
+    assert!(
+        t.contains("<reference field=\"0\" count=\"1\"><x v=\"3\"/>"),
+        "{t}"
+    );
+    assert!(zip_part(&saved, "xl/styles.xml").contains("<dxfs count=\"1\">"));
+    assert!(open(&saved).pivots()[0].refreshable());
+
+    // Another layout: the format of West's label and nothing else has lost its place.
+    let mut doc = open(&path);
+    let mut moved = spec.clone();
+    moved.rows = vec![1];
+    moved.filters = vec![];
+    let out = compute(&doc, &src, &moved);
+    doc.update_pivot(0, moved, &out).unwrap();
+    let lost = "1 cell format of pivot table 'PivotTable1' on Report (it was changed or refreshed)";
+    let d = doc.dropped_on_save();
+    assert_eq!(
+        d.iter().filter(|x| x.contains("pivot")).collect::<Vec<_>>(),
+        [lost]
+    );
+    let saved = dir.path().join("moved.xlsx");
+    save(&mut doc, &saved);
+    assert!(doc.dropped_by_last_save().iter().any(|x| x == lost));
+    let t = zip_part(&saved, "xl/pivotTables/pivotTable1.xml");
+    assert!(
+        t.contains(&format!("<formats count=\"1\">{all}</formats>")),
+        "{t}"
+    );
+    // Undo in time brings it all back.
+    let mut doc = open(&path);
+    let out = compute(&doc, &src, &spec);
+    doc.update_pivot(0, spec, &out).unwrap();
+    assert!(doc.undo() && doc.pivots()[0].from_file());
+}
+
+/// The file's own style definitions are not kept: said so, refreshed or not.
+#[test]
+fn a_custom_style_is_named_before_it_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture_with(dir.path(), |t| {
+        t.replace("PivotStyleLight16", "House style")
+    });
+    let d = open(&path).dropped_on_save();
+    assert!(
+        d.iter()
+            .any(|x| x
+                == "the definition of style 'House style' of pivot table 'PivotTable1' on Report"),
+        "{d:?}"
+    );
+}
+
+/// A pivot with nothing to show can be written and saved: no list in its parts is empty.
+#[test]
+fn an_empty_pivot_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    let src = data_source(5);
+    let spec = PivotSpec {
+        rows: vec![],
+        cols: vec![1],
+        form: PivotForm::Compact,
+        filters: vec![PivotFilter {
+            field: 0,
+            hidden: ["East", "North", "West"].map(String::from).to_vec(),
+        }],
+        ..Default::default()
+    };
+    let out = compute(&doc, &src, &spec);
+    doc.insert_pivot(src, spec.clone(), &out, PivotTarget::NewSheet)
+        .unwrap();
+    let p = dir.path().join("empty.xlsx");
+    save(&mut doc, &p);
+    let t = zip_part(&p, "xl/pivotTables/pivotTable3.xml");
+    assert!(!t.contains("count=\"0\""), "{t}");
+    let back = open(&p);
+    assert_eq!(back.pivots()[2].pivot.spec.as_ref(), Some(&spec));
+}

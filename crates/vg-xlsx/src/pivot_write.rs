@@ -3,6 +3,7 @@
 //! ones, marked `refreshOnLoad` (its records part is empty), and a table definition whose items
 //! match the cells written into the sheet.
 use crate::pivot::{a1, esc, fits, NS_MAIN, NS_R};
+use crate::pivot_carry::PivotCarry;
 use crate::pivot_spec::{BASE_NEXT, BASE_PREVIOUS, VALUES_FIELD};
 use crate::util::push_number;
 use vg_core::{
@@ -262,7 +263,13 @@ fn item_lines(lines: &[PivotLine], values: usize, out: &mut String) -> usize {
 }
 
 /// The attributes and contents of the `<pivotField>` of field `id`.
-fn pivot_field(spec: &PivotSpec, layout: &PivotLayout, id: u32, s: &mut String) {
+fn pivot_field(
+    spec: &PivotSpec,
+    layout: &PivotLayout,
+    carry: Option<&PivotCarry>,
+    id: u32,
+    s: &mut String,
+) {
     let (row, col) = (spec.rows.contains(&id), spec.cols.contains(&id));
     let page = spec.filters.iter().any(|f| f.field == id);
     let axis = match (row, col, page) {
@@ -275,10 +282,15 @@ fn pivot_field(spec: &PivotSpec, layout: &PivotLayout, id: u32, s: &mut String) 
     if let Some(a) = axis {
         s.push_str(&format!(" axis=\"{a}\""));
     }
+    if let Some(a) = carry.and_then(|c| c.fields.get(id as usize)) {
+        s.push_str(a);
+    }
     if spec.values.iter().any(|v| v.field == id) {
         s.push_str(" dataField=\"1\"");
     }
-    let items = layout.items_of(id).filter(|_| axis.is_some());
+    let items = layout
+        .items_of(id)
+        .filter(|it| axis.is_some() && !it.items.is_empty());
     if items.is_some_and(|it| it.hidden.contains(&true)) {
         s.push_str(" multipleItemSelectionAllowed=\"1\"");
     }
@@ -406,14 +418,16 @@ fn data_field(
 }
 
 /// The table definition of a new pivot (the layout of the cells written into the sheet).
-/// `fmt_id` gives the id of a number format code in the styles part.
+/// `carry`: what it keeps of the definition it replaces. `fmt_id` gives the id of a number format code in the styles part.
 pub(crate) fn new_table(
     model: &Pivot,
     layout: &PivotLayout,
+    carry: Option<&PivotCarry>,
     cache_id: usize,
     fmt_id: &dyn Fn(&str) -> u32,
 ) -> Option<String> {
     let spec = model.spec.as_ref()?;
+    let carry = carry.filter(|c| c.read);
     if !fits(&model.location) {
         return None;
     }
@@ -433,9 +447,14 @@ pub(crate) fn new_table(
     if spec.hide_col_totals {
         totals.push_str(" colGrandTotals=\"0\"");
     }
+    let options = match carry {
+        Some(c) => c.root.as_str(),
+        None => " applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" updatedVersion=\"6\" minRefreshableVersion=\"3\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" createdVersion=\"6\" indent=\"0\" multipleFieldFilters=\"0\"",
+    };
     s.push_str(&format!(
-        "<pivotTableDefinition xmlns=\"{NS_MAIN}\" name=\"{}\" cacheId=\"{cache_id}\" applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" dataCaption=\"Values\" updatedVersion=\"6\" minRefreshableVersion=\"3\" useAutoFormatting=\"1\"{totals} itemPrintTitles=\"1\" createdVersion=\"6\" indent=\"0\"{compact} outline=\"1\" outlineData=\"1\" multipleFieldFilters=\"0\">",
-        esc(&model.name)
+        "<pivotTableDefinition xmlns=\"{NS_MAIN}\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"{}\"{options}{totals}{compact} outline=\"1\" outlineData=\"1\">",
+        esc(&model.name),
+        esc(spec.values_caption.as_deref().unwrap_or("Values"))
     ));
     let first_header = if nc == 0 && nv > 1 { 0 } else { 1 };
     s.push_str(&format!(
@@ -454,7 +473,7 @@ pub(crate) fn new_table(
     let n = field_count(model, spec);
     s.push_str(&format!("<pivotFields count=\"{n}\">"));
     for i in 0..n as u32 {
-        pivot_field(spec, layout, i, &mut s);
+        pivot_field(spec, layout, carry, i, &mut s);
     }
     s.push_str("</pivotFields>");
     // Rows.
@@ -466,7 +485,10 @@ pub(crate) fn new_table(
         s.push_str("</rowFields>");
         let mut rows = String::new();
         let n = item_lines(&layout.row_lines, 1, &mut rows);
-        s.push_str(&format!("<rowItems count=\"{n}\">{rows}</rowItems>"));
+        // Without lines (nothing shown, no totals) the list is left out: it cannot be empty.
+        if n > 0 {
+            s.push_str(&format!("<rowItems count=\"{n}\">{rows}</rowItems>"));
+        }
     } else {
         s.push_str("<rowItems count=\"1\"><i/></rowItems>");
     }
@@ -487,12 +509,18 @@ pub(crate) fn new_table(
         s.push_str("</colFields>");
         item_lines(&layout.col_lines, nv.max(1), &mut cols)
     };
-    s.push_str(&format!("<colItems count=\"{n}\">{cols}</colItems>"));
+    if n > 0 {
+        s.push_str(&format!("<colItems count=\"{n}\">{cols}</colItems>"));
+    }
     // Filters.
     if !spec.filters.is_empty() {
         s.push_str(&format!("<pageFields count=\"{}\">", spec.filters.len()));
         for f in &spec.filters {
             s.push_str(&format!("<pageField fld=\"{}\" hier=\"-1\"", f.field));
+            let kept = carry.and_then(|c| c.pages.iter().find(|p| p.0 == f.field));
+            if let Some((_, a)) = kept {
+                s.push_str(a);
+            }
             if let Some(it) = layout.items_of(f.field) {
                 let shown: Vec<usize> = (0..it.hidden.len()).filter(|&k| !it.hidden[k]).collect();
                 if shown.len() == 1 && it.hidden.len() > 1 {
@@ -510,7 +538,15 @@ pub(crate) fn new_table(
         }
         s.push_str("</dataFields>");
     }
-    s.push_str("<pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"0\" showColStripes=\"0\" showLastColumn=\"1\"/>");
+    match carry {
+        Some(c) => {
+            s.push_str(&c.formats);
+            s.push_str(&c.chart_formats);
+            s.push_str(c.style.as_deref().unwrap_or(""));
+            s.push_str(&c.ext);
+        }
+        None => s.push_str("<pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"0\" showColStripes=\"0\" showLastColumn=\"1\"/>"),
+    }
     s.push_str("</pivotTableDefinition>");
     Some(s)
 }

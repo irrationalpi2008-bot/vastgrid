@@ -107,8 +107,6 @@ pub(crate) enum SlotKind {
     Date {
         unit: PivotDateUnit,
         date: DateSystem,
-        /// Dates in text and their items.
-        texts: FxHashMap<Box<str>, u32>,
     },
     Number {
         width: f64,
@@ -121,16 +119,86 @@ pub(crate) struct Slot {
     /// Its column within the source.
     pub col: usize,
     pub kind: SlotKind,
+    /// For a grouped field: its [`Column`], by number.
+    pub column: usize,
     /// The items so far. For a grouped field they are numbers: the group's place in the list
     /// of groups (0: before the start, `f64::INFINITY`: after the end), or the value itself
     /// when the start is not known yet.
     pub items: Interner,
     start: Option<f64>,
     end: Option<f64>,
+}
+
+/// A grouped column while the source is read: the values it has. Of constant size (but for a
+/// bounded list of dates in text), whatever the column holds.
+pub(crate) struct Column {
+    pub col: usize,
+    /// It is grouped as dates.
+    pub dates: bool,
+    /// The value of the row being read (`None`: blank).
+    pub now: Option<f64>,
+    date: DateSystem,
     min: f64,
     max: f64,
     integers: bool,
     blanks: bool,
+    texts: FxHashMap<Box<str>, f64>,
+}
+
+impl Column {
+    pub fn new(slot: &Slot) -> Column {
+        let date = match slot.kind {
+            SlotKind::Date { date, .. } => Some(date),
+            _ => None,
+        };
+        Column {
+            col: slot.col,
+            dates: date.is_some(),
+            now: None,
+            date: date.unwrap_or_default(),
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            integers: true,
+            blanks: false,
+            texts: FxHashMap::default(),
+        }
+    }
+
+    /// Takes in the cell of the next row; `false` when it cannot be grouped.
+    pub fn read(&mut self, v: &Raw<'_>, rows: &dyn PivotRows) -> bool {
+        self.now = match v {
+            Raw::Empty => {
+                self.blanks = true;
+                None
+            }
+            Raw::Number(x) if x.is_finite() => Some(*x),
+            Raw::Text(t) if self.dates => match self.texts.get(&**t) {
+                Some(x) => Some(*x),
+                None => {
+                    let Some(x) = rows.text_date(t) else {
+                        return false;
+                    };
+                    if self.texts.len() < MAX_TEXT_DATES {
+                        self.texts.insert(Box::from(&**t), x);
+                    }
+                    Some(x)
+                }
+            },
+            _ => return false,
+        };
+        let Some(x) = self.now else {
+            return true;
+        };
+        if x < self.min || x > self.max {
+            if self.dates && vg_datetime::serial_to_civil(x, self.date).is_none() {
+                return false;
+            }
+            self.min = self.min.min(x);
+            self.max = self.max.max(x);
+        }
+        self.integers &= x.fract() == 0.0;
+        true
+    }
 }
 
 /// `(x - start) / width` as a whole number of bins (a value a rounding error below an edge is
@@ -167,24 +235,17 @@ impl Slot {
         let g = spec.group(field);
         let kind = match g.map(|g| g.by) {
             None => SlotKind::Plain,
-            Some(PivotGroupBy::Date(unit)) => SlotKind::Date {
-                unit,
-                date,
-                texts: FxHashMap::default(),
-            },
+            Some(PivotGroupBy::Date(unit)) => SlotKind::Date { unit, date },
             Some(PivotGroupBy::Number(width)) => SlotKind::Number { width },
         };
         Slot {
             field,
             col: spec.source_col(field) as usize,
             kind,
+            column: 0,
             items: Interner::default(),
             start: g.and_then(|g| g.start),
             end: g.and_then(|g| g.end),
-            min: f64::INFINITY,
-            max: f64::NEG_INFINITY,
-            integers: true,
-            blanks: false,
         }
     }
 
@@ -193,77 +254,32 @@ impl Slot {
         matches!(self.kind, SlotKind::Number { .. }) && self.start.is_none()
     }
 
-    /// Whether it has read any cell to group.
-    pub fn read(&self) -> bool {
-        self.blanks || self.min <= self.max
-    }
-
-    /// The values it has read: smallest, largest, whether all whole, whether any is blank.
-    pub fn covers(&self) -> (f64, f64, bool, bool) {
-        (self.min, self.max, self.integers, self.blanks)
-    }
-
-    pub fn set_covers(&mut self, c: (f64, f64, bool, bool)) {
-        (self.min, self.max, self.integers, self.blanks) = c;
-    }
-
-    /// The item of a cell; `None` when the cell cannot be grouped.
-    #[inline]
-    pub fn id(&mut self, v: &Raw<'_>, rows: &dyn PivotRows, buf: &mut String) -> Option<u32> {
-        if matches!(self.kind, SlotKind::Plain) {
-            return Some(self.items.id(v, buf));
-        }
-        self.group_id(v, rows, buf)
-    }
-
-    fn group_id(&mut self, v: &Raw<'_>, rows: &dyn PivotRows, buf: &mut String) -> Option<u32> {
-        let (x, text) = match v {
-            Raw::Empty => {
-                self.blanks = true;
-                return Some(self.items.id(&Raw::Empty, buf));
-            }
-            Raw::Number(x) if x.is_finite() => (*x, None),
-            Raw::Text(t) => {
-                let SlotKind::Date { texts, .. } = &self.kind else {
-                    return None;
-                };
-                if let Some(&id) = texts.get(&**t) {
-                    return Some(id);
-                }
-                (rows.text_date(t)?, Some(t))
-            }
-            _ => return None,
+    /// The item of the value `x` of its column (`None`: blank).
+    pub fn group_id(&mut self, x: Option<f64>, buf: &mut String) -> u32 {
+        let Some(x) = x else {
+            return self.items.id(&Raw::Empty, buf);
         };
-        self.min = self.min.min(x);
-        self.max = self.max.max(x);
         let before = self.start.is_some_and(|s| x < s);
         let place = match &self.kind {
             _ if before => 0.0,
-            SlotKind::Date { unit, date, .. } => {
+            SlotKind::Date { unit, date } => {
                 // The end is a day: all of it is included.
                 if self.end.is_some_and(|e| x >= e.floor() + 1.0) {
                     f64::INFINITY
                 } else {
-                    f64::from(unit_of(vg_datetime::serial_to_civil(x, *date)?.0, *unit))
+                    // The column has checked that it is a date.
+                    vg_datetime::serial_to_civil(x, *date)
+                        .map_or(0.0, |c| f64::from(unit_of(c.0, *unit)))
                 }
             }
-            SlotKind::Number { width } => {
-                self.integers &= x.fract() == 0.0;
-                match self.start {
-                    None => x,
-                    _ if self.end.is_some_and(|e| x > e) => f64::INFINITY,
-                    Some(s) => bin(x, s, *width) + 1.0,
-                }
-            }
-            SlotKind::Plain => return None,
+            SlotKind::Number { width } => match self.start {
+                None => x,
+                _ if self.end.is_some_and(|e| x > e) => f64::INFINITY,
+                Some(s) => bin(x, s, *width) + 1.0,
+            },
+            SlotKind::Plain => x,
         };
-        let id = self.items.id(&Raw::Number(place), buf);
-        if let (Some(t), SlotKind::Date { texts, .. }) = (text, &mut self.kind) {
-            if texts.len() < MAX_TEXT_DATES {
-                texts.insert(Box::from(&**t), id);
-            }
-        }
-        Some(id)
+        self.items.id(&Raw::Number(place), buf)
     }
 }
 
@@ -337,12 +353,13 @@ fn date_label(serial: f64, date: DateSystem) -> String {
 /// The items of a grouped field (every group, in order) and the place of each item seen.
 pub(crate) fn group_items(
     slot: Slot,
+    column: &Column,
     sort: &PivotSort,
     date: DateSystem,
 ) -> Result<(PivotItems, Vec<u32>)> {
-    let seen = slot.max >= slot.min;
+    let seen = column.max >= column.min;
     let (min, max) = if seen {
-        (slot.min, slot.max)
+        (column.min, column.max)
     } else {
         (0.0, 0.0)
     };
@@ -355,8 +372,8 @@ pub(crate) fn group_items(
         end,
         min,
         max,
-        integers: slot.integers,
-        blanks: slot.blanks,
+        integers: column.integers,
+        blanks: column.blanks,
     };
     let info = match &slot.kind {
         SlotKind::Date { unit, .. } => {
@@ -398,7 +415,7 @@ pub(crate) fn group_items(
             if slot.start.is_none() {
                 late = Some((start, *width));
             }
-            let whole = slot.integers && start.fract() == 0.0 && width.fract() == 0.0;
+            let whole = column.integers && start.fract() == 0.0 && width.fract() == 0.0;
             labels.push(format!("<{}", edge(start)));
             for k in 0..n as u32 {
                 let lo = start + f64::from(k) * width;
@@ -419,7 +436,7 @@ pub(crate) fn group_items(
         .into_iter()
         .map(|l| Value::Text(Arc::from(l)))
         .collect();
-    if slot.blanks {
+    if column.blanks {
         list.push(Value::Empty);
     }
     let order = sorted(&list, sort);

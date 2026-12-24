@@ -84,6 +84,9 @@ pub(crate) struct TableDef {
     fields: Vec<Field>,
     hide_row_totals: bool,
     hide_col_totals: bool,
+    values_caption: Option<String>,
+    /// The PivotTable style, when it is not one of Excel's own.
+    pub custom_style: Option<String>,
     /// It uses something not understood.
     odd: bool,
 }
@@ -144,6 +147,7 @@ pub(crate) fn parse_table(xml: &[u8]) -> Option<TableDef> {
                 t.name = attr(e, b"name").unwrap_or_default();
                 t.hide_row_totals = !flag(e, b"rowGrandTotals", true);
                 t.hide_col_totals = !flag(e, b"colGrandTotals", true);
+                t.values_caption = attr(e, b"dataCaption").filter(|c| c != "Values");
                 t.odd = any(
                     e,
                     &[
@@ -271,6 +275,9 @@ pub(crate) fn parse_table(xml: &[u8]) -> Option<TableDef> {
                 attr(e, b"fld")?.parse().ok()?,
                 attr(e, b"item").and_then(|v| v.parse().ok()),
             )),
+            b"pivotTableStyleInfo" => {
+                t.custom_style = attr(e, b"name").filter(|n| !is_builtin_style(n));
+            }
             b"filters"
             | b"calculatedMembers"
             | b"conditionalFormats"
@@ -284,6 +291,30 @@ pub(crate) fn parse_table(xml: &[u8]) -> Option<TableDef> {
         }
     }
     root.then_some(t)
+}
+
+/// Whether `name` is one of the styles every Excel has (`PivotStyleLight16`).
+fn is_builtin_style(name: &str) -> bool {
+    ["Light", "Medium", "Dark"].iter().any(|k| {
+        name.strip_prefix("PivotStyle")
+            .and_then(|n| n.strip_prefix(k))
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| (1..=28).contains(&n))
+    })
+}
+
+impl TableDef {
+    /// The texts of the items of field `id`, in the field's order (`None`: not known).
+    pub fn item_texts(&self, c: &CacheDef, id: u32) -> Vec<Option<String>> {
+        let (Some(f), Some(list)) = (self.fields.get(id as usize), cache_items(c, id as usize))
+        else {
+            return Vec::new();
+        };
+        f.items
+            .iter()
+            .map(|i| list.get(i.x? as usize).map(item_text))
+            .collect()
+    }
 }
 
 /// `<fieldGroup>` with its `<rangePr>`.
@@ -334,7 +365,10 @@ impl CacheDef {
 }
 
 fn parse_group(e: &BytesStart<'_>, date: DateSystem, g: &mut Grouping) {
-    let num = |k: &[u8]| attr(e, k).and_then(|v| v.parse::<f64>().ok());
+    let num = |k: &[u8]| {
+        let x = attr(e, k).and_then(|v| v.parse::<f64>().ok());
+        x.filter(|x| x.is_finite())
+    };
     let day = |k: &[u8]| attr(e, k).and_then(|v| iso8601_to_serial(&v, date));
     let interval = num(b"groupInterval").unwrap_or(1.0);
     let unit = attr(e, b"groupBy").unwrap_or_else(|| "range".into());
@@ -597,6 +631,7 @@ pub(crate) fn spec_of(t: &TableDef, c: &CacheDef, formats: &Formats<'_>) -> Opti
         groups,
         hide_row_totals: t.hide_row_totals,
         hide_col_totals: t.hide_col_totals,
+        values_caption: t.values_caption.clone(),
         ..Default::default()
     };
     // The form: of the row fields (of the column fields when there are none).

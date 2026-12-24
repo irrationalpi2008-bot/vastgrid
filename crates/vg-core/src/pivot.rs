@@ -359,6 +359,8 @@ pub struct PivotSpec {
     pub options: Vec<PivotFieldOptions>,
     /// Grouped fields, in `id` order.
     pub groups: Vec<PivotGroup>,
+    /// The heading of the value fields beside the column fields' names; `None`: `Values`.
+    pub values_caption: Option<String>,
     /// Leave out the grand totals of the rows (the last columns).
     pub hide_row_totals: bool,
     /// Leave out the grand totals of the columns (the last row).

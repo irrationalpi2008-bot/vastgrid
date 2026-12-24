@@ -42,6 +42,9 @@ pub struct DocPivot {
     pub(crate) file: Option<Arc<vg_xlsx::FilePivot>>,
     /// The layout of the cells last written, for a pivot inserted or refreshed here.
     pub(crate) layout: Option<Arc<PivotLayout>>,
+    /// The pivot of the file that this one replaced when it was changed or refreshed, and what
+    /// it keeps of its definition.
+    pub(crate) replaced: Option<(Arc<vg_xlsx::FilePivot>, Arc<vg_xlsx::PivotCarry>)>,
 }
 
 impl DocPivot {
@@ -128,6 +131,7 @@ impl PivotSet {
                         pivot: p.model,
                         file: p.file,
                         layout: None,
+                        replaced: None,
                     });
                 }
             }
@@ -200,6 +204,7 @@ impl PivotSet {
                 model: p.pivot.clone(),
                 file: p.file.clone(),
                 layout: p.layout.clone(),
+                carry: p.replaced.as_ref().map(|r| r.1.clone()),
             })
             .collect()
     }
@@ -600,6 +605,7 @@ impl Document {
             pivot,
             file: None,
             layout: Some(Arc::new(out.layout.clone())),
+            replaced: None,
         });
         let index = after.list.len() - 1;
         let pc = Command::Pivots(Arc::new((before, after)));
@@ -612,7 +618,8 @@ impl Document {
     /// Replaces pivot `index`'s layout with `spec` and its cells with `out` (computed for
     /// `spec` over its source): Refresh when `spec` is its current one. Its top-left cell
     /// stays; cells it no longer covers are cleared. A pivot of the file becomes a new one
-    /// (its parts are generated on save). One undo step.
+    /// (its parts are generated on save) that keeps the options, style and formats of the
+    /// file's; those that cannot stay are listed by `Document::dropped_on_save`. One undo step.
     pub fn update_pivot(
         &mut self,
         index: usize,
@@ -633,6 +640,13 @@ impl Document {
         };
         let (extent, cells) = self.place(p.sheet, at, out, &spec, Some(index))?;
         self.apply(&cells, true);
+        // The options, style and formats of the file's definition stay as far as they can.
+        let origin = p.file.or(p.replaced.map(|r| r.0));
+        let replaced = origin.map(|f| {
+            let date = self.shared.date_system();
+            let c = f.carry(&spec, &out.layout, &out.fields, date);
+            (f, Arc::new(c))
+        });
         let before = self.pivots.clone();
         let mut after = before.clone();
         after.list[index] = DocPivot {
@@ -649,6 +663,7 @@ impl Document {
             },
             file: None,
             layout: Some(Arc::new(out.layout.clone())),
+            replaced,
         };
         let pc = Command::Pivots(Arc::new((before, after)));
         self.after_apply(&pc, true);
@@ -957,16 +972,30 @@ impl Document {
         }
     }
 
-    /// `dropped_on_save` lines for the file pivots that edits removed.
+    /// `dropped_on_save` lines for the file pivots that edits removed, and for what the others
+    /// cannot keep.
     pub(crate) fn lost_pivots(&self) -> Vec<String> {
-        self.pivots
+        let place = |s: SheetId, name: &str| {
+            let sheet = self.meta.get(s.0 as usize).map_or("", |m| m.name.as_str());
+            format!("pivot table '{name}' on {sheet}")
+        };
+        let mut v: Vec<String> = self
+            .pivots
             .lost
             .iter()
-            .map(|(s, name, why)| {
-                let sheet = self.meta.get(s.0 as usize).map_or("", |m| m.name.as_str());
-                format!("pivot table '{name}' on {sheet} ({})", why.reason())
-            })
-            .collect()
+            .map(|(s, name, why)| format!("{} ({})", place(*s, name), why.reason()))
+            .collect();
+        for p in &self.pivots.list {
+            let at = || place(p.sheet, &p.pivot.name);
+            let origin = p.file.as_ref().or(p.replaced.as_ref().map(|r| &r.0));
+            if let Some(style) = origin.and_then(|f| f.custom_style.as_ref()) {
+                v.push(format!("the definition of style '{style}' of {}", at()));
+            }
+            for what in p.replaced.iter().flat_map(|r| &r.1.lost) {
+                v.push(format!("{what} of {} (it was changed or refreshed)", at()));
+            }
+        }
+        v
     }
 }
 

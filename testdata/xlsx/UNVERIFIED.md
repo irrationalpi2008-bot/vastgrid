@@ -87,3 +87,5 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
   the pivot field's items. `colItems` of the grand total hold the value field in `<x v>`.
 - unverified: Excel accepts ranks as `x14:dataField pivotShowAs` in the data field's `extLst` (LibreOffice
   ignores it and shows the summary) and sorting by value as an `autoSortScope` with one reference.
+- unverified: `<x v>` in the references of pivot `<formats>` and `<chartFormats>` counts the pivot field's
+  items; after a refresh they are renumbered by item text, and formats tied to a changed layout are dropped.

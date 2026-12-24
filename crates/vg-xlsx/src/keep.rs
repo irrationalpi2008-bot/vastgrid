@@ -481,8 +481,11 @@ impl KeptParts {
         k
     }
 
-    pub(crate) fn any_cond_formats(&self) -> bool {
-        self.sheets.iter().any(|s| s.cond_formats.is_some())
+    /// Whether a sheet has conditional formats or a pivot table that use [`Self::dxfs`].
+    pub(crate) fn uses_dxfs(&self) -> bool {
+        self.sheets
+            .iter()
+            .any(|s| s.cond_formats.is_some() || s.pivots.iter().any(|p| p.uses_dxfs()))
     }
 }
 

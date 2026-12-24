@@ -1,6 +1,6 @@
 //! Lays computed groups out as a pivot table: the order of the lines, subtotals, "show values
 //! as", and the cells.
-use crate::pivot::{bad, Acc, Groups, PIVOT_MAX_CELLS, PIVOT_MAX_COLS, PIVOT_MAX_ROWS};
+use crate::pivot::{bad, Acc, Groups, Need, PIVOT_MAX_CELLS, PIVOT_MAX_COLS, PIVOT_MAX_ROWS};
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ impl Axis {
                 let k = &part(i as u32)[..=l];
                 let a = &g.accs[*acc as usize * nv + v];
                 match totals[l].get_mut(k) {
-                    Some(t) => t.merge(a),
+                    Some(t) => t.merge(a, Need::of(spec.values[*v].agg)),
                     None => {
                         totals[l].insert(k.into(), *a);
                     }
@@ -402,6 +402,7 @@ pub(crate) fn lay_out(
         (0..=n).filter(|&d| d == 0 || d == n || sub[d]).collect()
     };
     let (row_depths, col_depths) = (shown(&row_sub, nr), shown(&col_sub, nc));
+    let needs: Vec<Need> = spec.values.iter().map(|v| Need::of(v.agg)).collect();
     if nv > 0 {
         for (i, (_, g)) in groups.keys.iter().enumerate() {
             if i % 65_536 == 0 {
@@ -422,7 +423,7 @@ pub(crate) fn lay_out(
                     });
                     for v in 0..nv {
                         let a = cube.accs[*g as usize * nv + v];
-                        cube.accs[to as usize * nv + v].merge(&a);
+                        cube.accs[to as usize * nv + v].merge(&a, needs[v]);
                     }
                 }
             }
@@ -469,11 +470,15 @@ pub(crate) fn lay_out(
             head[0][0] = text(&captions[0]);
         }
         if compact {
-            head[0][label_cols] = text("Column Labels");
+            // Without entries or totals there is no column to put it in.
+            if let Some(cell) = head[0].get_mut(label_cols) {
+                *cell = text("Column Labels");
+            }
         } else {
             // The names stop at the edge of a pivot narrower than them.
             let names = spec.cols.iter().map(|&f| name(f));
-            let names = names.chain((nv > 1).then(|| text("Values")));
+            let names = names
+                .chain((nv > 1).then(|| text(spec.values_caption.as_deref().unwrap_or("Values"))));
             for (cell, n) in head[0][label_cols..].iter_mut().zip(names) {
                 *cell = n;
             }
