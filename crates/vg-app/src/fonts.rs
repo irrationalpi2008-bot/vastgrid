@@ -213,8 +213,9 @@ pub fn append_fallbacks(defs: &mut FontDefinitions, found: &[Found]) -> usize {
     added
 }
 
-/// Installs the colour emoji font `f`: memory-mapped for the life of the process (egui and
-/// [`crate::emoji`] share the one mapping), placed right after the first bundled font so it
+/// Installs the colour emoji font `f`: memory-mapped for the life of the process ([`crate::emoji`]
+/// reads its bitmaps from the mapping; egui gets a small layout font derived from it that
+/// claims only the default-emoji characters, see [`crate::emoji::layout_font`]), placed right after the first bundled font so it
 /// comes before the bundled monochrome emoji but after the Latin text font, which keeps ASCII
 /// and Latin out of it (an emoji font also maps digits and `#`).
 fn append_colour(defs: &mut FontDefinitions, f: &Found, n: usize) -> bool {
@@ -232,9 +233,16 @@ fn append_colour(defs: &mut FontDefinitions, f: &Found, n: usize) -> bool {
         debug(&format!("colour font {}: unusable", f.path.display()));
         return false;
     }
+    // egui gets only the small layout font (metrics and a cmap of the default-emoji characters).
+    let Some(layout) = crate::emoji::layout_font(bytes, f.index) else {
+        debug(&format!(
+            "colour font {}: no layout metrics",
+            f.path.display()
+        ));
+        return false;
+    };
     let name = format!("vg-colour-emoji-{n}");
-    let mut data = FontData::from_static(bytes);
-    data.index = f.index;
+    let data = FontData::from_owned(layout);
     defs.font_data.insert(name.clone(), Arc::new(data));
     for fam in [FontFamily::Proportional, FontFamily::Monospace] {
         let list = defs.families.entry(fam).or_default();
@@ -481,5 +489,69 @@ mod tests {
             assert!(crate::emoji::glyph_bitmap(c, 28).is_some(), "{c:?}");
         }
         assert!(!crate::emoji::has_glyph('中'));
+    }
+
+    /// Installing the colour font must not change the width of text symbols the colour font
+    /// also maps (`✓ ‼ ♥ ↔` ...), and variation selectors and joiners take no room.
+    #[test]
+    fn colour_font_leaves_text_symbols_and_selectors_alone() {
+        let found = discover(&system_font_dirs(), WANTED);
+        if !found.iter().any(|f| f.group == Group::ColourEmoji) {
+            eprintln!("no system colour emoji font; skipped");
+            return;
+        }
+        let font = egui::FontId::proportional(14.0);
+        let width = |ctx: &Context, t: &str| {
+            let mut w = 0.0;
+            let _ = ctx.run(Default::default(), |ctx| {
+                w = ctx
+                    .fonts(|f| f.layout_no_wrap(t.into(), font.clone(), Color32::WHITE))
+                    .size()
+                    .x;
+            });
+            w
+        };
+        let texts = [
+            "✓",
+            "‼",
+            "♥",
+            "↔",
+            "▶",
+            "☑",
+            "☎",
+            "⌛x",
+            "✉",
+            "ℹ",
+            "〽",
+            "㊗",
+            "x\u{fe0f}",
+            "x\u{fe0e}",
+            "x\u{200d}x",
+        ];
+        let plain = Context::default();
+        let before: Vec<f32> = texts.iter().map(|t| width(&plain, t)).collect();
+        let with = Context::default();
+        let mut defs = FontDefinitions::default();
+        assert!(append_fallbacks(&mut defs, &found) > 0);
+        with.set_fonts(defs);
+        for (t, b) in texts.iter().zip(&before) {
+            let a = width(&with, t);
+            // Selectors and joiners are zero width: only compare the text symbols exactly.
+            if !t.contains('\u{fe0f}')
+                && !t.contains('\u{fe0e}')
+                && !t.contains('\u{200d}')
+                && *t != "⌛x"
+            {
+                assert_eq!(a, *b, "{t:?} changed width");
+            }
+        }
+        let x = width(&with, "x");
+        for t in ["x\u{fe0f}", "x\u{fe0e}", "x\u{200d}"] {
+            assert!(
+                (width(&with, t) - x).abs() < 0.5,
+                "{t:?} must measure like x"
+            );
+        }
+        assert!(width(&with, "😀") > 0.0);
     }
 }

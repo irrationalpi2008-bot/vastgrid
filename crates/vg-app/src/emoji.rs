@@ -138,6 +138,242 @@ pub fn downscale_premultiplied(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -
     out
 }
 
+/// `Emoji_Presentation=Yes` ranges (Unicode 15): characters that are emoji by default, as
+/// opposed to text symbols (`✓ ♥ ‼ ↔`) that become emoji only with a following U+FE0F.
+const EMOJI_PRESENTATION: &[(u32, u32)] = &[
+    (0x231A, 0x231B),
+    (0x23E9, 0x23EC),
+    (0x23F0, 0x23F0),
+    (0x23F3, 0x23F3),
+    (0x25FD, 0x25FE),
+    (0x2614, 0x2615),
+    (0x2648, 0x2653),
+    (0x267F, 0x267F),
+    (0x2693, 0x2693),
+    (0x26A1, 0x26A1),
+    (0x26AA, 0x26AB),
+    (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5),
+    (0x26CE, 0x26CE),
+    (0x26D4, 0x26D4),
+    (0x26EA, 0x26EA),
+    (0x26F2, 0x26F3),
+    (0x26F5, 0x26F5),
+    (0x26FA, 0x26FA),
+    (0x26FD, 0x26FD),
+    (0x2705, 0x2705),
+    (0x270A, 0x270B),
+    (0x2728, 0x2728),
+    (0x274C, 0x274C),
+    (0x274E, 0x274E),
+    (0x2753, 0x2755),
+    (0x2757, 0x2757),
+    (0x2795, 0x2797),
+    (0x27B0, 0x27B0),
+    (0x27BF, 0x27BF),
+    (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55),
+    (0x1F004, 0x1F004),
+    (0x1F0CF, 0x1F0CF),
+    (0x1F18E, 0x1F18E),
+    (0x1F191, 0x1F19A),
+    (0x1F1E6, 0x1F1FF),
+    (0x1F201, 0x1F201),
+    (0x1F21A, 0x1F21A),
+    (0x1F22F, 0x1F22F),
+    (0x1F232, 0x1F236),
+    (0x1F238, 0x1F23A),
+    (0x1F250, 0x1F251),
+    (0x1F300, 0x1F320),
+    (0x1F32D, 0x1F335),
+    (0x1F337, 0x1F37C),
+    (0x1F37E, 0x1F393),
+    (0x1F3A0, 0x1F3CA),
+    (0x1F3CF, 0x1F3D3),
+    (0x1F3E0, 0x1F3F0),
+    (0x1F3F4, 0x1F3F4),
+    (0x1F3F8, 0x1F43E),
+    (0x1F440, 0x1F440),
+    (0x1F442, 0x1F4FC),
+    (0x1F4FF, 0x1F53D),
+    (0x1F54B, 0x1F54E),
+    (0x1F550, 0x1F567),
+    (0x1F57A, 0x1F57A),
+    (0x1F595, 0x1F596),
+    (0x1F5A4, 0x1F5A4),
+    (0x1F5FB, 0x1F64F),
+    (0x1F680, 0x1F6C5),
+    (0x1F6CC, 0x1F6CC),
+    (0x1F6D0, 0x1F6D2),
+    (0x1F6D5, 0x1F6D7),
+    (0x1F6DC, 0x1F6DF),
+    (0x1F6EB, 0x1F6EC),
+    (0x1F6F4, 0x1F6FC),
+    (0x1F7E0, 0x1F7EB),
+    (0x1F7F0, 0x1F7F0),
+    (0x1F90C, 0x1F93A),
+    (0x1F93C, 0x1F945),
+    (0x1F947, 0x1F9FF),
+    (0x1FA70, 0x1FA7C),
+    (0x1FA80, 0x1FA88),
+    (0x1FA90, 0x1FABD),
+    (0x1FABF, 0x1FAC5),
+    (0x1FACE, 0x1FADB),
+    (0x1FAE0, 0x1FAE8),
+    (0x1FAF0, 0x1FAF8),
+];
+
+/// Whether the colour font should claim `c` for layout (see [`layout_font`]).
+pub fn is_emoji_presentation(c: char) -> bool {
+    let cp = c as u32;
+    EMOJI_PRESENTATION
+        .binary_search_by(|&(lo, hi)| {
+            if hi < cp {
+                std::cmp::Ordering::Less
+            } else if lo > cp {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+fn be16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+fn be32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Builds the small font egui lays text out with: the colour font's metrics (`head`, `hhea`,
+/// `maxp`, `hmtx`) and a new `cmap` that maps only the characters the colour font is meant to
+/// draw, i.e. [`is_emoji_presentation`] ones, plus the joiners and selectors (ZWJ, U+FE0E/FE0F, tag
+/// characters) on an extra glyph of advance 0 (so `x` + U+FE0F measures like
+/// `x`). All other characters, including text symbols such as `✓ ♥ ‼ ↔` that the colour font
+/// also maps, stay with the fonts that drew them before. The bitmaps are not copied: egui
+/// never reads them, and [`glyph_bitmap`] uses the original face.
+pub fn layout_font(face: &[u8], index: u32) -> Option<Vec<u8>> {
+    let orig = FontRef::try_from_slice_and_index(face, index).ok()?;
+    let base = if face.get(..4)? == b"ttcf" {
+        if index >= be32(face, 8)? {
+            return None;
+        }
+        be32(face, 12 + 4 * index as usize)? as usize
+    } else {
+        0
+    };
+    let ntab = be16(face, base + 4)? as usize;
+    let table = |tag: &[u8; 4]| -> Option<&[u8]> {
+        (0..ntab).find_map(|i| {
+            let r = base + 12 + 16 * i;
+            if face.get(r..r + 4)? != tag {
+                return None;
+            }
+            let (off, len) = (be32(face, r + 8)? as usize, be32(face, r + 12)? as usize);
+            face.get(off..off.checked_add(len)?)
+        })
+    };
+    let (head, hhea, maxp, hmtx) = (
+        table(b"head")?,
+        table(b"hhea")?,
+        table(b"maxp")?,
+        table(b"hmtx")?,
+    );
+    let nglyphs = be16(maxp, 4)? as usize;
+    let nmetrics = (be16(hhea, 34)? as usize).max(1).min(nglyphs);
+    // Every glyph's advance and left bearing, then one more glyph with advance 0.
+    let mut metrics: Vec<(u16, i16)> = Vec::with_capacity(nglyphs + 1);
+    for g in 0..nglyphs {
+        let adv = be16(hmtx, 4 * g.min(nmetrics - 1))?;
+        let lsb = if g < nmetrics {
+            be16(hmtx, 4 * g + 2)?
+        } else {
+            be16(hmtx, 4 * nmetrics + 2 * (g - nmetrics))?
+        };
+        metrics.push((adv, lsb as i16));
+    }
+    let zero_gid = nglyphs as u16;
+    metrics.push((0, 0));
+    let mut new_hmtx = Vec::with_capacity(metrics.len() * 4);
+    for (a, l) in &metrics {
+        new_hmtx.extend_from_slice(&a.to_be_bytes());
+        new_hmtx.extend_from_slice(&l.to_be_bytes());
+    }
+    let mut new_maxp = maxp.to_vec();
+    new_maxp[4..6].copy_from_slice(&(zero_gid + 1).to_be_bytes());
+    let mut new_hhea = hhea.to_vec();
+    new_hhea[34..36].copy_from_slice(&(zero_gid + 1).to_be_bytes());
+
+    // cmap (format 12): sorted code points, runs of consecutive glyph ids merged.
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for &(lo, hi) in EMOJI_PRESENTATION {
+        for cp in lo..=hi {
+            if let Some(c) = char::from_u32(cp) {
+                let gid = orig.glyph_id(c).0;
+                if gid != 0 {
+                    pairs.push((cp, gid as u32));
+                }
+            }
+        }
+    }
+    for cp in [0x200D, 0xFE0E, 0xFE0F]
+        .into_iter()
+        .chain(0xE0020..=0xE007F)
+    {
+        pairs.push((cp, zero_gid as u32));
+    }
+    pairs.sort_unstable();
+    let mut groups: Vec<(u32, u32, u32)> = Vec::new();
+    for (cp, gid) in pairs {
+        match groups.last_mut() {
+            Some(g) if cp == g.1 + 1 && gid == g.2 + (cp - g.0) => g.1 = cp,
+            _ => groups.push((cp, cp, gid)),
+        }
+    }
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&[0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12]);
+    cmap.extend_from_slice(&12u16.to_be_bytes());
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&(16 + 12 * groups.len() as u32).to_be_bytes());
+    cmap.extend_from_slice(&0u32.to_be_bytes());
+    cmap.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+    for (a, b, g) in &groups {
+        for v in [a, b, g] {
+            cmap.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+
+    // Assemble the sfnt: directory sorted by tag, tables 4-byte aligned.
+    let tables: [(&[u8; 4], &[u8]); 5] = [
+        (b"cmap", &cmap),
+        (b"head", head),
+        (b"hhea", &new_hhea),
+        (b"hmtx", &new_hmtx),
+        (b"maxp", &new_maxp),
+    ];
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 1, 0, 0]);
+    out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    out.extend_from_slice(&[0, 64, 0, 2, 0, 16]); // searchRange, entrySelector, rangeShift
+    let mut offset = 12 + 16 * tables.len();
+    let mut body = Vec::new();
+    for (tag, data) in tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes()); // checksum: not verified by readers here
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        body.extend_from_slice(data);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+        offset = 12 + 16 * tables.len() + body.len();
+    }
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
 /// Draws colour emoji over the empty glyphs of galleys; holds the texture cache.
 #[derive(Default)]
 pub struct EmojiLayer {
@@ -325,5 +561,21 @@ mod tests {
         eprintln!("paint 1000 emoji cells (warm): {warm:?}");
         assert!(per_bitmap < std::time::Duration::from_millis(20));
         assert!(warm < std::time::Duration::from_millis(40), "{warm:?}");
+    }
+
+    #[test]
+    fn emoji_presentation_is_the_default_emoji_set_only() {
+        for c in ['😀', '🎉', '⌚', '✅', '❌', '⭐', '🇮', '🏽'] {
+            assert!(is_emoji_presentation(c), "{c:?}");
+        }
+        for c in [
+            '✓', '✔', '❤', '♥', '‼', '↔', '▶', '☑', '☎', '✉', 'ℹ', '〽', '㊗', 'a', '中',
+        ] {
+            assert!(!is_emoji_presentation(c), "{c:?}");
+        }
+        assert!(
+            EMOJI_PRESENTATION.windows(2).all(|w| w[0].1 < w[1].0),
+            "sorted, disjoint"
+        );
     }
 }

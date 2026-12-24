@@ -14,9 +14,12 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   alignment, wrapping and cursors are unchanged) and the font's PNG bitmaps are painted over the
   empty glyphs, shrunk once to the drawn size and cached as textures (at most six prepared per
   frame; a screenful of cached emoji costs about 0.5 ms in a debug build). The font is
-  memory-mapped, not bundled or copied, so no font licence is added to the repository. ZWJ
-  sequences, skin tones and flags are drawn as their parts, not as joined glyphs; Windows keeps the
-  monochrome Segoe UI Emoji.
+  memory-mapped, not bundled or copied, so no font licence is added to the repository. The colour font claims only the default-emoji characters (`Emoji_Presentation`), so text
+  symbols such as `✓ ♥ ‼ ↔` keep their monochrome glyphs and widths, and U+FE0F/U+FE0E/ZWJ take no
+  room. Limits of this first version: ZWJ families, skin tones and flags are drawn as their parts
+  (people side by side, base plus tone swatch, two letter tiles), not as joined glyphs; a text
+  symbol made an emoji by U+FE0F (`❤️`, `✔️`) stays monochrome; Windows keeps the monochrome
+  Segoe UI Emoji.
 - Charts. The column, bar (clustered, stacked, 100% stacked), line, area, pie and scatter charts
   of an XLSX are read from its drawings and drawn as floating objects over the grid, anchored to
   their cells (they scroll with the sheet, and the sheet scrolls as far as they reach), from the
