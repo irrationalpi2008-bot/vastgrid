@@ -33,6 +33,8 @@ mod backend;
 mod calc;
 mod charts;
 pub use charts::{ChartReader, DocChart};
+mod pivots;
+pub use pivots::{DocPivot, PivotTarget};
 mod links;
 pub use links::{
     is_network_path, is_network_target, resolve_link_path, LinkCounter, LinkInfo, LinkRefresh,
@@ -376,6 +378,10 @@ pub struct Document {
     charts: charts::ChartSet,
     /// Bumped whenever `charts` changes.
     charts_gen: u64,
+    /// Pivot tables (see `pivots.rs`).
+    pivots: pivots::PivotSet,
+    /// Bumped whenever `pivots` changes.
+    pivots_gen: u64,
 }
 
 fn empty_source() -> Arc<dyn TableSource> {
@@ -485,6 +491,7 @@ impl Document {
         });
         let n = opened.sheets.len();
         let chart_set = charts::ChartSet::of_book(opened.xlsx.as_deref(), n);
+        let pivot_set = pivots::PivotSet::of_book(opened.xlsx.as_deref(), n);
         Document {
             recalc: RecalcWorker::start(Arc::downgrade(&shared)),
             ticker: Ticker::start(Arc::downgrade(&shared)),
@@ -516,6 +523,8 @@ impl Document {
             find_jobs: Vec::new(),
             charts: chart_set,
             charts_gen: 0,
+            pivots: pivot_set,
+            pivots_gen: 0,
         }
     }
 
@@ -606,8 +615,9 @@ impl Document {
         if let Some(book) = &self.keep {
             v.extend(book.dropped_on_save());
         }
-        // Charts of the file that row or column edits removed.
+        // Charts and pivot tables of the file that row or column edits removed.
         v.extend(self.lost_charts());
+        v.extend(self.lost_pivots());
         for t in &self.tables {
             for l in &t.filter.lost {
                 let name = self
@@ -803,6 +813,12 @@ impl Document {
             }
         }
         for s in &plan.sheets {
+            if self.pivots.list.iter().any(|p| p.sheet == s.id) {
+                out.push(format!(
+                    "{}: its pivot tables are not saved (their cells move to other worksheets)",
+                    s.name
+                ));
+            }
             if self.charts.list.iter().any(|c| c.sheet == s.id) {
                 out.push(format!(
                     "{}: its charts are not saved (their cells move to other worksheets)",
@@ -1998,7 +2014,9 @@ impl Document {
         }
         let pre_dropped = self.dropped.clone();
         let chart_set = self.charts.clone();
-        let lost_charts = self.lost_charts();
+        let pivot_set = self.pivots.clone();
+        let mut lost_charts = self.lost_charts();
+        lost_charts.extend(self.lost_pivots());
         let links_ready = self.source_formulas_ready();
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
@@ -2022,6 +2040,7 @@ impl Document {
                 xlsx.as_deref(),
                 links_ready,
                 &chart_set,
+                &pivot_set,
             )?;
             if is_xlsx {
                 let mut lost = pre_dropped;
@@ -2335,6 +2354,8 @@ impl Document {
         // The saved file's charts (the ones saved, with their new parts).
         self.charts = charts::ChartSet::of_book(self.xlsx.as_deref(), n);
         self.charts_gen += 1;
+        self.pivots = pivots::PivotSet::of_book(self.xlsx.as_deref(), n);
+        self.pivots_gen += 1;
         self.undo.clear();
         self.redo.clear();
         self.clean = Some(0);
@@ -2767,6 +2788,7 @@ fn save_job(
     xlsx: Option<&vg_xlsx::XlsxBook>,
     links_ready: bool,
     charts: &charts::ChartSet,
+    pivots: &pivots::PivotSet,
 ) -> vg_core::Result<()> {
     // A whole-sheet save of a file that is still indexing waits for the rest of its rows
     // (the feeds read the row count once; writing early would truncate the file).
@@ -2874,7 +2896,9 @@ fn save_job(
     // It replaces the file's charts on every sheet, also when it is empty: charts the user
     // deleted, or that row and column edits removed, must not come back from the file.
     let kept = match (format, scope) {
-        (SaveFormat::Xlsx, SaveScope::WholeSheet) if kept.is_some() || !charts.list.is_empty() => {
+        (SaveFormat::Xlsx, SaveScope::WholeSheet)
+            if kept.is_some() || !charts.list.is_empty() || !pivots.list.is_empty() =>
+        {
             let mut k = kept.unwrap_or_default();
             if k.sheets.len() < names.len() {
                 k.sheets.resize(names.len(), vg_xlsx::KeptSheet::default());
@@ -2884,8 +2908,10 @@ fn save_job(
                 .map(|s| s.data().src.info().has_header)
                 .collect();
             let placed = charts_for_save(charts, names, &headers);
+            let placed_pivots = pivots::pivots_for_save(pivots, names, &headers);
             for (i, s) in k.sheets.iter_mut().enumerate() {
                 s.charts = placed.sheet_charts(i);
+                s.pivots = placed_pivots.sheet_pivots(i);
             }
             Some(k)
         }

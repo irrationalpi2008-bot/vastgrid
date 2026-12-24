@@ -240,11 +240,17 @@ impl Document {
             .charts
             .after_edit(sheet, &sheet_name, ax)
             .map(|after| (self.charts.clone(), after));
+        let head = self.header_rows_of_sheet(sheet);
+        let pivots = self
+            .pivots
+            .after_edit(sheet, &sheet_name, ax, head)
+            .map(|after| (self.pivots.clone(), after));
         let cmd = Command::Structure(Arc::new(StructureChange {
             sheets: deltas,
             names: defined,
             tables,
             charts,
+            pivots,
         }));
         let before = self.tables.clone();
         self.apply(&cmd, true);
@@ -430,6 +436,7 @@ impl Document {
                 names: None,
                 tables: Some((self.tables.clone(), new_tables)),
                 charts: None,
+                pivots: None,
             })));
         }
         let change = Command::Group(cmds);
@@ -453,6 +460,11 @@ impl Document {
                 let set = if forward { &ch.1 } else { &ch.0 };
                 self.set_charts(set);
             }
+            Command::Pivots(ch) => {
+                let set = if forward { &ch.1 } else { &ch.0 };
+                self.set_pivots(set);
+            }
+            Command::AddSheet(a) => self.sheet_added(a, forward),
             Command::Structure(ch) => {
                 if let Some((before, after)) = &ch.names {
                     let names = if forward { after } else { before };
@@ -469,6 +481,9 @@ impl Document {
                 }
                 if let Some((before, after)) = &ch.charts {
                     self.set_charts(if forward { after } else { before });
+                }
+                if let Some((before, after)) = &ch.pivots {
+                    self.set_pivots(if forward { after } else { before });
                 }
                 if let Some((before, after)) = &ch.tables {
                     // The engine already has them (`apply_change`).
@@ -1006,6 +1021,8 @@ pub struct StructureChange {
     pub tables: Option<(Vec<ListObject>, Vec<ListObject>)>,
     /// Charts (before, after) when the edit moved, resized or removed any of them.
     pub(crate) charts: Option<(crate::charts::ChartSet, crate::charts::ChartSet)>,
+    /// Pivot tables (before, after) when the edit moved or removed any of them.
+    pub(crate) pivots: Option<(crate::pivots::PivotSet, crate::pivots::PivotSet)>,
 }
 
 impl PartialEq for StructureChange {
@@ -1937,7 +1954,9 @@ fn touched_ranges(cmd: &Command, out: &mut Vec<(SheetId, CellRange)>) {
         Command::ColFmt { .. }
         | Command::Style { .. }
         | Command::Structure(_)
-        | Command::Charts(_) => {}
+        | Command::Charts(_)
+        | Command::Pivots(_)
+        | Command::AddSheet(_) => {}
     }
 }
 

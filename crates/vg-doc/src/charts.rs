@@ -165,7 +165,7 @@ impl SpanMap for EditSpans {
 const CHUNK: u64 = 65_536;
 
 /// One sheet of a [`ChartReader`]: lower-case name, data, formula blocks.
-type ReaderSheet = (String, Arc<LogicalTable>, Vec<crate::shared::Block>);
+pub(crate) type ReaderSheet = (String, Arc<LogicalTable>, Vec<crate::shared::Block>);
 
 /// Reads chart values from a snapshot of the document's sheets (see [`ChartValues`]).
 pub struct ChartReader {
@@ -173,10 +173,25 @@ pub struct ChartReader {
     /// Per sheet: lower-case name, data, formula blocks (virtual calculated cells).
     sheets: Vec<ReaderSheet>,
     provider: Option<Provider>,
+    /// The sheets are a CSV's: their text cells that read as numbers are numbers to a pivot.
+    pub(crate) coerce_text: bool,
 }
 
 impl ChartReader {
-    fn sheet(&self, name: &str) -> Option<(SheetId, &ReaderSheet)> {
+    /// The value of a calculated (formula block) cell.
+    pub(crate) fn calculated(&self, id: SheetId, at: CellRef) -> Value {
+        match &self.provider {
+            Some(p) => self
+                .shared
+                .calc
+                .lock()
+                .map(|mut c| c.f.ensure(p, id, at))
+                .unwrap_or(Value::Empty),
+            None => Value::Empty,
+        }
+    }
+
+    pub(crate) fn sheet(&self, name: &str) -> Option<(SheetId, &ReaderSheet)> {
         let low = name.to_lowercase();
         self.sheets
             .iter()
@@ -327,6 +342,7 @@ impl Document {
         ChartReader {
             shared: self.shared.clone(),
             provider: any_blocks.then(|| self.shared.provider()),
+            coerce_text: matches!(self.kind, crate::SourceKind::Csv { .. }),
             sheets,
         }
     }
