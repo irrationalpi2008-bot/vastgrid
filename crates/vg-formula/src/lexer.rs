@@ -511,7 +511,8 @@ fn ref_like(w: &str) -> bool {
         (1..=max).contains(&n).then_some(Some(n))
     };
     let letters = b.iter().take_while(|c| c.is_ascii_uppercase()).count();
-    let col = b[..letters]
+    // At most four letters: enough to tell a column from a longer word, and it cannot overflow.
+    let col = b[..letters.min(4)]
         .iter()
         .fold(0u64, |n, c| n * 26 + u64::from(c - b'A' + 1));
     let a1 = (1..=3).contains(&letters)

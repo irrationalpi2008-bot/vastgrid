@@ -709,3 +709,51 @@ fn display_print_uses_user_spelling() {
     assert_eq!(plain("@A1:A3"), "SINGLE(A1:A3)");
     assert_eq!(plain("1E+20"), "100000000000000000000");
 }
+
+/// Found by the `parse_eval` fuzz target: the operands of a range operator that were apart in the
+/// source (`z: D:XX`) must not run together into another reference when printed (`z:D` is the
+/// columns Z to D).
+#[test]
+fn printed_range_operands_do_not_fuse() {
+    for (src, want) in [
+        ("z:\n D:xx", "z:(D:XX)"),
+        ("z: d", "z:(d)"),
+        ("rate:z: d", "rate:z:(d)"),
+        ("z: IF(1,A1)", "z:(IF(1,A1))"),
+        ("(1):(2)", "1:(2)"),
+        // `Foo:Bar!A1` is a 3D reference.
+        ("Foo: Bar!A1", "Foo:(Bar!A1)"),
+        ("A:B: Bar!A1", "A:B:(Bar!A1)"),
+        // Nothing to fuse: no parentheses.
+        ("A1: B2", "A1:B2"),
+        ("A:B:C:D", "A:B:C:D"),
+        ("Rate: d", "Rate:d"),
+        ("Rate:B5", "Rate:B5"),
+        ("A1:Bar!B2", "A1:Bar!B2"),
+        ("A1:INDEX(B:B,3)", "A1:INDEX(B:B,3)"),
+    ] {
+        let e = p(src);
+        assert_eq!(print(&e), want, "{src:?}");
+        assert_eq!(rt(want), want, "{src:?}");
+    }
+    for src in [
+        "z: d",
+        "z: IF(1,A1)",
+        "(1):(2)",
+        "Foo: Bar!A1",
+        "A:B: Bar!A1",
+    ] {
+        assert_eq!(p(&rt(src)), p(src), "{src:?}");
+    }
+}
+
+/// Found by the `parse_eval` fuzz target: the reference check of a table name overflowed while
+/// reading a long run of letters as a column number.
+#[test]
+fn long_table_names_do_not_overflow_the_reference_check() {
+    for n in [3, 4, 14, 15, 80, 255] {
+        let src = format!("{}[Qty]", "Z".repeat(n));
+        assert_eq!(rt(&src), src);
+    }
+    pe("XFD1[Qty]");
+}

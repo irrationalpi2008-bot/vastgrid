@@ -1075,6 +1075,31 @@ fn print_union_inner(out: &mut String, e: &Expr, d: Style) {
     }
 }
 
+/// Whether `left:right` would read back as something other than a range between the two operands:
+/// a name that spells a column next to a column (`z:D` is the columns Z to D), a number next to a
+/// row, or any two words before a `!` (`Foo:Bar!A1` is a 3D reference). `a` is the expression
+/// that `left` ends with.
+fn range_operands_fuse(a: &Expr, left: &str, right: &str) -> bool {
+    let word = |c: char| crate::lexer::is_word_char(c);
+    let tail = &left[left.trim_end_matches(word).len()..];
+    let rest = right.trim_start_matches(word);
+    let head = &right[..right.len() - rest.len()];
+    if tail.is_empty() || head.is_empty() {
+        return false;
+    }
+    if rest.starts_with('!') && !needs_quote(tail) && !needs_quote(head) {
+        return true;
+    }
+    // The end of `A:B` is taken already; only a lone word can start a new reference.
+    let mut last = a;
+    while let Expr::Binary(BinOp::Range, _, b) = last {
+        last = b;
+    }
+    !matches!(last, Expr::Ref(_))
+        && ((parse_col_axis(tail).is_some() && parse_col_axis(head).is_some())
+            || (parse_row_axis(tail).is_some() && parse_row_axis(head).is_some()))
+}
+
 fn print_args(out: &mut String, args: &[Expr], d: Style) {
     out.push('(');
     for (i, a) in args.iter().enumerate() {
@@ -1127,6 +1152,17 @@ pub(crate) fn print_into(out: &mut String, e: &Expr, d: Style) {
             out.push('(');
             print_union_inner(out, e, d);
             out.push(')');
+        }
+        Expr::Binary(BinOp::Range, a, b) => {
+            let p = prec(e);
+            print_child(out, a, p, d);
+            let mut right = String::new();
+            print_child(&mut right, b, p + 1, d);
+            if range_operands_fuse(a, out, &right) {
+                right = format!("({right})");
+            }
+            out.push(':');
+            out.push_str(&right);
         }
         Expr::Binary(op, a, b) => {
             let p = prec(e);

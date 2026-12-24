@@ -134,6 +134,10 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Two formula bugs found by fuzzing. A range between a name and another operand written with a space
+  (`z: D:XX`, `Foo: Bar!A1`) was printed without it and read back as a different reference; it now
+  keeps its meaning (`z:(D:XX)`). A table name starting with 14 or more letters could overflow the
+  check for names that look like cell references.
 - Paste Special's shortcut (`Ctrl+Alt+V`, `Ctrl+Cmd+V` on macOS) opened a plain paste, because the
   window layer reports it as a paste without a key press; it now opens the dialog. The same applies to
   Strikethrough's `Cmd+Shift+X` on macOS, which could cut instead. Toolbar tooltips and the README show
