@@ -8,7 +8,9 @@
 //! for it ([`ChartSource::cache`]), which are shown when the reference cannot be evaluated (a
 //! named range, several areas, another workbook).
 use crate::addr::{CellRange, Col, MAX_COLS_XLSX, MAX_ROWS_XLSX};
-use crate::value::Value;
+use crate::error::Result;
+use crate::job::Cancel;
+use crate::value::{Raw, Value};
 use std::sync::Arc;
 
 /// EMUs (English Metric Units, the unit of DrawingML) per pixel at 96 dpi.
@@ -387,6 +389,19 @@ pub struct Chart {
 pub trait SpanMap {
     fn rows(&self, lo: u64, hi: u64) -> Option<(u64, u64)>;
     fn cols(&self, lo: Col, hi: Col) -> Option<(Col, Col)>;
+}
+
+/// Read access to the cells charts plot, for a background thread (implemented by the
+/// document over its sheets; may block on disk).
+pub trait ChartValues: Send + Sync {
+    /// Number of cells of `r` that hold data: the range cut to its sheet's used extent, row by
+    /// row (a range of several columns counts every cell). `None` when the sheet does not exist.
+    fn len(&self, r: &ChartRef) -> Option<u64>;
+    /// Visits the cells of `r` (cut like [`ChartValues::len`]) in order: down the column for a
+    /// one-column range, along the row for a one-row range, row by row otherwise, with their
+    /// index in that order. Checks `cancel` regularly.
+    fn read(&self, r: &ChartRef, cancel: &Cancel, f: &mut dyn FnMut(u64, &Raw<'_>))
+        -> Result<()>;
 }
 
 /// Why a chart cannot follow a row or column edit.
