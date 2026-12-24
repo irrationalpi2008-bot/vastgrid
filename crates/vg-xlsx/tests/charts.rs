@@ -345,6 +345,56 @@ fn what_cannot_be_kept_is_dropped_and_reported() {
     assert!(!dr.contains("Box"));
 }
 
+/// A chart whose anchor names impossible cells is dropped and reported; the drawing's other
+/// charts are kept.
+#[test]
+fn a_bad_anchor_drops_only_its_chart() {
+    for bad in ["-5", "99999999999", "x"] {
+        let mut book = Book::new().sheet(
+            "S",
+            sheet_xml(
+                r#"<row r="1"><c r="A1"><v>1</v></c></row>"#,
+                r#"<drawing r:id="rId1"/>"#,
+            ),
+        );
+        book.sheet_rels.push((
+            0,
+            format!(r#"<Relationship Id="rId1" Type="{NS_R}/drawing" Target="../drawings/drawing1.xml"/>"#),
+        ));
+        let wsdr = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#;
+        let broken = chart_anchor("rId1", 2).replacen(
+            "<xdr:row>2</xdr:row>",
+            &format!("<xdr:row>{bad}</xdr:row>"),
+            1,
+        );
+        let drawing = format!("{wsdr}{broken}{}</xdr:wsDr>", chart_anchor("rId2", 20));
+        book.extra_parts
+            .push(("xl/drawings/drawing1.xml".into(), drawing.into_bytes()));
+        book.extra_parts.push((
+            "xl/drawings/_rels/drawing1.xml.rels".into(),
+            format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{NS_R}/chart" Target="../charts/chart1.xml"/><Relationship Id="rId2" Type="{NS_R}/chart" Target="../charts/chart2.xml"/></Relationships>"#).into_bytes(),
+        ));
+        for i in 1..=2 {
+            book.extra_parts.push((
+                format!("xl/charts/chart{i}.xml"),
+                SIMPLE_CHART.as_bytes().to_vec(),
+            ));
+            book.extra_overrides.push_str(&format!(
+                r#"<Override PartName="/xl/charts/chart{i}.xml" ContentType="{CT_CHART}"/>"#
+            ));
+        }
+        book.extra_overrides.push_str(&format!(
+            r#"<Override PartName="/xl/drawings/drawing1.xml" ContentType="{CT_DRAWING}"/>"#
+        ));
+        let b = open_all(book.build());
+        let charts = models(&b, 0);
+        assert_eq!(charts.len(), 1, "row {bad}");
+        assert_eq!(charts[0].anchor.from.row, 20);
+        let d = b.dropped_on_save();
+        assert!(d.iter().any(|f| f == "1 chart"), "row {bad}: {d:?}");
+    }
+}
+
 #[test]
 fn a_header_or_split_sheet_writes_no_charts() {
     let b = open_all(fixture());

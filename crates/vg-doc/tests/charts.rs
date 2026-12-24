@@ -263,6 +263,51 @@ fn charts_whose_data_or_cells_are_deleted_are_removed_and_listed() {
         .any(|f| f.contains("cells under it")));
 }
 
+/// Charts removed from the document stay removed on save, however they went: deleted one by
+/// one, or all taken by a column delete.
+#[test]
+fn removing_every_chart_saves_none() {
+    for by_edit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = open_copy(dir.path());
+        if by_edit {
+            // Columns B:C hold every series of the three charts.
+            doc.delete_cols(SheetId(0), 1, 2).unwrap();
+        } else {
+            while !doc.charts().is_empty() {
+                doc.delete_chart(0).unwrap();
+            }
+        }
+        assert!(doc.charts().is_empty());
+        let out = dir.path().join("out.xlsx");
+        save(&mut doc, &out);
+        let z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let parts: Vec<&str> = z
+            .file_names()
+            .filter(|n| n.contains("drawing") || n.contains("chart"))
+            .collect();
+        assert!(parts.is_empty(), "by_edit={by_edit}: {parts:?}");
+        let back = Document::open(&out, noop()).unwrap();
+        assert!(back.charts().is_empty());
+        assert!(
+            back.dropped_on_save().is_empty(),
+            "{:?}",
+            back.dropped_on_save()
+        );
+        if by_edit {
+            assert_eq!(
+                doc.dropped_by_last_save()
+                    .iter()
+                    .filter(|f| f.contains("the cells it plots were deleted"))
+                    .count(),
+                2,
+                "{:?}",
+                doc.dropped_by_last_save()
+            );
+        }
+    }
+}
+
 #[test]
 fn a_new_workbook_and_a_csv_save_their_charts() {
     let dir = tempfile::tempdir().unwrap();

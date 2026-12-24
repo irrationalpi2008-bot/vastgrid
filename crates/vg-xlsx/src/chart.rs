@@ -151,6 +151,9 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
     let mut from = AnchorPoint::default();
     let mut to = AnchorPoint::default();
     let (mut has_from, mut has_to) = (false, false);
+    // The anchor's cells are not usable (negative, past the sheet, not numbers): its chart is
+    // not kept, the drawing's other anchors are.
+    let mut bad = false;
     let mut ext = (0i64, 0i64);
     let mut mode = AnchorMode::TwoCell;
     let mut kind: &[u8] = b"";
@@ -182,6 +185,7 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
                             picture: false,
                         });
                         (has_from, has_to) = (false, false);
+                        bad = false;
                         from = AnchorPoint::default();
                         to = AnchorPoint::default();
                         ext = (0, 0);
@@ -254,13 +258,19 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
                     };
                     if let (Some(p), Ok(text)) = (pt, t.unescape()) {
                         let v = parse_i64(&text);
-                        match stack[3].as_slice() {
-                            b"col" => p.col = v.and_then(|v| u32::try_from(v).ok())?,
-                            b"row" => p.row = v.and_then(|v| u32::try_from(v).ok())?,
-                            b"colOff" => p.col_off = v?,
-                            b"rowOff" => p.row_off = v?,
-                            _ => {}
-                        }
+                        let cell = |max: u64| {
+                            v.filter(|x| *x >= 0 && (*x as u64) <= max)
+                                .and_then(|x| u32::try_from(x).ok())
+                        };
+                        let got = match stack[3].as_slice() {
+                            // `to` may name the column / row just past the last one.
+                            b"col" => cell(u64::from(vg_core::MAX_COLS_XLSX)).map(|c| p.col = c),
+                            b"row" => cell(vg_core::MAX_ROWS_XLSX).map(|r| p.row = r),
+                            b"colOff" => v.map(|o| p.col_off = o),
+                            b"rowOff" => v.map(|o| p.row_off = o),
+                            _ => Some(()),
+                        };
+                        bad |= got.is_none();
                     }
                 }
             }
@@ -270,6 +280,7 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
                     if let Some(mut a) = cur.take() {
                         a.raw = a.raw.start..r.buffer_position() as usize;
                         a.anchor = match kind {
+                            _ if bad => None,
                             b"two" if has_from && has_to => Some(ChartAnchor {
                                 from,
                                 to: Some(to),

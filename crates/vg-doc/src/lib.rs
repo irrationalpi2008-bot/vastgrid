@@ -2871,8 +2871,10 @@ fn save_job(
         _ => None,
     };
     // Charts: the document's list, at the places they are now (a whole-workbook XLSX save).
+    // It replaces the file's charts on every sheet, also when it is empty: charts the user
+    // deleted, or that row and column edits removed, must not come back from the file.
     let kept = match (format, scope) {
-        (SaveFormat::Xlsx, SaveScope::WholeSheet) if !charts.list.is_empty() => {
+        (SaveFormat::Xlsx, SaveScope::WholeSheet) if kept.is_some() || !charts.list.is_empty() => {
             let mut k = kept.unwrap_or_default();
             if k.sheets.len() < names.len() {
                 k.sheets.resize(names.len(), vg_xlsx::KeptSheet::default());
