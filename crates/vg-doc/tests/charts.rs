@@ -42,6 +42,18 @@ fn wait_loaded(doc: &Document, sheet: u32) {
     }
 }
 
+/// Makes a row edit as soon as the file (also one just saved, which is opened again) has finished
+/// loading; until then they are refused, also when the row count is known already.
+fn once_loaded(doc: &mut Document, edit: impl Fn(&mut Document) -> Result<(), vg_doc::DocError>) {
+    let start = Instant::now();
+    while let Err(e) = edit(doc) {
+        let loading = e.to_string().contains("finished loading");
+        assert!(loading && start.elapsed() < Duration::from_secs(30), "{e}");
+        doc.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn save(doc: &mut Document, out: &Path) {
     let id = doc.save(out, SaveFormat::Xlsx, SaveScope::WholeSheet);
     let r = wait_job(doc, id);
@@ -189,7 +201,7 @@ fn row_and_column_edits_move_charts_and_saving_keeps_them() {
     let mut doc = open_copy(dir.path());
     // Two rows inserted inside the data: the series grow, the charts below row 1 move down,
     // the pie on the other sheet follows the data.
-    doc.insert_rows(SheetId(0), 3, 2).unwrap();
+    once_loaded(&mut doc, |d| d.insert_rows(SheetId(0), 3, 2));
     assert_eq!(formula(&doc, 0, 0), "Data!$B$2:$B$13");
     assert_eq!(formula(&doc, 2, 0), "Data!$C$2:$C$13");
     assert_eq!(doc.charts()[0].chart.anchor.from.row, 1);
@@ -244,7 +256,7 @@ fn charts_whose_data_or_cells_are_deleted_are_removed_and_listed() {
     assert_eq!(doc.charts().len(), 3);
     assert!(doc.dropped_on_save().is_empty());
     // Rows under the line chart (rows 18-32) deleted; the data stays.
-    doc.delete_rows(SheetId(0), 12, 40).unwrap();
+    once_loaded(&mut doc, |d| d.delete_rows(SheetId(0), 12, 40));
     assert_eq!(doc.charts().len(), 2);
     let d = doc.dropped_on_save();
     assert!(
@@ -573,7 +585,7 @@ fn chart_edits_undo_and_patch_the_files_part() {
     assert_eq!(doc.charts()[0].chart, first);
     assert!(doc.redo());
     // An edit, then a row inserted into the data: both are in the file.
-    doc.insert_rows(SheetId(0), 3, 1).unwrap();
+    once_loaded(&mut doc, |d| d.insert_rows(SheetId(0), 3, 1));
     let mut moved = first.anchor;
     moved.from.row = 12;
     moved.to.as_mut().unwrap().row = 30;
