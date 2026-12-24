@@ -797,6 +797,77 @@ fn xlsx_many_merges_budgets() {
     dir.close();
 }
 
+/// Moving and resizing charts with the mouse, over a filtered and an unfiltered sheet, stays
+/// within the frame budget.
+#[test]
+fn chart_drag_budgets() {
+    let _serial = serial();
+    let frames = env_u64("VG_BUDGET_FRAMES", 300) as usize;
+    let dir = ScratchDir::new();
+    let path = dir.path().join("charts.xlsx");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/charts_combo.xlsx");
+    std::fs::copy(fixture, &path).expect("copy the fixture");
+    let (mut b, _s) = start(
+        Args {
+            file: Some(PathBuf::from(&path)),
+            demo: None,
+        },
+        "charts",
+    );
+    let loaded = |b: &mut Bench| {
+        let t = Instant::now();
+        while b.app().charts.is_empty() || !b.app().charts.loaded() {
+            assert!(t.elapsed() < Duration::from_secs(60), "charts not loaded");
+            b.frame();
+        }
+        b.frame();
+    };
+    loaded(&mut b);
+    let mut run = Run::default();
+    for filtered in [false, true] {
+        if filtered {
+            let host = b.h.state_mut().host_mut().expect("open");
+            host.filter(vg_core::Pred::Cmp(
+                1,
+                vg_core::CmpOp::Ge,
+                vg_core::Value::Number(150.0),
+            ));
+            let t = Instant::now();
+            while !b.app().host().is_some_and(|h| h.view_active()) {
+                assert!(t.elapsed() < Duration::from_secs(60), "not filtered");
+                b.frame();
+            }
+            loaded(&mut b);
+        }
+        // Its middle moves it, its corner (selected by the move) resizes it.
+        for corner in [false, true] {
+            let r = b.app().charts.shown_rects()[0].1;
+            let from = if corner { r.right_bottom() } else { r.center() };
+            pointer_button(&mut b, from, true);
+            b.frame();
+            for i in 0..frames / 4 {
+                let a = i as f32 / 10.0;
+                let to = from + egui::vec2(60.0 * a.sin(), 60.0 * a.cos());
+                b.h.input_mut().events.push(Event::PointerMoved(to));
+                let t = b.frame();
+                run.record(Kind::Drag, t, false, &b);
+                assert!(b.app().charts.dragging(), "corner {corner}, frame {i}");
+            }
+            pointer_button(&mut b, from + egui::vec2(30.0, 30.0), false);
+            let t = b.frame();
+            run.record(Kind::Drag, t, false, &b);
+            b.frame();
+            let now = b.app().charts.shown_rects()[0].1;
+            assert_ne!(now, r, "corner {corner}");
+        }
+    }
+    run.print("chart drag");
+    run.check("chart drag");
+    drop(b);
+    dir.close();
+}
+
 /// A temporary directory removed on drop (including during a panic) with retries: on Windows
 /// a file stays undeletable while a detached worker still maps it, and a 1 GB CSV must not
 /// be leaked silently nor turn a passing run into a failure.

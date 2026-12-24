@@ -141,8 +141,8 @@ What works today on `main`:
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 
-**Known gaps** (see the [roadmap](docs/index.md#roadmap)): charts can be inserted, shown, deleted
-and saved but not yet edited; pivot tables are laid out in tabular form only, without subtotals,
+**Known gaps** (see the [roadmap](docs/index.md#roadmap)): the type, series,
+titles, legend, place and size of a chart can be edited, but not its formatting; pivot tables are laid out in tabular form only, without subtotals,
 grouping, calculated fields or "show values as";
 external-workbook references (`[1]Sheet1!A1`) calculate from the values cached in the file and are
 refreshed only on request (Data > Edit Links); `GETPIVOTDATA`, `WEBSERVICE`,

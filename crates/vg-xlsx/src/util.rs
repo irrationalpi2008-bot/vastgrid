@@ -8,6 +8,13 @@ pub(crate) fn push_xml_text(out: &mut Vec<u8>, s: &str) {
     push_escaped(out, s, false);
 }
 
+/// `s` without the characters XML 1.0 cannot hold (a pasted title may have them).
+pub(crate) fn xml_chars(s: &str) -> String {
+    let ok =
+        |c: &char| *c >= ' ' && !matches!(c, '\u{FFFE}' | '\u{FFFF}') || matches!(c, '\t' | '\n');
+    s.chars().filter(ok).collect()
+}
+
 /// Appends `s` XML-escaped for a double-quoted attribute value.
 pub(crate) fn push_xml_attr(out: &mut Vec<u8>, s: &str) {
     push_escaped(out, s, true);

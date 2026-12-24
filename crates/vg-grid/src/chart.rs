@@ -12,8 +12,17 @@
 //! data: lines keep each column's first, lowest, highest and last value (their envelope looks
 //! as it would with every point drawn), bars show each column's extreme, stacked charts the
 //! column's mean.
+//!
+//! # Combination charts
+//!
+//! The plot groups of a combination chart share the category axis; each is laid out on the
+//! primary (left) or the secondary (right) value axis, areas first, then bars, lines and points.
+//! X/Y points mixed with category groups are placed by their position, not by their X value.
 use std::f64::consts::PI;
-use vg_core::{Cancel, Chart, ChartGrouping, ChartKind, ChartSource, ChartValues, CoreError, Raw};
+use vg_core::{
+    Cancel, Chart, ChartGroup, ChartGrouping, ChartKind, ChartSource, ChartValues, CoreError,
+    LegendPos, Raw, SeriesFill,
+};
 
 /// Most buckets a series is folded into (series up to twice as long are kept point by point).
 pub const BUCKETS: usize = 2048;
@@ -33,6 +42,9 @@ pub struct Bucket {
     pub max_at: u64,
     pub first: f64,
     pub last: f64,
+    /// Positions of `first` and `last`.
+    pub first_at: u64,
+    pub last_at: u64,
 }
 
 impl Bucket {
@@ -45,23 +57,30 @@ impl Bucket {
         max_at: 0,
         first: f64::NAN,
         last: f64::NAN,
+        first_at: u64::MAX,
+        last_at: 0,
     };
 
+    /// Adds point `i`; the points may come in any order.
     fn add(&mut self, i: u64, v: f64) {
-        if self.n == 0 {
-            self.first = v;
-        }
         self.n += 1;
         self.sum += v;
-        if v < self.min {
+        if v < self.min || v == self.min && i < self.min_at {
             self.min = v;
             self.min_at = i;
         }
-        if v > self.max {
+        if v > self.max || v == self.max && i < self.max_at {
             self.max = v;
             self.max_at = i;
         }
-        self.last = v;
+        if i < self.first_at {
+            self.first = v;
+            self.first_at = i;
+        }
+        if i >= self.last_at {
+            self.last = v;
+            self.last_at = i;
+        }
     }
 
     /// Folds `o`, which comes after `self`, into it.
@@ -84,6 +103,7 @@ impl Bucket {
             self.max_at = o.max_at;
         }
         self.last = o.last;
+        self.last_at = o.last_at;
     }
 
     /// Whether the minimum comes before the maximum.
@@ -111,12 +131,16 @@ pub struct SeriesData {
     pub buckets: Vec<Bucket>,
     /// Points of a scatter series.
     pub xy: Vec<(f64, f64)>,
+    /// All of its cells are in rows a filter hides: it is neither drawn nor in the legend.
+    pub hidden: bool,
 }
 
 /// A chart's data, ready to be laid out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChartData {
     pub title: Option<String>,
+    /// Titles of the category, value and secondary value axes.
+    pub axis_titles: [Option<String>; 3],
     /// Points of the longest series: every bucket of a category chart covers
     /// `len / buckets` of them.
     pub len: u64,
@@ -125,11 +149,12 @@ pub struct ChartData {
     pub series: Vec<SeriesData>,
 }
 
-fn raw_number(v: &Raw<'_>) -> Option<f64> {
+/// The number a cell is plotted at.
+fn raw_number(v: &Raw<'_>, src: &dyn ChartValues) -> Option<f64> {
     match v {
         Raw::Number(x) if x.is_finite() => Some(*x),
         // Excel plots text as zero; blanks, booleans and errors leave a gap.
-        Raw::Text(_) => Some(0.0),
+        Raw::Text(t) => Some(src.text_number(t).unwrap_or(0.0)),
         _ => None,
     }
 }
@@ -148,15 +173,17 @@ fn raw_text(v: &Raw<'_>) -> String {
     }
 }
 
-/// Visits a source's values: its cells, or the file's cached values when it is not a range.
+/// Visits a source's values, in any order: its cells as the sheet shows them (`hidden`: also
+/// those in filtered-out rows), or the file's cached values when it is not a range.
 fn visit(
     s: &ChartSource,
+    hidden: bool,
     src: &dyn ChartValues,
     cancel: &Cancel,
     f: &mut dyn FnMut(u64, &Raw<'_>),
 ) -> vg_core::Result<()> {
     match &s.range {
-        Some(r) => src.read(r, cancel, f),
+        Some(r) => src.read_plotted(r, hidden, cancel, f),
         None => {
             for (i, v) in s.cache.iter().enumerate() {
                 f(i as u64, &Raw::from(v));
@@ -166,23 +193,26 @@ fn visit(
     }
 }
 
-fn source_len(s: &ChartSource, src: &dyn ChartValues) -> u64 {
+fn source_len(s: &ChartSource, hidden: bool, src: &dyn ChartValues) -> u64 {
     match &s.range {
-        Some(r) => src.len(r).unwrap_or(0),
+        Some(r) => src.plotted_len(r, hidden).unwrap_or(0),
         None => s.cache.len() as u64,
     }
 }
 
+/// The text of a name or title. A cell in a hidden row still gives it.
 fn source_text(s: &ChartSource, src: &dyn ChartValues, cancel: &Cancel) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let _ = visit(s, src, cancel, &mut |i, v| {
+    let mut parts: Vec<(u64, String)> = Vec::new();
+    let _ = visit(s, true, src, cancel, &mut |i, v| {
         if i < 16 {
             let t = raw_text(v);
             if !t.is_empty() {
-                parts.push(t);
+                parts.push((i, t));
             }
         }
     });
+    parts.sort_by_key(|p| p.0);
+    let parts: Vec<String> = parts.into_iter().map(|p| p.1).collect();
     parts.join(" ")
 }
 
@@ -211,24 +241,31 @@ pub fn load_chart(
     src: &dyn ChartValues,
     cancel: &Cancel,
 ) -> vg_core::Result<ChartData> {
-    let mut data = ChartData {
-        title: chart
-            .title
-            .as_ref()
+    let hidden = chart.plot_hidden;
+    let text = |t: &Option<ChartSource>| {
+        t.as_ref()
             .map(|t| source_text(t, src, cancel))
-            .filter(|t| !t.is_empty()),
+            .filter(|t| !t.is_empty())
+    };
+    let mut data = ChartData {
+        title: text(&chart.title),
+        axis_titles: [
+            text(&chart.cat_title),
+            text(&chart.val_title),
+            text(&chart.val2_title),
+        ],
         ..ChartData::default()
     };
     let len = chart
         .series
         .iter()
         .filter_map(|s| s.val.as_ref())
-        .map(|v| source_len(v, src))
+        .map(|v| source_len(v, hidden, src))
         .max()
         .unwrap_or(0);
     data.len = len;
     let nb = bucket_count(len);
-    let scatter = chart.kind == ChartKind::Scatter;
+    let scatter = chart.is_xy();
     for (k, s) in chart.series.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -247,16 +284,21 @@ pub fn load_chart(
             data.series.push(sd);
             continue;
         };
-        sd.len = source_len(val, src);
+        sd.len = source_len(val, hidden, src);
+        sd.hidden = sd.len == 0
+            && val
+                .range
+                .as_ref()
+                .is_some_and(|r| src.len(r).is_some_and(|n| n > 0));
         if scatter {
             let stride = sd.len.div_ceil(MAX_SCATTER as u64).max(1);
             let kept = sd.len.div_ceil(stride) as usize;
             let mut xs = vec![f64::NAN; kept];
             match &s.cat {
-                Some(c) => visit(c, src, cancel, &mut |i, v| {
+                Some(c) => visit(c, hidden, src, cancel, &mut |i, v| {
                     if i % stride == 0 {
                         if let (Some(slot), Some(x)) =
-                            (xs.get_mut((i / stride) as usize), raw_number(v))
+                            (xs.get_mut((i / stride) as usize), raw_number(v, src))
                         {
                             *slot = x;
                         }
@@ -269,10 +311,10 @@ pub fn load_chart(
                 }
             }
             let mut ys = vec![f64::NAN; kept];
-            visit(val, src, cancel, &mut |i, v| {
+            visit(val, hidden, src, cancel, &mut |i, v| {
                 if i % stride == 0 {
                     if let (Some(slot), Some(y)) =
-                        (ys.get_mut((i / stride) as usize), raw_number(v))
+                        (ys.get_mut((i / stride) as usize), raw_number(v, src))
                     {
                         *slot = y;
                     }
@@ -285,8 +327,10 @@ pub fn load_chart(
                 .collect();
         } else {
             let mut b = vec![Bucket::EMPTY; nb];
-            visit(val, src, cancel, &mut |i, v| {
-                if let (Some(slot), Some(x)) = (b.get_mut(bucket_of(i, len, nb)), raw_number(v)) {
+            visit(val, hidden, src, cancel, &mut |i, v| {
+                if let (Some(slot), Some(x)) =
+                    (b.get_mut(bucket_of(i, len, nb)), raw_number(v, src))
+                {
                     slot.add(i, x);
                 }
             })?;
@@ -300,14 +344,12 @@ pub fn load_chart(
         let cat = chart.series.iter().find_map(|s| s.cat.as_ref());
         match cat {
             Some(c) => {
-                let mut prev = usize::MAX;
-                visit(c, src, cancel, &mut |i, v| {
+                let mut first = vec![u64::MAX; nb];
+                visit(c, hidden, src, cancel, &mut |i, v| {
                     let b = bucket_of(i, len, nb);
-                    if b != prev {
-                        prev = b;
-                        if let Some(l) = labels.get_mut(b) {
-                            *l = raw_text(v);
-                        }
+                    if first.get(b).is_some_and(|f| i < *f) {
+                        first[b] = i;
+                        labels[b] = raw_text(v);
                     }
                 })?;
             }
@@ -332,6 +374,8 @@ pub fn load_chart(
 pub enum Ink {
     /// The colour of series (or pie slice) `n` of the palette.
     Series(u16),
+    /// A colour the file gives.
+    Rgb([u8; 3]),
     Axis,
     Grid,
     Text,
@@ -370,6 +414,13 @@ pub enum Prim {
         at: [f32; 2],
         text: String,
         align: Align,
+        size: f32,
+        ink: Ink,
+    },
+    /// Text read upwards (the title of a vertical axis), centred on `at`.
+    VText {
+        at: [f32; 2],
+        text: String,
         size: f32,
         ink: Ink,
     },
@@ -476,6 +527,107 @@ struct Plot {
     y1: f32,
 }
 
+/// What series `k` is painted with; `None` when it is invisible.
+fn series_ink(chart: &Chart, k: usize) -> Option<Ink> {
+    let s = chart.series.get(k)?;
+    match s.fill {
+        SeriesFill::Auto => Some(Ink::Series(s.color_no)),
+        SeriesFill::Rgb(c) => Some(Ink::Rgb(c)),
+        SeriesFill::None => None,
+    }
+}
+
+/// The colour given to point `i` of series `k` alone.
+fn point_ink(chart: &Chart, k: usize, i: usize) -> Option<Ink> {
+    let p = &chart.series.get(k)?.point_fills;
+    let at = p.binary_search_by_key(&(i as u32), |x| x.0).ok()?;
+    Some(Ink::Rgb(p[at].1))
+}
+
+/// A legend entry: its text, and the colour of its key when it has one.
+type LegendItem = (String, Option<Ink>);
+
+const LEGEND_ROW: f32 = 16.0;
+/// Room an axis title takes across its axis.
+const TITLE_ROOM: f32 = 16.0;
+
+/// Places the legend on its side of `b` (left, top, right, bottom) and takes its room off it.
+fn legend_layout(items: &[LegendItem], pos: LegendPos, b: &mut Plot, p: &mut Vec<Prim>) {
+    let (w, h) = (b.x1 - b.x0, b.y1 - b.y0);
+    let mut item = |x: f32, y: f32, (name, key): &LegendItem| {
+        if let Some(k) = key {
+            p.push(Prim::Rect {
+                min: [x, y + 4.0],
+                max: [x + 8.0, y + 12.0],
+                fill: *k,
+            });
+        }
+        p.push(Prim::Text {
+            at: [x + 12.0, y + 8.0],
+            text: name.clone(),
+            align: 0,
+            size: 11.0,
+            ink: Ink::Text,
+        });
+    };
+    match pos {
+        LegendPos::Left | LegendPos::Right => {
+            let lw = items
+                .iter()
+                .map(|(s, _)| text_w(s, 11.0))
+                .fold(0.0f32, f32::max)
+                .min((w + 16.0) * 0.3)
+                + 22.0;
+            if w - lw <= 72.0 {
+                return;
+            }
+            let x = if pos == LegendPos::Right {
+                b.x1 -= lw;
+                b.x1 + 8.0
+            } else {
+                b.x0 += lw;
+                b.x0 - lw
+            };
+            let rows = ((h - 2.0) / LEGEND_ROW).max(0.0) as usize;
+            for (i, it) in items.iter().take(rows).enumerate() {
+                item(x, b.y0 + 2.0 + i as f32 * LEGEND_ROW, it);
+            }
+        }
+        LegendPos::Top | LegendPos::Bottom => {
+            // Rows of entries, each row centred; at most a third of the height.
+            let most = ((h / 3.0) / LEGEND_ROW) as usize;
+            let mut rows: Vec<(f32, Vec<&LegendItem>)> = Vec::new();
+            for it in items {
+                let iw = (text_w(&it.0, 11.0) + 24.0).min(w);
+                let full = rows.len() == most;
+                match rows.last_mut() {
+                    Some(r) if r.0 + iw <= w => {
+                        r.0 += iw;
+                        r.1.push(it);
+                    }
+                    _ if full => break,
+                    _ => rows.push((iw, vec![it])),
+                }
+            }
+            let lh = rows.len() as f32 * LEGEND_ROW;
+            let y0 = if pos == LegendPos::Top {
+                b.y0 += lh;
+                b.y0 - lh
+            } else {
+                b.y1 -= lh;
+                b.y1
+            };
+            for (i, (rw, row)) in rows.iter().enumerate() {
+                let mut x = b.x0 + (w - rw) / 2.0;
+                for it in row {
+                    item(x, y0 + i as f32 * LEGEND_ROW, it);
+                    x += text_w(&it.0, 11.0) + 24.0;
+                }
+            }
+        }
+    }
+}
+
 /// Lays out `chart` with `data` in a `w` x `h` pixel box. The cost depends on the box's size
 /// and the number of series, not on the length of the data.
 pub fn layout_chart(chart: &Chart, data: &ChartData, w: f32, h: f32) -> Scene {
@@ -489,82 +641,114 @@ pub fn layout_chart(chart: &Chart, data: &ChartData, w: f32, h: f32) -> Scene {
         return Scene { prims: p };
     }
     let pad = 8.0;
-    let mut top = pad;
+    let mut b = Plot {
+        x0: pad,
+        y0: pad,
+        x1: w - pad,
+        y1: h - pad,
+    };
     if let Some(t) = &data.title {
         p.push(Prim::Text {
-            at: [w / 2.0, top + 9.0],
+            at: [w / 2.0, b.y0 + 9.0],
             text: t.clone(),
             align: 1,
             size: 14.0,
             ink: Ink::Text,
         });
-        top += 24.0;
+        b.y0 += 24.0;
     }
-    let mut right = w - pad;
     let pie = chart.kind == ChartKind::Pie;
-    let legend_items: Vec<(String, u16)> = if pie {
-        data.labels
-            .iter()
-            .take(32)
-            .enumerate()
-            .map(|(i, l)| (l.clone(), i as u16))
-            .collect()
-    } else {
-        data.series
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.name.clone(), i as u16))
-            .collect()
-    };
-    if chart.legend && !legend_items.is_empty() {
-        let lw = legend_items
-            .iter()
-            .map(|(s, _)| text_w(s, 11.0))
-            .fold(0.0f32, f32::max)
-            .min(w * 0.3)
-            + 22.0;
-        if w - lw > 80.0 {
-            right -= lw;
-            let mut y = top + 4.0;
-            for (name, i) in &legend_items {
-                if y + 14.0 > h - pad {
-                    break;
-                }
-                p.push(Prim::Rect {
-                    min: [right + 8.0, y + 2.0],
-                    max: [right + 16.0, y + 10.0],
-                    fill: Ink::Series(*i),
-                });
-                p.push(Prim::Text {
-                    at: [right + 20.0, y + 6.0],
-                    text: name.clone(),
-                    align: 0,
-                    size: 11.0,
-                    ink: Ink::Text,
-                });
-                y += 16.0;
-            }
-        }
+    if chart.legend {
+        let items: Vec<LegendItem> = if pie {
+            data.labels
+                .iter()
+                .take(32)
+                .enumerate()
+                .map(|(i, l)| {
+                    let own = point_ink(chart, 0, i);
+                    (l.clone(), Some(own.unwrap_or(Ink::Series(i as u16))))
+                })
+                .collect()
+        } else {
+            data.series
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.hidden)
+                .map(|(i, s)| (s.name.clone(), series_ink(chart, i)))
+                .collect()
+        };
+        legend_layout(&items, chart.legend_pos, &mut b, &mut p);
     }
-    let bottom = h - pad;
-    match chart.kind {
-        ChartKind::Pie => pie_layout(data, pad, top, right, bottom, &mut p),
-        ChartKind::Scatter => scatter_layout(data, pad, top, right, bottom, &mut p),
-        ChartKind::Other => {
-            p.push(Prim::Text {
-                at: [w / 2.0, (top + bottom) / 2.0],
-                text: "Chart type not shown".into(),
-                align: 1,
-                size: 12.0,
-                ink: Ink::Axis,
-            });
+    if pie {
+        pie_layout(chart, data, b.x0, b.y0, b.x1, b.y1, &mut p);
+        return Scene { prims: p };
+    }
+    if chart.groups().all(|g| g.kind == ChartKind::Other) {
+        p.push(Prim::Text {
+            at: [w / 2.0, (b.y0 + b.y1) / 2.0],
+            text: "Chart type not shown".into(),
+            align: 1,
+            size: 12.0,
+            ink: Ink::Axis,
+        });
+        return Scene { prims: p };
+    }
+    // Axis titles: along the bottom and up the sides (the axes of a bar chart trade places).
+    let horizontal = chart.kind == ChartKind::Bar;
+    let [cat, val, val2] = &data.axis_titles;
+    let (below, left) = if horizontal { (val, cat) } else { (cat, val) };
+    if below.is_some() {
+        b.y1 -= TITLE_ROOM;
+    }
+    if left.is_some() {
+        b.x0 += TITLE_ROOM;
+    }
+    let far = val2.as_ref().filter(|_| chart.has_secondary());
+    match (far, horizontal) {
+        (Some(_), true) => b.y0 += TITLE_ROOM,
+        (Some(_), false) => b.x1 -= TITLE_ROOM,
+        _ => {}
+    }
+    let (mx, my) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+    let across = |t: &String, y: f32| Prim::Text {
+        at: [mx, y],
+        text: t.clone(),
+        align: 1,
+        size: 11.0,
+        ink: Ink::Text,
+    };
+    let up = |t: &String, x: f32| Prim::VText {
+        at: [x, my],
+        text: t.clone(),
+        size: 11.0,
+        ink: Ink::Text,
+    };
+    p.extend(below.as_ref().map(|t| across(t, b.y1 + 9.0)));
+    p.extend(left.as_ref().map(|t| up(t, b.x0 - 9.0)));
+    p.extend(far.map(|t| {
+        if horizontal {
+            across(t, b.y0 - 9.0)
+        } else {
+            up(t, b.x1 + 9.0)
         }
-        _ => category_layout(chart, data, pad, top, right, bottom, &mut p),
+    }));
+    if chart.is_xy() {
+        scatter_layout(chart, data, &b, &mut p);
+    } else {
+        category_layout(chart, data, &b, &mut p);
     }
     Scene { prims: p }
 }
 
-fn pie_layout(data: &ChartData, x0: f32, y0: f32, x1: f32, y1: f32, p: &mut Vec<Prim>) {
+fn pie_layout(
+    chart: &Chart,
+    data: &ChartData,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    p: &mut Vec<Prim>,
+) {
     let Some(s) = data.series.first() else {
         return;
     };
@@ -601,7 +785,7 @@ fn pie_layout(data: &ChartData, x0: f32, y0: f32, x1: f32, y1: f32, p: &mut Vec<
             }
             p.push(Prim::Poly {
                 pts,
-                fill: Ink::Series(i as u16),
+                fill: point_ink(chart, 0, i).unwrap_or(Ink::Series(i as u16)),
             });
             k = end;
         }
@@ -609,129 +793,228 @@ fn pie_layout(data: &ChartData, x0: f32, y0: f32, x1: f32, y1: f32, p: &mut Vec<
     }
 }
 
-fn scatter_layout(data: &ChartData, x0: f32, y0: f32, x1: f32, y1: f32, p: &mut Vec<Prim>) {
-    let (mut xl, mut xh, mut yl, mut yh) = (
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-    );
-    for s in &data.series {
-        for &(x, y) in &s.xy {
-            xl = xl.min(x);
-            xh = xh.max(x);
-            yl = yl.min(y);
-            yh = yh.max(y);
+/// A value axis: its bounds, step and tick labels.
+struct ValueAxis {
+    lo: f64,
+    hi: f64,
+    ticks: Vec<(f64, String)>,
+}
+
+impl ValueAxis {
+    /// The axis covering `lo..=hi`, drawn `len` pixels long with a tick about every `every`.
+    fn new(lo: f64, hi: f64, zero: bool, percent: bool, len: f32, every: f32) -> ValueAxis {
+        let (lo, hi, step) = axis_range(lo, hi, zero, f64::from((len / every).max(2.0)));
+        let mut ticks = Vec::new();
+        let mut v = lo;
+        while v <= hi + step * 1e-9 && ticks.len() < 200 {
+            ticks.push((v, tick_label(v, step) + if percent { "%" } else { "" }));
+            v += step;
         }
+        ValueAxis { lo, hi, ticks }
     }
-    let (ylo, yhi, ystep) = axis_range(yl, yh, false, ((y1 - y0) / 40.0).max(2.0) as f64);
-    let (xlo, xhi, xstep) = axis_range(xl, xh, false, ((x1 - x0) / 80.0).max(2.0) as f64);
-    let plot = axes(p, x0, y0, x1, y1, ylo, yhi, ystep);
-    // X ticks.
-    let mut v = xlo;
-    let mut guard = 0;
-    while v <= xhi + xstep * 1e-9 && guard < 200 {
-        let x = plot.x0 + ((v - xlo) / (xhi - xlo)) as f32 * (plot.x1 - plot.x0);
-        p.push(Prim::Text {
-            at: [x, plot.y1 + 9.0],
-            text: tick_label(v, xstep),
-            align: 1,
-            size: 10.0,
-            ink: Ink::Text,
-        });
-        v += xstep;
-        guard += 1;
+
+    /// Width of the widest tick label.
+    fn width(&self) -> f32 {
+        self.ticks
+            .iter()
+            .map(|(_, s)| text_w(s, 10.0))
+            .fold(0.0f32, f32::max)
     }
-    let pw = (plot.x1 - plot.x0).max(1.0);
-    let ph = (plot.y1 - plot.y0).max(1.0);
-    for (k, s) in data.series.iter().enumerate() {
-        // One marker per occupied 3x3 pixel cell.
-        let gw = (pw / 3.0).ceil() as usize + 1;
-        let gh = (ph / 3.0).ceil() as usize + 1;
-        let mut seen = vec![false; gw * gh];
-        for &(x, y) in &s.xy {
-            let fx = ((x - xlo) / (xhi - xlo)) as f32;
-            let fy = ((y - ylo) / (yhi - ylo)) as f32;
-            let px = plot.x0 + fx * pw;
-            let py = plot.y1 - fy * ph;
-            let cell = ((fy * ph / 3.0) as usize).min(gh - 1) * gw
-                + ((fx * pw / 3.0) as usize).min(gw - 1);
-            if !seen[cell] {
-                seen[cell] = true;
-                p.push(Prim::Marker {
-                    at: [px, py],
-                    ink: Ink::Series(k as u16),
-                });
-            }
-        }
+
+    /// Where `v` is along the axis, 0 to 1.
+    fn at(&self, v: f64) -> f32 {
+        ((v - self.lo) / (self.hi - self.lo)) as f32
     }
 }
 
-/// Draws the value axis (gridlines and labels on the left) and returns the plot box.
-#[allow(clippy::too_many_arguments)]
-fn axes(
-    p: &mut Vec<Prim>,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    lo: f64,
-    hi: f64,
-    step: f64,
-) -> Plot {
-    let mut labels = Vec::new();
-    let mut v = lo;
-    let mut guard = 0;
-    while v <= hi + step * 1e-9 && guard < 200 {
-        labels.push((v, tick_label(v, step)));
-        v += step;
-        guard += 1;
+fn tick_text(at: [f32; 2], text: &str, align: Align) -> Prim {
+    Prim::Text {
+        at,
+        text: text.to_string(),
+        align,
+        size: 10.0,
+        ink: Ink::Text,
     }
-    let lw = labels
-        .iter()
-        .map(|(_, s)| text_w(s, 10.0))
-        .fold(0.0f32, f32::max);
-    let plot = Plot {
-        x0: x0 + lw + 6.0,
-        y0: y0 + 4.0,
-        x1,
-        y1: y1 - 18.0,
+}
+
+fn scatter_layout(chart: &Chart, data: &ChartData, b: &Plot, p: &mut Vec<Prim>) {
+    let second = |k: usize| {
+        chart
+            .series
+            .get(k)
+            .is_some_and(|s| chart.group(s.group).secondary)
     };
-    for (v, s) in labels {
-        let y = plot.y1 - ((v - lo) / (hi - lo)) as f32 * (plot.y1 - plot.y0);
+    const NONE: (f64, f64) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut xr, mut yr) = (NONE, [NONE; 2]);
+    let grow = |r: &mut (f64, f64), v: f64| *r = (r.0.min(v), r.1.max(v));
+    for (k, s) in data.series.iter().enumerate() {
+        for &(x, y) in &s.xy {
+            grow(&mut xr, x);
+            grow(&mut yr[usize::from(second(k))], y);
+        }
+    }
+    let ya: Vec<ValueAxis> = yr[..1 + usize::from(chart.has_secondary())]
+        .iter()
+        .map(|r| ValueAxis::new(r.0, r.1, false, false, b.y1 - b.y0, 40.0))
+        .collect();
+    let xa = ValueAxis::new(xr.0, xr.1, false, false, b.x1 - b.x0, 80.0);
+    let plot = Plot {
+        x0: b.x0 + ya[0].width() + 6.0,
+        y0: b.y0 + 4.0,
+        x1: b.x1 - ya.get(1).map_or(0.0, |a| a.width() + 6.0),
+        y1: b.y1 - 18.0,
+    };
+    let pw = (plot.x1 - plot.x0).max(1.0);
+    let ph = (plot.y1 - plot.y0).max(1.0);
+    for (v, s) in &ya[0].ticks {
+        let y = plot.y1 - ya[0].at(*v) * ph;
         p.push(Prim::Line {
             pts: vec![[plot.x0, y], [plot.x1, y]],
             ink: Ink::Grid,
             width: 1.0,
         });
-        p.push(Prim::Text {
-            at: [plot.x0 - 4.0, y],
-            text: s,
-            align: 2,
-            size: 10.0,
-            ink: Ink::Text,
-        });
+        p.push(tick_text([plot.x0 - 4.0, y], s, 2));
+    }
+    if let Some(a) = ya.get(1) {
+        for (v, s) in &a.ticks {
+            p.push(tick_text([plot.x1 + 4.0, plot.y1 - a.at(*v) * ph], s, 0));
+        }
     }
     p.push(Prim::Line {
         pts: vec![[plot.x0, plot.y1], [plot.x1, plot.y1]],
         ink: Ink::Axis,
         width: 1.0,
     });
-    plot
+    for (v, s) in &xa.ticks {
+        p.push(tick_text([plot.x0 + xa.at(*v) * pw, plot.y1 + 9.0], s, 1));
+    }
+    for (k, s) in data.series.iter().enumerate() {
+        let Some(ink) = series_ink(chart, k) else {
+            continue;
+        };
+        let ya = &ya[usize::from(second(k))];
+        // One marker per occupied 3x3 pixel cell.
+        let gw = (pw / 3.0).ceil() as usize + 1;
+        let gh = (ph / 3.0).ceil() as usize + 1;
+        let mut seen = vec![false; gw * gh];
+        for &(x, y) in &s.xy {
+            let (fx, fy) = (xa.at(x), ya.at(y));
+            let cell = ((fy * ph / 3.0) as usize).min(gh - 1) * gw
+                + ((fx * pw / 3.0) as usize).min(gw - 1);
+            if !seen[cell] {
+                seen[cell] = true;
+                p.push(Prim::Marker {
+                    at: [plot.x0 + fx * pw, plot.y1 - fy * ph],
+                    ink,
+                });
+            }
+        }
+    }
 }
 
-fn category_layout(
-    chart: &Chart,
-    data: &ChartData,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    p: &mut Vec<Prim>,
-) {
+/// A plot group being laid out: its series (with their numbers) folded into the slots.
+struct GroupPlot {
+    g: ChartGroup,
+    series: Vec<(usize, Vec<Option<Bucket>>)>,
+    /// Sum of the sizes in each slot (for 100% stacking).
+    totals: Vec<f64>,
+}
+
+impl GroupPlot {
+    fn stacked(&self) -> bool {
+        self.g.grouping != ChartGrouping::Standard && self.g.kind != ChartKind::Scatter
+    }
+
+    fn percent(&self) -> bool {
+        self.stacked() && self.g.grouping == ChartGrouping::PercentStacked
+    }
+
+    fn is_bar(&self) -> bool {
+        matches!(self.g.kind, ChartKind::Column | ChartKind::Bar)
+    }
+
+    /// The value slot `c` stacks for a series whose mean there is `v`.
+    fn stack_val(&self, c: usize, v: f64) -> f64 {
+        match (self.percent(), self.totals[c]) {
+            (false, _) => v,
+            (true, t) if t > 0.0 => v / t * 100.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Lowest and highest value plotted.
+    fn range(&self) -> (f64, f64) {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        if !self.stacked() {
+            for b in self.series.iter().flat_map(|s| s.1.iter().flatten()) {
+                if b.n > 0 {
+                    lo = lo.min(b.min);
+                    hi = hi.max(b.max);
+                }
+            }
+            return (lo, hi);
+        }
+        // Bars stack what is below zero downwards; lines and areas add everything up.
+        let split = self.is_bar();
+        for c in 0..self.totals.len() {
+            let (mut pos, mut neg) = (0.0f64, 0.0f64);
+            for (_, s) in &self.series {
+                let Some(b) = s.get(c).copied().flatten().filter(|b| b.n > 0) else {
+                    continue;
+                };
+                let v = self.stack_val(c, b.mean());
+                if v < 0.0 && split {
+                    neg += v;
+                } else {
+                    pos += v;
+                }
+                lo = lo.min(neg).min(pos);
+                hi = hi.max(pos);
+            }
+        }
+        (lo, hi)
+    }
+}
+
+/// Where categories and values are in the plot box.
+struct Space {
+    plot: Plot,
+    horizontal: bool,
+    slot_w: f32,
+}
+
+impl Space {
+    /// Pixel of `f` (0 to 1) of the way along slot `c`. A bar chart's first category is at the
+    /// bottom, as in Excel.
+    fn cat(&self, c: usize, f: f32) -> f32 {
+        let d = (c as f32 + f) * self.slot_w;
+        if self.horizontal {
+            self.plot.y1 - d
+        } else {
+            self.plot.x0 + d
+        }
+    }
+
+    fn val(&self, a: &ValueAxis, v: f64) -> f32 {
+        let f = a.at(v);
+        if self.horizontal {
+            self.plot.x0 + f * (self.plot.x1 - self.plot.x0)
+        } else {
+            self.plot.y1 - f * (self.plot.y1 - self.plot.y0)
+        }
+    }
+
+    fn pt(&self, cat: f32, val: f32) -> [f32; 2] {
+        if self.horizontal {
+            [val, cat]
+        } else {
+            [cat, val]
+        }
+    }
+}
+
+fn category_layout(chart: &Chart, data: &ChartData, b: &Plot, p: &mut Vec<Prim>) {
     let horizontal = chart.kind == ChartKind::Bar;
-    let stacked = chart.grouping != ChartGrouping::Standard;
-    let percent = chart.grouping == ChartGrouping::PercentStacked;
     let nb = data
         .series
         .iter()
@@ -742,324 +1025,288 @@ fn category_layout(
         return;
     }
     // Columns of the category axis (pixels along it), and the data folded into them.
-    let along = if horizontal { y1 - y0 } else { x1 - x0 };
-    let cols = (along.max(1.0) as usize).min(nb).max(1);
-    let folded: Vec<Vec<Option<Bucket>>> = data
-        .series
-        .iter()
-        .map(|s| per_column(&s.buckets, cols))
-        .collect();
-    let slots = folded.first().map_or(0, Vec::len).max(1);
-    // Stacked values: the mean of each column, stacked on the earlier series.
-    let mut base_pos = vec![0.0f64; slots];
-    let mut base_neg = vec![0.0f64; slots];
-    let totals: Vec<f64> = (0..slots)
-        .map(|c| {
-            folded
+    let along = if horizontal { b.y1 - b.y0 } else { b.x1 - b.x0 };
+    let slots = (along.max(1.0) as usize).min(nb).max(1);
+    let mut groups: Vec<GroupPlot> = chart
+        .groups()
+        .enumerate()
+        .filter(|(_, g)| !matches!(g.kind, ChartKind::Other | ChartKind::Pie))
+        .map(|(i, g)| {
+            let series: Vec<(usize, Vec<Option<Bucket>>)> = data
+                .series
                 .iter()
-                .filter_map(|s| s.get(c).copied().flatten())
-                .map(|b| b.mean())
-                .filter(|v| v.is_finite())
-                .map(f64::abs)
-                .sum()
-        })
-        .collect();
-    let stack_val = |c: usize, v: f64| -> f64 {
-        if percent {
-            if totals[c] > 0.0 {
-                v / totals[c] * 100.0
-            } else {
-                0.0
-            }
-        } else {
-            v
-        }
-    };
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    if stacked {
-        let mut pos = vec![0.0f64; slots];
-        let mut neg = vec![0.0f64; slots];
-        for s in &folded {
-            for (c, b) in s.iter().enumerate() {
-                if let Some(v) = b.map(|b| b.mean()).filter(|v| v.is_finite()) {
-                    let v = stack_val(c, v);
-                    if v >= 0.0 {
-                        pos[c] += v;
-                    } else {
-                        neg[c] += v;
+                .enumerate()
+                .filter(|(k, s)| {
+                    !s.hidden && chart.series.get(*k).map_or(0, |s| s.group) as usize == i
+                })
+                .map(|(k, s)| (k, per_column(&s.buckets, slots)))
+                .collect();
+            let mut totals = vec![0.0f64; slots];
+            for (_, s) in &series {
+                for (t, b) in totals.iter_mut().zip(s) {
+                    let v = b.map_or(f64::NAN, |b| b.mean()).abs();
+                    if v.is_finite() {
+                        *t += v;
                     }
                 }
             }
+            GroupPlot { g, series, totals }
+        })
+        .collect();
+    // Areas behind bars behind lines; the secondary axes' groups over the primary ones.
+    groups.sort_by_key(|g| {
+        let layer = match g.g.kind {
+            ChartKind::Area => 0,
+            ChartKind::Column | ChartKind::Bar => 1,
+            ChartKind::Line => 2,
+            _ => 3,
+        };
+        (g.g.secondary, layer)
+    });
+    let across = if horizontal { b.x1 - b.x0 } else { b.y1 - b.y0 };
+    let axis = |secondary: bool| {
+        let mut r = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut zero, mut percent) = (false, false);
+        for g in groups.iter().filter(|g| g.g.secondary == secondary) {
+            let (lo, hi) = g.range();
+            r = (r.0.min(lo), r.1.max(hi));
+            zero |= g.is_bar() || g.g.kind == ChartKind::Area || g.stacked();
+            percent |= g.percent();
         }
-        for c in 0..slots {
-            hi = hi.max(pos[c]);
-            lo = lo.min(neg[c]);
-        }
-    } else {
-        for s in &folded {
-            for b in s.iter().flatten().filter(|b| b.n > 0) {
-                lo = lo.min(b.min);
-                hi = hi.max(b.max);
-            }
-        }
-    }
-    let bars = matches!(chart.kind, ChartKind::Column | ChartKind::Bar);
-    let zero = bars || chart.kind == ChartKind::Area || stacked;
-    let across = if horizontal { x1 - x0 } else { y1 - y0 };
-    let (lo, hi, step) = axis_range(lo, hi, zero, (across / 40.0).max(2.0) as f64);
-    // Value axis labels and gridlines.
-    let mut labels = Vec::new();
-    let mut v = lo;
-    let mut guard = 0;
-    while v <= hi + step * 1e-9 && guard < 200 {
-        labels.push((v, tick_label(v, step) + if percent { "%" } else { "" }));
-        v += step;
-        guard += 1;
-    }
+        ValueAxis::new(r.0, r.1, zero, percent, across, 40.0)
+    };
+    let first = axis(false);
+    let second = chart.has_secondary().then(|| axis(true));
     let cat_w = if horizontal {
         data.labels
             .iter()
             .take(512)
             .map(|l| text_w(l, 10.0))
             .fold(0.0f32, f32::max)
-            .min((x1 - x0) * 0.3)
+            .min((b.x1 - b.x0) * 0.3)
     } else {
-        labels
-            .iter()
-            .map(|(_, s)| text_w(s, 10.0))
-            .fold(0.0f32, f32::max)
+        first.width()
+    };
+    // Room for the secondary axis' labels: right of the plot, or above a bar chart's.
+    let (room_top, room_right) = match &second {
+        Some(_) if horizontal => (14.0, 0.0),
+        Some(a) => (0.0, a.width() + 2.0),
+        None => (0.0, 0.0),
     };
     let plot = Plot {
-        x0: x0 + cat_w + 6.0,
-        y0: y0 + 4.0,
-        x1: x1 - 4.0,
-        y1: y1 - 18.0,
+        x0: b.x0 + cat_w + 6.0,
+        y0: b.y0 + 4.0 + room_top,
+        x1: b.x1 - 4.0 - room_right,
+        y1: b.y1 - 18.0,
     };
     if plot.x1 - plot.x0 < 8.0 || plot.y1 - plot.y0 < 8.0 {
         return;
     }
-    // Value -> pixel along the value axis; category slot -> pixel range along the other.
-    let vpos = |v: f64| -> f32 {
-        let f = ((v - lo) / (hi - lo)) as f32;
-        if horizontal {
-            plot.x0 + f * (plot.x1 - plot.x0)
-        } else {
-            plot.y1 - f * (plot.y1 - plot.y0)
-        }
-    };
-    let (c0, c1) = if horizontal {
-        (plot.y0, plot.y1)
+    let len = if horizontal {
+        plot.y1 - plot.y0
     } else {
-        (plot.x0, plot.x1)
+        plot.x1 - plot.x0
     };
-    let slot_w = (c1 - c0) / slots as f32;
-    // A bar chart's first category is at the bottom, as in Excel.
-    let cpos = |c: usize, f: f32| -> f32 {
-        if horizontal {
-            c1 - (c as f32 + f) * slot_w
-        } else {
-            c0 + (c as f32 + f) * slot_w
-        }
+    let sp = Space {
+        plot,
+        horizontal,
+        slot_w: len / slots as f32,
     };
-    let pt = |cat: f32, val: f32| -> [f32; 2] {
-        if horizontal {
-            [val, cat]
+    let plot = &sp.plot;
+    for (v, s) in &first.ticks {
+        let at = sp.val(&first, *v);
+        let pts = if horizontal {
+            vec![[at, plot.y0], [at, plot.y1]]
         } else {
-            [cat, val]
-        }
-    };
-    for (v, s) in &labels {
-        let at = vpos(*v);
-        let (a, b) = if horizontal {
-            ([at, plot.y0], [at, plot.y1])
-        } else {
-            ([plot.x0, at], [plot.x1, at])
+            vec![[plot.x0, at], [plot.x1, at]]
         };
         p.push(Prim::Line {
-            pts: vec![a, b],
+            pts,
             ink: Ink::Grid,
             width: 1.0,
         });
         p.push(if horizontal {
-            Prim::Text {
-                at: [at, plot.y1 + 9.0],
-                text: s.clone(),
-                align: 1,
-                size: 10.0,
-                ink: Ink::Text,
-            }
+            tick_text([at, plot.y1 + 9.0], s, 1)
         } else {
-            Prim::Text {
-                at: [plot.x0 - 4.0, at],
-                text: s.clone(),
-                align: 2,
-                size: 10.0,
-                ink: Ink::Text,
-            }
+            tick_text([plot.x0 - 4.0, at], s, 2)
         });
+    }
+    if let Some(a) = &second {
+        for (v, s) in &a.ticks {
+            let at = sp.val(a, *v);
+            p.push(if horizontal {
+                tick_text([at, plot.y0 - 7.0], s, 1)
+            } else {
+                tick_text([plot.x1 + 4.0, at], s, 0)
+            });
+        }
     }
     // Category labels, thinned to fit.
     let label_room = if horizontal { 14.0 } else { 56.0 };
-    let every = ((label_room / slot_w).ceil() as usize).max(1);
+    let every = ((label_room / sp.slot_w).ceil() as usize).max(1);
     for c in (0..slots).step_by(every) {
-        let bucket = c * nb / slots;
-        let Some(text) = data.labels.get(bucket) else {
+        let Some(text) = data.labels.get(c * nb / slots) else {
             continue;
         };
-        let at = cpos(c, 0.5);
+        let at = sp.cat(c, 0.5);
         p.push(if horizontal {
-            Prim::Text {
-                at: [plot.x0 - 4.0, at],
-                text: text.clone(),
-                align: 2,
-                size: 10.0,
-                ink: Ink::Text,
-            }
+            tick_text([plot.x0 - 4.0, at], text, 2)
         } else {
-            Prim::Text {
-                at: [at, plot.y1 + 9.0],
-                text: text.clone(),
-                align: 1,
-                size: 10.0,
-                ink: Ink::Text,
-            }
+            tick_text([at, plot.y1 + 9.0], text, 1)
         });
     }
-    let zero_at = vpos(0.0f64.clamp(lo, hi));
-    let ns = folded.len().max(1);
-    match chart.kind {
-        ChartKind::Column | ChartKind::Bar => {
-            let group = slot_w * if slot_w >= 4.0 { 0.7 } else { 1.0 };
-            let bw = if stacked { group } else { group / ns as f32 };
-            for (k, s) in folded.iter().enumerate() {
-                for (c, b) in s.iter().enumerate() {
-                    let Some(b) = b.filter(|b| b.n > 0) else {
-                        continue;
-                    };
-                    let start = cpos(c, 0.5)
-                        + if horizontal {
-                            group / 2.0
-                        } else {
-                            -group / 2.0
-                        };
-                    let off = if stacked { 0.0 } else { k as f32 * bw };
-                    let (ca, cb) = if horizontal {
-                        (start - off - bw, start - off)
-                    } else {
-                        (start + off, start + off + bw)
-                    };
-                    let (va, vb) = if stacked {
-                        let v = stack_val(c, b.mean());
-                        let base = if v >= 0.0 {
-                            &mut base_pos
-                        } else {
-                            &mut base_neg
-                        };
-                        let from = base[c];
-                        base[c] += v;
-                        (vpos(from), vpos(base[c]))
-                    } else {
-                        // The column's extreme: its largest value, or its lowest when all are
-                        // below zero.
-                        let v = if b.max > 0.0 || b.min >= 0.0 {
-                            b.max
-                        } else {
-                            b.min
-                        };
-                        (zero_at, vpos(v))
-                    };
-                    let (a, bb) = (pt(ca, va), pt(cb, vb));
-                    p.push(Prim::Rect {
-                        min: [a[0].min(bb[0]), a[1].min(bb[1])],
-                        max: [
-                            a[0].max(bb[0]).max(a[0].min(bb[0]) + 1.0),
-                            a[1].max(bb[1]).max(a[1].min(bb[1]) + 1.0),
-                        ],
-                        fill: Ink::Series(k as u16),
-                    });
-                }
-            }
+    for g in &groups {
+        let axis = second.as_ref().filter(|_| g.g.secondary).unwrap_or(&first);
+        if g.is_bar() {
+            bars(chart, g, axis, &sp, slots == nb, p);
+        } else {
+            lines(chart, g, axis, &sp, p);
         }
-        ChartKind::Line | ChartKind::Area => {
-            let area = chart.kind == ChartKind::Area;
-            for (k, s) in folded.iter().enumerate() {
-                let mut run: Vec<[f32; 2]> = Vec::new();
-                let mut lower: Vec<[f32; 2]> = Vec::new();
-                let flush =
-                    |run: &mut Vec<[f32; 2]>, lower: &mut Vec<[f32; 2]>, p: &mut Vec<Prim>| {
-                        if area {
-                            for i in 1..run.len() {
-                                p.push(Prim::Poly {
-                                    pts: vec![lower[i - 1], run[i - 1], run[i], lower[i]],
-                                    fill: Ink::Series(k as u16),
-                                });
-                            }
-                        } else if run.len() > 1 {
-                            p.push(Prim::Line {
-                                pts: std::mem::take(run),
-                                ink: Ink::Series(k as u16),
-                                width: 2.0,
-                            });
-                        } else if run.len() == 1 {
-                            p.push(Prim::Marker {
-                                at: run[0],
-                                ink: Ink::Series(k as u16),
-                            });
-                        }
-                        run.clear();
-                        lower.clear();
-                    };
-                for (c, b) in s.iter().enumerate() {
-                    let Some(b) = b.filter(|b| b.n > 0) else {
-                        // A gap (blank cells), except under a stack, which reads them as 0.
-                        if !stacked {
-                            flush(&mut run, &mut lower, p);
-                        }
-                        continue;
-                    };
-                    let x = cpos(c, 0.5);
-                    if stacked || area {
-                        let v = if stacked {
-                            stack_val(c, b.mean())
-                        } else {
-                            b.mean()
-                        };
-                        let base = if stacked { base_pos[c] } else { 0.0 };
-                        if stacked {
-                            base_pos[c] += v;
-                        }
-                        run.push(pt(x, vpos(base + v)));
-                        lower.push(pt(x, vpos(base)));
-                    } else if b.n == 1 || b.min == b.max {
-                        run.push(pt(x, vpos(b.first)));
-                    } else {
-                        // The column's envelope in the order its values came.
-                        let (m1, m2) = if b.min_first() {
-                            (b.min, b.max)
-                        } else {
-                            (b.max, b.min)
-                        };
-                        for v in [b.first, m1, m2, b.last] {
-                            run.push(pt(x, vpos(v)));
-                        }
-                    }
-                }
-                flush(&mut run, &mut lower, p);
-            }
-        }
-        _ => {}
     }
     // The category axis line, at zero.
-    let (a, b) = if horizontal {
-        ([zero_at, plot.y0], [zero_at, plot.y1])
+    let zero_at = sp.val(&first, 0.0f64.clamp(first.lo, first.hi));
+    let pts = if horizontal {
+        vec![[zero_at, plot.y0], [zero_at, plot.y1]]
     } else {
-        ([plot.x0, zero_at], [plot.x1, zero_at])
+        vec![[plot.x0, zero_at], [plot.x1, zero_at]]
     };
     p.push(Prim::Line {
-        pts: vec![a, b],
+        pts,
         ink: Ink::Axis,
         width: 1.0,
     });
+}
+
+/// The bars of group `g`. `points`: each slot is one point, which may have its own colour.
+fn bars(chart: &Chart, g: &GroupPlot, a: &ValueAxis, sp: &Space, points: bool, p: &mut Vec<Prim>) {
+    let stacked = g.stacked();
+    let slots = g.totals.len();
+    let (mut base_pos, mut base_neg) = (vec![0.0f64; slots], vec![0.0f64; slots]);
+    let group = sp.slot_w * if sp.slot_w >= 4.0 { 0.7 } else { 1.0 };
+    let bw = if stacked {
+        group
+    } else {
+        group / g.series.len().max(1) as f32
+    };
+    let zero_at = sp.val(a, 0.0f64.clamp(a.lo, a.hi));
+    // Slots run up the plot in a bar chart: so do the bars of a slot.
+    let dir = if sp.horizontal { -1.0 } else { 1.0 };
+    for (n, (k, s)) in g.series.iter().enumerate() {
+        let ink = series_ink(chart, *k);
+        for (c, b) in s.iter().enumerate() {
+            let Some(b) = b.filter(|b| b.n > 0) else {
+                continue;
+            };
+            let off = if stacked { 0.0 } else { n as f32 * bw };
+            let ca = sp.cat(c, 0.5) + dir * (off - group / 2.0);
+            let cb = ca + dir * bw;
+            let (va, vb) = if stacked {
+                let v = g.stack_val(c, b.mean());
+                let base = if v >= 0.0 {
+                    &mut base_pos
+                } else {
+                    &mut base_neg
+                };
+                let from = base[c];
+                base[c] += v;
+                (sp.val(a, from), sp.val(a, base[c]))
+            } else {
+                // The column's extreme: its largest value, or its lowest when all are
+                // below zero.
+                let v = if b.max > 0.0 || b.min >= 0.0 {
+                    b.max
+                } else {
+                    b.min
+                };
+                (zero_at, sp.val(a, v))
+            };
+            let own = points.then(|| point_ink(chart, *k, c)).flatten();
+            let Some(fill) = own.or(ink) else { continue };
+            let (a, b) = (sp.pt(ca, va), sp.pt(cb, vb));
+            p.push(Prim::Rect {
+                min: [a[0].min(b[0]), a[1].min(b[1])],
+                max: [
+                    a[0].max(b[0]).max(a[0].min(b[0]) + 1.0),
+                    a[1].max(b[1]).max(a[1].min(b[1]) + 1.0),
+                ],
+                fill,
+            });
+        }
+    }
+}
+
+/// The lines, areas or points of group `g`.
+fn lines(chart: &Chart, g: &GroupPlot, a: &ValueAxis, sp: &Space, p: &mut Vec<Prim>) {
+    let (area, points) = (g.g.kind == ChartKind::Area, g.g.kind == ChartKind::Scatter);
+    let stacked = g.stacked();
+    let mut stack = vec![0.0f64; g.totals.len()];
+    for (k, s) in &g.series {
+        let ink = series_ink(chart, *k);
+        let mut run: Vec<[f32; 2]> = Vec::new();
+        let mut lower: Vec<[f32; 2]> = Vec::new();
+        let flush = |run: &mut Vec<[f32; 2]>, lower: &mut Vec<[f32; 2]>, p: &mut Vec<Prim>| {
+            let Some(ink) = ink else {
+                run.clear();
+                lower.clear();
+                return;
+            };
+            if area {
+                for i in 1..run.len() {
+                    p.push(Prim::Poly {
+                        pts: vec![lower[i - 1], run[i - 1], run[i], lower[i]],
+                        fill: ink,
+                    });
+                }
+            } else if points || run.len() == 1 {
+                p.extend(run.iter().map(|at| Prim::Marker { at: *at, ink }));
+            } else if run.len() > 1 {
+                p.push(Prim::Line {
+                    pts: std::mem::take(run),
+                    ink,
+                    width: 2.0,
+                });
+            }
+            run.clear();
+            lower.clear();
+        };
+        for (c, b) in s.iter().enumerate() {
+            let Some(b) = b.filter(|b| b.n > 0) else {
+                // A gap (blank cells), except under a stack, which reads them as 0.
+                if !stacked {
+                    flush(&mut run, &mut lower, p);
+                }
+                continue;
+            };
+            let x = sp.cat(c, 0.5);
+            let at = |v: f64| sp.pt(x, sp.val(a, v));
+            if stacked || area {
+                let v = if stacked {
+                    g.stack_val(c, b.mean())
+                } else {
+                    b.mean()
+                };
+                let base = stack[c];
+                if stacked {
+                    stack[c] += v;
+                }
+                run.push(at(base + v));
+                lower.push(at(base));
+            } else if points {
+                run.push(at(b.mean()));
+            } else if b.n == 1 || b.min == b.max {
+                run.push(at(b.first));
+            } else {
+                // The column's envelope in the order its values came.
+                let (m1, m2) = if b.min_first() {
+                    (b.min, b.max)
+                } else {
+                    (b.max, b.min)
+                };
+                run.extend([b.first, m1, m2, b.last].map(at));
+            }
+        }
+        flush(&mut run, &mut lower, p);
+    }
 }
 
 #[cfg(test)]
@@ -1244,7 +1491,9 @@ mod tests {
                     let pts: Vec<[f32; 2]> = match p {
                         Prim::Rect { min, max, .. } => vec![*min, *max],
                         Prim::Line { pts, .. } | Prim::Poly { pts, .. } => pts.clone(),
-                        Prim::Marker { at, .. } | Prim::Text { at, .. } => vec![*at],
+                        Prim::Marker { at, .. }
+                        | Prim::Text { at, .. }
+                        | Prim::VText { at, .. } => vec![*at],
                     };
                     for q in pts {
                         assert!(q[0].is_finite() && q[1].is_finite(), "{kind:?} {g:?} {p:?}");
@@ -1310,6 +1559,252 @@ mod tests {
         assert!((r[2].1[1] - r[0].0[1]).abs() < 0.01);
     }
 
+    /// Every primitive inside the box.
+    fn in_box(s: &Scene, w: f32, h: f32) {
+        for p in &s.prims {
+            let pts = match p {
+                Prim::Rect { min, max, .. } => vec![*min, *max],
+                Prim::Line { pts, .. } | Prim::Poly { pts, .. } => pts.clone(),
+                Prim::Marker { at, .. } | Prim::Text { at, .. } | Prim::VText { at, .. } => {
+                    vec![*at]
+                }
+            };
+            for q in pts {
+                assert!(
+                    (-1.0..=w + 1.0).contains(&q[0]) && (-1.0..=h + 1.0).contains(&q[1]),
+                    "{p:?}"
+                );
+            }
+        }
+    }
+
+    /// Columns and a line on the secondary axis with values a thousand times larger.
+    fn combo() -> (Chart, ChartData) {
+        let src = Gen {
+            rows: 6,
+            f: |r, c| r as f64 * if c == 2 { 1000.0 } else { 1.0 },
+        };
+        let mut c = chart(ChartKind::Column, 5, 2);
+        c.more = vec![ChartGroup {
+            kind: ChartKind::Line,
+            grouping: ChartGrouping::Standard,
+            secondary: true,
+        }];
+        c.series[1].group = 1;
+        c.series[0].fill = SeriesFill::Rgb([1, 2, 3]);
+        c.series[0].point_fills = vec![(4, [9, 9, 9])];
+        c.val_title = Some(ChartSource::text("units"));
+        c.val2_title = Some(ChartSource::text("rate"));
+        c.cat_title = Some(ChartSource::text("month"));
+        let d = load_chart(&c, &src, &Cancel::new()).unwrap();
+        (c, d)
+    }
+
+    #[test]
+    fn combination_charts_use_both_axes() {
+        let (mut c, d) = combo();
+        let s = layout_chart(&c, &d, 480.0, 300.0);
+        in_box(&s, 480.0, 300.0);
+        let bars: Vec<(f32, Ink)> = s
+            .prims
+            .iter()
+            .filter_map(|p| match p {
+                Prim::Rect { min, max, fill } if matches!(fill, Ink::Rgb(_)) && max[0] < 400.0 => {
+                    Some((min[1], *fill))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 5);
+        assert_eq!(
+            (bars[0].1, bars[4].1),
+            (Ink::Rgb([1, 2, 3]), Ink::Rgb([9, 9, 9]))
+        );
+        let line = s.prims.iter().find_map(|p| match p {
+            Prim::Line {
+                pts,
+                ink: Ink::Series(1),
+                ..
+            } => Some(pts),
+            _ => None,
+        });
+        // 5000 on the right axis is as high as 5 on the left one.
+        assert!((line.unwrap()[4][1] - bars[4].0).abs() < 0.5);
+        let texts = |t: &str| count(&s, |p| matches!(p, Prim::Text { text, .. } if text == t));
+        assert_eq!((texts("5000"), texts("month")), (1, 1));
+        let up: Vec<&String> = s
+            .prims
+            .iter()
+            .filter_map(|p| match p {
+                Prim::VText { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(up, ["units", "rate"]);
+        // Every mix of kinds and sizes lays out inside its box.
+        for a in [
+            ChartKind::Column,
+            ChartKind::Bar,
+            ChartKind::Area,
+            ChartKind::Other,
+        ] {
+            for b in [ChartKind::Line, ChartKind::Scatter, ChartKind::Column] {
+                for g in [ChartGrouping::Standard, ChartGrouping::PercentStacked] {
+                    c.kind = a;
+                    c.more[0].kind = b;
+                    c.more[0].grouping = g;
+                    for (w, h) in [(480.0, 300.0), (90.0, 60.0), (30.0, 30.0)] {
+                        in_box(&layout_chart(&c, &d, w, h), w, h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invisible_series_stack_but_are_not_drawn() {
+        let src = Gen {
+            rows: 3,
+            f: |_, _| 10.0,
+        };
+        let mut c = chart(ChartKind::Column, 2, 2);
+        c.grouping = ChartGrouping::Stacked;
+        c.legend = false;
+        let d = load_chart(&c, &src, &Cancel::new()).unwrap();
+        let top = |s: &Scene| -> Vec<[f32; 2]> {
+            s.prims
+                .iter()
+                .filter_map(|p| match p {
+                    Prim::Rect {
+                        min,
+                        fill: Ink::Series(_),
+                        ..
+                    } => Some(*min),
+                    _ => None,
+                })
+                .collect()
+        };
+        let all = top(&layout_chart(&c, &d, 300.0, 300.0));
+        c.series[0].fill = SeriesFill::None;
+        let some = top(&layout_chart(&c, &d, 300.0, 300.0));
+        assert_eq!(some, all[2..]);
+    }
+
+    #[test]
+    fn legends_on_every_side() {
+        let (mut c, d) = combo();
+        let mut sizes = Vec::new();
+        for pos in [
+            LegendPos::Right,
+            LegendPos::Left,
+            LegendPos::Top,
+            LegendPos::Bottom,
+        ] {
+            c.legend_pos = pos;
+            let s = layout_chart(&c, &d, 480.0, 300.0);
+            in_box(&s, 480.0, 300.0);
+            let at = s.prims.iter().find_map(|p| match p {
+                Prim::Text { at, text, .. } if *text == d.series[1].name => Some(*at),
+                _ => None,
+            });
+            sizes.push(at.unwrap());
+        }
+        assert!(sizes[0][0] > 400.0 && sizes[1][0] < 60.0);
+        assert!(sizes[2][1] < 40.0 && sizes[3][1] > 270.0);
+    }
+
+    /// Rows of [`Gen`] as a filter leaves them: odd rows only, last first.
+    struct Odd(Gen, bool);
+
+    impl ChartValues for Odd {
+        fn len(&self, r: &ChartRef) -> Option<u64> {
+            self.0.len(r)
+        }
+        fn read(
+            &self,
+            r: &ChartRef,
+            cancel: &Cancel,
+            f: &mut dyn FnMut(u64, &Raw<'_>),
+        ) -> vg_core::Result<()> {
+            self.0.read(r, cancel, f)
+        }
+        fn plotted_len(&self, r: &ChartRef, hidden: bool) -> Option<u64> {
+            match (hidden, self.1 && r.range.c0 == 2) {
+                (false, true) => Some(0),
+                (false, _) => Some(r.range.r1.div_ceil(2)),
+                _ => self.len(r),
+            }
+        }
+        fn read_plotted(
+            &self,
+            r: &ChartRef,
+            hidden: bool,
+            cancel: &Cancel,
+            f: &mut dyn FnMut(u64, &Raw<'_>),
+        ) -> vg_core::Result<()> {
+            if hidden {
+                return self.read(r, cancel, f);
+            }
+            if self.plotted_len(r, false) == Some(0) {
+                return Ok(());
+            }
+            let mut got = Vec::new();
+            self.read(r, cancel, &mut |i, v| {
+                got.push((i + r.range.r0, v.to_value()))
+            })?;
+            for (row, v) in got.iter().rev().filter(|x| x.0 % 2 == 1) {
+                f(row / 2, &Raw::from(v));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hidden_rows_are_not_plotted_unless_asked() {
+        let gen = || Gen {
+            rows: 11,
+            f: |r, c| (r * u64::from(c)) as f64,
+        };
+        let mut c = chart(ChartKind::Line, 10, 2);
+        let d = load_chart(&c, &Odd(gen(), false), &Cancel::new()).unwrap();
+        assert_eq!(d.len, 5);
+        assert_eq!(d.labels, ["r1", "r3", "r5", "r7", "r9"]);
+        assert_eq!(d.series[1].buckets[4].sum, 18.0);
+        c.plot_hidden = true;
+        let d = load_chart(&c, &Odd(gen(), false), &Cancel::new()).unwrap();
+        assert_eq!(d, load_chart(&c, &gen(), &Cancel::new()).unwrap());
+        // A series whose cells are all hidden leaves the chart and its legend.
+        c.plot_hidden = false;
+        let d = load_chart(&c, &Odd(gen(), true), &Cancel::new()).unwrap();
+        assert!(d.series[1].hidden && !d.series[0].hidden);
+        let s = layout_chart(&c, &d, 400.0, 300.0);
+        assert_eq!(
+            count(&s, |p| matches!(
+                p,
+                Prim::Rect {
+                    fill: Ink::Series(_),
+                    ..
+                }
+            )),
+            1
+        );
+    }
+
+    #[test]
+    fn points_may_come_in_any_order() {
+        let mut a = Bucket::EMPTY;
+        let mut b = Bucket::EMPTY;
+        let v = [(0, 4.0), (1, 9.0), (2, 1.0), (3, 9.0), (4, 1.0), (5, 2.0)];
+        for (i, x) in v {
+            a.add(i, x);
+        }
+        for k in [3, 5, 0, 4, 2, 1] {
+            b.add(v[k].0, v[k].1);
+        }
+        assert_eq!(a, b);
+        assert_eq!((a.first, a.last, a.min_at, a.max_at), (4.0, 2.0, 2, 1));
+    }
+
     #[test]
     fn pie_slices_cover_the_circle() {
         let src = Gen {
@@ -1342,6 +1837,7 @@ mod tests {
             formula: Some("[1]S!$B$2:$B$4".into()),
             range: None,
             cache: Arc::from(vec![Value::Number(1.0), Value::Empty, Value::Number(3.0)]),
+            edited: false,
         });
         let src = Gen {
             rows: 1,

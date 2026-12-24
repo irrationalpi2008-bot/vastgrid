@@ -1272,6 +1272,13 @@ impl GridView {
         let Some(pos) = pos else {
             return;
         };
+        // The pointer's state says nothing about whose press it is. Only one egui gave to the
+        // grid counts: not one on a chart, a window or a menu over the cells. (A press and
+        // release within a frame is a click at once.)
+        let pressed = pressed && (response.is_pointer_button_down_on() || response.clicked());
+        let double = double && response.double_clicked();
+        let primary_click = primary_click && response.clicked();
+        let secondary = secondary && response.secondary_clicked();
         let (x, y) = Self::local(grid_rect, pos);
         let inside = grid_rect.contains(pos);
         let m = &self.metrics;
@@ -1281,7 +1288,8 @@ impl GridView {
         } else {
             None
         };
-        if inside && self.drag == Drag::None && edge_col.is_some() {
+        let hovered = response.hovered();
+        if hovered && self.drag == Drag::None && edge_col.is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeColumn);
         }
         if matches!(self.drag, Drag::Resize { .. }) {
@@ -1292,7 +1300,7 @@ impl GridView {
             && self
                 .fill_corner(grid_rect, shape)
                 .is_some_and(|c| handle_hit(c, (pos.x, pos.y)));
-        if on_handle || self.drag == Drag::Fill {
+        if on_handle && hovered || self.drag == Drag::Fill {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
 
@@ -1914,6 +1922,10 @@ impl GridView {
                     .flatten(),
             )
         });
+        // As in `handle_pointer`: a window may be over the scrollbar.
+        let mine = |r: &Response| r.is_pointer_button_down_on() || r.clicked();
+        let hr = ui.interact(hbar, Id::new("vastgrid-hbar"), Sense::click_and_drag());
+        let pressed_at = pressed_at.filter(|_| mine(&vr) || mine(&hr));
         self.drag_row_label = None;
         // Scrollbars are part of the grid: keyboard navigation keeps working after using them.
         if pressed_at.is_some_and(|p| vbar.contains(p) || hbar.contains(p)) && self.editor.is_none()
@@ -1969,7 +1981,6 @@ impl GridView {
             pos2(hbar.min.x + hg.thumb_start, hbar.min.y + 3.0),
             vec2(hg.thumb_len, hbar.height() - 6.0),
         );
-        let hr = ui.interact(hbar, Id::new("vastgrid-hbar"), Sense::click_and_drag());
         if let Some(p) = pressed_at.filter(|p| hbar.contains(*p)) {
             if hthumb.contains(p) {
                 self.drag = Drag::HThumb {

@@ -171,9 +171,11 @@ def norm_formula(f):
 
 
 def chart_series_vals(chart):
-    """The value formula of each series of an openpyxl chart (Y values for a scatter chart)."""
+    """The value formula of each series of an openpyxl chart (Y values for a scatter chart),
+    those of every plot group of a combination chart."""
     out = []
-    for s in chart.series:
+    # A combination chart holds one chart per plot group, itself included.
+    for s in (s for c in chart._charts for s in c.series):
         ref = getattr(s, "val", None) or getattr(s, "yVal", None)
         num = getattr(ref, "numRef", None) if ref is not None else None
         out.append(num.f if num is not None else None)
@@ -526,8 +528,13 @@ def lo_resave_check(bin_, prof, path, case, tmp, timeout, corpus_bin):
         # LibreOffice understood every chart (it writes back the ones it read), and vastgrid
         # keeps the charts of LibreOffice's file.
         for label, p in (("LibreOffice re-save", lo_xlsx), ("vastgrid re-save of it", again)):
-            if p is not None and Path(p).exists() and chart_parts(p) != want:
+            if p is None or not Path(p).exists():
+                continue
+            if chart_parts(p) != want:
                 finding(name, "reload", f"{label}: {chart_parts(p)} charts != expected {want}")
+            else:
+                # The same types over the same cells.
+                check_charts(name, f"reload ({label})", openpyxl.load_workbook(p), case["charts"])
     want = len(case.get("pivots", []))
     if want:
         # LibreOffice understood every pivot table (it writes back the ones it read), and

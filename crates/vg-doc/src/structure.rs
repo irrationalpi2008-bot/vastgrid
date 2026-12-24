@@ -457,6 +457,7 @@ impl Document {
                 }
             }
             Command::Charts(ch) => {
+                self.chart_edits += 1;
                 let set = if forward { &ch.1 } else { &ch.0 };
                 self.set_charts(set);
             }

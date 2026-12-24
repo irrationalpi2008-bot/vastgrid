@@ -42,6 +42,7 @@ pub(crate) struct Structure {
     pub sst_part: Option<String>,
     pub styles_part: Option<String>,
     pub metadata_part: Option<String>,
+    pub theme_part: Option<String>,
     /// `<externalReferences>`: the part of each external link in file order (the `n` of
     /// `[n]`); None when its relationship is missing.
     pub external_parts: Vec<Option<String>>,
@@ -88,6 +89,10 @@ pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
         metadata_part: rels
             .iter()
             .find(|r| r.is("sheetMetadata") && !r.external)
+            .map(|r| r.target.clone()),
+        theme_part: rels
+            .iter()
+            .find(|r| r.is("theme") && !r.external)
             .map(|r| r.target.clone()),
         external_parts: Vec::new(),
     };

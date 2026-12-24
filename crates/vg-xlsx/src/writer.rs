@@ -2154,6 +2154,14 @@ fn write_inner(
             link_base + links.len()
         ));
     }
+    // The theme the kept charts' colours name.
+    let theme = drawings.iter().find_map(|(_, _, out)| out.theme.clone());
+    if let Some(t) = &theme {
+        w.small("xl/theme/theme1.xml", t)?;
+        rels.push_str(&format!(
+            "<Relationship Id=\"rIdTheme\" Type=\"{NS_R}/theme\" Target=\"theme/theme1.xml\"/>"
+        ));
+    }
     for k in 1..=pivots.caches {
         rels.push_str(&format!(
             "<Relationship Id=\"rId{}\" Type=\"{NS_R}/pivotCacheDefinition\" Target=\"pivotCache/pivotCacheDefinition{k}.xml\"/>",
@@ -2187,6 +2195,9 @@ fn write_inner(
         ));
     }
     ct.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
+    if theme.is_some() {
+        ct.push_str("<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
+    }
     ct.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>");
     if w.uses_dynamic {
         ct.push_str("<Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/>");

@@ -6,13 +6,20 @@
 //! size changed. A frame only paints the cached primitives of the charts in view, so its cost
 //! depends on the charts' pixel sizes, never on the length of their data.
 //!
-//! A click on a chart selects it (Delete removes it, Esc deselects); charts are hidden while
-//! the sheet is sorted or filtered (they plot cells by their place in the sheet).
+//! A click on a chart selects it (Delete removes it, Esc deselects). Dragging it moves it,
+//! dragging a handle of the selected one resizes it; the document changes once, when the button
+//! is released ([`ChartAction::Anchor`]). A double click, or the context menu, edits it.
+//!
+//! While the sheet is filtered a chart sits on the rows left (`crate::chart_place`) and plots
+//! only those, unless the file says otherwise; under a sort it plots its cells in the order shown.
+use crate::chart_place::{Grip, Place};
 use crate::grid_view::GridView;
 use crate::host::DocumentHost;
-use egui::{pos2, vec2, Align2, Color32, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align2, Color32, FontId, Id, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Ui,
+};
 use std::sync::Arc;
-use vg_core::{Chart, JobHandle, Notifier, EMU_PER_PX};
+use vg_core::{Chart, ChartAnchor, JobHandle, Notifier, ShownRows};
 use vg_grid::chart::{layout_chart, load_chart, ChartData, Ink, Prim, Scene};
 use vg_grid::{GridMetrics, Viewport};
 
@@ -43,13 +50,34 @@ pub fn series_color(k: u16) -> Color32 {
 }
 
 struct Item {
-    /// Index in the document (for delete).
+    /// The chart's id in the document.
     index: usize,
     chart: Arc<Chart>,
+    /// Where it is on the grid's rows.
+    place: Place,
     data: Option<Arc<ChartData>>,
     job: Option<JobHandle<ChartData>>,
     /// Layout for (width, height) in whole pixels.
     scene: Option<((u32, u32), Arc<Scene>)>,
+}
+
+/// What the user did to a chart, named by its id.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChartAction {
+    /// Moved or resized.
+    Anchor(usize, ChartAnchor),
+    Edit(usize),
+    Delete(usize),
+}
+
+/// A chart being dragged.
+struct Drag {
+    /// Position in the active sheet's list.
+    item: usize,
+    grip: Grip,
+    /// Where the pointer went down, and where the chart was then (scrolling moves it).
+    from: Pos2,
+    rect: Rect,
 }
 
 /// The charts of the active sheet, their data and their layouts.
@@ -62,8 +90,10 @@ pub struct ChartLayer {
     selected: Option<usize>,
     /// Screen rects of the charts painted last frame (for clicks), with their positions.
     shown: Vec<(usize, Rect)>,
-    /// Charts not painted because a sort or filter is active.
-    pub hidden_by_view: bool,
+    drag: Option<Drag>,
+    /// The rows the active sheet's filter leaves, as of `views_gen`.
+    rows: Option<ShownRows>,
+    views_gen: Option<u64>,
 }
 
 impl ChartLayer {
@@ -86,7 +116,7 @@ impl ChartLayer {
         self.items.is_empty()
     }
 
-    /// The selected chart's document index.
+    /// The selected chart's id in the document.
     pub fn selected_index(&self) -> Option<usize> {
         self.selected
             .and_then(|i| self.items.get(i))
@@ -95,14 +125,24 @@ impl ChartLayer {
 
     pub fn deselect(&mut self) {
         self.selected = None;
+        self.drag = None;
+    }
+
+    /// Whether a chart is being moved or resized.
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Stops a move or resize; the chart stays where it was.
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
     }
 
     /// Rows and columns the charts reach (one past their bottom-right cells), for scrolling.
     pub fn extent(&self) -> (u64, vg_core::Col) {
         self.items.iter().fold((0, 0), |(r, c), it| {
-            let a = &it.chart.anchor;
-            let (tr, tc) = a.to.map_or((a.from.row, a.from.col), |t| (t.row, t.col));
-            (r.max(u64::from(tr) + 1), c.max(tc.saturating_add(1)))
+            let (tr, tc) = it.place.extent();
+            (r.max(tr), c.max(tc))
         })
     }
 
@@ -120,38 +160,59 @@ impl ChartLayer {
         if self.charts_gen != Some(g) {
             self.charts_gen = Some(g);
             let mut old = std::mem::take(&mut self.items);
-            for (index, chart) in host.charts() {
-                // An unchanged chart keeps its data and layout (no flicker on unrelated edits).
-                let reuse = old
-                    .iter()
-                    .position(|o| *o.chart == chart)
-                    .map(|p| old.swap_remove(p));
-                self.items.push(match reuse {
-                    Some(mut it) => {
-                        it.index = index;
-                        it
-                    }
+            let charts = host.charts();
+            if !charts.is_empty() {
+                self.views_gen = Some(host.views_generation());
+                self.rows = Some(host.shown_rows());
+            }
+            let selected = self.selected.and_then(|i| old.get(i)).map(|it| it.index);
+            self.drag = None;
+            for (index, chart) in charts {
+                let place = self.place(&chart.anchor);
+                // A chart that was only moved keeps its data and layout (no flicker).
+                let same = |o: &Item| {
+                    let mut c = (*o.chart).clone();
+                    c.anchor = chart.anchor;
+                    c == chart
+                };
+                let mut item = match old.iter().position(same).map(|p| old.remove(p)) {
+                    Some(it) => it,
                     None => Item {
                         index,
-                        chart: Arc::new(chart),
+                        chart: Arc::new(chart.clone()),
+                        place,
                         data: None,
                         job: None,
-                        scene: None,
+                        // An edited chart shows its old picture until its data is read again.
+                        scene: old
+                            .iter_mut()
+                            .find(|o| o.index == index)
+                            .and_then(|o| o.scene.take()),
                     },
-                });
+                };
+                item.index = index;
+                item.place = place;
+                item.chart = Arc::new(chart);
+                self.items.push(item);
             }
             for o in old {
                 if let Some(j) = o.job {
                     j.cancel();
                 }
             }
-            if self.selected.is_some_and(|s| s >= self.items.len()) {
-                self.selected = None;
-            }
-            self.data_gen = None;
+            self.selected = selected.and_then(|n| self.items.iter().position(|i| i.index == n));
         }
         if self.items.is_empty() {
             return;
+        }
+        let vg = host.views_generation();
+        if self.views_gen != Some(vg) {
+            self.views_gen = Some(vg);
+            self.rows = Some(host.shown_rows());
+            self.drag = None;
+            for i in 0..self.items.len() {
+                self.items[i].place = self.place(&self.items[i].chart.anchor);
+            }
         }
         let dg = host.data_generation();
         let stale: Vec<usize> = (0..self.items.len())
@@ -187,36 +248,43 @@ impl ChartLayer {
         }
     }
 
-    /// Screen rect of `chart` on a grid drawn at `grid_rect`.
-    pub fn chart_rect(chart: &Chart, vp: &Viewport, m: &GridMetrics, grid_rect: Rect) -> Rect {
-        let emu = |v: i64| v as f32 / EMU_PER_PX as f32;
-        let a = &chart.anchor;
-        let x0 = vp.col_left(m, a.from.col) + emu(a.from.col_off);
-        let y0 = vp.row_top(m, u64::from(a.from.row)) + emu(a.from.row_off);
-        let (x1, y1) = match a.to {
-            Some(t) => (
-                vp.col_left(m, t.col) + emu(t.col_off),
-                vp.row_top(m, u64::from(t.row)) + emu(t.row_off),
-            ),
-            None => (x0 + emu(a.ext.0), y0 + emu(a.ext.1)),
-        };
-        Rect::from_min_max(
-            grid_rect.min + vec2(x0, y0),
-            grid_rect.min + vec2(x1.max(x0 + 1.0), y1.max(y0 + 1.0)),
-        )
+    fn place(&self, a: &ChartAnchor) -> Place {
+        match &self.rows {
+            Some(r) => Place::of(a, r),
+            None => Place::of(a, &ShownRows::new(None, 0)),
+        }
     }
 
-    /// Paints the charts in view over the grid and handles clicks on them. Call after the
-    /// grid has been shown this frame.
-    pub fn show(&mut self, ui: &mut Ui, grid: &GridView, view_active: bool, dark: bool) {
+    /// Screen rect of `chart` on a grid drawn at `grid_rect`, while nothing is filtered.
+    pub fn chart_rect(chart: &Chart, vp: &Viewport, m: &GridMetrics, grid_rect: Rect) -> Rect {
+        Place::of(&chart.anchor, &ShownRows::new(None, 0)).rect(vp, m, grid_rect)
+    }
+
+    /// Screen rects of the charts painted last frame, by their id.
+    pub fn shown_rects(&self) -> Vec<(usize, Rect)> {
+        self.shown
+            .iter()
+            .filter_map(|(k, r)| Some((self.items.get(*k)?.index, *r)))
+            .collect()
+    }
+
+    /// Paints the charts in view over the grid and handles the mouse on them. Call after the
+    /// grid has been shown this frame. `can_edit`: whether charts can be moved.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        grid: &GridView,
+        can_edit: bool,
+        dark: bool,
+    ) -> Option<ChartAction> {
         self.shown.clear();
-        self.hidden_by_view = view_active && !self.items.is_empty();
-        if view_active || self.items.is_empty() {
-            return;
+        if self.items.is_empty() {
+            return None;
         }
         let gr = grid.grid_rect;
         let m = &grid.metrics;
         let data_area = Rect::from_min_max(gr.min + vec2(m.gutter_w, m.header_h), gr.max);
+        let mut action = self.finish_drag(ui, grid);
         let pressed = ui.input(|i| {
             i.pointer
                 .any_pressed()
@@ -225,30 +293,60 @@ impl ChartLayer {
         });
         let mut hit = None;
         for k in 0..self.items.len() {
-            let rect = Self::chart_rect(&self.items[k].chart, &grid.vp, m, gr);
+            let mut rect = self.items[k].place.rect(&grid.vp, m, gr);
+            // Every row under it is hidden.
+            if rect.height() < 1.0 {
+                continue;
+            }
+            let moving = self.drag.as_ref().filter(|d| d.item == k);
+            let resizing = moving.is_some_and(|d| !d.grip.is_move());
+            if let (Some(to), false) = (self.dragged_to(ui, grid, k), resizing) {
+                rect = self.place(&to).rect(&grid.vp, m, gr);
+            }
             let vis = rect.intersect(data_area);
             if !vis.is_positive() {
                 continue;
             }
             self.shown.push((k, rect));
-            let resp = ui.interact(vis, Id::new(("vg-chart", k)), Sense::click_and_drag());
-            if resp.clicked() || resp.drag_started() {
+            let resp = ui.interact(
+                vis,
+                Id::new(("vg-chart", self.items[k].index)),
+                Sense::click_and_drag(),
+            );
+            let index = self.items[k].index;
+            if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
                 hit = Some(k);
+            }
+            if resp.double_clicked() && can_edit {
+                action = Some(ChartAction::Edit(index));
+            }
+            if resp.drag_started_by(PointerButton::Primary) && can_edit {
+                self.start_drag(ui, k, Grip::MOVE, rect);
+            }
+            if can_edit {
+                resp.context_menu(|ui| {
+                    if ui.button("Edit Chart…").clicked() {
+                        action = Some(ChartAction::Edit(index));
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete Chart").clicked() {
+                        action = Some(ChartAction::Delete(index));
+                        ui.close_menu();
+                    }
+                });
             }
             let size = (rect.width().round() as u32, rect.height().round() as u32);
             let it = &mut self.items[k];
             let painter = ui.painter_at(vis);
-            match &it.data {
-                Some(d) => {
-                    if it.scene.as_ref().is_none_or(|s| s.0 != size) {
-                        let s = layout_chart(&it.chart, d, size.0 as f32, size.1 as f32);
-                        it.scene = Some((size, Arc::new(s)));
-                    }
-                    if let Some((_, s)) = &it.scene {
-                        paint_scene(&painter, s, rect.min, dark);
-                    }
+            if let Some(d) = &it.data {
+                if it.scene.as_ref().is_none_or(|s| s.0 != size) {
+                    let s = layout_chart(&it.chart, d, size.0 as f32, size.1 as f32);
+                    it.scene = Some((size, Arc::new(s)));
                 }
-                None => {
+            }
+            match &it.scene {
+                Some((at, s)) if *at == size => paint_scene(&painter, s, rect.min, dark),
+                _ => {
                     // Loading: an empty frame.
                     painter.rect(
                         rect,
@@ -260,41 +358,127 @@ impl ChartLayer {
                 }
             }
             if self.selected == Some(k) {
-                let sel = ui.visuals().selection.stroke.color;
-                let p = ui.painter_at(data_area);
-                p.rect_stroke(
-                    rect,
-                    0.0,
-                    Stroke::new(2.0_f32, sel),
-                    egui::StrokeKind::Inside,
-                );
-                for c in [
-                    rect.left_top(),
-                    rect.center_top(),
-                    rect.right_top(),
-                    rect.left_center(),
-                    rect.right_center(),
-                    rect.left_bottom(),
-                    rect.center_bottom(),
-                    rect.right_bottom(),
-                ] {
-                    p.rect_filled(Rect::from_center_size(c, vec2(7.0, 7.0)), 1.0, sel);
-                }
+                self.show_selection(ui, grid, k, rect, data_area, can_edit);
             }
         }
         match (hit, pressed) {
-            (Some(k), _) => self.selected = Some(k),
-            (None, Some(p)) if !self.shown.iter().any(|(_, r)| r.contains(p)) => {
-                self.selected = None
+            (Some(k), _) => {
+                self.selected = Some(k);
+                // Its keys (Delete, Esc) are read while the grid has the focus.
+                ui.memory_mut(|m| m.request_focus(GridView::id()));
+            }
+            (None, Some(p)) if self.drag.is_none() => {
+                // A press beside every chart; the handles reach a little past the selected one.
+                let near = |(k, r): &(usize, Rect)| {
+                    let grow = if self.selected == Some(*k) {
+                        HANDLE
+                    } else {
+                        0.0
+                    };
+                    r.expand(grow).contains(p)
+                };
+                let here = ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id());
+                if here && data_area.contains(p) && !self.shown.iter().any(near) {
+                    self.selected = None
+                }
             }
             _ => {}
         }
+        action
+    }
+
+    /// The selected chart's border and handles, and the outline of one being resized.
+    fn show_selection(
+        &mut self,
+        ui: &mut Ui,
+        grid: &GridView,
+        k: usize,
+        rect: Rect,
+        area: Rect,
+        can_edit: bool,
+    ) {
+        let sel = ui.visuals().selection.stroke.color;
+        let p = ui.painter_at(area);
+        let border = |r: Rect| {
+            p.rect_stroke(r, 0.0, Stroke::new(2.0_f32, sel), egui::StrokeKind::Inside);
+        };
+        border(rect);
+        for (i, (grip, at)) in Grip::handles(rect).into_iter().enumerate() {
+            p.rect_filled(Rect::from_center_size(at, vec2(7.0, 7.0)), 1.0, sel);
+            let zone = Rect::from_center_size(at, vec2(HANDLE, HANDLE) * 2.0).intersect(area);
+            if !can_edit || !zone.is_positive() {
+                continue;
+            }
+            let r = ui
+                .interact(
+                    zone,
+                    Id::new(("vg-chart-handle", i)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_and_drag_cursor(grip.cursor());
+            if r.drag_started_by(PointerButton::Primary) {
+                self.start_drag(ui, k, grip, rect);
+            }
+        }
+        if self.drag.as_ref().is_some_and(|d| !d.grip.is_move()) {
+            if let Some(to) = self.dragged_to(ui, grid, k) {
+                border(
+                    self.place(&to)
+                        .rect(&grid.vp, &grid.metrics, grid.grid_rect),
+                );
+            }
+        }
+    }
+
+    fn start_drag(&mut self, ui: &Ui, item: usize, grip: Grip, rect: Rect) {
+        self.selected = Some(item);
+        self.drag = ui
+            .input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
+            .map(|from| Drag {
+                item,
+                grip,
+                from,
+                rect,
+            });
+    }
+
+    /// The anchor chart `k` would get if it were let go now.
+    fn dragged_to(&self, ui: &Ui, grid: &GridView, k: usize) -> Option<ChartAnchor> {
+        let d = self.drag.as_ref().filter(|d| d.item == k)?;
+        let rows = self.rows.as_ref()?;
+        let pointer = ui.input(|i| i.pointer.latest_pos())?;
+        let place = &self.items.get(k)?.place;
+        // Wheel scrolling during the drag moved the sheet under the pointer.
+        let now = place.rect(&grid.vp, &grid.metrics, grid.grid_rect);
+        let by = (pointer - d.from) - (now.min - d.rect.min);
+        Some(place.dragged(d.grip, by, &grid.metrics, rows))
+    }
+
+    /// Ends the drag when the button was released.
+    fn finish_drag(&mut self, ui: &Ui, grid: &GridView) -> Option<ChartAction> {
+        let k = self.drag.as_ref()?.item;
+        if ui.input(|i| i.pointer.primary_down()) {
+            return None;
+        }
+        let to = self.dragged_to(ui, grid, k);
+        self.drag = None;
+        let to = to.filter(|a| self.items.get(k).is_some_and(|i| *a != i.chart.anchor))?;
+        // Drawn there from this frame on; the next one reads what the document says.
+        let place = self.place(&to);
+        self.charts_gen = None;
+        let it = self.items.get_mut(k)?;
+        it.place = place;
+        Some(ChartAction::Anchor(it.index, to))
     }
 }
+
+/// How far from its centre a resize handle can be grabbed, in pixels.
+const HANDLE: f32 = 6.0;
 
 fn ink(i: Ink, dark: bool) -> Color32 {
     match (i, dark) {
         (Ink::Series(k), _) => series_color(k),
+        (Ink::Rgb([r, g, b]), _) => Color32::from_rgb(r, g, b),
         (Ink::Frame, false) => Color32::WHITE,
         (Ink::Frame, true) => Color32::from_gray(0x24),
         (Ink::Axis, false) => Color32::from_gray(0x86),
@@ -355,6 +539,21 @@ pub fn paint_scene(p: &egui::Painter, s: &Scene, at: Pos2, dark: bool) {
                     _ => Align2::RIGHT_CENTER,
                 };
                 p.text(pt(*at), a, text, FontId::proportional(*size), ink(*i, dark));
+            }
+            Prim::VText {
+                at,
+                text,
+                size,
+                ink: i,
+            } => {
+                let color = ink(*i, dark);
+                let g = p.layout_no_wrap(text.clone(), FontId::proportional(*size), color);
+                // Turned a quarter to the left about its top-left corner, centred on `at`.
+                let corner = pt(*at) + vec2(-g.size().y, g.size().x) / 2.0;
+                p.add(
+                    egui::epaint::TextShape::new(corner, g, color)
+                        .with_angle(-std::f32::consts::FRAC_PI_2),
+                );
             }
         }
     }

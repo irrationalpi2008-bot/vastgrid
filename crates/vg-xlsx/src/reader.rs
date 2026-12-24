@@ -422,13 +422,14 @@ impl XlsxBook {
             left: MAX_KEPT_TOTAL,
         };
         let mut charts = Vec::with_capacity(st.sheets.len());
+        let theme = crate::chart::read_theme(&mut pkg, st.theme_part.as_deref(), &mut cap);
         let mut drawing_lost = Vec::with_capacity(st.sheets.len());
         for e in &st.sheets {
             let mut sc = crate::chart::SheetCharts::default();
             if let (Some(p), SheetKind::Work) = (&e.part, e.kind) {
                 let rels = pkg.rels(p)?;
                 if let Some(d) = rels.iter().find(|r| r.is("drawing") && !r.external) {
-                    sc = crate::chart::read_sheet_charts(&mut pkg, &d.target, &mut cap);
+                    sc = crate::chart::read_sheet_charts(&mut pkg, &d.target, &theme, &mut cap);
                 }
             }
             drawing_lost.push((sc.lost_shapes > 0 && !sc.charts.is_empty()).then(|| {
