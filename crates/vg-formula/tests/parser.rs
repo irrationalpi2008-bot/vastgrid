@@ -757,3 +757,51 @@ fn long_table_names_do_not_overflow_the_reference_check() {
     }
     pe("XFD1[Qty]");
 }
+
+/// Found by the `parse_eval` fuzz target: only a reference can follow the space of an
+/// intersection, and a name before `(` is a call.
+#[test]
+fn printed_intersections_parse_back() {
+    for (src, want) in [
+        ("AA: 2 (21)", "AA:2 (21)"),
+        ("(AA) (21)", "(AA) (21)"),
+        ("A1 (21)", "A1 (21)"),
+        ("A1 (\"x\")", "A1 (\"x\")"),
+        ("A1:B2 (B:B)", "A1:B2 B:B"),
+        ("A1:B2 (1:3)", "A1:B2 1:3"),
+        ("Rate B:B", "Rate B:B"),
+    ] {
+        let e = p(src);
+        assert_eq!(print(&e), want, "{src:?}");
+        assert_eq!(p(want), e, "{src:?}");
+    }
+}
+
+/// Spaces and parentheses around the `:` of two cells do not make a different range.
+#[test]
+fn spaced_cell_ranges_are_plain_ranges() {
+    for src in ["A2 :A5", "A2: A5", "(A2):A5", "A2:(A5)"] {
+        assert_eq!(p(src), p("A2:A5"), "{src:?}");
+    }
+    assert_eq!(rt("Sheet2!A2 : A5"), "Sheet2!A2:A5");
+    assert_eq!(rt("(12,A2 :A5)"), "(12,A2:A5)");
+    assert_eq!(rt("A1: Sheet2!A5"), "A1:Sheet2!A5");
+}
+
+/// Found by the `parse_eval` fuzz target: `@` prints as `SINGLE(...)`, so a chain of them has the
+/// nesting limit of calls.
+#[test]
+fn chained_at_operators_count_as_nesting() {
+    let ok = format!("{}A1", "@".repeat(60));
+    assert_eq!(p(&rt(&ok)), p(&ok));
+    assert!(pe(&format!("{}A1", "@".repeat(100)))
+        .msg
+        .contains("nesting"));
+}
+
+/// Found by the `parse_eval` fuzz target: `a\\b!A1` printed as `'a\\b'!A1`, which is a workbook path.
+#[test]
+fn unquoted_sheet_names_cannot_hold_a_backslash() {
+    pe(r"a\b!A1");
+    pe(r"\b!A1");
+}

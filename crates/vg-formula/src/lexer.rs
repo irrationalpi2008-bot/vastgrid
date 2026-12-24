@@ -216,6 +216,10 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                     body,
                 }
             } else if b.get(i) == Some(&b'!') {
+                // No sheet name can hold a backslash; quoted, it would be a workbook's path.
+                if w.contains('\\') {
+                    return Err(err("a sheet name cannot contain '\\'", start));
+                }
                 i += 1;
                 Tok::Sheet(w.to_string())
             } else if let Some((w2, end)) = sheet_range_end(src, w, i) {
