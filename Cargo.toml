@@ -67,6 +67,10 @@ parking_lot = "0.12"
 hashbrown = "0.15"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui = "0.31"
+# Colour emoji in vg-app: glyph bitmaps (CBDT/sbix) read from a system emoji font, and PNG decoding.
+# Both are already in the tree through egui.
+ab_glyph = "0.2"
+png = "0.18"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 directories = "6"
 # System clipboard with HTML flavour for vg-app (already in the tree via egui-winit).

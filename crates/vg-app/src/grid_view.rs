@@ -266,6 +266,8 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 /// (no periodic bulk `retain` stalls while jumping through 100M rows).
 #[derive(Default)]
 struct GalleyCache {
+    /// Colour emoji drawn over the galleys' empty emoji glyphs (see [`crate::emoji`]).
+    emoji: crate::emoji::EmojiLayer,
     cur: HashMap<u64, Arc<Galley>>,
     old: HashMap<u64, Arc<Galley>>,
 }
@@ -558,6 +560,7 @@ fn paint_rich_text(
     if flags.contains(CellFlags::BOLD) {
         painter.galley(pos + vec2(0.7, 0.0), g.clone(), color);
     }
+    galleys.emoji.paint(painter, &g, pos);
     let underline = xf.map_or(Underline::None, |x| x.underline);
     let strike = xf.is_some_and(|x| x.strike);
     if underline != Underline::None || strike {
@@ -2252,7 +2255,9 @@ impl GridView {
                             _ => cell_rect.max.x - CELL_PAD - w,
                         };
                         let y = cell_rect.center().y - g.size().y / 2.0;
-                        cp.galley(pos2(snap(x), snap(y)), g, color);
+                        let at = pos2(snap(x), snap(y));
+                        cp.galley(at, g.clone(), color);
+                        self.galleys.emoji.paint(&cp, &g, at);
                         drawn += 1;
                     }
                     None => {
@@ -2647,18 +2652,30 @@ impl GridView {
         }
         let mut lost = false;
         if visible {
-            let resp = ui.put(
-                rect,
-                egui::TextEdit::multiline(&mut ed.text)
-                    .id(id)
-                    .font(self.font.clone())
-                    .margin(vec2(CELL_PAD - 1.0, 3.0))
-                    .desired_width(w)
-                    .desired_rows(1)
-                    // Plain Enter commits (see `editor_keys`); Alt+Enter inserts the newline.
-                    .return_key(None)
-                    .lock_focus(true),
-            );
+            // `ui.put`, spelled out so the galley is at hand for the colour emoji overlay.
+            let out = ui
+                .allocate_new_ui(
+                    egui::UiBuilder::new().max_rect(rect).layout(
+                        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                    ),
+                    |ui| {
+                        egui::TextEdit::multiline(&mut ed.text)
+                            .id(id)
+                            .font(self.font.clone())
+                            .margin(vec2(CELL_PAD - 1.0, 3.0))
+                            .desired_width(w)
+                            .desired_rows(1)
+                            // Plain Enter commits (see `editor_keys`); Alt+Enter inserts the newline.
+                            .return_key(None)
+                            .lock_focus(true)
+                            .show(ui)
+                    },
+                )
+                .inner;
+            self.galleys
+                .emoji
+                .paint(ui.painter(), &out.galley, out.galley_pos);
+            let resp = out.response;
             if ed.focus {
                 resp.request_focus();
                 ed.focus = false;
