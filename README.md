@@ -231,7 +231,7 @@ or Mesa's software renderer, works.
 
 ### From source
 
-You need [Rust](https://rustup.rs) (the stable toolchain; `rust-toolchain.toml` selects it).
+You need [Rust](https://rustup.rs) (rustup installs the version pinned in `rust-toolchain.toml`).
 
 ```sh
 git clone https://github.com/irrationalpi2008-bot/vastgrid
