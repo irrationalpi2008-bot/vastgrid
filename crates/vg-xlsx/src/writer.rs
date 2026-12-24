@@ -1867,6 +1867,9 @@ fn write_inner(
             for code in spec.values.iter().filter_map(|v| v.format()) {
                 pivot_fmts.insert(code, w.styles.numfmt_id(code));
             }
+            for code in p.carry.iter().flat_map(|c| c.num_fmts()) {
+                pivot_fmts.insert(code, w.styles.numfmt_id(code));
+            }
         }
     }
     let styles = w.styles.xml();

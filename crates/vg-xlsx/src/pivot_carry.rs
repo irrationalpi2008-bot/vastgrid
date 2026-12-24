@@ -1,14 +1,16 @@
 //! What of a file's table definition stays when the pivot is changed or refreshed and its
 //! definition is generated anew (`crate::pivot_write`): the options, style, alternative text and
 //! cosmetic field settings as they are, the cell and pivot chart formats with their references
-//! to items renumbered. What cannot stay valid is named in [`PivotCarry::lost`].
+//! to items renumbered. What cannot stay valid is named in [`PivotCarry::lost`]: every element
+//! and attribute of the two definitions is either carried over, written anew (the lists
+//! below say which) or named there, so nothing goes away unsaid.
 use crate::opc::{attr, truthy};
 use crate::pivot::{esc, FilePivot, NS_MAIN};
 use crate::pivot_spec::{parse_cache, parse_table, VALUES_FIELD};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, Writer};
 use rustc_hash::FxHashMap;
-use vg_core::{item_text, DateSystem, PivotLayout, PivotSpec};
+use vg_core::{DateSystem, PivotLayout, PivotSpec, Value};
 
 /// Extensions of a table definition that do not refer to its fields: Excel 2010's options (the
 /// alternative text among them) and Excel 2016's defaults.
@@ -31,15 +33,155 @@ const LAYOUT_ATTRS: [&[u8]; 10] = [
     b"colGrandTotals",
 ];
 
-/// Attributes of a `<pivotField>` that change nothing about the cells.
-const FIELD_ATTRS: [&[u8]; 6] = [
-    b"dragToRow",
-    b"dragToCol",
-    b"dragToPage",
-    b"dragToData",
-    b"dragOff",
-    b"showDropDowns",
+/// Attributes of a `<pivotField>` written from the spec for a field on the rows or columns;
+/// one that is elsewhere keeps the file's.
+const PLACED_ATTRS: [&str; 5] = ["compact", "outline", "subtotalTop", "showAll", "sortType"];
+
+/// Attributes of a `<pivotField>` always written anew.
+const FIELD_ATTRS: [&str; 4] = [
+    "axis",
+    "dataField",
+    "multipleItemSelectionAllowed",
+    "numFmtId",
 ];
+
+/// Attributes of a `<pivotField>` that change the cells in ways the layout does not know: kept
+/// while the field is not on an axis or filter.
+const EFFECT_ATTRS: [&str; 18] = [
+    "name",
+    "subtotalCaption",
+    "insertBlankRow",
+    "includeNewItemsInFilter",
+    "autoShow",
+    "measureFilter",
+    "hiddenLevel",
+    "sumSubtotal",
+    "countASubtotal",
+    "avgSubtotal",
+    "maxSubtotal",
+    "minSubtotal",
+    "productSubtotal",
+    "countSubtotal",
+    "stdDevSubtotal",
+    "stdDevPSubtotal",
+    "varSubtotal",
+    "varPSubtotal",
+];
+
+/// Attributes of the cache definition that describe its last refresh and its records.
+const CACHE_ATTRS: [&str; 9] = [
+    "xmlns",
+    "xmlns:r",
+    "refreshOnLoad",
+    "refreshedBy",
+    "refreshedDate",
+    "refreshedDateIso",
+    "recordCount",
+    "invalid",
+    "saveData",
+];
+
+/// Attributes of elements that are written anew from the spec: any other one is lost.
+const REWRITTEN: [(&str, &[&str]); 7] = [
+    (
+        "location",
+        &[
+            "ref",
+            "firstHeaderRow",
+            "firstDataRow",
+            "firstDataCol",
+            "rowPageCount",
+            "colPageCount",
+        ],
+    ),
+    ("dataFields", &["count"]),
+    (
+        "dataField",
+        &[
+            "name",
+            "fld",
+            "subtotal",
+            "showDataAs",
+            "baseField",
+            "baseItem",
+            "numFmtId",
+            "pivotShowAs",
+        ],
+    ),
+    ("cacheSource", &["type"]),
+    ("worksheetSource", &["ref", "sheet", "name"]),
+    ("extLst", &[]),
+    ("ext", &["uri"]),
+];
+
+/// Names what of `xml` is not in [`REWRITTEN`].
+fn audit(xml: &[u8], lost: &mut Vec<String>) {
+    let mut r = Reader::from_reader(xml);
+    // Depth below an element already named as a whole.
+    let mut skip = 0usize;
+    loop {
+        let (e, empty) = match r.read_event() {
+            Ok(Event::Start(e)) => (e, false),
+            Ok(Event::Empty(e)) => (e, true),
+            Ok(Event::End(_)) => {
+                skip = skip.saturating_sub(1);
+                continue;
+            }
+            Ok(Event::Eof) | Err(_) => return,
+            _ => continue,
+        };
+        if skip > 0 {
+            skip += usize::from(!empty);
+            continue;
+        }
+        let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+        match REWRITTEN.iter().find(|(n, _)| *n == name) {
+            Some((_, known)) => {
+                for (k, _) in list(&e) {
+                    if !k.starts_with("xmlns") && !known.contains(&k.as_str()) {
+                        lost.push(format!("setting '{k}' of '{name}'"));
+                    }
+                }
+            }
+            None => {
+                lost.push(format!("element '{name}'"));
+                skip = usize::from(!empty);
+            }
+        }
+    }
+}
+
+/// The attributes of `e` (full name, value), without revision ids.
+fn list(e: &BytesStart<'_>) -> Vec<(String, String)> {
+    e.attributes()
+        .with_checks(false)
+        .flatten()
+        .filter(|a| !a.key.as_ref().starts_with(b"xr"))
+        .map(|a| {
+            let v = a
+                .unescape_value()
+                .map_or_else(|_| String::new(), |v| v.into_owned());
+            (String::from_utf8_lossy(a.key.as_ref()).into_owned(), v)
+        })
+        .collect()
+}
+
+fn push(s: &mut String, k: &str, v: &str) {
+    s.push_str(&format!(" {k}=\"{}\"", esc(v)));
+}
+
+/// What a field keeps: of its `<pivotField>` or `<cacheField>`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct FieldCarry {
+    /// Attributes, each with a leading space.
+    pub attrs: String,
+    /// Those of [`PLACED_ATTRS`], for a field that is not on the rows or columns.
+    pub layout: String,
+    /// Whether it has a subtotal item.
+    pub subtotal: bool,
+    /// The code of its number format.
+    pub num_fmt: Option<String>,
+}
 
 /// The parts of a replaced table definition that its successor keeps, as XML.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,8 +190,13 @@ pub struct PivotCarry {
     pub(crate) read: bool,
     /// Root attributes, each with a leading space.
     pub(crate) root: String,
-    /// Per field: attributes of its `<pivotField>`.
-    pub(crate) fields: Vec<String>,
+    /// Per field: of its `<pivotField>`.
+    pub(crate) fields: Vec<FieldCarry>,
+    /// Attributes of the cache definition, and per field: of its `<cacheField>`.
+    pub(crate) cache: String,
+    pub(crate) cache_fields: Vec<FieldCarry>,
+    /// The cache is saved without records.
+    pub(crate) no_records: bool,
     /// Per report filter field: attributes of its `<pageField>`.
     pub(crate) pages: Vec<(u32, String)>,
     /// `<formats>` and `<chartFormats>`.
@@ -305,55 +452,59 @@ impl FilePivot {
             items: FxHashMap::default(),
         };
         if same_fields {
-            // A value field is the same one when it summarises the same column the same way.
-            let mut free: Vec<bool> = vec![true; spec.values.len()];
-            for (i, v) in old.values.iter().enumerate() {
-                let to = spec
-                    .values
-                    .iter()
-                    .enumerate()
-                    .position(|(k, x)| free[k] && (x.field, x.agg) == (v.field, v.agg));
-                if let Some(k) = to {
-                    free[k] = false;
-                    map.items.insert((VALUES_FIELD, i as u32), k as u32);
-                }
+            for (i, k) in same_values(old, spec, fields) {
+                map.items.insert((VALUES_FIELD, i as u32), k as u32);
             }
             for it in &layout.items {
-                let now: FxHashMap<String, u32> = (0u32..)
+                let now: FxHashMap<(u8, String), u32> = (0u32..)
                     .zip(&it.items)
-                    .map(|(k, v)| (item_text(v).to_lowercase(), k))
+                    .map(|(k, v)| (item_key(v), k))
                     .collect();
-                for (k, name) in (0u32..).zip(t.item_texts(&c, it.field)) {
-                    if let Some(&to) = name.and_then(|n| now.get(&n.to_lowercase())) {
+                for (k, v) in (0u32..).zip(t.item_values(&c, it.field)) {
+                    if let Some(&to) = v.and_then(|v| now.get(&item_key(&v))) {
                         map.items.insert((it.field, k), to);
                     }
                 }
             }
         }
-        let list = children(&self.xml)?;
-        for (name, xml) in &list {
+        let parts = children(&self.xml)?;
+        for (name, xml) in &parts {
             match name.as_slice() {
-                b"pivotFields" if same_fields => {
+                b"pivotFields" => {
+                    for (i, (_, x)) in (0u32..).zip(children(xml)?) {
+                        out.field(self, old, spec, fields, i, x)?;
+                    }
+                    if !same_fields {
+                        out.fields.clear();
+                    }
+                }
+                b"pageFields" => {
                     for (_, x) in children(xml)? {
                         let e = first(x)?;
-                        let mut a = attrs(&e, |k| FIELD_ATTRS.contains(&k));
-                        // Custom number formats are numbered anew on save.
-                        if let Some(id) = attr(&e, b"numFmtId").and_then(|v| v.parse::<u32>().ok())
-                        {
-                            if id < 164 {
-                                a.push_str(&format!(" numFmtId=\"{id}\""));
+                        let fld: u32 = attr(&e, b"fld")?.parse().ok()?;
+                        let mut a = String::new();
+                        for (k, v) in list(&e) {
+                            match k.as_str() {
+                                "fld" | "item" => {}
+                                "hier" if v == "-1" => {}
+                                "hier" => out.lost.push("setting 'hier' of 'pageField'".into()),
+                                _ => push(&mut a, &k, &v),
                             }
                         }
-                        out.fields.push(a);
+                        if children(x).is_some_and(|c| !c.is_empty()) {
+                            out.lost.push("the extension of a report filter".into());
+                        }
+                        if same_fields && pages(spec).contains(&fld) {
+                            out.pages.push((fld, a));
+                        } else if !a.is_empty() {
+                            let n = old.field_name(fld, &self.model.fields);
+                            out.lost
+                                .push(format!("the settings of report filter '{n}'"));
+                        }
                     }
                 }
-                b"pageFields" if same_fields => {
-                    for (_, x) in children(xml)? {
-                        let e = first(x)?;
-                        let a = attrs(&e, |k| k == b"cap" || k == b"name");
-                        out.pages.push((attr(&e, b"fld")?.parse().ok()?, a));
-                    }
-                }
+                // Written from the layout.
+                b"rowFields" | b"rowItems" | b"colFields" | b"colItems" => {}
                 b"formats" => {
                     let (s, lost) = formats(xml, &map);
                     out.formats = s;
@@ -384,14 +535,240 @@ impl FilePivot {
                     }
                     out.lose(lost, "extension");
                 }
-                _ => {}
+                _ => audit(xml, &mut out.lost),
             }
         }
+        out.cache_definition(self, old, same_fields)?;
+        let mut seen = std::collections::HashSet::new();
+        out.lost.retain(|l| seen.insert(l.clone()));
         Some(out)
+    }
+
+    /// The code of number format `id` of the file.
+    fn num_fmt(&self, id: u32) -> Option<String> {
+        match self.num_fmts.iter().find(|(i, _)| *i == id) {
+            Some((_, c)) => Some(c.to_string()),
+            None => vg_numfmt::Format::builtin(id).map(str::to_string),
+        }
     }
 }
 
+/// An item told apart by type as well as by text (the number 1 is not the text `1`).
+fn item_key(v: &Value) -> (u8, String) {
+    let class = match v {
+        Value::Number(_) => 0,
+        Value::Text(_) => 1,
+        Value::Bool(_) => 2,
+        Value::Error(_) => 3,
+        Value::Empty | Value::Array(_) => 4,
+    };
+    (class, vg_core::item_text(v).to_lowercase())
+}
+
+/// The value fields of `old` that `new` still has: (number before, number now). They are the
+/// same when they show the same summary of the same column (the caption tells doubles apart),
+/// or summarise the same column under the same caption given by the user.
+fn same_values(old: &PivotSpec, new: &PivotSpec, fields: &[String]) -> Vec<(usize, usize)> {
+    let (was, now) = (old.captions(fields), new.captions(fields));
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for pass in 0..3 {
+        for (i, a) in old.values.iter().enumerate() {
+            if out.iter().any(|p| p.0 == i) {
+                continue;
+            }
+            let shows = |k: usize| {
+                let b = &new.values[k];
+                (a.field, a.agg, &a.show) == (b.field, b.agg, &b.show)
+            };
+            let found = (0..new.values.len()).find(|&k| {
+                !out.iter().any(|p| p.1 == k)
+                    && match pass {
+                        0 => shows(k) && was[i] == now[k],
+                        1 => shows(k),
+                        _ => {
+                            a.field == new.values[k].field
+                                && a.name.is_some()
+                                && a.name == new.values[k].name
+                        }
+                    }
+            });
+            out.extend(found.map(|k| (i, k)));
+        }
+    }
+    out
+}
+
 impl PivotCarry {
+    /// The number format codes it uses.
+    pub(crate) fn num_fmts(&self) -> impl Iterator<Item = &str> {
+        self.fields
+            .iter()
+            .chain(&self.cache_fields)
+            .filter_map(|f| f.num_fmt.as_deref())
+    }
+
+    /// Takes in the `<pivotField>` `xml` of field `id`.
+    fn field(
+        &mut self,
+        file: &FilePivot,
+        old: &PivotSpec,
+        spec: &PivotSpec,
+        fields: &[String],
+        id: u32,
+        xml: &[u8],
+    ) -> Option<()> {
+        let same = file.model.fields == fields && old.groups == spec.groups;
+        let name = old.field_name(id, &file.model.fields).to_string();
+        let on = |s: &PivotSpec| s.rows.contains(&id) || s.cols.contains(&id);
+        let page = |s: &PivotSpec| s.filters.iter().any(|f| f.field == id);
+        let e = first(xml)?;
+        let mut f = FieldCarry {
+            subtotal: true,
+            ..Default::default()
+        };
+        for (k, v) in list(&e) {
+            let key = k.as_str();
+            let off = matches!(v.as_str(), "0" | "false" | "");
+            if key == "numFmtId" {
+                let id = v.parse().unwrap_or(0);
+                f.num_fmt = if id == 0 { None } else { file.num_fmt(id) };
+                if id != 0 && (f.num_fmt.is_none() || !same) {
+                    self.lost
+                        .push(format!("the number format of field '{name}'"));
+                }
+            } else if key == "defaultSubtotal" {
+                f.subtotal = !off;
+            } else if PLACED_ATTRS.contains(&key) {
+                push(&mut f.layout, key, &v);
+            } else if EFFECT_ATTRS.contains(&key) && (off || !same || on(spec) || page(spec)) {
+                if !off {
+                    self.lost.push(format!("setting '{key}' of field '{name}'"));
+                }
+            } else if !FIELD_ATTRS.contains(&key) {
+                if !same {
+                    self.lost.push(format!("setting '{key}' of field '{name}'"));
+                }
+                push(&mut f.attrs, key, &v);
+            }
+        }
+        for (part, x) in children(xml)? {
+            match part.as_slice() {
+                b"items" => {
+                    for (_, i) in children(x)? {
+                        for (k, v) in list(&first(i)?) {
+                            let usual = match k.as_str() {
+                                "x" | "t" | "m" => true,
+                                "h" => page(old) || v == "0",
+                                "sd" | "e" => v != "0" && v != "false",
+                                "f" | "s" | "c" | "d" => v == "0" || v == "false",
+                                _ => false,
+                            };
+                            if !usual {
+                                self.lost
+                                    .push(format!("setting '{k}' of items of field '{name}'"));
+                            }
+                        }
+                    }
+                }
+                b"autoSortScope" if on(old) => {}
+                b"autoSortScope" => self.lost.push(format!("the sort order of field '{name}'")),
+                p => self.lost.push(format!(
+                    "element '{}' of field '{name}'",
+                    String::from_utf8_lossy(p)
+                )),
+            }
+        }
+        self.fields.push(f);
+        Some(())
+    }
+
+    /// Takes in the cache definition of `file`.
+    fn cache_definition(
+        &mut self,
+        file: &FilePivot,
+        old: &PivotSpec,
+        same_fields: bool,
+    ) -> Option<()> {
+        let root = first(&file.cache.def)?;
+        for (k, v) in list(&root) {
+            let off = v == "0" || v == "false";
+            match k.as_str() {
+                "saveData" => self.no_records = off,
+                // It would keep the application from filling the new cache.
+                "enableRefresh" if off => {
+                    self.lost
+                        .push("setting 'enableRefresh' of the cache".into());
+                }
+                "enableRefresh" => {}
+                k if CACHE_ATTRS.contains(&k) => {}
+                // The relationship of the records.
+                k if k.ends_with(":id") => {}
+                _ => push(&mut self.cache, &k, &v),
+            }
+        }
+        for (name, xml) in children(&file.cache.def)? {
+            match name.as_slice() {
+                b"cacheFields" => {
+                    for (i, (_, x)) in (0u32..).zip(children(xml)?) {
+                        let field = old.field_name(i, &file.model.fields).to_string();
+                        let mut f = FieldCarry::default();
+                        for (k, v) in list(&first(x)?) {
+                            match k.as_str() {
+                                "name" | "databaseField" => {}
+                                "numFmtId" => {
+                                    let id = v.parse().unwrap_or(0);
+                                    f.num_fmt = if id == 0 { None } else { file.num_fmt(id) };
+                                    if id != 0 && (f.num_fmt.is_none() || !same_fields) {
+                                        self.lost
+                                            .push(format!("the number format of field '{field}'"));
+                                    }
+                                }
+                                _ => {
+                                    if !same_fields {
+                                        self.lost.push(format!("setting '{k}' of field '{field}'"));
+                                    }
+                                    push(&mut f.attrs, &k, &v);
+                                }
+                            }
+                        }
+                        for (part, _) in children(x)? {
+                            if !matches!(part.as_slice(), b"sharedItems" | b"fieldGroup") {
+                                self.lost.push(format!(
+                                    "element '{}' of field '{field}'",
+                                    String::from_utf8_lossy(&part)
+                                ));
+                            }
+                        }
+                        self.cache_fields.push(f);
+                    }
+                    if !same_fields {
+                        self.cache_fields.clear();
+                    }
+                }
+                b"extLst" => {
+                    for (_, x) in children(xml)? {
+                        // Excel gives every cache an id for slicers, which are not kept.
+                        let only_id = children(x).is_some_and(|c| {
+                            c.iter().all(|(_, d)| {
+                                children(d).is_some_and(|c| c.is_empty())
+                                    && first(d).is_some_and(|e| {
+                                        list(&e).iter().all(|(k, _)| {
+                                            k == "pivotCacheId" || k.starts_with("xmlns")
+                                        })
+                                    })
+                            })
+                        });
+                        if !only_id {
+                            self.lost.push("an extension of the cache".into());
+                        }
+                    }
+                }
+                _ => audit(xml, &mut self.lost),
+            }
+        }
+        Some(())
+    }
+
     fn lose(&mut self, n: usize, what: &str) {
         if n > 0 {
             let s = if n == 1 { "" } else { "s" };

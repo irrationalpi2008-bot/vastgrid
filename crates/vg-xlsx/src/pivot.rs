@@ -62,6 +62,8 @@ pub struct FilePivot {
     pub model: Pivot,
     /// Its style, when the file defines it (style definitions are not carried over).
     pub custom_style: Option<String>,
+    /// The file's own number formats, by id.
+    pub(crate) num_fmts: Vec<(u32, Arc<str>)>,
 }
 
 /// One pivot of a sheet as a save writes it: `model` says where it is and what it reads; a
@@ -264,6 +266,7 @@ fn read_one(
             fields: names,
         },
         custom_style: t.custom_style,
+        num_fmts: formats.styles.custom_numfmts.clone(),
         cache,
     })
 }
@@ -452,11 +455,13 @@ impl PivotParts {
             None => {
                 let layout = p.layout.as_deref()?;
                 let no = self.caches + 1;
-                let def = new_cache(&p.model, layout, ids.date)?.into_bytes();
-                let table =
-                    new_table(&p.model, layout, p.carry.as_deref(), no, ids.id)?.into_bytes();
+                let carry = p.carry.as_deref();
+                let def = new_cache(&p.model, layout, carry, ids)?.into_bytes();
+                let table = new_table(&p.model, layout, carry, no, ids.id)?.into_bytes();
                 self.caches = no;
-                self.push_cache(no, def, Some((Some("rId1".to_string()), empty_records())));
+                let records = (!carry.is_some_and(|c| c.no_records))
+                    .then(|| (Some("rId1".to_string()), empty_records()));
+                self.push_cache(no, def, records);
                 Some((table, no))
             }
         }

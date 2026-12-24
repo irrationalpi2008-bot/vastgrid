@@ -2,7 +2,7 @@
 //! definition with the fields, the items of the fields on an axis and the groups of grouped
 //! ones, marked `refreshOnLoad` (its records part is empty), and a table definition whose items
 //! match the cells written into the sheet.
-use crate::pivot::{a1, esc, fits, NS_MAIN, NS_R};
+use crate::pivot::{a1, esc, fits, FormatIds, NS_MAIN, NS_R};
 use crate::pivot_carry::PivotCarry;
 use crate::pivot_spec::{BASE_NEXT, BASE_PREVIOUS, VALUES_FIELD};
 use crate::util::push_number;
@@ -178,7 +178,14 @@ fn field_count(model: &Pivot, spec: &PivotSpec) -> usize {
 }
 
 /// The cache definition of a new pivot (no records; refreshed when the file is opened).
-pub(crate) fn new_cache(model: &Pivot, layout: &PivotLayout, date: DateSystem) -> Option<String> {
+pub(crate) fn new_cache(
+    model: &Pivot,
+    layout: &PivotLayout,
+    carry: Option<&PivotCarry>,
+    ids: &FormatIds<'_>,
+) -> Option<String> {
+    let date = ids.date;
+    let carry = carry.filter(|c| c.read);
     let spec = model.spec.as_ref()?;
     let source = match &model.source {
         PivotSource::Range(r) if !fits(&r.range) => return None,
@@ -203,18 +210,33 @@ pub(crate) fn new_cache(model: &Pivot, layout: &PivotLayout, date: DateSystem) -
             Some(PivotGroupBy::Date(_)) if (i as usize) < model.fields.len() => 14,
             _ => 0,
         };
+        let kept = carry.and_then(|c| c.cache_fields.get(i as usize));
+        let fmt = match kept.and_then(|k| k.num_fmt.as_deref()) {
+            Some(code) => (ids.id)(code),
+            None => fmt,
+        };
+        let attrs = kept.map_or("", |k| &k.attrs);
         let made = if (i as usize) < model.fields.len() {
             ""
         } else {
             " databaseField=\"0\""
         };
         fields.push_str(&format!(
-            "<cacheField name=\"{}\" numFmtId=\"{fmt}\"{made}>{items}</cacheField>",
+            "<cacheField name=\"{}\" numFmtId=\"{fmt}\"{made}{attrs}>{items}</cacheField>",
             esc(spec.field_name(i, &model.fields))
         ));
     }
+    let options = match carry {
+        Some(c) => c.cache.as_str(),
+        None => " createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\"",
+    };
+    let records = if carry.is_some_and(|c| c.no_records) {
+        " saveData=\"0\""
+    } else {
+        " r:id=\"rId1\" recordCount=\"0\""
+    };
     Some(format!(
-        "{XML_DECL}<pivotCacheDefinition xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_R}\" r:id=\"rId1\" refreshOnLoad=\"1\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\" recordCount=\"0\"><cacheSource type=\"worksheet\">{source}</cacheSource><cacheFields count=\"{n}\">{fields}</cacheFields></pivotCacheDefinition>"
+        "{XML_DECL}<pivotCacheDefinition xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_R}\" refreshOnLoad=\"1\"{records}{options}><cacheSource type=\"worksheet\">{source}</cacheSource><cacheFields count=\"{n}\">{fields}</cacheFields></pivotCacheDefinition>"
     ))
 }
 
@@ -267,6 +289,7 @@ fn pivot_field(
     spec: &PivotSpec,
     layout: &PivotLayout,
     carry: Option<&PivotCarry>,
+    fmt_id: &dyn Fn(&str) -> u32,
     id: u32,
     s: &mut String,
 ) {
@@ -282,8 +305,12 @@ fn pivot_field(
     if let Some(a) = axis {
         s.push_str(&format!(" axis=\"{a}\""));
     }
-    if let Some(a) = carry.and_then(|c| c.fields.get(id as usize)) {
-        s.push_str(a);
+    let kept = carry.and_then(|c| c.fields.get(id as usize));
+    if let Some(k) = kept {
+        s.push_str(&k.attrs);
+        if let Some(code) = &k.num_fmt {
+            s.push_str(&format!(" numFmtId=\"{}\"", fmt_id(code)));
+        }
     }
     if spec.values.iter().any(|v| v.field == id) {
         s.push_str(" dataField=\"1\"");
@@ -294,34 +321,41 @@ fn pivot_field(
     if items.is_some_and(|it| it.hidden.contains(&true)) {
         s.push_str(" multipleItemSelectionAllowed=\"1\"");
     }
-    if spec.form != PivotForm::Compact {
-        s.push_str(" compact=\"0\"");
-    }
-    if spec.form == PivotForm::Tabular {
-        s.push_str(" outline=\"0\"");
-    } else if spec.subtotals_below {
-        s.push_str(" subtotalTop=\"0\"");
-    }
-    s.push_str(" showAll=\"0\"");
     let opt = spec.option(id);
+    // Off the rows and columns, the settings of the file wait for the field to be placed.
+    let unplaced = kept.filter(|_| !row && !col);
+    let subtotal = unplaced.map_or(opt.subtotal, |k| k.subtotal);
     let mut by_value = None;
-    if row || col {
-        match opt.sort {
-            PivotSort::Ascending => s.push_str(" sortType=\"ascending\""),
-            PivotSort::Descending => s.push_str(" sortType=\"descending\""),
-            PivotSort::Value { value, descending } => {
-                by_value = Some(value);
-                s.push_str(if descending {
-                    " sortType=\"descending\""
-                } else {
-                    " sortType=\"ascending\""
-                });
-            }
-            PivotSort::Manual(_) => {}
+    if let Some(k) = unplaced {
+        s.push_str(&k.layout);
+    } else {
+        if spec.form != PivotForm::Compact {
+            s.push_str(" compact=\"0\"");
         }
-    }
-    if !opt.subtotal {
-        s.push_str(" defaultSubtotal=\"0\"");
+        if spec.form == PivotForm::Tabular {
+            s.push_str(" outline=\"0\"");
+        } else if spec.subtotals_below {
+            s.push_str(" subtotalTop=\"0\"");
+        }
+        s.push_str(" showAll=\"0\"");
+        if row || col {
+            match opt.sort {
+                PivotSort::Ascending => s.push_str(" sortType=\"ascending\""),
+                PivotSort::Descending => s.push_str(" sortType=\"descending\""),
+                PivotSort::Value { value, descending } => {
+                    by_value = Some(value);
+                    s.push_str(if descending {
+                        " sortType=\"descending\""
+                    } else {
+                        " sortType=\"ascending\""
+                    });
+                }
+                PivotSort::Manual(_) => {}
+            }
+        }
+        if !subtotal {
+            s.push_str(" defaultSubtotal=\"0\"");
+        }
     }
     let Some(it) = items else {
         s.push_str("/>");
@@ -329,13 +363,13 @@ fn pivot_field(
     };
     s.push_str(&format!(
         "><items count=\"{}\">",
-        it.items.len() + usize::from(opt.subtotal)
+        it.items.len() + usize::from(subtotal)
     ));
     for (k, h) in it.hidden.iter().enumerate() {
         let h = if *h { " h=\"1\"" } else { "" };
         s.push_str(&format!("<item{h} x=\"{}\"/>", it.shared_index(k)));
     }
-    if opt.subtotal {
+    if subtotal {
         s.push_str("<item t=\"default\"/>");
     }
     s.push_str("</items>");
@@ -473,7 +507,7 @@ pub(crate) fn new_table(
     let n = field_count(model, spec);
     s.push_str(&format!("<pivotFields count=\"{n}\">"));
     for i in 0..n as u32 {
-        pivot_field(spec, layout, carry, i, &mut s);
+        pivot_field(spec, layout, carry, fmt_id, i, &mut s);
     }
     s.push_str("</pivotFields>");
     // Rows.

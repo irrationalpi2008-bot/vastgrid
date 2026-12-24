@@ -64,8 +64,8 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   custom captions of items, ...) is now always kept read-only; before, refreshing one with
   hidden items or without grand totals would have shown them. Changing or
   refreshing a file pivot keeps its options, PivotTable style, alternative text, and cell and pivot
-  chart formats (renumbered for the new items); formats that no longer have a place, unknown
-  extensions and custom style definitions are named in the save warning. `GETPIVOTDATA` is not
+  chart formats (renumbered for the new items); whatever else of its
+  definitions cannot stay is named in the save warning. `GETPIVOTDATA` is not
   part of this.
 - Colour emoji in cells, the formula bar and the cell editor, where the system has a colour-bitmap
   emoji font (Noto Color Emoji on Linux, Apple Color Emoji on macOS). egui draws single-colour

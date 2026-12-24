@@ -793,6 +793,14 @@ fn zip_part(p: &Path, name: &str) -> String {
 
 /// The fixture with the definition of PivotTable1 changed by `f`.
 fn fixture_with(dir: &Path, f: impl Fn(String) -> String) -> PathBuf {
+    fixture_parts(dir, |n, t| match n {
+        "xl/pivotTables/pivotTable1.xml" => f(t),
+        _ => t,
+    })
+}
+
+/// The fixture with its parts (name, text) changed by `f`.
+fn fixture_parts(dir: &Path, f: impl Fn(&str, String) -> String) -> PathBuf {
     use std::io::Write as _;
     let mut z = zip::ZipArchive::new(std::fs::File::open(fixture()).unwrap()).unwrap();
     let names: Vec<String> = z.file_names().map(String::from).collect();
@@ -801,14 +809,13 @@ fn fixture_with(dir: &Path, f: impl Fn(String) -> String) -> PathBuf {
     let mut out = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
     for n in names {
         let mut text = zip_part(&fixture(), &n);
-        if n == "xl/pivotTables/pivotTable1.xml" {
-            text = f(text);
-        } else if n == "xl/styles.xml" {
+        if n == "xl/styles.xml" {
             text = text.replace(
                 "</styleSheet>",
                 "<dxfs count=\"1\"><dxf><font><b/></font></dxf></dxfs></styleSheet>",
             );
         }
+        text = f(&n, text);
         out.start_file(n, zip::write::SimpleFileOptions::default())
             .unwrap();
         out.write_all(text.as_bytes()).unwrap();
@@ -893,7 +900,7 @@ fn a_refresh_keeps_the_options_of_a_file_pivot() {
     assert!(zip_part(&saved, "xl/styles.xml").contains("<dxfs count=\"1\">"));
     assert!(open(&saved).pivots()[0].refreshable());
 
-    // Another layout: the format of West's label and nothing else has lost its place.
+    // Another layout: the format of West's label and the caption of the filter have lost their place.
     let mut doc = open(&path);
     let mut moved = spec.clone();
     moved.rows = vec![1];
@@ -904,7 +911,7 @@ fn a_refresh_keeps_the_options_of_a_file_pivot() {
     let d = doc.dropped_on_save();
     assert_eq!(
         d.iter().filter(|x| x.contains("pivot")).collect::<Vec<_>>(),
-        [lost]
+        ["the settings of report filter 'Product' of pivot table 'PivotTable1' on Report (it was changed or refreshed)", lost]
     );
     let saved = dir.path().join("moved.xlsx");
     save(&mut doc, &saved);
@@ -962,4 +969,249 @@ fn an_empty_pivot_saves() {
     assert!(!t.contains("count=\"0\""), "{t}");
     let back = open(&p);
     assert_eq!(back.pivots()[2].pivot.spec.as_ref(), Some(&spec));
+}
+
+/// Refreshes PivotTable1 of `path` as `change` lays it out and saves it: the table and cache
+/// definitions written, and the warnings about pivots.
+fn refreshed(path: &Path, change: impl Fn(&mut PivotSpec)) -> (String, String, Vec<String>) {
+    let mut doc = open(path);
+    let p = doc.pivots()[0].pivot.clone();
+    let mut spec = p.spec.expect("understood");
+    change(&mut spec);
+    let out = compute(&doc, &p.source, &spec);
+    // Room for a wider table.
+    while doc.pivots().len() > 1 {
+        doc.delete_pivot(1).unwrap();
+    }
+    doc.update_pivot(0, spec, &out).unwrap();
+    let lost = doc.dropped_on_save();
+    let saved = path.with_file_name("refreshed.xlsx");
+    save(&mut doc, &saved);
+    (
+        zip_part(&saved, "xl/pivotTables/pivotTable1.xml"),
+        zip_part(&saved, "xl/pivotCache/pivotCacheDefinition1.xml"),
+        lost.into_iter().filter(|l| l.contains("pivot")).collect(),
+    )
+}
+
+/// Formats of value fields stay with the field that shows the same thing, not with another
+/// summary of its column.
+#[test]
+fn value_formats_follow_their_value_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let format = |dxf: u32, v: u32| {
+        format!("<format dxfId=\"{dxf}\"><pivotArea outline=\"0\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"4294967294\" count=\"1\" selected=\"0\"><x v=\"{v}\"/></reference></references></pivotArea></format>")
+    };
+    let path = fixture_with(dir.path(), |t| {
+        t.replace(
+            "<dataFields count=\"1\">",
+            "<dataFields count=\"2\"><dataField name=\"Pct\" fld=\"2\" showDataAs=\"percentOfTotal\" baseField=\"0\" baseItem=\"0\" numFmtId=\"10\"/>",
+        )
+        .replace("<colItems", "<colFields count=\"1\"><field x=\"-2\"/></colFields><colItems")
+        .replace(
+            "<pivotTableStyleInfo",
+            &format!("<formats count=\"2\">{}{}</formats><pivotTableStyleInfo", format(2, 0), format(0, 1)),
+        )
+    });
+    let has = |t: &str, dxf: u32, v: u32| {
+        let f = t.split(&format!("<format dxfId=\"{dxf}\">")).nth(1);
+        let f = f.and_then(|f| f.split("</format>").next());
+        f.expect("the format").contains(&format!("<x v=\"{v}\"/>"))
+    };
+    let (t, _, lost) = refreshed(&path, |s| s.swap_values(0, 1));
+    assert!(has(&t, 2, 1) && has(&t, 0, 0), "{t}");
+    assert!(lost.is_empty(), "{lost:?}");
+    // Without the plain sum, its format goes too, and only it.
+    let (t, _, lost) = refreshed(&path, |s| s.remove_value(1));
+    assert!(has(&t, 2, 0) && !t.contains("<format dxfId=\"0\">"), "{t}");
+    assert!(
+        lost.len() == 1 && lost[0].starts_with("1 cell format of"),
+        "{lost:?}"
+    );
+}
+
+/// Whatever a definition holds is still there after a refresh, or named in the warning.
+#[test]
+fn nothing_of_a_definition_goes_away_unsaid() {
+    let dir = tempfile::tempdir().unwrap();
+    const TABLE: &str = "xl/pivotTables/pivotTable1.xml";
+    const CACHE: &str = "xl/pivotCache/pivotCacheDefinition1.xml";
+    let value = "<pivotField dataField=\"1\"";
+    let sales = "<cacheField name=\"Sales\"";
+    // (part, before what, inserted; what the warning says, or None when it is kept)
+    let cases: &[(&str, &str, &str, Option<&str>)] = &[
+        (TABLE, value, " insertPageBreak=\"1\"", None),
+        (TABLE, value, " name=\"Turnover\"", None),
+        (TABLE, value, " insertBlankRow=\"1\"", None),
+        (TABLE, value, " subtotalTop=\"0\"", None),
+        (TABLE, value, " avgSubtotal=\"1\"", None),
+        (TABLE, value, " someday=\"1\"", None),
+        (
+            TABLE,
+            "<pivotField axis=\"axisRow\"",
+            " insertPageBreak=\"1\"",
+            None,
+        ),
+        (
+            TABLE,
+            "<pivotField axis=\"axisRow\"",
+            " dragOff=\"0\"",
+            None,
+        ),
+        (
+            TABLE,
+            "<pivotTableDefinition",
+            " fieldPrintTitles=\"1\"",
+            None,
+        ),
+        (
+            TABLE,
+            "<location",
+            " someday=\"1\"",
+            Some("setting 'someday' of 'location'"),
+        ),
+        (
+            TABLE,
+            "<dataFields count=\"1\"><dataField",
+            " someday=\"1\"",
+            Some("setting 'someday' of 'dataField"),
+        ),
+        (
+            CACHE,
+            "<pivotCacheDefinition",
+            " missingItemsLimit=\"0\"",
+            None,
+        ),
+        (CACHE, "<pivotCacheDefinition", " saveData=\"0\"", None),
+        (
+            CACHE,
+            "<pivotCacheDefinition",
+            " enableRefresh=\"0\"",
+            Some("'enableRefresh'"),
+        ),
+        (CACHE, sales, " caption=\"Turnover\"", None),
+        (
+            CACHE,
+            "<worksheetSource",
+            " someday=\"1\"",
+            Some("setting 'someday' of 'worksheetSource'"),
+        ),
+    ];
+    for (part, at, add, warn) in cases {
+        let path = fixture_parts(dir.path(), |n, t| {
+            if n != *part {
+                return t;
+            }
+            assert!(t.contains(at), "{at}");
+            t.replacen(at, &format!("{at}{add}"), 1)
+        });
+        let (t, c, lost) = refreshed(&path, |_| {});
+        let xml = if *part == TABLE { &t } else { &c };
+        match warn {
+            None => assert!(
+                xml.contains(add) && lost.is_empty(),
+                "{add}: {lost:?}\n{xml}"
+            ),
+            Some(w) => assert!(lost.len() == 1 && lost[0].contains(w), "{add}: {lost:?}"),
+        }
+    }
+    // Whole elements nobody knows.
+    for (part, end, warn) in [
+        (TABLE, "</pivotTableDefinition>", "element 'future'"),
+        (CACHE, "</pivotCacheDefinition>", "element 'future'"),
+        (CACHE, "</cacheField>", "element 'future' of field 'Region'"),
+        (TABLE, "</pivotField>", "element 'future' of field 'Region'"),
+    ] {
+        let path = fixture_parts(dir.path(), |n, t| {
+            if n == part {
+                t.replacen(end, &format!("<future a=\"1\"><b/></future>{end}"), 1)
+            } else {
+                t
+            }
+        });
+        let (_, _, lost) = refreshed(&path, |_| {});
+        assert!(lost.len() == 1 && lost[0].starts_with(warn), "{lost:?}");
+    }
+    // Custom number formats keep their code under a new id.
+    let path = fixture_parts(dir.path(), |n, t| {
+        match n {
+        TABLE => t.replace(value, &format!("{value} numFmtId=\"170\"")),
+        CACHE => t.replace(&format!("{sales} numFmtId=\"0\""), &format!("{sales} numFmtId=\"170\"")),
+        "xl/styles.xml" => t.replace(
+            "<fonts",
+            "<numFmts count=\"1\"><numFmt numFmtId=\"170\" formatCode=\"0.0&quot;t&quot;\"/></numFmts><fonts",
+        ),
+        _ => t,
+    }
+    });
+    let (t, c, lost) = refreshed(&path, |_| {});
+    let styles = zip_part(&path.with_file_name("refreshed.xlsx"), "xl/styles.xml");
+    let at = styles
+        .find("formatCode=\"0.0&quot;t&quot;\"")
+        .expect("the format");
+    let id = styles[..at].rsplit("numFmtId=").next().unwrap().trim();
+    assert!(
+        t.contains(&format!("numFmtId={id}")) && c.contains(&format!("numFmtId={id}")),
+        "{id} {t} {c}"
+    );
+    assert!(lost.is_empty(), "{lost:?}");
+    // The settings of a value-only field that change cells cannot follow it onto the rows.
+    let path = fixture_with(dir.path(), |t| {
+        t.replace(value, &format!("{value} insertBlankRow=\"1\""))
+    });
+    let (_, _, lost) = refreshed(&path, |s| s.rows = vec![2]);
+    assert!(
+        lost.iter()
+            .any(|l| l.contains("'insertBlankRow' of field 'Sales'")),
+        "{lost:?}"
+    );
+}
+
+/// The number 1 and the text `1` are different items.
+#[test]
+fn item_formats_tell_types_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture_parts(dir.path(), |n, t| {
+        match n {
+        "xl/pivotCache/pivotCacheDefinition1.xml" => t.replace(
+            "<s v=\"East\"/><s v=\"West\"/>",
+            "<n v=\"1\"/><s v=\"1\"/>",
+        ),
+        "xl/pivotTables/pivotTable1.xml" => t
+            .replace("<item x=\"0\"/><item x=\"2\"/><item x=\"1\"/>", "<item x=\"0\"/><item x=\"1\"/><item x=\"2\"/>")
+            .replace(
+                "<pivotTableStyleInfo",
+                &format!("<formats count=\"2\">{}</formats><pivotTableStyleInfo", [0, 1].map(|v| {
+                    format!("<format dxfId=\"{v}\"><pivotArea fieldPosition=\"0\"><references count=\"1\"><reference field=\"0\" count=\"1\"><x v=\"{v}\"/></reference></references></pivotArea></format>")
+                }).concat()),
+            ),
+        _ => t,
+    }
+    });
+    let mut doc = open(&path);
+    // Regions: a smaller number, the number 1, the text 1.
+    for (r, v) in [(1, "0"), (2, "1"), (3, "'1"), (4, "'1"), (5, "1")] {
+        doc.set_cell(SheetId(0), r, 0, v).unwrap();
+    }
+    let p = doc.pivots()[0].pivot.clone();
+    let spec = p.spec.unwrap();
+    let out = compute(&doc, &p.source, &spec);
+    assert_eq!(out.layout.items_of(0).unwrap().items.len(), 3);
+    doc.update_pivot(0, spec, &out).unwrap();
+    let saved = dir.path().join("types.xlsx");
+    save(&mut doc, &saved);
+    let t = zip_part(&saved, "xl/pivotTables/pivotTable1.xml");
+    for (dxf, v) in [(0, 1), (1, 2)] {
+        let f = t
+            .split(&format!("<format dxfId=\"{dxf}\">"))
+            .nth(1)
+            .expect("kept");
+        assert!(
+            f.split("</format>")
+                .next()
+                .unwrap()
+                .contains(&format!("<x v=\"{v}\"/>")),
+            "{t}"
+        );
+    }
 }

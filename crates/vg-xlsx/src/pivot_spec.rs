@@ -10,9 +10,9 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::sync::Arc;
 use vg_core::{
-    item_cmp, item_text, DateSystem, PivotAgg, PivotBase, PivotDateUnit, PivotFieldOptions,
-    PivotFilter, PivotForm, PivotGroup, PivotGroupBy, PivotShow, PivotSort, PivotSpec, PivotValue,
-    StyleSheet, Value,
+    item_cmp, item_text, DateSystem, ErrorKind, PivotAgg, PivotBase, PivotDateUnit,
+    PivotFieldOptions, PivotFilter, PivotForm, PivotGroup, PivotGroupBy, PivotShow, PivotSort,
+    PivotSpec, PivotValue, StyleSheet, Value,
 };
 
 /// `baseItem` of "(previous)" and "(next)".
@@ -304,15 +304,15 @@ fn is_builtin_style(name: &str) -> bool {
 }
 
 impl TableDef {
-    /// The texts of the items of field `id`, in the field's order (`None`: not known).
-    pub fn item_texts(&self, c: &CacheDef, id: u32) -> Vec<Option<String>> {
+    /// The items of field `id`, in the field's order (`None`: not known).
+    pub fn item_values(&self, c: &CacheDef, id: u32) -> Vec<Option<Value>> {
         let (Some(f), Some(list)) = (self.fields.get(id as usize), cache_items(c, id as usize))
         else {
             return Vec::new();
         };
         f.items
             .iter()
-            .map(|i| list.get(i.x? as usize).map(item_text))
+            .map(|i| list.get(i.x? as usize).cloned())
             .collect()
     }
 }
@@ -458,7 +458,10 @@ pub(crate) fn parse_cache(xml: &[u8], date: DateSystem) -> Option<CacheDef> {
             k if list > 0 => {
                 let text = || Value::Text(Arc::from(attr(e, b"v").unwrap_or_default()));
                 let v = match k {
-                    b"s" | b"e" => text(),
+                    b"s" => text(),
+                    b"e" => attr(e, b"v")
+                        .and_then(|v| ErrorKind::parse(&v))
+                        .map_or_else(text, Value::Error),
                     b"n" => Value::Number(attr(e, b"v")?.parse().ok()?),
                     b"b" => Value::Bool(truthy(attr(e, b"v"))),
                     b"m" => Value::Empty,
