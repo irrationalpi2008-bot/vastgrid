@@ -134,6 +134,16 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Formula bugs found by fuzzing. Some formulas were written back as text with another meaning or
+  that no longer parsed: ranges with spaces around the `:` (`A : B` is now the columns `A:B`, as in
+  Excel), a name or sheet that ran together with the operand after the `:` (`Foo: Bar!A1`), `(@A1):B2`
+  in the formula bar, intersections with something that is not a reference (`A1 (21)`), and an unquoted
+  sheet prefix with a backslash (now a syntax error). A chain of `@` counts towards the nesting limit,
+  and a table name starting with 14 or more letters no longer overflows the reference check.
+- Paste Special's shortcut (`Ctrl+Alt+V`, `Ctrl+Cmd+V` on macOS) opened a plain paste, because the
+  window layer reports it as a paste without a key press; it now opens the dialog. The same applies to
+  Strikethrough's `Cmd+Shift+X` on macOS, which could cut instead. Toolbar tooltips and the README show
+  the macOS shortcuts where they differ.
 - Ordinary formulas of an XLSX file (a plain `<f>`, no dynamic-array flag) are evaluated with
   legacy implicit intersection, as Excel 365 does: `=SUM(H1:H3*2)` in row 7 is `#VALUE!`, not 12.
   The formula bar shows the intersection with `@` (`=SUM(@H1:H3*2)`), copy and fill keep it, and

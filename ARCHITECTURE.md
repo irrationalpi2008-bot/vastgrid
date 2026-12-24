@@ -36,7 +36,7 @@ Cloud agents: one per work package (section 9), branch `wp/<id>` (for example `w
 
 CI (all in `.github/workflows/`):
 - `ci.yml`: ownership guard (wp/* PRs may only touch their owned paths), `cargo fmt --check`, clippy `-D warnings` and tests on ubuntu/windows/macos with Swatinem/rust-cache, vg-app job (xvfb on Linux), aggregate `ci-ok` required check.
-- `bench.yml` (nightly + `perf` label): `vg-bench gen` streams a seeded 5 GB file onto the runner disk (nothing stored in git), `vg-bench run` emits JSON, github-action-benchmark alerts and fails at +10%. Soft-fail until WP1 lands.
+- `bench.yml` (nightly + `perf` label): `vg-bench gen` streams a seeded 5 GB file onto the runner disk (nothing stored in git), `vg-bench run` measures the new build, the last passing `main` build and a fixed older one (both kept in the Actions cache) in turns on the same runner, and `.github/scripts/bench-compare.py` fails the job at +10% (the run stays green: `continue-on-error`). To accept an intended slowdown, run the workflow by hand on `main` with `accept_baseline`.
 - `fuzz.yml` (nightly): runs every `crates/*/fuzz` cargo-fuzz target (csv indexer, xlsx reader, formula parser, numfmt).
 - Phase 2 additions (lead): `conformance.yml` (Docker with LibreOffice headless + python openpyxl + xmllint: XSD validation of every writer output part, load-and-diff, formula golden corpus and LO differential with `known-excel-diffs.toml`), `release.yml` via cargo-dist on tag (Windows zip/msi, macOS universal tar/dmg, Linux tar.gz/AppImage built on an old-glibc image), cargo-deny + cargo-audit, cargo-llvm-cov, egui_kittest screenshot tests under xvfb.
 - `dependabot.yml` weekly for cargo and actions.
@@ -153,7 +153,7 @@ After wave 1 merges (lead): end-to-end wiring checks with `vg-bench run`, confor
 - XLSX memory for very wide million-row sheets: the workbook memory budget (`ReadOptions::memory_budget`, on by default at 2 GiB) truncates at a row boundary with a warning; there is no spill to disk; an XLSX save over 1,048,576 rows splits into worksheets (reopened, the parts are separate sheets).
 - XLSX save drops VBA/images/shapes etc. in v1 (charts and pivot tables are kept): explicit warning dialog and save-as-copy default.
 - egui/OpenGL: macOS GL deprecation, headless VMs lacking GL 3.3, text/IME limits; wgpu feature flag and software fallback are future options.
-- Toolchain/dependency drift: stable Rust 1.100 is pinned by `rust-toolchain.toml` (channel stable; workspace `rust-version = 1.85`); crates whose APIs churn (egui, quick-xml, zip) are used behind thin local adapters; Cargo.lock is committed; the stub manifest prints "unused workspace dependency" notes from cargo until crates start using their pins (harmless).
+- Toolchain/dependency drift: stable Rust 1.101.0 is pinned by `rust-toolchain.toml` for local builds and CI (workspace `rust-version = 1.85`); crates whose APIs churn (egui, quick-xml, zip) are used behind thin local adapters; Cargo.lock is committed; the stub manifest prints "unused workspace dependency" notes from cargo until crates start using their pins (harmless).
 - Agent drift and Cargo.lock conflicts: path ownership CI job, AGENTS.md, take-main-and-recheck rule for Cargo.lock.
 - Sort of 100M rows writes up to about 400 MB permutation plus runs to temp: configurable temp dir, progress and cancel.
 - Licensing/trademark: MIT OR Apache-2.0, cargo-deny to block GPL dependencies, clean-room behaviour from public docs and observation, "Excel-compatible" wording only.

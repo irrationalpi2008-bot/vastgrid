@@ -3,7 +3,7 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use vg_core::{CellRef, MemTable, SheetId, Value};
-use vg_formula::{eval_with, parse, print, shift_formula, EvalEnv, ParseCtx};
+use vg_formula::{eval_with, parse, print, print_with_at, shift_formula, EvalEnv, ParseCtx};
 
 struct P(MemTable);
 
@@ -65,6 +65,10 @@ fuzz_target!(|data: &[u8]| {
         let printed = print(&e);
         let again = parse(&printed, &ctx).expect("printed formula must parse");
         assert_eq!(print(&again), printed);
+        // The user's spelling (`@x` for `SINGLE(x)`) must mean the same formula.
+        let at = print_with_at(&e);
+        let again = parse(&at, &ctx).expect("formula printed with @ must parse");
+        assert_eq!(print(&again), printed, "{at:?}");
     }
     let _ = shift_formula(s, 7, -3);
     let reg = vg_fn::default_registry();

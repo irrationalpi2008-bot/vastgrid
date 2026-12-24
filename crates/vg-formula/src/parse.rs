@@ -214,7 +214,10 @@ impl P<'_> {
                 }
                 self.bump();
                 let rhs = self.expr(r, allow_union)?;
-                lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+                lhs = match (op, lhs, rhs) {
+                    (BinOp::Range, Expr::Ref(a), Expr::Ref(b)) => join_cells(a, b),
+                    (_, lhs, rhs) => Expr::Binary(op, Box::new(lhs), Box::new(rhs)),
+                };
                 continue;
             }
             // Intersection: whitespace followed by something that starts a reference operand.
@@ -339,7 +342,10 @@ impl P<'_> {
             Tok::Op('{') => self.array(),
             Tok::Op('@') => {
                 self.bump();
+                // `@x` is the call `SINGLE(x)`, and counts as one level like it.
+                self.enter()?;
                 let e = self.expr(BP_UNARY_OPERAND, false)?;
+                self.nest -= 1;
                 Ok(Expr::Call {
                     name: "SINGLE".into(),
                     args: vec![e],
@@ -370,9 +376,6 @@ impl P<'_> {
     fn row_tok_at(&self, k: usize) -> Option<Axis> {
         let idx = (self.i + k).min(self.toks.len() - 1);
         let t = &self.toks[idx];
-        if t.ws {
-            return None;
-        }
         num_token_row(&t.t, self.src, t)
     }
 
@@ -414,14 +417,15 @@ impl P<'_> {
     }
 
     /// Tries to read a reference atom at the cursor (cell, cell:cell, col:col, row:row), on
-    /// `sheet` (to `sheet_end` for a 3D reference).
+    /// `sheet` (to `sheet_end` for a 3D reference). Spaces around the `:` mean nothing: Excel
+    /// reads `A : B` as the columns `A:B`.
     fn ref_atom(
         &mut self,
         sheet: Option<String>,
         sheet_end: Option<String>,
     ) -> Result<Option<Expr>, ParseError> {
         let t0 = self.tok().clone();
-        let colon_next = self.tok_at(1) == &Tok::Op(':') && !self.toks[self.i + 1].ws;
+        let colon_next = self.tok_at(1) == &Tok::Op(':');
         let mk = |kind| {
             Some(Expr::Ref(RefExpr {
                 sheet,
@@ -450,7 +454,7 @@ impl P<'_> {
         if let Some((row, col)) = parse_cell_word(&w) {
             if colon_next {
                 if let Tok::Word(w2) = self.tok_at(2) {
-                    if !self.call_at(2) && !self.toks[self.i + 2].ws {
+                    if !self.call_at(2) {
                         if let Some((r1, c1)) = parse_cell_word(w2) {
                             self.i += 3;
                             return Ok(mk(RefKind::Range {
@@ -469,7 +473,9 @@ impl P<'_> {
         if colon_next {
             if let (Some(c0), Tok::Word(w2)) = (parse_col_axis(&w), self.tok_at(2)) {
                 if let Some(c1) = parse_col_axis(w2) {
-                    if !self.toks[self.i + 2].ws {
+                    // `z:IF(` ends with a call.
+                    let next = &self.toks[(self.i + 3).min(self.toks.len() - 1)];
+                    if next.t != Tok::Op('(') || next.ws {
                         self.i += 3;
                         return Ok(mk(RefKind::Cols { c0, c1 }));
                     }
@@ -776,6 +782,20 @@ pub(crate) fn canonical_fn_name(w: &str) -> String {
     }
 }
 
+/// `a:b` of two references: `(A1):B2` is the same range as `A1:B2` (which `ref_atom` reads), so
+/// that both print and re-parse alike.
+fn join_cells(a: RefExpr, b: RefExpr) -> Expr {
+    match (&a.kind, &b.kind, &b.sheet) {
+        (&RefKind::Cell { row: r0, col: c0 }, &RefKind::Cell { row: r1, col: c1 }, None) => {
+            Expr::Ref(RefExpr {
+                kind: RefKind::Range { r0, c0, r1, c1 },
+                ..a
+            })
+        }
+        _ => Expr::Binary(BinOp::Range, Box::new(Expr::Ref(a)), Box::new(Expr::Ref(b))),
+    }
+}
+
 /// `[name]` (an unqualified one-column structured reference whose column is a plain word)
 /// read as an optional LAMBDA parameter, brackets included.
 fn optional_param(e: &Expr) -> Option<String> {
@@ -1050,8 +1070,15 @@ fn op_text(op: BinOp) -> &'static str {
     }
 }
 
+/// Whether `e` prints as `@x`, which binds like a sign: `(@A1):B2` is not `@A1:B2`.
+fn prints_as_at(e: &Expr, d: Style) -> bool {
+    d != Style::File
+        && matches!(e, Expr::Call { name, args } if name == "SINGLE" && args.len() == 1)
+}
+
 fn print_child(out: &mut String, e: &Expr, min: u8, d: Style) {
-    if prec(e) < min {
+    let prec = if prints_as_at(e, d) { 7 } else { prec(e) };
+    if prec < min {
         out.push('(');
         print_into(out, e, d);
         out.push(')');
@@ -1073,6 +1100,48 @@ fn print_union_inner(out: &mut String, e: &Expr, d: Style) {
     } else {
         print_child(out, e, 11, d);
     }
+}
+
+/// The operand that a chain of range and intersection operators starts with, and the operator
+/// after it.
+fn first_atom(mut e: &Expr) -> (&Expr, Option<BinOp>) {
+    let mut first_op = None;
+    while let Expr::Binary(op @ (BinOp::Range | BinOp::Intersect), a, _) = e {
+        first_op = Some(*op);
+        e = a;
+    }
+    (e, first_op)
+}
+
+/// The operand that a chain of range and intersection operators ends with.
+fn last_atom(mut e: &Expr) -> &Expr {
+    while let Expr::Binary(BinOp::Range | BinOp::Intersect, _, b) = e {
+        e = b;
+    }
+    e
+}
+
+/// Whether `left:right` would read back as something other than a range between the two operands:
+/// a name that spells a column next to a column (`z:D` is the columns Z to D), a number next to a
+/// row, or any two words before a `!` (`Foo:Bar!A1` is a 3D reference). `a` is the expression
+/// that `left` ends with.
+fn range_operands_fuse(a: &Expr, left: &str, right: &str) -> bool {
+    let word = |c: char| crate::lexer::is_word_char(c);
+    let tail = &left[left.trim_end_matches(word).len()..];
+    let rest = right.trim_start_matches(word);
+    let head = &right[..right.len() - rest.len()];
+    if tail.is_empty() || head.is_empty() {
+        return false;
+    }
+    if rest.starts_with('!') && !needs_quote(tail) && !needs_quote(head) {
+        return true;
+    }
+    // The end of `A:B` is taken already; only a lone word can start a new reference.
+    !matches!(last_atom(a), Expr::Ref(_))
+        && ((parse_col_axis(tail).is_some()
+            && parse_col_axis(head).is_some()
+            && !rest.starts_with('('))
+            || (parse_row_axis(tail).is_some() && parse_row_axis(head).is_some()))
 }
 
 fn print_args(out: &mut String, args: &[Expr], d: Style) {
@@ -1128,6 +1197,47 @@ pub(crate) fn print_into(out: &mut String, e: &Expr, d: Style) {
             print_union_inner(out, e, d);
             out.push(')');
         }
+        Expr::Binary(BinOp::Range, a, b) => {
+            let p = prec(e);
+            print_child(out, a, p, d);
+            let mut right = String::new();
+            print_child(&mut right, b, p + 1, d);
+            if range_operands_fuse(a, out, &right) {
+                right = format!("({right})");
+            }
+            out.push(':');
+            out.push_str(&right);
+        }
+        Expr::Binary(BinOp::Intersect, a, b) => {
+            let p = prec(e);
+            let mut right = String::new();
+            print_child(&mut right, b, p + 1, d);
+            // After a space only the start of a reference continues the formula.
+            let starts_operand = match first_atom(b) {
+                // `1:B`: a number only counts before a ':'.
+                (Expr::Num(_), first_op) => first_op == Some(BinOp::Range),
+                (Expr::Str(_) | Expr::Err(_) | Expr::Array(_), _) => false,
+                _ => true,
+            };
+            if !starts_operand {
+                right = format!("({right})");
+            }
+            // A word before `(` is a call.
+            let word = match last_atom(a) {
+                Expr::Name(_) | Expr::Bool(_) => true,
+                Expr::External(x) => matches!(x.target, crate::ExtTarget::Name(_)),
+                _ => false,
+            };
+            if right.starts_with('(') && word {
+                out.push('(');
+                print_into(out, a, d);
+                out.push(')');
+            } else {
+                print_child(out, a, p, d);
+            }
+            out.push(' ');
+            out.push_str(&right);
+        }
         Expr::Binary(op, a, b) => {
             let p = prec(e);
             print_child(out, a, p, d);
@@ -1152,7 +1262,7 @@ pub(crate) fn print_into(out: &mut String, e: &Expr, d: Style) {
             print_args(out, args, d);
         }
         Expr::Invoke(f, args) => {
-            if matches!(**f, Expr::Call { .. } | Expr::Invoke(..)) {
+            if matches!(**f, Expr::Call { .. } | Expr::Invoke(..)) && !prints_as_at(f, d) {
                 print_into(out, f, d);
             } else {
                 out.push('(');

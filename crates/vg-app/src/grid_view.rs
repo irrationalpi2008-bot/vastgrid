@@ -29,6 +29,11 @@ use crate::keymap::{editor_command, grid_command, Command, EditorCommand};
 /// Whether shortcuts follow macOS conventions (Cmd for Ctrl, Control+; for the date, ...).
 pub const MAC: bool = cfg!(target_os = "macos");
 
+/// Whether the modifiers held now make `key` a shortcut of its own rather than Cut / Paste.
+fn clipboard_chord(ui: &Ui, key: Key) -> bool {
+    grid_command(key, ui.input(|i| i.modifiers), MAC).is_some()
+}
+
 /// How far the fill handle may poke past the data area before it is clipped.
 const HANDLE_OVERHANG: f32 = 4.0;
 
@@ -1529,6 +1534,17 @@ impl GridView {
                     }
                 }
                 Event::Copy => actions.push(GridAction::Copy),
+                // egui-winit reports every Ctrl/Cmd chord with X or V as Cut or Paste and drops
+                // the key press, so chords with extra modifiers (Strikethrough's Cmd+Shift+X on
+                // macOS, Paste Special) have to be recognised here.
+                Event::Cut if clipboard_chord(ui, Key::X) => {
+                    let mods = ui.input(|i| i.modifiers);
+                    self.key(Key::X, mods, shape, page, actions);
+                }
+                Event::Paste(_) if clipboard_chord(ui, Key::V) => {
+                    let mods = ui.input(|i| i.modifiers);
+                    self.key(Key::V, mods, shape, page, actions);
+                }
                 Event::Cut => actions.push(GridAction::Cut),
                 Event::Paste(text) => {
                     let (a, _) = self.sel.bounds();

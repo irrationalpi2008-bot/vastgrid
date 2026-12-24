@@ -1,6 +1,8 @@
 //! Find & Replace panel (Ctrl+F / Ctrl+H): query fields, options and buttons. Pure UI state:
 //! [`FindReplace::ui`] returns what the user asked for and the app performs it.
+use crate::grid_view::MAC;
 use crate::host::{FindLookIn, FindOptions, FindWithin};
+use crate::keymap::{shortcut_label, Command};
 use egui::{Button, Id, Key, Response, TextEdit};
 use vg_core::SearchQuery;
 
@@ -160,7 +162,10 @@ impl FindReplace {
                         .on_disabled_hover_text(REPLACE_UNAVAILABLE)
                 } else {
                     ui.toggle_value(&mut self.replace_mode, "Replace mode")
-                        .on_hover_text("Show or hide the replace row (Ctrl+H)")
+                        .on_hover_text(format!(
+                            "Show or hide the replace row ({})",
+                            shortcut_label(Command::Replace, MAC).unwrap_or_default()
+                        ))
                 };
                 lost_focus |= t.lost_focus();
                 let c = ui.button("✕").on_hover_text("Close (Esc)");

@@ -709,3 +709,127 @@ fn display_print_uses_user_spelling() {
     assert_eq!(plain("@A1:A3"), "SINGLE(A1:A3)");
     assert_eq!(plain("1E+20"), "100000000000000000000");
 }
+
+/// Spaces around ':' mean nothing (the `parse_eval` fuzz target found `z: D:XX` printed as `z:D:XX`
+/// and read back as something else).
+#[test]
+fn spaces_around_a_colon_mean_nothing() {
+    for (src, want) in [
+        ("SUM(A : B)", "SUM(A:B)"),
+        ("SUM($A :B)", "SUM($A:B)"),
+        ("SUM(1 : 3)", "SUM(1:3)"),
+        ("SUM(1: $3)", "SUM(1:$3)"),
+        ("Sheet2!A : B", "Sheet2!A:B"),
+        ("[1]Sheet1!A : B", "[1]Sheet1!A:B"),
+        ("A1 : B2", "A1:B2"),
+        ("z:\n D:xx", "Z:D:xx"),
+        ("rate:z: d", "rate:Z:D"),
+        ("A:B (B1:C3)", "A:B B1:C3"),
+    ] {
+        assert_eq!(rt(src), want, "{src:?}");
+        assert_eq!(p(src), p(want), "{src:?}");
+    }
+}
+
+/// The operands of a range operator must not run together into another reference when printed.
+#[test]
+fn printed_range_operands_do_not_fuse() {
+    for (src, want) in [
+        ("(z):(d)", "z:(d)"),
+        ("(z):D:XX", "z:(D:XX)"),
+        ("(1):(2)", "1:(2)"),
+        // `Foo:Bar!A1` is a 3D reference.
+        ("Foo: Bar!A1", "Foo:(Bar!A1)"),
+        ("A:B: Bar!A1", "A:B:(Bar!A1)"),
+        // Nothing to fuse: no parentheses.
+        ("z:IF(1,A1)", "z:IF(1,A1)"),
+        ("A:B:C:D", "A:B:C:D"),
+        ("Rate:d", "Rate:d"),
+        ("Rate:B5", "Rate:B5"),
+        ("A1:Bar!B2", "A1:Bar!B2"),
+        ("A1:INDEX(B:B,3)", "A1:INDEX(B:B,3)"),
+    ] {
+        let e = p(src);
+        assert_eq!(print(&e), want, "{src:?}");
+        assert_eq!(p(want), e, "{src:?}");
+    }
+}
+
+/// `@` binds looser than the reference operators, so as an operand it needs parentheses.
+#[test]
+fn at_operands_of_reference_operators_keep_their_parentheses() {
+    for (src, want) in [
+        ("(@A1):B2", "(@A1):B2"),
+        ("(@A1:A3) B2", "(@A1:A3) B2"),
+        ("B2 (@A1)", "B2 (@A1)"),
+        ("@A1:B2", "@A1:B2"),
+        ("@A1*2", "@A1*2"),
+        ("-@A1", "-@A1"),
+    ] {
+        let e = p(src);
+        assert_eq!(print_with_at(&e), want, "{src:?}");
+        assert_eq!(p(want), e, "{src:?}");
+        assert_eq!(p(&print(&e)), e, "{src:?}");
+    }
+}
+
+/// Found by the `parse_eval` fuzz target: the reference check of a table name overflowed while
+/// reading a long run of letters as a column number.
+#[test]
+fn long_table_names_do_not_overflow_the_reference_check() {
+    for n in [3, 4, 14, 15, 80, 255] {
+        let src = format!("{}[Qty]", "Z".repeat(n));
+        assert_eq!(rt(&src), src);
+    }
+    pe("XFD1[Qty]");
+}
+
+/// Found by the `parse_eval` fuzz target: only a reference can follow the space of an
+/// intersection, and a name before `(` is a call.
+#[test]
+fn printed_intersections_parse_back() {
+    for (src, want) in [
+        ("AA: 2 (21)", "AA:2 (21)"),
+        ("(AA) (21)", "(AA) (21)"),
+        ("[1]!z 1:B", "[1]!z 1:B"),
+        ("([1]!z) (21)", "([1]!z) (21)"),
+        ("A1 (21)", "A1 (21)"),
+        ("A1 (\"x\")", "A1 (\"x\")"),
+        ("A1:B2 (B:B)", "A1:B2 B:B"),
+        ("A1:B2 (1:3)", "A1:B2 1:3"),
+        ("Rate B:B", "Rate B:B"),
+    ] {
+        let e = p(src);
+        assert_eq!(print(&e), want, "{src:?}");
+        assert_eq!(p(want), e, "{src:?}");
+    }
+}
+
+/// Spaces and parentheses around the `:` of two cells do not make a different range.
+#[test]
+fn spaced_cell_ranges_are_plain_ranges() {
+    for src in ["A2 :A5", "A2: A5", "(A2):A5", "A2:(A5)"] {
+        assert_eq!(p(src), p("A2:A5"), "{src:?}");
+    }
+    assert_eq!(rt("Sheet2!A2 : A5"), "Sheet2!A2:A5");
+    assert_eq!(rt("(12,A2 :A5)"), "(12,A2:A5)");
+    assert_eq!(rt("A1: Sheet2!A5"), "A1:Sheet2!A5");
+}
+
+/// Found by the `parse_eval` fuzz target: `@` prints as `SINGLE(...)`, so a chain of them has the
+/// nesting limit of calls.
+#[test]
+fn chained_at_operators_count_as_nesting() {
+    let ok = format!("{}A1", "@".repeat(60));
+    assert_eq!(p(&rt(&ok)), p(&ok));
+    assert!(pe(&format!("{}A1", "@".repeat(100)))
+        .msg
+        .contains("nesting"));
+}
+
+/// Found by the `parse_eval` fuzz target: `a\\b!A1` printed as `'a\\b'!A1`, which is a workbook path.
+#[test]
+fn unquoted_sheet_names_cannot_hold_a_backslash() {
+    pe(r"a\b!A1");
+    pe(r"\b!A1");
+}

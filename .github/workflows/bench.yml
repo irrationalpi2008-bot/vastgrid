@@ -3,29 +3,75 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      accept_baseline:
+        description: Accept this build as the new baseline without comparing (after an intended slowdown)
+        type: boolean
+        default: false
   pull_request:
     types: [labeled]
 permissions:
-  contents: write
+  contents: read
 jobs:
   e2e:
     if: github.event_name != 'pull_request' || github.event.label.name == 'perf'
     runs-on: ubuntu-latest
-    continue-on-error: true # becomes a hard gate once WP1 lands vg-bench
+    continue-on-error: true # a regression turns this job red but not the whole run
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p vg-bench
       - name: Generate 5 GB file on the runner disk (nothing is stored in git)
         run: ./target/release/vg-bench gen --rows 60000000 --cols 12 --profile numeric --seed 1 --out "$RUNNER_TEMP/big.csv"
-      - run: ./target/release/vg-bench run "$RUNNER_TEMP/big.csv" --json bench.json
-      - uses: benchmark-action/github-action-benchmark@v1
+      # Two baseline builds of vg-bench are kept in the Actions cache: `last`, the last main build
+      # that passed, and `fixed`, which only accept_baseline replaces and which catches a slow drift
+      # of less than 10% per night. They are measured again here, next to the new build: hosted
+      # runners differ by up to 2x from one night to the next, so numbers stored from another
+      # machine cannot carry a 10% threshold.
+      - uses: actions/cache/restore@v4
+        if: ${{ !inputs.accept_baseline }}
         with:
-          tool: customSmallerIsBetter
-          output-file-path: bench.json
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: ${{ github.ref == 'refs/heads/main' }}
-          alert-threshold: "110%"
-          fail-on-alert: true
-          comment-on-alert: true
+          path: bench-baseline
+          key: bench-baseline-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bench-baseline-${{ runner.os }}-
+      - name: Measure (the builds take turns)
+        run: |
+          python3 .github/scripts/bench-compare.py --self-test
+          mkdir -p results bench-baseline
+          cp target/release/vg-bench bench-baseline/new
+          for i in 1 2 3 4 5; do
+            for b in fixed last new; do
+              [ -x "bench-baseline/$b" ] || continue
+              echo "$b, round $i"
+              "./bench-baseline/$b" run "$RUNNER_TEMP/big.csv" --json "results/$b-$i.json"
+            done
+          done
+      - name: Fail on a regression over 10%
+        if: ${{ !inputs.accept_baseline }}
+        run: |
+          failed=0
+          for b in last fixed; do
+            if [ ! -x "bench-baseline/$b" ]; then
+              msg="No '$b' baseline build in the cache: nothing was compared with it. On main this build becomes that baseline, so check its numbers against an earlier run."
+              echo "::warning::$msg"
+              printf '### :warning: Benchmark not compared\n\n%s\n\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            python3 .github/scripts/bench-compare.py --threshold 1.10 --summary "$GITHUB_STEP_SUMMARY" \
+              --title "the '$b' baseline build" --base results/$b-*.json --new results/new-*.json || failed=1
+          done
+          exit $failed
+      # Reached only when the comparison passed, so a regression keeps failing until it is fixed
+      # or accepted.
+      - name: Make this build the baseline
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mv bench-baseline/new bench-baseline/last
+          [ -x bench-baseline/fixed ] || cp bench-baseline/last bench-baseline/fixed
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: bench-baseline
+          key: bench-baseline-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}

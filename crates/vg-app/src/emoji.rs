@@ -513,7 +513,8 @@ mod tests {
 
     /// Frame-budget check with a real colour font (skipped where there is none): preparing one
     /// bitmap is a few milliseconds at most and a screenful of already prepared emoji cells
-    /// costs a small fraction of the 4 ms frame budget.
+    /// costs a small fraction of the 4 ms frame budget. Both take the best of several runs, so a
+    /// pause of a busy CI runner does not count.
     #[test]
     fn emoji_cost_stays_inside_the_frame_budget() {
         let found = crate::fonts::discover(&crate::fonts::system_font_dirs(), crate::fonts::WANTED);
@@ -529,21 +530,26 @@ mod tests {
         crate::fonts::append_fallbacks(&mut defs, &found);
         ctx.set_fonts(defs);
         let mut layer = EmojiLayer::default();
-        let cold = std::time::Instant::now();
-        let mut n = 0;
-        for c in ['😀', '🎉', '🚀', '❤', '🍕', '🐍'] {
-            assert!(glyph_bitmap(c, 28).is_some());
-            n += 1;
-        }
-        let per_bitmap = cold.elapsed() / n;
+        let glyphs = ['😀', '🎉', '🚀', '❤', '🍕', '🐍'];
+        // `glyph_bitmap` caches nothing, so every run decodes again.
+        let per_bitmap = (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                for c in glyphs {
+                    assert!(glyph_bitmap(c, 28).is_some());
+                }
+                t.elapsed() / glyphs.len() as u32
+            })
+            .min()
+            .unwrap();
         eprintln!("decode one bitmap: {per_bitmap:?}");
-        let mut warm = std::time::Duration::ZERO;
+        let mut warm = std::time::Duration::MAX;
         for pass in 0..6 {
             let _ = ctx.run(Default::default(), |ctx| {
                 let p = ctx.layer_painter(egui::LayerId::background());
                 let galleys: Vec<_> = (0..1000)
                     .map(|i| {
-                        let t = format!("{} row {i}", ['😀', '🎉', '🚀', '❤', '🍕', '🐍'][i % 6]);
+                        let t = format!("{} row {i}", glyphs[i % glyphs.len()]);
                         ctx.fonts(|f| {
                             f.layout_no_wrap(t, egui::FontId::proportional(14.0), Color32::WHITE)
                         })
@@ -553,8 +559,8 @@ mod tests {
                 for g in &galleys {
                     layer.paint(&p, g, Pos2::ZERO);
                 }
-                if pass == 5 {
-                    warm = t.elapsed();
+                if pass > 0 {
+                    warm = warm.min(t.elapsed());
                 }
             });
         }

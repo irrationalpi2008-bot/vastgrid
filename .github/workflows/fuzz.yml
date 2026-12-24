@@ -6,6 +6,10 @@ on:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
+    env:
+      # rust-toolchain.toml pins a stable release and overrides the toolchain the action installs; this
+      # variable overrides the file. cargo-fuzz needs nightly's -Z flags.
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
