@@ -57,6 +57,27 @@ fn bounds(r: egui::Rect) -> egui::accesskit::Rect {
     }
 }
 
+/// ARIA/UIA row index of sheet row `row`: index 0 is the column-header row, so data rows start at 1
+/// and every row of the grid has a unique index.
+fn aria_row(row: u64) -> usize {
+    row as usize + 1
+}
+
+/// Writes the A1-style address of a cell into `out` without allocating.
+pub fn write_a1(out: &mut String, row: u64, col: u32) {
+    use std::fmt::Write;
+    let mut letters = [0u8; 8];
+    let (mut n, mut i) = (col as u64 + 1, letters.len());
+    while n > 0 {
+        n -= 1;
+        i -= 1;
+        letters[i] = b'A' + (n % 26) as u8;
+        n /= 26;
+    }
+    out.push_str(std::str::from_utf8(&letters[i..]).unwrap_or(""));
+    let _ = write!(out, "{}", row + 1);
+}
+
 /// Id of the node of a data cell.
 pub fn cell_id(grid: Id, row: u64, col: u32) -> Id {
     grid.with(("cell", row, col))
@@ -70,7 +91,7 @@ fn row_id(grid: Id, row: u64) -> Id {
 pub fn cell(ctx: &Context, grid: Id, c: &CellInfo) {
     ctx.accesskit_node_builder(cell_id(grid, c.row, c.col), |n| {
         n.set_role(Role::Cell);
-        n.set_row_index(c.row as usize);
+        n.set_row_index(aria_row(c.row));
         n.set_column_index(c.col as usize);
         n.set_label(c.address);
         if !c.text.is_empty() {
@@ -96,6 +117,7 @@ pub fn cell(ctx: &Context, grid: Id, c: &CellInfo) {
 pub struct GridTree<'a> {
     pub grid: Id,
     pub label: &'a str,
+    /// Rows of the sheet; the column-header row is added on top of this.
     pub row_count: u64,
     pub col_count: u64,
     pub active: Option<(u64, u32)>,
@@ -107,7 +129,7 @@ impl GridTree<'_> {
         ctx.accesskit_node_builder(self.grid, |n: &mut Node| {
             n.set_role(Role::Grid);
             n.set_label(self.label);
-            n.set_row_count(self.row_count as usize);
+            n.set_row_count(aria_row(self.row_count));
             n.set_column_count(self.col_count as usize);
             if let Some((r, c)) = self.active {
                 n.set_active_descendant(egui::accesskit::NodeId(cell_id(self.grid, r, c).value()));
@@ -117,10 +139,10 @@ impl GridTree<'_> {
     }
 
     /// The row of column headers.
-    pub fn column_headers(
+    pub fn column_headers<'b>(
         &self,
         ctx: &Context,
-        cols: impl Iterator<Item = (u32, String, egui::Rect)>,
+        cols: impl Iterator<Item = (u32, &'b str, egui::Rect)>,
     ) {
         let id = self.grid.with("col-headers");
         ctx.accesskit_node_builder(id, |n| {
@@ -145,12 +167,12 @@ impl GridTree<'_> {
         let id = row_id(self.grid, row);
         ctx.accesskit_node_builder(id, |n| {
             n.set_role(Role::Row);
-            n.set_row_index(row as usize);
+            n.set_row_index(aria_row(row));
         });
         ctx.with_accessibility_parent(id, || {
             ctx.accesskit_node_builder(self.grid.with(("row-header", row)), |n| {
                 n.set_role(Role::RowHeader);
-                n.set_row_index(row as usize);
+                n.set_row_index(aria_row(row));
                 n.set_label(format!("Row {}", row + 1));
                 n.set_bounds(bounds(header));
             });

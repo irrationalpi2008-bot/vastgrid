@@ -20,13 +20,23 @@ const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relati
 
 /// A two-sheet workbook: `Data` (A1 = 5, B1 = text, C1 = A1*2 as a formula) and `Other`.
 fn write_book(path: &Path) {
-    let sheets = [
-        (
-            "Data",
-            r#"<row r="1"><c r="A1"><v>5</v></c><c r="B1" t="inlineStr"><is><t>hello</t></is></c><c r="C1"><f>A1*2</f><v>10</v></c></row>"#,
-        ),
-        ("Other", r#"<row r="1"><c r="A1"><v>1</v></c></row>"#),
-    ];
+    write_sheets(
+        path,
+        &[
+            (
+                "Data",
+                r#"<sheetData><row r="1"><c r="A1"><v>5</v></c><c r="B1" t="inlineStr"><is><t>hello</t></is></c><c r="C1"><f>A1*2</f><v>10</v></c></row></sheetData>"#.to_string(),
+            ),
+            (
+                "Other",
+                r#"<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>"#.to_string(),
+            ),
+        ],
+    );
+}
+
+/// Writes a workbook whose sheets are `(name, worksheet body)` (`<sheetData>`, `<mergeCells>`, ...).
+fn write_sheets(path: &Path, sheets: &[(&str, String)]) {
     let mut wb = format!(r#"<workbook xmlns="{NS}" xmlns:r="{NS_R}"><sheets>"#);
     let mut rels = String::from(
         r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
@@ -48,7 +58,7 @@ fn write_book(path: &Path) {
         ));
         parts.push((
             format!("xl/worksheets/sheet{n}.xml"),
-            format!(r#"<worksheet xmlns="{NS}"><sheetData>{data}</sheetData></worksheet>"#),
+            format!(r#"<worksheet xmlns="{NS}">{data}</worksheet>"#),
         ));
     }
     wb.push_str("</sheets></workbook>");
@@ -205,7 +215,7 @@ fn grid_is_a_grid_with_sheet_extent_and_headers() {
     assert_eq!(&cols[..3], ["A", "B", "C"]);
     let rows = r.with_role(Role::RowHeader);
     assert_eq!(rows[0].label(), Some("Row 1"));
-    assert_eq!(rows[0].row_index(), Some(0));
+    assert_eq!(rows[0].row_index(), Some(1));
 }
 
 #[test]
@@ -215,7 +225,7 @@ fn cells_expose_address_value_and_selection() {
     assert_eq!(cell("A1").value(), Some("5"));
     assert_eq!(cell("B1").value(), Some("hello"));
     assert_eq!(cell("C1").value(), Some("10"));
-    assert_eq!(cell("A1").row_index(), Some(0));
+    assert_eq!(cell("A1").row_index(), Some(1));
     assert_eq!(cell("C1").column_index(), Some(2));
     assert_eq!(cell("A1").is_selected(), Some(true));
     assert_eq!(cell("B1").is_selected(), Some(false));
@@ -250,7 +260,8 @@ fn only_visible_cells_make_nodes_in_a_huge_sheet() {
         },
         None,
     );
-    assert_eq!(r.grid().row_count(), Some(100_000_000));
+    // The sheet's rows plus the column-header row.
+    assert_eq!(r.grid().row_count(), Some(100_000_001));
     assert_eq!(r.grid().column_count(), Some(16_000));
     let rows = r.with_role(Role::RowHeader).len();
     let cols = r.with_role(Role::ColumnHeader).len();
@@ -271,6 +282,96 @@ fn only_visible_cells_make_nodes_in_a_huge_sheet() {
         r.with_role(Role::RowHeader).len() * cols
     );
     assert!(r.nodes.len() < 10_000, "{} nodes in all", r.nodes.len());
+}
+
+#[test]
+fn row_indices_are_unique_and_counted_with_the_header_row() {
+    let r = book();
+    let header = r.with_role(Role::Row);
+    let header = header
+        .iter()
+        .find(|n| n.label() == Some("Column headers"))
+        .expect("the column-header row");
+    assert_eq!(header.row_index(), Some(0));
+    let mut idx: Vec<usize> = r
+        .with_role(Role::Row)
+        .iter()
+        .map(|n| n.row_index().expect("every row has an index"))
+        .collect();
+    let n = idx.len();
+    idx.sort_unstable();
+    idx.dedup();
+    assert_eq!(idx.len(), n, "duplicate row indices");
+    // Data rows start right below the header row, and the grid counts the header too.
+    assert_eq!(idx[..2], [0, 1]);
+    let sheet_rows = r.grid().row_count().unwrap();
+    assert!(
+        idx.iter().all(|&i| i < sheet_rows),
+        "{idx:?} vs {sheet_rows}"
+    );
+    // Row headers and cells agree with their row's index.
+    let hdr1 = r.with_role(Role::RowHeader);
+    assert_eq!(hdr1[0].row_index(), Some(1));
+    assert_eq!(r.cell("A1").unwrap().row_index(), Some(1));
+}
+
+#[test]
+fn merge_with_anchor_scrolled_off_is_still_published() {
+    // A2:B150 is merged; scrolled down so row 2 is off screen, the merge is still visible.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.xlsx");
+    let mut rows = String::new();
+    rows.push_str(r#"<row r="1"><c r="A1"><v>1</v></c></row>"#);
+    rows.push_str(r#"<row r="2"><c r="A2" t="inlineStr"><is><t>merged</t></is></c></row>"#);
+    // Data in column C gives the sheet enough rows to scroll through.
+    for n in 3..=200 {
+        rows.push_str(&format!(r#"<row r="{n}"><c r="C{n}"><v>{n}</v></c></row>"#));
+    }
+    write_sheets(
+        &path,
+        &[(
+            "Data",
+            format!(
+                r#"<sheetData>{rows}</sheetData><mergeCells count="1"><mergeCell ref="A2:B150"/></mergeCells>"#
+            ),
+        )],
+    );
+    let mut r = Raw::new(
+        Args {
+            file: Some(path),
+            demo: None,
+        },
+        Some(dir),
+    );
+    // Anchor on screen: one node, spanning the merge.
+    let a2 = r.cell("A2").expect("anchor visible at first");
+    assert_eq!(a2.row_span(), Some(149));
+    assert_eq!(a2.column_span(), Some(2));
+    // Move off the merge (column C) and page down until row 2 is gone from the screen.
+    r.press(Key::ArrowRight, Modifiers::NONE);
+    r.press(Key::ArrowRight, Modifiers::NONE);
+    for _ in 0..4 {
+        r.press(Key::PageDown, Modifiers::NONE);
+    }
+    r.until("row 1 to scroll away", |r| {
+        r.with_role(Role::RowHeader)
+            .iter()
+            .all(|n| n.label() != Some("Row 2"))
+    });
+    let merged = r
+        .cell("A2")
+        .expect("merge published without its anchor row");
+    assert_eq!(merged.value(), Some("merged"));
+    assert_eq!(merged.row_index(), Some(2));
+    assert_eq!(merged.column_index(), Some(0));
+    assert_eq!(merged.row_span(), Some(149));
+    assert_eq!(
+        r.with_role(Role::Cell)
+            .iter()
+            .filter(|n| n.label() == Some("A2"))
+            .count(),
+        1
+    );
 }
 
 fn harness_book() -> (tempfile::TempDir, Harness<'static, VastgridApp>) {
