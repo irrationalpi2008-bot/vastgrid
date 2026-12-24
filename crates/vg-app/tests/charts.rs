@@ -28,15 +28,20 @@ fn open_fixture() -> Ui {
 }
 
 fn open_file(name: &str) -> Ui {
+    let copy = |to: &std::path::Path| {
+        let from = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/xlsx")
+            .join(name);
+        std::fs::copy(from, to).unwrap();
+    };
+    open_with(name, copy, 2)
+}
+
+/// Opens the file `make` writes, called `name`, which has `charts` charts on its first sheet.
+fn open_with(name: &str, make: impl FnOnce(&std::path::Path), charts: usize) -> Ui {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(name);
-    std::fs::copy(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../testdata/xlsx")
-            .join(name),
-        &path,
-    )
-    .unwrap();
+    make(&path);
     let tex = Rc::new(RefCell::new(TexStore::default()));
     let opts = AppOptions {
         args: Args {
@@ -59,7 +64,7 @@ fn open_file(name: &str) -> Ui {
         );
     let mut ui = Ui { h, tex, _dir: dir };
     common::wait::settle(&mut ui.h);
-    ui.charts_loaded(2);
+    ui.charts_loaded(charts);
     ui
 }
 
@@ -145,6 +150,40 @@ impl Ui {
     fn painted(&self, i: usize) -> egui::Rect {
         let r = self.h.state().charts.shown_rects();
         r.iter().find(|r| r.0 == i).expect("chart in view").1
+    }
+
+    fn value(&self, row: u64, col: u32) -> f64 {
+        let f = vg_core::ChartRef {
+            sheet: "Data".into(),
+            range: vg_core::CellRange {
+                r0: row,
+                c0: col,
+                r1: row,
+                c1: col,
+            },
+        };
+        let mut out = f64::NAN;
+        let v = self.h.state().host().unwrap().chart_values().unwrap();
+        v.read(&f, &vg_core::Cancel::new(), &mut |_, x| {
+            if let vg_core::Raw::Number(n) = x {
+                out = *n;
+            }
+        })
+        .unwrap();
+        out
+    }
+
+    /// Puts chart `id` over B4:C10, clear of the active cell.
+    fn over_data(&mut self, id: usize) -> egui::Rect {
+        let to = vg_core::ChartAnchor::cells(3, 1, 7, 2);
+        let host = self.h.state_mut().host_mut().unwrap();
+        host.set_chart_anchor(id, to).unwrap();
+        self.h.run_steps(3);
+        self.painted(id)
+    }
+
+    fn selected(&self) -> Option<usize> {
+        self.h.state().charts.selected_index()
     }
 
     fn undo(&mut self) {
@@ -375,9 +414,9 @@ fn the_edit_window_changes_a_chart_in_one_step() {
     ui.h.get_by_label("Edit Chart…").click();
     ui.h.run_steps(3);
     assert_eq!(ui.h.state().chart_panel.as_ref().unwrap().index, 1);
-    // Deleting the chart before it renumbers it; deleting the chart itself closes the window.
-    for left in [Some(0), None] {
-        let r = ui.painted(0);
+    // It stays on its chart when the one before it goes, and closes with its own.
+    for (id, left) in [(0, Some(1)), (1, None)] {
+        let r = ui.painted(id);
         // A place on the chart that the window leaves free.
         let ctx = ui.h.ctx.clone();
         let window = ctx
@@ -481,4 +520,162 @@ fn charts_stay_while_the_sheet_is_filtered_and_sorted() {
     });
     near(ui.painted(0), r0);
     near(ui.painted(1), r1);
+}
+
+#[test]
+fn presses_on_a_chart_do_not_reach_the_cells_under_it() {
+    let mut ui = open_fixture();
+    let b6 = ui.cell_pos(5, 1);
+    ui.click_at(b6, Modifiers::NONE);
+    let sel = ui.h.state().grid.sel.clone();
+    assert_eq!((sel.active.row, sel.active.col), (5, 1));
+    let r = ui.over_data(0);
+    let column: Vec<f64> = (1..11).map(|r| ui.value(r, 1)).collect();
+    // Dragged by the corner of B6, where its fill handle is under the chart.
+    let g = &ui.h.state().grid;
+    let corner = b6 + vec2(g.metrics.col_width(1), g.metrics.row_h) / 2.0;
+    let by = vec2(0.0, 3.0 * g.metrics.row_h);
+    ui.drag(corner, corner + by);
+    near(ui.painted(0), r.translate(by));
+    let now: Vec<f64> = (1..11).map(|r| ui.value(r, 1)).collect();
+    assert_eq!(now, column, "no cell was filled");
+    assert_eq!(ui.h.state().grid.sel, sel);
+    // A plain click, and a drag of a handle, leave the cell selection too.
+    let r = ui.painted(0);
+    ui.click_at(r.center(), Modifiers::NONE);
+    ui.drag(r.right_bottom(), r.right_bottom() - vec2(20.0, 30.0));
+    assert_eq!(ui.h.state().grid.sel, sel);
+    assert_eq!(ui.selected(), Some(0));
+}
+
+#[test]
+fn a_double_click_on_a_chart_edits_only_the_chart() {
+    let mut ui = open_fixture();
+    ui.click_at(ui.cell_pos(0, 0), Modifiers::NONE);
+    let sel = ui.h.state().grid.sel.clone();
+    let c = ui.over_data(0).center();
+    ui.move_to(c);
+    for pressed in [true, false, true, false] {
+        ui.h.input_mut().events.push(Event::PointerButton {
+            pos: c,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    ui.h.run_steps(4);
+    assert!(ui.h.state().chart_panel.is_some());
+    assert!(ui.h.state().grid.editor.is_none(), "no cell is edited");
+    assert_eq!(ui.h.state().grid.sel, sel);
+}
+
+#[test]
+fn a_window_keeps_presses_from_the_cells_under_it() {
+    let mut ui = open_fixture();
+    let r = ui.chart_rect(0);
+    ui.click_at(r.center(), Modifiers::NONE);
+    ui.h.get_by_label("Insert").click();
+    ui.h.run_steps(2);
+    ui.h.get_by_label("Edit Chart…").click();
+    ui.h.run_steps(3);
+    // Drag the window by its title over the data.
+    let window = |ui: &Ui| {
+        let id = egui::Id::new("Edit Chart");
+        ui.h.ctx.memory(|m| m.area_rect(id)).expect("window shown")
+    };
+    let title = |ui: &Ui| window(ui).center_top() + vec2(0.0, 16.0);
+    let (from, to) = (title(&ui), pos2(500.0, 130.0));
+    ui.drag(from, to);
+    assert!((title(&ui) - to).length() < 40.0, "{:?}", title(&ui));
+    let sel = ui.h.state().grid.sel.clone();
+    let label = window(&ui).left_top() + vec2(30.0, 55.0);
+    assert!(ui.h.state().grid.grid_rect.contains(label));
+    ui.click_at(label, Modifiers::NONE);
+    ui.drag(label, label + vec2(5.0, 60.0));
+    assert_eq!(ui.h.state().grid.sel, sel);
+    // Beside it, cells are cells.
+    let cell = ui.cell_pos(8, 0);
+    ui.click_at(cell, Modifiers::NONE);
+    assert_ne!(ui.h.state().grid.sel, sel);
+}
+
+#[test]
+fn either_a_chart_or_the_cells_are_selected() {
+    let mut ui = open_fixture();
+    ui.click_at(ui.cell_pos(0, 0), Modifiers::NONE);
+    let c = ui.chart_rect(0).center();
+    // Left finds the selection at the edge already: the key is still for the cells.
+    let all = chord(Key::A, Command::SelectAll);
+    for (key, m) in [(Key::ArrowLeft, Modifiers::NONE), (Key::A, all)] {
+        ui.click_at(c, Modifiers::NONE);
+        assert_eq!(ui.selected(), Some(0));
+        ui.h.press_key_modifiers(m, key);
+        ui.h.run_steps(3);
+        assert_eq!(ui.selected(), None, "{key:?}");
+    }
+    ui.h.press_key(Key::Delete);
+    ui.h.run_steps(3);
+    assert_eq!(ui.host_charts(), 2, "the cells were cleared");
+    assert!(ui.value(1, 1).is_nan());
+    ui.undo();
+    assert_eq!(ui.value(1, 1), 120.0);
+    // Clear Contents acts on what is selected.
+    ui.click_at(c, Modifiers::NONE);
+    ui.h.get_by_label("Edit").click();
+    ui.h.run_steps(2);
+    ui.h.get_by_label("Clear Contents").click();
+    ui.h.run_steps(3);
+    assert_eq!(ui.host_charts(), 1);
+    assert_eq!(ui.value(1, 1), 120.0);
+}
+
+#[test]
+fn a_selected_chart_stays_selected_when_others_come_and_go() {
+    let mut ui = open_fixture();
+    let second = ui.chart(1);
+    let r = ui.chart_rect(0);
+    ui.click_at(r.center(), Modifiers::NONE);
+    ui.h.press_key(Key::Delete);
+    ui.h.run_steps(4);
+    // The one left, moved up into view.
+    ui.over_data(1);
+    let c = ui.painted(1).center();
+    ui.click_at(c, Modifiers::NONE);
+    assert_eq!(ui.selected(), Some(1));
+    // Both undone (the move, the deletion): still that chart, now second again.
+    ui.undo();
+    ui.undo();
+    assert_eq!(ui.host_charts(), 2);
+    assert_eq!(ui.selected(), Some(1));
+    ui.h.press_key(Key::Delete);
+    ui.h.run_steps(4);
+    assert_eq!(ui.host_charts(), 1);
+    assert_ne!(ui.chart(0), second, "the second one went");
+}
+
+#[test]
+fn charts_plot_the_numbers_of_a_csv() {
+    let mut csv = String::from("2023,\"1,200\"\n2024,30\n");
+    for i in 0..200_000 {
+        csv.push_str(&format!("{i},{}\n", i % 100));
+    }
+    let mut ui = open_with("numbers.csv", |p| std::fs::write(p, &csv).unwrap(), 0);
+    let r = vg_core::CellRange {
+        r0: 0,
+        c0: 0,
+        r1: 200_001,
+        c1: 1,
+    };
+    let host = ui.h.state_mut().host_mut().unwrap();
+    host.insert_chart(vg_core::ChartKind::Column, r).unwrap();
+    let chart = host.charts()[0].1.clone();
+    // Two columns of numbers: two series, no categories.
+    assert_eq!(chart.series.len(), 2);
+    let v = host.chart_values().unwrap();
+    let d = vg_grid::chart::load_chart(&chart, &*v, &vg_core::Cancel::new()).unwrap();
+    let b = &d.series[1].buckets;
+    let sum: f64 = b.iter().map(|b| b.sum).sum();
+    assert_eq!(b[0].first, 1200.0);
+    assert_eq!(sum, 1230.0 + 2000.0 * 4950.0);
+    ui.charts_loaded(1);
 }

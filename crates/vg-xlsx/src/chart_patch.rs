@@ -195,7 +195,15 @@ pub(crate) fn patch_chart(xml: &[u8], new: &Chart, theme: &Theme) -> Option<Vec<
     if let Some(x) = declare_drawing_ns(&xml)? {
         xml = x;
     }
-    for step in [remove_series, change_type, sources, titles, legend] {
+    // Bars that turn take the titles of their axes with them.
+    let first = Chart::group(&parse_chart(&xml, new.anchor, theme)?, 0).kind;
+    let turned = (first == ChartKind::Bar) != (new.kind == ChartKind::Bar);
+    let turn = if turned {
+        turn_titles
+    } else {
+        |_: &mut Patch<'_>| {}
+    };
+    for step in [remove_series, change_type, turn, sources, titles, legend] {
         let t = Tree::parse(&xml)?;
         let l = Layout::of(&t)?;
         let cur = parse_chart(&xml, new.anchor, theme)?;
@@ -256,12 +264,6 @@ fn same(a: &Option<ChartSource>, b: &Option<ChartSource>) -> bool {
         (Some(a), Some(b)) => a.formula == b.formula && (a.formula.is_some() || a.cache == b.cache),
         _ => false,
     }
-}
-
-/// Whether `new` is `old` where a row or column edit moved it, rather than another range the
-/// user gave (which has no cached values).
-fn moved(old: &ChartSource, new: &ChartSource) -> bool {
-    old.cache == new.cache
 }
 
 fn is_bar(k: ChartKind) -> bool {
@@ -376,10 +378,8 @@ impl Patch<'_> {
                 return;
             }
         }
-        if let (Some(tx), Some(c)) = (tx, cur) {
-            if self.set_formula(tx, c, n) {
-                return;
-            }
+        if tx.is_some_and(|tx| self.set_formula(tx, n)) {
+            return;
         }
         let x = tx_xml(n, Some(title_body(upright)));
         match tx {
@@ -393,13 +393,13 @@ impl Patch<'_> {
 
     /// Points the reference in `e` (`<c:val>`, `<c:tx>` ...) at `new`'s formula. False when
     /// `e` does not hold one that can be changed in place.
-    fn set_formula(&mut self, e: El, old: &ChartSource, new: &ChartSource) -> bool {
+    fn set_formula(&mut self, e: El, new: &ChartSource) -> bool {
         let t = self.t;
         let Some(f) = &new.formula else { return false };
         let Some(r) = t.children(e).find(|c| t.child(*c, "f").is_some()) else {
             return false;
         };
-        let keep_cache = moved(old, new);
+        let keep_cache = !new.edited;
         // It comes with a text of its own: written anew.
         if !keep_cache && !new.cache.is_empty() {
             return false;
@@ -425,6 +425,63 @@ impl Patch<'_> {
     }
 }
 
+/// Rewrites which legend entries the legend's `<c:legendEntry>`s are about: `to` gives an
+/// entry's new number, `None` when it is gone.
+fn legend_entries(p: &mut Patch<'_>, to: impl Fn(usize) -> Option<usize>) {
+    let t = p.t;
+    let Some(l) = t.child(p.l.chart, "legend") else {
+        return;
+    };
+    for e in t.children(l).filter(|e| t.name(*e) == b"legendEntry") {
+        let Some(i) = t.child(e, "idx") else { continue };
+        let old = t.attr(i, "val").and_then(|v| v.trim().parse().ok());
+        match old.and_then(&to) {
+            None => p.ed.remove(t, e),
+            now if now != old => p.ed.set_val(t, i, &now.unwrap_or(0).to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// Turns the titles of the first group's axes to run along them.
+fn turn_titles(p: &mut Patch<'_>) {
+    let t = p.t;
+    let bar = p.new.kind == ChartKind::Bar;
+    let (cat, val) = p.first_axes();
+    for (axis, upright) in [(cat, bar), (val, !bar)] {
+        let Some(title) = axis.and_then(|a| t.child(a, "title")) else {
+            continue;
+        };
+        for body in [["tx", "rich", "bodyPr"].as_slice(), &["txPr", "bodyPr"]] {
+            let Some(b) = t.path(title, body) else {
+                continue;
+            };
+            let rot = t.attr(b, "rot");
+            let level = matches!(rot.as_deref(), None | Some("0"));
+            let to = match (upright, level) {
+                (true, true) => "-5400000",
+                (false, false) => "0",
+                _ => continue,
+            };
+            let at = t.span(b).start;
+            let tag = String::from_utf8_lossy(t.start_tag(b)).into_owned();
+            let new = match tag.find(" rot=").and_then(|i| {
+                let quote = tag[i + 5..].chars().next()?;
+                Some((i, i + 7 + tag[i + 6..].find(quote)?))
+            }) {
+                Some((i, j)) => format!("{} rot=\"{to}\"{}", &tag[..i], &tag[j..]),
+                None => {
+                    let i = tag
+                        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+                        .unwrap_or(tag.len());
+                    format!("{} rot=\"{to}\"{}", &tag[..i], &tag[i..])
+                }
+            };
+            p.ed.replace(at..at + tag.len(), new);
+        }
+    }
+}
+
 /// Removes the series the model no longer has, with the plot groups and axes only they used.
 fn remove_series(p: &mut Patch<'_>) {
     let (t, l) = (p.t, p.l);
@@ -433,6 +490,14 @@ fn remove_series(p: &mut Patch<'_>) {
         .collect();
     if keep.iter().all(|k| *k) {
         return;
+    }
+    // The entries of a pie chart are its slices.
+    if p.cur.kind != ChartKind::Pie {
+        legend_entries(p, |i| match keep.get(i) {
+            Some(true) => Some(keep[..i].iter().filter(|k| **k).count()),
+            Some(false) => None,
+            None => Some(i - keep.iter().filter(|k| !**k).count()),
+        });
     }
     // Every series of the part replaced by new ones: the first group stays to hold them.
     let mut alive: Vec<usize> = (0..l.groups.len())
@@ -492,6 +557,10 @@ fn change_type(p: &mut Patch<'_>) {
     let Some(&first) = l.groups.first() else {
         return;
     };
+    // Entries for series and entries for slices are not about the same things.
+    if (cur.kind == ChartKind::Pie) != (new.kind == ChartKind::Pie) {
+        legend_entries(p, |_| None);
+    }
     let stacking = cur.grouping != new.grouping;
     if l.groups.len() == 1 && (cur.kind == new.kind || is_bar(cur.kind) && is_bar(new.kind)) {
         // The same element with other settings.
@@ -752,7 +821,7 @@ fn sources(p: &mut Patch<'_>) {
                 continue;
             }
             match (old, new) {
-                (Some(a), Some(b)) if moved(a, b) => {
+                (Some(a), Some(b)) if !b.edited => {
                     if let (Some(x), Some(y)) = (&a.formula, &b.formula) {
                         map.insert(x, y);
                     }
@@ -765,10 +834,8 @@ fn sources(p: &mut Patch<'_>) {
                 }
                 continue;
             };
-            if let (Some(e), Some(o)) = (e, old) {
-                if p.set_formula(e, o, n) {
-                    continue;
-                }
+            if e.is_some_and(|e| p.set_formula(e, n)) {
+                continue;
             }
             let mut x = String::new();
             match tag {
@@ -802,6 +869,11 @@ fn sources(p: &mut Patch<'_>) {
         if !x.is_empty() {
             relinked = true;
             p.insert(g, &GROUP, "ser", &x);
+            let added = new.series.len() - kept_count(new);
+            let at = l.series.iter().filter(|(g, _)| *g == 0).count();
+            if cur.kind != ChartKind::Pie {
+                legend_entries(p, |i| Some(if i >= at { i + added } else { i }));
+            }
         }
     }
     relinked |= cur.series.len() > kept_count(new);
@@ -1244,6 +1316,85 @@ mod tests {
         assert!(out.contains("<c:autoTitleDeleted val=\"0\"/>"), "{out}");
         assert!(patch_chart(b"<nope/>", &m, &Theme::default()).is_none());
         assert!(patch_chart(b"<c:chartSpace>", &m, &Theme::default()).is_none());
+    }
+
+    #[test]
+    fn titles_leave_out_characters_xml_cannot_hold() {
+        let x = column();
+        let mut m = model(&x);
+        m.title = Some(ChartSource::text("A\u{1}B\u{FFFF}"));
+        let out = patch_chart(x.as_bytes(), &m, &Theme::default()).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("<a:t>AB</a:t>") && !out.contains('\u{1}'));
+    }
+
+    #[test]
+    fn a_range_edit_without_caches_leaves_error_bars_alone() {
+        let mut x = column();
+        while let Some(i) = x.find("<c:numCache>") {
+            let j = x.find("</c:numCache>").unwrap() + "</c:numCache>".len();
+            x.replace_range(i..j, "");
+        }
+        let bars = "<c:plus><c:numRef><c:f>Data!$C$2:$C$11</c:f>";
+        let mut m = model(&x);
+        m.series[1].val = range("Data!$C$2:$C$5");
+        assert!(patch(&x, &m).contains(bars));
+        // A row edit moves them.
+        let mut m = model(&x);
+        let v = m.series[1].val.as_mut().unwrap();
+        v.formula = Some("Data!$C$2:$C$14".into());
+        v.range = ChartRef::parse("Data!$C$2:$C$14");
+        assert!(!patch(&x, &m).contains(bars));
+    }
+
+    #[test]
+    fn legend_entries_follow_their_series() {
+        let entry = |i: u32| {
+            format!("<c:legendEntry><c:idx val=\"{i}\"/><c:delete val=\"1\"/></c:legendEntry>")
+        };
+        let x = COMBO.replace(
+            "<c:legendPos val=\"t\"/>",
+            &format!("<c:legendPos val=\"t\"/>{}", entry(1)),
+        );
+        let mut m = model(&x);
+        m.remove_series(0);
+        assert!(patch(&x, &m).contains(&entry(0)));
+        let mut m = model(&x);
+        m.remove_series(1);
+        assert!(!patch(&x, &m).contains("legendEntry"));
+        // One added to the bars comes before the line.
+        let mut m = model(&x);
+        m.add_series(ChartSeries {
+            val: range("S!$D$2:$D$5"),
+            ..ChartSeries::default()
+        });
+        assert!(patch(&x, &m).contains(&entry(2)));
+        let mut m = model(&x);
+        m.set_type(ChartKind::Pie, ChartGrouping::Standard);
+        assert!(!patch(&x, &m).contains("legendEntry"));
+    }
+
+    #[test]
+    fn axis_titles_turn_with_the_bars() {
+        let x = include_str!("../../../testdata/xlsx/src/charts_combo/xl/charts/chart1.xml");
+        let rots = |x: &str| {
+            let t = Tree::parse(x.as_bytes()).unwrap();
+            let l = Layout::of(&t).unwrap();
+            let (c, v) = l.axes_of(&t, 0);
+            [c, v].map(|a| {
+                let b = t.path(a.unwrap(), &["title", "tx", "rich", "bodyPr"]);
+                t.attr(b.unwrap(), "rot").unwrap()
+            })
+        };
+        assert_eq!(rots(x), ["0", "-5400000"]);
+        let mut m = model(x);
+        m.set_type(ChartKind::Bar, ChartGrouping::Standard);
+        let bar = patch(x, &m);
+        assert_eq!(rots(&bar), ["-5400000", "0"]);
+        // In place, from a chart that is one group already.
+        let mut m = model(&bar);
+        m.set_type(ChartKind::Column, ChartGrouping::Stacked);
+        assert_eq!(rots(&patch(&bar, &m)), ["0", "-5400000"]);
     }
 
     /// Parts cut short, with bytes missing, or with elements missing, doubled or put inside each

@@ -254,7 +254,7 @@ fn parse_area(s: &str) -> Option<CellRange> {
 }
 
 /// Where a series (or a title) gets its values.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct ChartSource {
     /// The formula as the file wrote it (without `=`), `None` for literal values.
     pub formula: Option<String>,
@@ -262,6 +262,15 @@ pub struct ChartSource {
     pub range: Option<ChartRef>,
     /// The values the file cached (or the literal values), shown when `range` is `None`.
     pub cache: Arc<[Value]>,
+    /// Given by the user rather than read from the file (row and column edits that move it do
+    /// not count). Where it came from is not part of what it is: `==` ignores it.
+    pub edited: bool,
+}
+
+impl PartialEq for ChartSource {
+    fn eq(&self, o: &Self) -> bool {
+        self.formula == o.formula && self.range == o.range && self.cache == o.cache
+    }
 }
 
 impl ChartSource {
@@ -271,6 +280,7 @@ impl ChartSource {
             formula: Some(r.to_formula()),
             range: Some(r),
             cache: Arc::from(Vec::new()),
+            edited: true,
         }
     }
 
@@ -280,6 +290,7 @@ impl ChartSource {
             formula: None,
             range: None,
             cache: Arc::from(vec![Value::Text(Arc::from(s))]),
+            edited: true,
         }
     }
 
@@ -458,6 +469,13 @@ pub trait ChartValues: Send + Sync {
     /// one-column range, along the row for a one-row range, row by row otherwise, with their
     /// index in that order. Checks `cancel` regularly.
     fn read(&self, r: &ChartRef, cancel: &Cancel, f: &mut dyn FnMut(u64, &Raw<'_>)) -> Result<()>;
+
+    /// The number the text `t` of a cell stands for. `None` where text is text (Excel plots it
+    /// as zero); the cells of a CSV are all text, and those that read as numbers are numbers.
+    fn text_number(&self, t: &str) -> Option<f64> {
+        let _ = t;
+        None
+    }
 
     /// Number of cells of `r` a chart plots while its sheet is sorted or filtered: like
     /// [`ChartValues::len`], without the rows a filter hides unless `hidden`.
@@ -1241,6 +1259,7 @@ mod tests {
             formula: Some("Data!MyRange".into()),
             range: None,
             cache: Arc::from(vec![]),
+            edited: false,
         });
         assert_eq!(
             opaque.moved(false, "Data", &data),

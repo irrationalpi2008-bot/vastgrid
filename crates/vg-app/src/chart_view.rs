@@ -50,7 +50,7 @@ pub fn series_color(k: u16) -> Color32 {
 }
 
 struct Item {
-    /// Index in the document (for delete).
+    /// The chart's id in the document.
     index: usize,
     chart: Arc<Chart>,
     /// Where it is on the grid's rows.
@@ -61,7 +61,7 @@ struct Item {
     scene: Option<((u32, u32), Arc<Scene>)>,
 }
 
-/// What the user did to a chart; its number is the document's.
+/// What the user did to a chart, named by its id.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ChartAction {
     /// Moved or resized.
@@ -116,7 +116,7 @@ impl ChartLayer {
         self.items.is_empty()
     }
 
-    /// The selected chart's document index.
+    /// The selected chart's id in the document.
     pub fn selected_index(&self) -> Option<usize> {
         self.selected
             .and_then(|i| self.items.get(i))
@@ -260,7 +260,7 @@ impl ChartLayer {
         Place::of(&chart.anchor, &ShownRows::new(None, 0)).rect(vp, m, grid_rect)
     }
 
-    /// Screen rects of the charts painted last frame, by their number in the document.
+    /// Screen rects of the charts painted last frame, by their id.
     pub fn shown_rects(&self) -> Vec<(usize, Rect)> {
         self.shown
             .iter()
@@ -308,7 +308,11 @@ impl ChartLayer {
                 continue;
             }
             self.shown.push((k, rect));
-            let resp = ui.interact(vis, Id::new(("vg-chart", k)), Sense::click_and_drag());
+            let resp = ui.interact(
+                vis,
+                Id::new(("vg-chart", self.items[k].index)),
+                Sense::click_and_drag(),
+            );
             let index = self.items[k].index;
             if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
                 hit = Some(k);
@@ -358,7 +362,11 @@ impl ChartLayer {
             }
         }
         match (hit, pressed) {
-            (Some(k), _) => self.selected = Some(k),
+            (Some(k), _) => {
+                self.selected = Some(k);
+                // Its keys (Delete, Esc) are read while the grid has the focus.
+                ui.memory_mut(|m| m.request_focus(GridView::id()));
+            }
             (None, Some(p)) if self.drag.is_none() => {
                 // A press beside every chart; the handles reach a little past the selected one.
                 let near = |(k, r): &(usize, Rect)| {
@@ -402,7 +410,11 @@ impl ChartLayer {
                 continue;
             }
             let r = ui
-                .interact(zone, Id::new(("vg-chart-handle", i)), Sense::drag())
+                .interact(
+                    zone,
+                    Id::new(("vg-chart-handle", i)),
+                    Sense::click_and_drag(),
+                )
                 .on_hover_and_drag_cursor(grip.cursor());
             if r.drag_started_by(PointerButton::Primary) {
                 self.start_drag(ui, k, grip, rect);

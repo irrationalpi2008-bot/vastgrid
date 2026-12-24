@@ -559,11 +559,7 @@ fn points(s: Option<&ChartSource>) -> usize {
 
 fn esc(s: &str) -> String {
     let mut v = Vec::new();
-    // Characters XML 1.0 cannot hold (a pasted title may have them) are left out.
-    let ok =
-        |c: char| c >= ' ' && !matches!(c, '\u{FFFE}' | '\u{FFFF}') || matches!(c, '\t' | '\n');
-    let s: String = s.chars().filter(|c| ok(*c)).collect();
-    crate::util::push_xml_text(&mut v, &s);
+    crate::util::push_xml_text(&mut v, &crate::util::xml_chars(s));
     String::from_utf8(v).unwrap_or_default()
 }
 

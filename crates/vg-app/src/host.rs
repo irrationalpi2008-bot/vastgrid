@@ -433,8 +433,8 @@ pub trait DocumentHost {
     fn fill_right(&mut self, _range: CellRange) -> Result<(), String> {
         Err(unsupported(EditOp::FillRight))
     }
-    /// Charts of the active sheet with their document indexes (for
-    /// [`DocumentHost::delete_chart`]), in drawing order. Asked again when
+    /// Charts of the active sheet with their ids, in drawing order. An id names a chart as long
+    /// as the document is open, also after others are deleted or its deletion is undone. Asked again when
     /// [`DocumentHost::charts_generation`] changes.
     fn charts(&self) -> Vec<(usize, vg_core::Chart)> {
         Vec::new()
@@ -461,13 +461,13 @@ pub trait DocumentHost {
     fn shown_rows(&self) -> vg_core::ShownRows {
         vg_core::ShownRows::new(None, 0)
     }
-    /// Replaces chart `index` with an edited copy of it (`vg_doc::Document::set_chart`). One
+    /// Replaces chart `id` with an edited copy of it (`vg_doc::Document::set_chart`). One
     /// undo step.
-    fn set_chart(&mut self, _index: usize, _chart: vg_core::Chart) -> Result<(), String> {
+    fn set_chart(&mut self, _id: usize, _chart: vg_core::Chart) -> Result<(), String> {
         Err(unsupported(EditOp::Charts))
     }
-    /// Moves or resizes chart `index`. One undo step.
-    fn set_chart_anchor(&mut self, _index: usize, _to: vg_core::ChartAnchor) -> Result<(), String> {
+    /// Moves or resizes chart `id`. One undo step.
+    fn set_chart_anchor(&mut self, _id: usize, _to: vg_core::ChartAnchor) -> Result<(), String> {
         Err(unsupported(EditOp::Charts))
     }
     /// Inserts a chart of `kind` over `range` (view coordinates of the active sheet; the
@@ -475,8 +475,8 @@ pub trait DocumentHost {
     fn insert_chart(&mut self, _kind: vg_core::ChartKind, _range: CellRange) -> Result<(), String> {
         Err(unsupported(EditOp::Charts))
     }
-    /// Deletes chart `index` (as [`DocumentHost::charts`] numbers it). One undo step.
-    fn delete_chart(&mut self, _index: usize) -> Result<(), String> {
+    /// Deletes chart `id`. One undo step.
+    fn delete_chart(&mut self, _id: usize) -> Result<(), String> {
         Err(unsupported(EditOp::Charts))
     }
     /// The pivot table whose cells hold the view cell `at` of the active sheet.
@@ -1634,6 +1634,12 @@ pub mod doc {
     }
 
     impl DocHost {
+        fn chart_index(&self, id: usize) -> Result<usize, String> {
+            self.doc
+                .chart_index(id)
+                .ok_or_else(|| "this chart is no longer there".to_string())
+        }
+
         /// Opens `path` (CSV/TSV return immediately and keep indexing in the background).
         pub fn open(path: &Path, notify: Arc<dyn Notifier>) -> Result<Self, String> {
             let doc = Document::open(path, notify.clone()).map_err(|e| e.to_string())?;
@@ -2207,9 +2213,8 @@ pub mod doc {
             self.doc
                 .charts()
                 .iter()
-                .enumerate()
-                .filter(|(_, c)| c.sheet == self.sheet)
-                .map(|(i, c)| (i, c.chart.clone()))
+                .filter(|c| c.sheet == self.sheet)
+                .map(|c| (c.id, c.chart.clone()))
                 .collect()
         }
         fn charts_generation(&self) -> u64 {
@@ -2252,19 +2257,18 @@ pub mod doc {
         fn shown_rows(&self) -> vg_core::ShownRows {
             self.doc.shown_rows(self.sheet)
         }
-        fn set_chart(&mut self, index: usize, chart: vg_core::Chart) -> Result<(), String> {
+        fn set_chart(&mut self, id: usize, chart: vg_core::Chart) -> Result<(), String> {
+            let index = self.chart_index(id)?;
             self.doc.set_chart(index, chart).map_err(|e| e.to_string())
         }
-        fn set_chart_anchor(
-            &mut self,
-            index: usize,
-            to: vg_core::ChartAnchor,
-        ) -> Result<(), String> {
+        fn set_chart_anchor(&mut self, id: usize, to: vg_core::ChartAnchor) -> Result<(), String> {
+            let index = self.chart_index(id)?;
             self.doc
                 .set_chart_anchor(index, to)
                 .map_err(|e| e.to_string())
         }
-        fn delete_chart(&mut self, index: usize) -> Result<(), String> {
+        fn delete_chart(&mut self, id: usize) -> Result<(), String> {
+            let index = self.chart_index(id)?;
             self.doc.delete_chart(index).map_err(|e| e.to_string())
         }
         fn pivot_at(&self, at: CellRef) -> Option<usize> {

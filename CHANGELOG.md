@@ -147,6 +147,10 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Charts on a CSV plot its numbers: cells that read as numbers (as the grid shows them) were
+  plotted as zero.
+- A press on a chart, a window or a menu no longer reaches the cells under it (it changed the
+  selection, and could fill or edit cells).
 - Formula bugs found by fuzzing. Some formulas were written back as text with another meaning or
   that no longer parsed: ranges with spaces around the `:` (`A : B` is now the columns `A:B`, as in
   Excel), a name or sheet that ran together with the operand after the `:` (`Foo: Bar!A1`), `(@A1):B2`

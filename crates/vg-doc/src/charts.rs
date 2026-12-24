@@ -36,6 +36,9 @@ use vg_core::{
 /// One chart of the document.
 #[derive(Clone, Debug)]
 pub struct DocChart {
+    /// Names the chart for as long as the document is open: it keeps it when charts before it
+    /// are deleted, and gets it back when its deletion is undone.
+    pub id: usize,
     pub sheet: SheetId,
     /// Where it is now and what it reads (document coordinates).
     pub chart: Chart,
@@ -52,7 +55,8 @@ impl DocChart {
 
 impl PartialEq for DocChart {
     fn eq(&self, o: &Self) -> bool {
-        self.sheet == o.sheet
+        self.id == o.id
+            && self.sheet == o.sheet
             && self.chart == o.chart
             && match (&self.file, &o.file) {
                 (None, None) => true,
@@ -78,6 +82,7 @@ impl ChartSet {
             for i in 0..sheets {
                 for c in b.sheet_charts(i) {
                     list.push(DocChart {
+                        id: list.len(),
                         sheet: SheetId(i as u32),
                         chart: c.model,
                         file: c.file,
@@ -305,6 +310,13 @@ impl ChartReader {
 }
 
 impl ChartValues for ChartReader {
+    fn text_number(&self, t: &str) -> Option<f64> {
+        if !self.coerce_text {
+            return None;
+        }
+        vg_query::parse_num(t)
+    }
+
     fn len(&self, r: &ChartRef) -> Option<u64> {
         let (_, g) = self.clip(r)?;
         if g.r1 < g.r0 || g.c1 < g.c0 {
@@ -479,6 +491,33 @@ impl Document {
         &self.charts.list
     }
 
+    /// Position in [`Self::charts`] of the chart with this [`DocChart::id`].
+    pub fn chart_index(&self, id: usize) -> Option<usize> {
+        self.charts.list.iter().position(|c| c.id == id)
+    }
+
+    /// The charts of the file as it was just saved, under the ids they had: a save writes the
+    /// charts of a sheet in order.
+    pub(crate) fn rebase_charts(&mut self, mut set: ChartSet) {
+        for i in 0..self.meta.len() {
+            let sheet = SheetId(i as u32);
+            let on = |l: &[DocChart]| l.iter().filter(|c| c.sheet == sheet).count();
+            let same = on(&self.charts.list) == on(&set.list);
+            let mut old = self.charts.list.iter().filter(|c| c.sheet == sheet);
+            for c in set.list.iter_mut().filter(|c| c.sheet == sheet) {
+                match old.next().filter(|_| same) {
+                    Some(o) => c.id = o.id,
+                    None => {
+                        c.id = self.next_chart_id;
+                        self.next_chart_id += 1;
+                    }
+                }
+            }
+        }
+        self.charts = set;
+        self.charts_gen += 1;
+    }
+
     /// Changes whenever the chart list changes (insert, delete, a row or column edit that
     /// moved charts, undo, redo, a reopen).
     pub fn charts_generation(&self) -> u64 {
@@ -617,8 +656,10 @@ impl Document {
             &mut |_, cells| first_col.push(cells[0].to_value()),
         )
         .map_err(DocError::Core)?;
+        let csv = matches!(self.kind, crate::SourceKind::Csv { .. });
         let raw = |v: &Value| -> Raw<'static> {
             match v {
+                Value::Text(t) if csv && vg_query::parse_num(t).is_some() => Raw::Number(0.0),
                 Value::Number(x) => Raw::Number(*x),
                 Value::Text(t) => Raw::Text(t.to_string().into()),
                 _ => Raw::Empty,
@@ -677,10 +718,12 @@ impl Document {
         let before = self.charts.clone();
         let mut after = before.clone();
         after.list.push(DocChart {
+            id: self.next_chart_id,
             sheet,
             chart,
             file: None,
         });
+        self.next_chart_id += 1;
         let idx = after.list.len() - 1;
         self.change_charts(before, after);
         Ok(idx)

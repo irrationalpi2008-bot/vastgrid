@@ -228,7 +228,7 @@ impl Edits {
     /// Replaces the text of `e`.
     pub fn set_text(&mut self, t: &Tree<'_>, e: El, text: &str) {
         let mut v = Vec::new();
-        crate::util::push_xml_text(&mut v, text);
+        crate::util::push_xml_text(&mut v, &crate::util::xml_chars(text));
         if t.is_empty_tag(e) {
             let name = format!("{}{}", t.prefix(e), String::from_utf8_lossy(t.name(e)));
             self.open_empty(t, e, &name, &v);

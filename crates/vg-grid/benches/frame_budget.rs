@@ -73,6 +73,7 @@ fn chart_layout(c: &mut Criterion) {
             formula: None,
             range: None,
             cache: vals.clone(),
+            edited: false,
         });
     }
     struct Nothing;

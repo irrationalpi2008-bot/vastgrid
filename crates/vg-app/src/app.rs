@@ -285,6 +285,9 @@ pub struct VastgridApp {
     /// The Edit Chart window, with the chart generation it last followed.
     pub chart_panel: Option<crate::chart_panel::ChartPanel>,
     chart_panel_gen: u64,
+    /// The cell selection while a chart is selected: when it changes, the cells are what the
+    /// user works on again.
+    chart_cells: Option<Selection>,
     /// Formula-bar text: (cell, ticket it answered, text). Kept while a refresh for the same
     /// cell is pending, cleared when the app itself changes data.
     formula: Option<(Cursor, u64, String)>,
@@ -374,6 +377,7 @@ impl VastgridApp {
             charts: Default::default(),
             chart_panel: None,
             chart_panel_gen: 0,
+            chart_cells: None,
             formula: None,
             formula_req: None,
             name_box: String::new(),
@@ -717,11 +721,36 @@ impl VastgridApp {
             return;
         };
         self.charts.sync(host, &notify);
+        // Moved by a menu, Go To, Find ... since the chart was selected.
+        self.release_chart();
         let Some(index) = self.charts.selected_index() else {
             return;
         };
         let grid_keys = ctx.memory(|m| m.focused().is_none_or(|f| f == GridView::id()));
         if self.modal_open() || self.grid.editor.is_some() || !grid_keys {
+            return;
+        }
+        // Any other key is for the cells (also one that finds the selection where it wants
+        // it): the chart lets go, so that the next Delete is theirs. Undo, redo and save work on
+        // the document.
+        let cells = ctx.input(|i| {
+            i.events.iter().any(|e| match e {
+                Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Copy => true,
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => match key {
+                    Key::Delete | Key::Backspace | Key::Escape => false,
+                    Key::Z | Key::Y | Key::S => !modifiers.command,
+                    _ => true,
+                },
+                _ => false,
+            })
+        });
+        if cells {
+            self.charts.deselect();
             return;
         }
         let (del, esc) = ctx.input_mut(|i| {
@@ -743,6 +772,23 @@ impl VastgridApp {
         }
     }
 
+    /// Either a chart is selected or the cells are: lets go of the chart when the cell
+    /// selection changed.
+    fn release_chart(&mut self) {
+        if self.charts.selected_index().is_none() {
+            self.chart_cells = None;
+            return;
+        }
+        match &self.chart_cells {
+            None => self.chart_cells = Some(self.grid.sel.clone()),
+            Some(s) if *s != self.grid.sel => {
+                self.charts.deselect();
+                self.chart_cells = None;
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Carries out what the user did to a chart.
     fn chart_action(&mut self, a: crate::chart_view::ChartAction) {
         use crate::chart_view::ChartAction as A;
@@ -753,12 +799,6 @@ impl VastgridApp {
             A::Anchor(index, to) => h.set_chart_anchor(index, to),
             A::Delete(index) => {
                 self.charts.deselect();
-                // The charts after it are renumbered; its own Edit Chart window closes.
-                match &mut self.chart_panel {
-                    Some(p) if p.index == index => self.chart_panel = None,
-                    Some(p) if p.index > index => p.index -= 1,
-                    _ => {}
-                }
                 h.delete_chart(index)
             }
             A::Edit(index) => {
@@ -944,6 +984,7 @@ impl VastgridApp {
                     self.empty_state(ui);
                 }
             });
+        self.release_chart();
         if let Some(a) = chart_action {
             self.chart_action(a);
         }
@@ -1334,16 +1375,24 @@ impl VastgridApp {
             MenuAction::SaveCsv => self.save_dialog(SaveKind::Csv, ctx),
             MenuAction::SaveXlsx => self.save_dialog(SaveKind::Xlsx, ctx),
             MenuAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            MenuAction::Cut => self.actions.push(GridAction::Cut),
+            MenuAction::Cut => {
+                self.charts.deselect();
+                self.actions.push(GridAction::Cut)
+            }
             MenuAction::Copy => self.actions.push(GridAction::Copy),
             MenuAction::Paste => {
+                self.charts.deselect();
                 ctx.memory_mut(|m| m.request_focus(GridView::id()));
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
-            MenuAction::ClearContents => self
-                .actions
-                .push(GridAction::Clear(selected_ranges(&self.grid.sel))),
+            MenuAction::ClearContents => match self.charts.selected_index() {
+                Some(id) => self.chart_action(crate::chart_view::ChartAction::Delete(id)),
+                None => self
+                    .actions
+                    .push(GridAction::Clear(selected_ranges(&self.grid.sel))),
+            },
             MenuAction::SelectAll => {
+                self.charts.deselect();
                 let shape = self.shape();
                 self.grid.sel.select_all(shape);
                 self.cancel_jump();

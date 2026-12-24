@@ -149,11 +149,12 @@ pub struct ChartData {
     pub series: Vec<SeriesData>,
 }
 
-fn raw_number(v: &Raw<'_>) -> Option<f64> {
+/// The number a cell is plotted at.
+fn raw_number(v: &Raw<'_>, src: &dyn ChartValues) -> Option<f64> {
     match v {
         Raw::Number(x) if x.is_finite() => Some(*x),
         // Excel plots text as zero; blanks, booleans and errors leave a gap.
-        Raw::Text(_) => Some(0.0),
+        Raw::Text(t) => Some(src.text_number(t).unwrap_or(0.0)),
         _ => None,
     }
 }
@@ -297,7 +298,7 @@ pub fn load_chart(
                 Some(c) => visit(c, hidden, src, cancel, &mut |i, v| {
                     if i % stride == 0 {
                         if let (Some(slot), Some(x)) =
-                            (xs.get_mut((i / stride) as usize), raw_number(v))
+                            (xs.get_mut((i / stride) as usize), raw_number(v, src))
                         {
                             *slot = x;
                         }
@@ -313,7 +314,7 @@ pub fn load_chart(
             visit(val, hidden, src, cancel, &mut |i, v| {
                 if i % stride == 0 {
                     if let (Some(slot), Some(y)) =
-                        (ys.get_mut((i / stride) as usize), raw_number(v))
+                        (ys.get_mut((i / stride) as usize), raw_number(v, src))
                     {
                         *slot = y;
                     }
@@ -327,7 +328,9 @@ pub fn load_chart(
         } else {
             let mut b = vec![Bucket::EMPTY; nb];
             visit(val, hidden, src, cancel, &mut |i, v| {
-                if let (Some(slot), Some(x)) = (b.get_mut(bucket_of(i, len, nb)), raw_number(v)) {
+                if let (Some(slot), Some(x)) =
+                    (b.get_mut(bucket_of(i, len, nb)), raw_number(v, src))
+                {
                     slot.add(i, x);
                 }
             })?;
@@ -1834,6 +1837,7 @@ mod tests {
             formula: Some("[1]S!$B$2:$B$4".into()),
             range: None,
             cache: Arc::from(vec![Value::Number(1.0), Value::Empty, Value::Number(3.0)]),
+            edited: false,
         });
         let src = Gen {
             rows: 1,

@@ -378,6 +378,8 @@ pub struct Document {
     charts: charts::ChartSet,
     /// Bumped whenever `charts` changes.
     charts_gen: u64,
+    /// The id the next new chart gets.
+    next_chart_id: usize,
     /// How many of the edits counted by `edit_gen` only changed charts.
     chart_edits: u64,
     /// Bumped whenever a sheet's sort or filter takes effect or is cleared.
@@ -525,6 +527,7 @@ impl Document {
             xlsx_row_limit: vg_core::MAX_ROWS_XLSX,
             active: SheetId(0),
             find_jobs: Vec::new(),
+            next_chart_id: chart_set.list.len(),
             charts: chart_set,
             charts_gen: 0,
             chart_edits: 0,
@@ -2373,8 +2376,7 @@ impl Document {
         warm_kept(&opened.xlsx);
         self.xlsx = opened.xlsx;
         // The saved file's charts (the ones saved, with their new parts).
-        self.charts = charts::ChartSet::of_book(self.xlsx.as_deref(), n);
-        self.charts_gen += 1;
+        self.rebase_charts(charts::ChartSet::of_book(self.xlsx.as_deref(), n));
         self.pivots = pivots::PivotSet::of_book(self.xlsx.as_deref(), n);
         self.pivots_gen += 1;
         self.undo.clear();

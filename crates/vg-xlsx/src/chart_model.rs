@@ -349,6 +349,7 @@ fn source(t: &Tree<'_>, e: El) -> Option<ChartSource> {
                     formula: None,
                     range: None,
                     cache: Arc::from(vec![Value::Text(Arc::from(t.text(c)))]),
+                    edited: false,
                 })
             }
             _ => continue,
@@ -358,6 +359,7 @@ fn source(t: &Tree<'_>, e: El) -> Option<ChartSource> {
             range: formula.as_deref().and_then(ChartRef::parse),
             formula,
             cache: Arc::from(cache.map_or_else(Vec::new, |k| points(t, k, numeric))),
+            edited: false,
         });
     }
     None

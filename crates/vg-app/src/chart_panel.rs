@@ -28,7 +28,7 @@ pub struct SeriesDraft {
 /// The window's state.
 #[derive(Clone, Debug)]
 pub struct ChartPanel {
-    /// The chart's number in the document.
+    /// The chart's id in the document.
     pub index: usize,
     /// Name of the sheet a range without one is on.
     sheet: String,
@@ -403,11 +403,13 @@ mod tests {
             formula: Some("(A!$A$1,A!$A$3)".into()),
             range: None,
             cache: vec![Value::Number(1.0), Value::Number(2.0)].into(),
+            edited: false,
         });
         c.series[0].cat = Some(ChartSource {
             formula: None,
             range: None,
             cache: (0..9).map(|i| Value::Number(i.into())).collect(),
+            edited: false,
         });
         let p = ChartPanel::new(3, c.clone(), "My data".into());
         assert_eq!(p.series[1].val, "=(A!$A$1,A!$A$3)");
