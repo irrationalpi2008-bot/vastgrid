@@ -47,6 +47,10 @@ Windows SmartScreen and macOS Gatekeeper prompts, and how to build from source.
 - **Find** with `Ctrl+F`; `Enter` jumps to the next hit.
 - **Edit** by typing into a cell or the formula bar; start with `=` for a formula. Edits stay in
   memory until you save, and `Ctrl+Z` undoes them.
+- **Charts:** select the cells to plot with their headings and pick a chart type from the
+  Insert menu (column, bar, line, area, pie, scatter). Charts float over the sheet, anchored to
+  its cells, and show the cells' current values; click one to select it and press `Delete` to
+  remove it (`Ctrl+Z` brings it back). Charts of an opened XLSX are shown and saved back.
 - **Save** as CSV (`Ctrl+S`) or as an Excel workbook from the File menu.
 
 The full shortcut table is in the
@@ -71,7 +75,12 @@ Done: find and replace, fill, insert/delete rows and columns with reference upda
 arrays and `LET`/`LAMBDA`, formula pivots with `GROUPBY` and `PIVOTBY` (totals, subtotals, sorting,
 filtering, `PERCENTOF`), defined names, Excel tables and structured references, a warning before
 an XLSX save drops unsupported content (comments, threaded comments, conditional formatting,
-data validation and hyperlinks are kept and follow inserted or deleted rows and columns), saving a
+data validation and hyperlinks are kept and follow inserted or deleted rows and columns), charts
+(column and bar, clustered and stacked, line, area, pie and scatter charts of an XLSX are kept
+unchanged on save, drawn over the grid from the cells' live values, and follow inserted or deleted
+rows and columns; a chart whose cells or data are all deleted is removed and named in the save
+warning; new charts are inserted from a selection; series of millions of points are folded so a
+frame stays within budget), saving a
 sheet of more than 1,048,576 rows as several XLSX worksheets (with a confirmation naming the split,
 and the header row repeated on every part), fallback fonts for CJK and emoji, and screen-reader support through AccessKit (VoiceOver, NVDA,
 JAWS, Orca): the grid is a table with the sheet's row and column counts, the visible cells carry
@@ -88,7 +97,12 @@ Still open:
   across the parts of a split sheet (they are reported and left out today).
 - Native macOS menu bar; colour emoji; screen-reader announcements of whole selected ranges
   (the active cell is announced, other selected cells are only marked as selected).
-- Pivot table objects (kept from XLSX, editable) and charts.
+- Pivot table objects (kept from XLSX, editable).
+- Chart editing: moving and resizing with the mouse, changing the type, series, titles and
+  formatting; drawing the file's colours and styles, combination charts (only the first chart
+  type is drawn), axis titles and the remaining chart types (radar, stock, surface and others are
+  kept but shown as a placeholder); charts while the sheet is sorted or filtered (they are hidden);
+  charts on a sheet split into several worksheets (they are not saved).
 - Code-signed and notarized builds.
 
 ## Benchmarks

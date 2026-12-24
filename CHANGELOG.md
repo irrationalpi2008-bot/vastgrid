@@ -8,6 +8,24 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- Charts. The column, bar (clustered, stacked, 100% stacked), line, area, pie and scatter charts
+  of an XLSX are read from its drawings and drawn as floating objects over the grid, anchored to
+  their cells (they scroll with the sheet, and the sheet scrolls as far as they reach), from the
+  cells' current values: a background load reads the series (formula results included) and folds
+  series of millions of points into at most 2,048 buckets (count, sum, extremes in order), and the
+  layout folds them again into pixel columns, so a frame's cost depends on the chart's size only
+  (laying out 4M-point charts stays under 4 ms). Saving as XLSX writes the file's charts back byte
+  for byte (drawing anchors, chart parts, style and colour parts); after rows or columns were
+  inserted or deleted, only their anchors and series formulas are rewritten, as for other
+  anchored objects: they move and resize with their cells, their references grow and shrink like
+  Excel's, and a chart whose cells or plotted data were all deleted is removed (undoable) and
+  listed in the save warning with the reason. Insert > Column/Bar/Line/Area/Pie/Scatter Chart
+  charts the selection the way Excel lays it out (series names from a heading row, categories or
+  X values from the first column) and writes standard chart parts that Excel and LibreOffice
+  open; a chart is selected with a click and removed with Delete. Charts that cannot be carried
+  over (chartex charts, charts with embedded workbooks or user shapes, absolute anchors, shapes
+  in the drawing) are still dropped and reported. The interop harness checks the charts with
+  openpyxl and through a LibreOffice round trip.
 - Screen-reader support through egui's AccessKit integration. The grid is published as a table
   (`Grid` with the sheet's row and column counts) of `Row`s holding `RowHeader`, `ColumnHeader`
   and `Cell` nodes; each cell has its A1 address as name, its formatted text as value, its

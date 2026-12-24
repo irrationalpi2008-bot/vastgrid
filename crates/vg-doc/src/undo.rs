@@ -56,6 +56,8 @@ pub enum Command {
     /// Row/column insert/delete: an invertible delta per touched sheet
     /// (see `crate::structure::StructureChange`).
     Structure(Arc<StructureChange>),
+    /// The chart list (before, after): a chart inserted or deleted (see `crate::charts`).
+    Charts(Arc<(crate::charts::ChartSet, crate::charts::ChartSet)>),
 }
 
 /// The whole sheet, as far as the formula engine can address it.
@@ -227,6 +229,8 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
             doc.invalidate(*sheet);
         }
         Command::Structure(change) => crate::structure::apply_change(doc, change, forward),
+        // Document-level state: swapped by `Document::after_apply`.
+        Command::Charts(_) => {}
         Command::Style { sheet, change } => {
             let Some(sh) = doc.sheet(*sheet) else { return };
             if let Ok(mut st) = sh.state.write() {

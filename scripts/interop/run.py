@@ -170,6 +170,40 @@ def norm_formula(f):
     return f[1:] if f.startswith("=") else f
 
 
+def chart_series_vals(chart):
+    """The value formula of each series of an openpyxl chart (Y values for a scatter chart)."""
+    out = []
+    for s in chart.series:
+        ref = getattr(s, "val", None) or getattr(s, "yVal", None)
+        num = getattr(ref, "numRef", None) if ref is not None else None
+        out.append(num.f if num is not None else None)
+    return out
+
+
+def check_charts(name, validator, wb, expected):
+    """Charts of each sheet, in drawing order: type and series formulas."""
+    by_sheet = {}
+    for c in expected:
+        by_sheet.setdefault(c["sheet"], []).append(c)
+    for sheet, want in by_sheet.items():
+        got = list(getattr(wb[sheet], "_charts", []))
+        if len(got) != len(want):
+            finding(name, validator, f"{sheet}: {len(got)} charts != expected {len(want)}")
+            continue
+        for i, (g, w) in enumerate(zip(got, want)):
+            if g.tagname != w["type"]:
+                finding(name, validator, f"{sheet} chart {i + 1}: type {g.tagname} != {w['type']}")
+            vals = chart_series_vals(g)
+            if vals != w["vals"]:
+                finding(name, validator, f"{sheet} chart {i + 1}: series {vals} != {w['vals']}")
+
+
+def chart_parts(path):
+    """Number of chart parts in a package."""
+    with zipfile.ZipFile(path) as z:
+        return sum(1 for n in z.namelist() if n.startswith("xl/charts/chart") and n.endswith(".xml"))
+
+
 def openpyxl_check(path, case):
     name = case["file"]
     big = case["big"]
@@ -241,6 +275,7 @@ def openpyxl_check(path, case):
                 finding(name, "openpyxl", f"comment on {cm['sheet']}!{cm['ref']} missing")
             elif c.text != cm["text"]:
                 finding(name, "openpyxl", f"comment {cm['sheet']}!{cm['ref']}: {c.text!r} != {cm['text']!r}")
+        check_charts(name, "openpyxl", wb_f, case.get("charts", []))
         for cf in case["cond_formats"]:
             ws = wb_f[cf["sheet"]]
             have = {str(r.sqref) for r in ws.conditional_formatting}
@@ -410,6 +445,13 @@ def lo_resave_check(bin_, prof, path, case, tmp, timeout, corpus_bin):
             again = None
     else:
         again = None
+    want = len(case.get("charts", []))
+    if want:
+        # LibreOffice understood every chart (it writes back the ones it read), and vastgrid
+        # keeps the charts of LibreOffice's file.
+        for label, p in (("LibreOffice re-save", lo_xlsx), ("vastgrid re-save of it", again)):
+            if p is not None and Path(p).exists() and chart_parts(p) != want:
+                finding(name, "reload", f"{label}: {chart_parts(p)} charts != expected {want}")
     if case["big"]:
         return
     for label, p in (("LibreOffice re-save", lo_xlsx), ("vastgrid re-save of it", again)):

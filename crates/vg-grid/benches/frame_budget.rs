@@ -47,5 +47,53 @@ fn frame_budget(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, frame_budget);
+/// Laying out a line chart of two 2M-point series (folded on load) in a 900 x 450 box.
+fn chart_layout(c: &mut Criterion) {
+    use vg_core::{Cancel, CellRange, Chart, ChartAnchor, ChartKind, ChartSource, Value};
+    let n = 2_000_000usize;
+    let vals: Arc<[Value]> = (0..n)
+        .map(|i| Value::Number((i as f64 / 1000.0).sin()))
+        .collect::<Vec<_>>()
+        .into();
+    let mut chart = Chart::from_range(
+        ChartKind::Line,
+        "S",
+        CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 9,
+            c1: 2,
+        },
+        false,
+        false,
+        ChartAnchor::cells(0, 0, 20, 10),
+    );
+    for s in &mut chart.series {
+        s.val = Some(ChartSource {
+            formula: None,
+            range: None,
+            cache: vals.clone(),
+        });
+    }
+    struct Nothing;
+    impl vg_core::ChartValues for Nothing {
+        fn len(&self, _: &vg_core::ChartRef) -> Option<u64> {
+            None
+        }
+        fn read(
+            &self,
+            _: &vg_core::ChartRef,
+            _: &Cancel,
+            _: &mut dyn FnMut(u64, &vg_core::Raw<'_>),
+        ) -> vg_core::Result<()> {
+            Ok(())
+        }
+    }
+    let data = vg_grid::chart::load_chart(&chart, &Nothing, &Cancel::new()).unwrap();
+    c.bench_function("chart_layout_line_2x2M", |b| {
+        b.iter(|| black_box(vg_grid::chart::layout_chart(&chart, &data, 900.0, 450.0)))
+    });
+}
+
+criterion_group!(benches, frame_budget, chart_layout);
 criterion_main!(benches);

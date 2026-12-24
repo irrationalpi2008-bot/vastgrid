@@ -2,6 +2,7 @@
 //! may define a cross-crate type. Changing a public signature here requires an "API change" PR
 //! that touches only this crate (see AGENTS.md). Zero external dependencies on purpose.
 pub mod addr;
+pub mod chart;
 pub mod coerce;
 pub mod error;
 pub mod eval;
@@ -15,6 +16,10 @@ pub mod table;
 pub mod value;
 
 pub use addr::*;
+pub use chart::{
+    AnchorMode, AnchorPoint, Chart, ChartAnchor, ChartGrouping, ChartKind, ChartLoss, ChartMove,
+    ChartRef, ChartSeries, ChartSource, ChartValues, SpanMap, EMU_PER_PX,
+};
 pub use error::{CoreError, Result};
 pub use eval::*;
 pub use grid::*;

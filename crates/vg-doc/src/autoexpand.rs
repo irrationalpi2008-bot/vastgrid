@@ -260,6 +260,7 @@ impl Document {
                     self.tables.clone(),
                     replace(&self.tables, table, nt.clone()),
                 )),
+                charts: None,
             }));
             self.apply(&cmd, true);
             self.after_apply(&cmd, true);
@@ -814,6 +815,7 @@ impl Document {
                 self.tables.clone(),
                 replace(&self.tables, g.table, nt.clone()),
             )),
+            charts: None,
         }));
         self.apply(&cmd, true);
         self.after_apply(&cmd, true);
