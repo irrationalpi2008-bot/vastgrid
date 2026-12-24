@@ -3771,12 +3771,15 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vg-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "arboard",
  "directories",
  "eframe",
  "egui",
  "egui_kittest",
+ "memmap2",
  "muda",
+ "png 0.18.1",
  "rfd",
  "tempfile",
  "vg-core",

@@ -714,6 +714,12 @@ struct Writer<'a> {
     commented: Vec<(usize, usize)>,
     /// Sheet part numbers that got a threaded-comments part.
     threaded: Vec<usize>,
+    /// Drawings with charts: (sheet part number, relationship number in that sheet, parts).
+    drawings: Vec<(usize, usize, crate::chart::DrawingOut)>,
+    /// Chart parts numbered so far.
+    chart_count: usize,
+    /// Sheets with pivot tables: (sheet part number, first free relationship number, feed).
+    pivot_sheets: Vec<(usize, usize, usize)>,
     /// The feed being written when it may hold rich text, and the feed's number of the row
     /// being written (None: write plain text, e.g. for a table header row).
     rich_feed: Option<&'a dyn SheetFeed>,
@@ -1037,6 +1043,42 @@ impl Writer<'_> {
         self.buf.extend_from_slice(
             b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>",
         );
+        // Charts: the drawing is built now, so a sheet only points at one that will exist.
+        // Written for the first part of a sheet, header row or not: the caller placed them.
+        let charts = match (self.part_no, self.keep) {
+            (1, Some(k)) => k
+                .sheets
+                .get(self.feed_idx)
+                .map_or(&[][..], |s| s.charts.as_slice()),
+            _ => &[],
+        };
+        if !charts.is_empty() {
+            let name = self
+                .sheets
+                .last()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            match crate::chart::build_drawing(charts, self.chart_count + 1) {
+                Some(d) => {
+                    if d.failed > 0 {
+                        self.warn(format!(
+                            "{} on '{name}' could not be written",
+                            if d.failed == 1 {
+                                "1 chart".to_string()
+                            } else {
+                                format!("{} charts", d.failed)
+                            }
+                        ));
+                    }
+                    self.chart_count += d.charts.len();
+                    self.buf
+                        .extend_from_slice(format!("<drawing r:id=\"rId{next_rid}\"/>").as_bytes());
+                    self.drawings.push((self.sheets.len(), next_rid, d));
+                    next_rid += 1;
+                }
+                None => self.warn(format!("the charts on '{name}' could not be written")),
+            }
+        }
         if commented {
             self.buf
                 .extend_from_slice(b"<legacyDrawing r:id=\"rId1\"/>");
@@ -1061,6 +1103,17 @@ impl Writer<'_> {
                 next_rid += 1;
             }
             self.buf.extend_from_slice(b"</tableParts>");
+        }
+        // Pivot tables are only relationships of the sheet; like charts, written for the first
+        // part of a sheet (the caller placed them).
+        let has_pivots = self.part_no == 1
+            && self
+                .keep
+                .and_then(|k| k.sheets.get(self.feed_idx))
+                .is_some_and(|s| !s.pivots.is_empty());
+        if has_pivots {
+            self.pivot_sheets
+                .push((self.sheets.len(), next_rid, self.feed_idx));
         }
         self.buf.extend_from_slice(b"</worksheet>");
         self.flush()
@@ -1649,6 +1702,9 @@ fn write_inner(
         keep: book.keep,
         commented: Vec::new(),
         threaded: Vec::new(),
+        drawings: Vec::new(),
+        chart_count: 0,
+        pivot_sheets: Vec::new(),
         rich_feed: None,
         rich_row: None,
     };
@@ -1793,6 +1849,78 @@ fn write_inner(
         w.commented.push((n, feed));
     }
 
+    // Drawings with their charts (and the charts' style and colour parts).
+    let drawings = std::mem::take(&mut w.drawings);
+    let mut chart_types: Vec<(String, String)> = Vec::new();
+    for (d, (sheet, rid, out)) in drawings.iter().enumerate() {
+        let d = d + 1;
+        w.small(&format!("xl/drawings/drawing{d}.xml"), &out.xml)?;
+        let mut rels = String::new();
+        for (id, no) in &out.rels {
+            let mut a = Vec::new();
+            push_xml_attr(&mut a, id);
+            rels.push_str(&format!(
+                "<Relationship Id=\"{}\" Type=\"{NS_R}/chart\" Target=\"../charts/chart{no}.xml\"/>",
+                String::from_utf8_lossy(&a)
+            ));
+        }
+        w.small(
+            &format!("xl/drawings/_rels/drawing{d}.xml.rels"),
+            format!("{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}</Relationships>").as_bytes(),
+        )?;
+        for c in &out.charts {
+            let no = c.no;
+            w.small(&format!("xl/charts/chart{no}.xml"), &c.xml)?;
+            if c.extras.is_empty() {
+                continue;
+            }
+            let mut rels = String::new();
+            for (j, e) in c.extras.iter().enumerate() {
+                let name = crate::chart::extra_name(e, no, j, &c.extras);
+                w.small(&format!("xl/charts/{name}"), &e.xml)?;
+                let (mut id, mut typ, mut tgt) = (Vec::new(), Vec::new(), Vec::new());
+                push_xml_attr(&mut id, &e.rid);
+                push_xml_attr(&mut typ, &e.rel_type);
+                push_xml_attr(&mut tgt, &name);
+                rels.push_str(&format!(
+                    "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"/>",
+                    String::from_utf8_lossy(&id),
+                    String::from_utf8_lossy(&typ),
+                    String::from_utf8_lossy(&tgt)
+                ));
+                chart_types.push((format!("/xl/charts/{name}"), e.content_type.clone()));
+            }
+            w.small(
+                &format!("xl/charts/_rels/chart{no}.xml.rels"),
+                format!("{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}</Relationships>").as_bytes(),
+            )?;
+        }
+        sheet_rels.entry(*sheet).or_default().push_str(&format!(
+            "<Relationship Id=\"rId{rid}\" Type=\"{NS_R}/drawing\" Target=\"../drawings/drawing{d}.xml\"/>"
+        ));
+    }
+
+    // Pivot tables with their caches.
+    let pivot_lists: Vec<(usize, usize, &[crate::SheetPivot])> = w
+        .pivot_sheets
+        .iter()
+        .filter_map(|(n, rid, feed)| {
+            book.keep
+                .and_then(|k| k.sheets.get(*feed))
+                .map(|s| (*n, *rid, s.pivots.as_slice()))
+        })
+        .collect();
+    let pivots = crate::pivot::build_pivots(&pivot_lists);
+    for name in &pivots.failed {
+        w.warn(format!("pivot table '{name}' could not be written"));
+    }
+    for (path, bytes) in &pivots.files {
+        w.small(path, bytes)?;
+    }
+    for (sheet, rel) in &pivots.sheet_rels {
+        sheet_rels.entry(*sheet).or_default().push_str(rel);
+    }
+
     // Workbook.
     let mut wb = Vec::with_capacity(1024);
     wb.extend_from_slice(XML_DECL.as_bytes());
@@ -1904,7 +2032,19 @@ fn write_inner(
     if opts.full_calc_on_load {
         wb.extend_from_slice(b" fullCalcOnLoad=\"1\"");
     }
-    wb.extend_from_slice(b"/></workbook>");
+    wb.extend_from_slice(b"/>");
+    // CT_Workbook: calcPr, oleSize, customWorkbookViews, pivotCaches, ...
+    let pivot_rid = |k: usize| link_base + links.len() + k;
+    if pivots.caches > 0 {
+        wb.extend_from_slice(b"<pivotCaches>");
+        for k in 1..=pivots.caches {
+            wb.extend_from_slice(
+                format!("<pivotCache cacheId=\"{k}\" r:id=\"rId{}\"/>", pivot_rid(k)).as_bytes(),
+            );
+        }
+        wb.extend_from_slice(b"</pivotCaches>");
+    }
+    wb.extend_from_slice(b"</workbook>");
     w.small("xl/workbook.xml", &wb)?;
 
     let n = w.sheets.len();
@@ -1990,6 +2130,12 @@ fn write_inner(
             link_base + links.len()
         ));
     }
+    for k in 1..=pivots.caches {
+        rels.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"{NS_R}/pivotCacheDefinition\" Target=\"pivotCache/pivotCacheDefinition{k}.xml\"/>",
+            pivot_rid(k)
+        ));
+    }
     rels.push_str("</Relationships>");
     w.small("xl/_rels/workbook.xml.rels", rels.as_bytes())?;
 
@@ -2026,6 +2172,35 @@ fn write_inner(
     }
     for (_, _, id, _) in &parts {
         ct.push_str(&format!("<Override PartName=\"/xl/tables/table{id}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"));
+    }
+    for (d, (_, _, out)) in drawings.iter().enumerate() {
+        ct.push_str(&format!(
+            "<Override PartName=\"/xl/drawings/drawing{}.xml\" ContentType=\"{}\"/>",
+            d + 1,
+            crate::chart::CT_DRAWING
+        ));
+        for c in &out.charts {
+            ct.push_str(&format!(
+                "<Override PartName=\"/xl/charts/chart{}.xml\" ContentType=\"{}\"/>",
+                c.no,
+                crate::chart::CT_CHART
+            ));
+        }
+    }
+    for (name, typ) in &chart_types {
+        let (mut n, mut t) = (Vec::new(), Vec::new());
+        push_xml_attr(&mut n, name);
+        push_xml_attr(&mut t, typ);
+        ct.push_str(&format!(
+            "<Override PartName=\"{}\" ContentType=\"{}\"/>",
+            String::from_utf8_lossy(&n),
+            String::from_utf8_lossy(&t)
+        ));
+    }
+    for (name, typ) in &pivots.types {
+        ct.push_str(&format!(
+            "<Override PartName=\"{name}\" ContentType=\"{typ}\"/>"
+        ));
     }
     ct.push_str("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>");
     ct.push_str("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>");

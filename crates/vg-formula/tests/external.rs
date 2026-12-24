@@ -172,6 +172,7 @@ fn parses_into_a_dedicated_node() {
         ExtRef {
             book: ExtBook::Index(1),
             sheet: Some("Sheet1".into()),
+            sheet_end: None,
             target: ExtTarget::Ref(RefKind::Cell {
                 row: ax(0, false),
                 col: ax(0, false)
@@ -505,31 +506,108 @@ fn whole_column_reads_of_a_hostile_cache_are_bounded_and_reused() {
 }
 
 #[test]
-fn sheet_ranges_into_another_workbook_are_not_supported() {
-    // Quoted and unquoted, with the book by number or by file: never a 3D reference, never
-    // a sheet literally named "Sheet1:Sheet3" or "[1]A".
+fn sheet_ranges_into_another_workbook_parse_and_round_trip() {
     for f in [
-        "'[1]Sheet1:Sheet3'!A1",
         "[1]Sheet1:Sheet3!A1",
         "[1]Sheet1:Sheet3!A1:B2",
+        "'[1]Jan 2024:Mar 2024'!A1",
         "'[1]A:B'!X1",
         "SUM('[1]Sheet1:Sheet3'!A1:B2)",
         "'C:\\d\\[Book2.xlsx]Sheet1:Sheet3'!A1:B2",
         "[Book2.xlsx]Sheet1:Sheet3!A1",
     ] {
-        let e = parse(f, &ctx());
-        assert!(e.is_err(), "{f}: {e:?}");
+        let e = parse(f, &ctx()).unwrap_or_else(|m| panic!("{f}: {m:?}"));
+        let Expr::External(x) = &e else {
+            // Inside a call.
+            assert!(!vg_formula::external_refs(&e).is_empty(), "{f}");
+            continue;
+        };
+        assert!(x.sheet_end.is_some(), "{f}");
     }
-    // They are reported as unsupported, so a stored formula keeps its cached value.
-    let p = Prov::default();
-    let e = eng(&[book("Book2.xlsx")]);
+    assert_eq!(rt("[1]Sheet1:Sheet3!$A$1:B2"), "[1]Sheet1:Sheet3!$A$1:B2");
+    assert_eq!(rt("'[1]Jan 2024:Mar 2024'!A1"), "'[1]Jan 2024:Mar 2024'!A1");
+    assert_eq!(rt("'[1]Jan 2024:Mar'!A1"), "'[1]Jan 2024:Mar'!A1");
+    let Expr::External(x) = parse("'[1]Jan 2024:Mar 2024'!A1", &ctx()).unwrap() else {
+        panic!("not external")
+    };
+    assert_eq!(x.sheet.as_deref(), Some("Jan 2024"));
+    assert_eq!(x.sheet_end.as_deref(), Some("Mar 2024"));
+    // A broken range of sheets is still a syntax error.
+    for f in ["'[1]:B'!A1", "'[1]A:'!A1", "'[1]A:B:C'!A1"] {
+        assert!(parse(f, &ctx()).is_err(), "{f}");
+    }
+    // A name given by file shows as the file; the 3D prefix keeps both sheets.
+    let books = [book("Book2.xlsx")];
     assert_eq!(
-        e.unsupported(&p, "'[1]Sheet1:Sheet3'!A1"),
-        Some(Unsupported::Syntax)
+        vg_formula::display_external("SUM('[1]Sheet1:My Sheet'!A1)", &books),
+        "SUM('[Book2.xlsx]Sheet1:My Sheet'!A1)"
     );
     assert_eq!(
-        e.unsupported(&p, "[1]Sheet1:Sheet3!A1"),
-        Some(Unsupported::Syntax)
+        vg_formula::resolve_external_books("SUM('[Book2.xlsx]Sheet1:My Sheet'!A1)", &books)
+            .unwrap(),
+        "SUM('[1]Sheet1:My Sheet'!A1)"
+    );
+}
+
+#[test]
+fn sheet_ranges_into_another_workbook_evaluate_from_the_cache() {
+    let p = Prov::default();
+    let mut e = eng(&[book("Book2.xlsx")]);
+    // Sheet1: A1 = 10, A2 = 20, B1 = "x", B2 = 5; 'My Sheet'!A1 = 7.
+    let mut ev = |a1: &str, f: &str| eval(&mut e, &p, a1, f);
+    assert_eq!(ev("C1", "SUM('[1]Sheet1:My Sheet'!A1)"), n(17.0));
+    // Either way round.
+    assert_eq!(ev("C2", "SUM('[1]My Sheet:Sheet1'!A1)"), n(17.0));
+    assert_eq!(ev("C3", "SUM('[1]Sheet1:My Sheet'!A1:B2)"), n(42.0));
+    assert_eq!(ev("C4", "COUNT('[1]Sheet1:My Sheet'!A1:B2)"), n(4.0));
+    assert_eq!(ev("C5", "MAX('[1]Sheet1:My Sheet'!A1:B2)"), n(20.0));
+    // A one-sheet span is the sheet; text in a range is ignored as in any range.
+    assert_eq!(ev("C6", "SUM('[1]Sheet1:Sheet1'!A1:B1)"), n(10.0));
+    // Mixed with ordinary arguments.
+    assert_eq!(ev("C7", "SUM('[1]Sheet1:My Sheet'!A1,1)"), n(18.0));
+    // Unknown sheet or book, and functions that do not take 3D references.
+    assert_eq!(
+        ev("C8", "SUM('[1]Sheet1:Nope'!A1)"),
+        Value::Error(ErrorKind::Ref)
+    );
+    assert_eq!(
+        ev("C9", "SUM('[2]Sheet1:My Sheet'!A1)"),
+        Value::Error(ErrorKind::Ref)
+    );
+    assert_eq!(
+        ev("C10", "'[1]Sheet1:My Sheet'!A1+1"),
+        Value::Error(ErrorKind::Value)
+    );
+    assert_eq!(
+        ev("C11", "ROWS('[1]Sheet1:My Sheet'!A1:B2)"),
+        Value::Error(ErrorKind::Value)
+    );
+}
+
+#[test]
+fn sheet_ranges_into_another_workbook_follow_a_refreshed_cache() {
+    let p = Prov::default();
+    let mut e = eng(&[book("Book2.xlsx")]);
+    assert_eq!(
+        eval(&mut e, &p, "C1", "SUM('[1]Sheet1:My Sheet'!A1)"),
+        n(17.0)
+    );
+    let mut b = book("Book2.xlsx");
+    b.sheets[1].cells = vec![(0, 0, n(100.0))];
+    e.set_externals(&[b]);
+    recalc(&mut e, &p);
+    assert_eq!(e.value(S, at("C1")).unwrap(), n(110.0));
+}
+
+#[test]
+fn sheet_ranges_into_another_workbook_are_supported_by_the_engine() {
+    let p = Prov::default();
+    let e = eng(&[book("Book2.xlsx")]);
+    assert_eq!(e.unsupported(&p, "SUM('[1]Sheet1:My Sheet'!A1)"), None);
+    // A book the file does not have is still unsupported.
+    assert_eq!(
+        e.unsupported(&p, "SUM('[3]Sheet1:My Sheet'!A1)"),
+        Some(Unsupported::Reference)
     );
     // Local 3D references and external references around them are unaffected.
     for (f, three_d) in [
@@ -657,4 +735,39 @@ fn whole_axis_reads_of_a_big_cache_do_not_rescan_it_per_evaluation() {
     );
     // Rows too.
     assert_eq!(eval(&mut e, &p, "D1", "SUM([1]Sheet1!1:3)"), n(9.0));
+}
+
+#[test]
+fn stacking_functions_take_every_sheet_of_an_external_3d_reference() {
+    let p = Prov::default();
+    let mut e = eng(&[book("Book2.xlsx")]);
+    // Sheet1!A1 = 10 and 'My Sheet'!A1 = 7: two rows, as for a local 3D reference.
+    assert_eq!(
+        eval(&mut e, &p, "C1", "ROWS(VSTACK('[1]Sheet1:My Sheet'!A1))"),
+        n(2.0)
+    );
+    assert_eq!(
+        eval(&mut e, &p, "C2", "SUM(VSTACK('[1]Sheet1:My Sheet'!A1))"),
+        n(17.0)
+    );
+    assert_eq!(
+        eval(&mut e, &p, "C3", "COLUMNS(HSTACK('[1]Sheet1:My Sheet'!A1))"),
+        n(2.0)
+    );
+}
+
+#[test]
+fn a_spilling_vstack_of_an_external_3d_reference_stacks_every_sheet() {
+    let p = Prov::default();
+    let mut e = eng(&[book("Book2.xlsx")]);
+    assert_eq!(
+        eval(&mut e, &p, "E1", "VSTACK('[1]Sheet1:My Sheet'!A1)"),
+        n(10.0)
+    );
+    assert_eq!(e.value(S, at("E2")).unwrap(), n(7.0));
+    assert_eq!(
+        eval(&mut e, &p, "G1", "HSTACK('[1]Sheet1:My Sheet'!A1:A2)"),
+        n(10.0)
+    );
+    assert_eq!(e.value(S, at("H1")).unwrap(), n(7.0));
 }

@@ -17,6 +17,8 @@ pub enum LinksOutcome {
     ChangeSource(usize),
     /// Replace the formulas reading this link with their values.
     Break(usize),
+    /// Drop the links nothing reads any more.
+    RemoveUnused,
 }
 
 /// Dialog state.
@@ -153,6 +155,12 @@ impl LinksDialog {
             if brk.clicked() {
                 self.confirm_break = sel;
             }
+            let unused = ui
+                .add_enabled(!self.rows.is_empty(), egui::Button::new("Remove Unused"))
+                .on_hover_text("Drop the links no formula or defined name reads any more");
+            if unused.clicked() {
+                out = LinksOutcome::RemoveUnused;
+            }
         });
         if let Some(i) = self.confirm_network.filter(|i| Some(*i) == sel) {
             ui.add_space(4.0);
@@ -196,7 +204,10 @@ impl LinksDialog {
             });
         }
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("Update Values and Change Source cannot be undone.").weak());
+        ui.label(
+            egui::RichText::new("Update Values, Change Source and Remove Unused cannot be undone.")
+                .weak(),
+        );
         ui.add_space(6.0);
         if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
             out = LinksOutcome::Close;

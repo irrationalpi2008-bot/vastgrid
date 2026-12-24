@@ -47,6 +47,16 @@ Windows SmartScreen and macOS Gatekeeper prompts, and how to build from source.
 - **Find** with `Ctrl+F`; `Enter` jumps to the next hit.
 - **Edit** by typing into a cell or the formula bar; start with `=` for a formula. Edits stay in
   memory until you save, and `Ctrl+Z` undoes them.
+- **Charts:** select the cells to plot with their headings and pick a chart type from the
+  Insert menu (column, bar, line, area, pie, scatter). Charts float over the sheet, anchored to
+  its cells, and show the cells' current values; click one to select it and press `Delete` to
+  remove it (`Ctrl+Z` brings it back). Charts of an opened XLSX are shown and saved back.
+- **PivotTables:** select the data with its heading row (or one cell of an Excel table, or one cell
+  to use the whole sheet) and choose Insert > PivotTable…. In the field list, put fields on rows,
+  columns or report filters and tick the ones to summarise (Sum, Count, Average, Min or Max), then
+  Create: the summary is computed in the background, even over a multi-gigabyte CSV, and written on
+  a new sheet or at the active cell. Change the layout and Apply again, or use Data > Refresh
+  PivotTable after the data changed. Pivot tables of an opened XLSX are kept and saved back.
 - **Save** as CSV (`Ctrl+S`) or as an Excel workbook from the File menu.
 
 The full shortcut table is in the
@@ -59,8 +69,10 @@ Excel's behaviour is the specification: operator precedence and coercion, error 
 ECMA-376 number formats, and about 430 worksheet functions. Cases that have not yet been confirmed against a
 real Excel are marked `unverified` in the test corpus. Dynamic arrays (spill), `LET`/`LAMBDA`,
 `GROUPBY`/`PIVOTBY` (with `PERCENTOF`), defined names, Excel tables with structured references,
-3D references (`SUM(Sheet1:Sheet3!A1)`) and external-workbook references (calculated from the
-values cached in the file, refreshed on request with Data > Edit Links) are supported. Not supported: `GETPIVOTDATA`,
+3D references (`SUM(Sheet1:Sheet3!A1)`) and external-workbook references, 3D ones included
+(`SUM([Book.xlsx]Jan:Mar!A1)`; calculated from the values cached in the file, refreshed on request
+with Data > Edit Links) are supported. A save drops the links no formula or defined name reads any
+more (Edit Links > Remove Unused does it at once). Not supported: `GETPIVOTDATA`,
 `WEBSERVICE`, `IMAGE` and the `CUBE*` functions.
 
 ## Roadmap
@@ -69,21 +81,46 @@ Done: find and replace, fill, insert/delete rows and columns with reference upda
 arrays and `LET`/`LAMBDA`, formula pivots with `GROUPBY` and `PIVOTBY` (totals, subtotals, sorting,
 filtering, `PERCENTOF`), defined names, Excel tables and structured references, a warning before
 an XLSX save drops unsupported content (comments, threaded comments, conditional formatting,
-data validation and hyperlinks are kept and follow inserted or deleted rows and columns), saving a
+data validation and hyperlinks are kept and follow inserted or deleted rows and columns), charts
+(column and bar, clustered and stacked, line, area, pie and scatter charts of an XLSX are kept
+unchanged on save, drawn over the grid from the cells' live values, and follow inserted or deleted
+rows and columns; a chart whose cells or data are all deleted is removed and named in the save
+warning; new charts are inserted from a selection; series of millions of points are folded so a
+frame stays within budget), pivot tables (those of an XLSX are kept on save with their caches and
+records, follow inserted or deleted rows and columns, and are removed and named in the save
+warning when an edit cuts through one or through its source's columns; new ones are inserted from
+a range, a table or a CSV, with rows, columns, report filters and Sum/Count/Average/Min/Max values,
+computed in one streaming background pass, refreshed on request, and saved as pivot parts that
+Excel and LibreOffice open), saving a
 sheet of more than 1,048,576 rows as several XLSX worksheets (with a confirmation naming the split,
-and the header row repeated on every part), and fallback fonts for CJK and emoji.
+and the header row repeated on every part), fallback fonts for CJK and emoji (emoji in colour where the system has a colour emoji font: Noto Color Emoji on Linux, Apple Color Emoji on macOS), and screen-reader support through AccessKit (VoiceOver, NVDA,
+JAWS, Orca): the grid is a table with the sheet's row and column counts, the visible cells carry
+their address, formatted value and selection state, the active cell also announces its formula,
+and column and row headers, the name box, formula bar, sheet tabs and dialogs are labelled. Only
+the visible cells publish nodes, so a sheet of millions of rows costs no more than a small one.
 
 Still open:
-- Removing links that no formula reads any more; external 3D references (`[1]Sheet1:Sheet3!A1`).
 - Keeping more of an XLSX on save: extended (x14) conditional-format and validation rules,
   conditional-format and validation formulas that refer to other sheets across row or column
   edits, comments after a sort or filter export.
 - Rejoining the worksheets of a split save when the file is reopened (each part opens as its own
   sheet); keeping formula references, defined names, comments and conditional formats correct
   across the parts of a split sheet (they are reported and left out today).
-- Better screen-reader support; colour emoji.
-- Pivot table objects (kept from XLSX, editable) and charts.
-- Code-signed and notarized builds.
+- Colour emoji on Windows (Segoe UI Emoji is a layered COLR font, drawn in
+  one colour there) and joined ZWJ/flag/skin-tone glyphs (they are drawn as their parts); screen-reader announcements of whole selected ranges
+  (the active cell is announced, other selected cells are only marked as selected).
+- Pivot tables, phase 2: compact and outline layouts, subtotals, sorting by value, grouping of
+  dates and numbers, calculated fields, "show values as", more summary functions (a file pivot that
+  uses them is kept but cannot be changed or refreshed), slicers, `GETPIVOTDATA`, number formats
+  of the value fields, refresh when the file opens; pivots on a sorted or filtered sheet and on a
+  sheet split into several worksheets (they are not saved).
+- Chart editing: moving and resizing with the mouse, changing the type, series, titles and
+  formatting; drawing the file's colours and styles, combination charts (only the first chart
+  type is drawn), axis titles and the remaining chart types (radar, stock, surface and others are
+  kept but shown as a placeholder); charts while the sheet is sorted or filtered (they are hidden);
+  charts on a sheet split into several worksheets (they are not saved).
+- Code-signed and notarized builds: the release workflow supports them, but they stay off until
+  the maintainer adds certificates (see [Code signing](signing.md)).
 
 ## Benchmarks
 
@@ -94,7 +131,8 @@ results are in the README's
 ## For contributors and maintainers
 
 - [Contributing guide](https://github.com/irrationalpi2008-bot/vastgrid/blob/main/CONTRIBUTING.md)
-- [Releasing and code signing](releasing.md)
+- [Releasing](releasing.md)
+- [Code signing and notarization](signing.md)
 - [Changelog](https://github.com/irrationalpi2008-bot/vastgrid/blob/main/CHANGELOG.md)
 
 vastgrid is licensed under MIT OR Apache-2.0. It is not affiliated with Microsoft; "Excel" is used

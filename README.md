@@ -141,7 +141,9 @@ What works today on `main`:
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 
-**Known gaps** (see the [roadmap](docs/index.md#roadmap)): no charts or pivot tables;
+**Known gaps** (see the [roadmap](docs/index.md#roadmap)): charts can be inserted, shown, deleted
+and saved but not yet edited; pivot tables are laid out in tabular form only, without subtotals,
+grouping, calculated fields or "show values as";
 external-workbook references (`[1]Sheet1!A1`) calculate from the values cached in the file and are
 refreshed only on request (Data > Edit Links); `GETPIVOTDATA`, `WEBSERVICE`,
 `IMAGE` and the `CUBE*` functions are not supported. Saving an opened XLSX as XLSX carries over
@@ -154,8 +156,9 @@ the save warning: comments of deleted cells, conditional-format rules whose area
 that refer to another sheet or read a deleted cell, and data validations whose formulas refer to cells. Extended conditional-format rules
 (x14 data-bar/icon-set extras) and notes that hold form controls are not kept. A table keeps its
 name, range, columns, formulas, totals row, filter buttons, filter and sort state, style and column
-formatting (filter settings of a deleted column are dropped, and the save warning says so). Charts,
-drawings, images, pivot tables, macros, embedded objects, slicers and the like are dropped, and a
+formatting (filter settings of a deleted column are dropped, and the save warning says so). Charts
+and pivot tables are kept and follow inserted or deleted rows and columns. Other
+drawings, images, macros, embedded objects, slicers and the like are dropped, and a
 warning lists each of them (per sheet where it applies) in the save confirmation before the file
 is written. Files written by vastgrid have not yet been opened in a real Excel. A sheet with more
 than 1,048,576 rows is saved as XLSX in several worksheets (`Name`, `Name (2)`, ... within Excel's
@@ -164,8 +167,7 @@ on top when the CSV was opened with a header row); the save dialog names the spl
 on such a sheet are reported because their references cannot stay right across worksheets (so are
 formulas of other sheets that refer into it; its comments, conditional formats, validations,
 hyperlinks, tables that do not fit the first worksheet and defined names that reach past it are not
-saved, and the dialog lists them), and a reopened file shows the parts as separate sheets (they are not rejoined); no native macOS menu bar, partial screen-reader
-support; CJK and emoji text is drawn with fonts found on the system (no colour emoji, weak
+saved, and the dialog lists them), and a reopened file shows the parts as separate sheets (they are not rejoined); no native macOS menu bar; screen readers announce the active cell but not whole selected ranges; CJK and emoji text is drawn with fonts found on the system (colour emoji only where a colour-bitmap emoji font is installed, i.e. Linux and macOS; weak
 shaping of complex scripts).
 
 **Limits worth knowing**

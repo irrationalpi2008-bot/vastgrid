@@ -265,6 +265,10 @@ pub struct VastgridApp {
     goto: Option<(String, bool)>,
     filter: Option<FilterDialog>,
     sort: Option<SortDialog>,
+    /// Insert > PivotTable: the field list.
+    pub pivot: Option<crate::pivot_panel::PivotPanel>,
+    /// A pivot being computed in the background (from the field list, or a refresh).
+    pivot_run: Option<PivotRun>,
     /// The Edit Links dialog.
     links: Option<LinksDialog>,
     insdel: Option<InsDelDialog>,
@@ -276,6 +280,8 @@ pub struct VastgridApp {
     summary_for: Option<u64>,
     toasts: Vec<Toast>,
     actions: Vec<GridAction>,
+    /// Charts of the active sheet, floating over the grid.
+    pub charts: crate::chart_view::ChartLayer,
     /// Formula-bar text: (cell, ticket it answered, text). Kept while a refresh for the same
     /// cell is pending, cleared when the app itself changes data.
     formula: Option<(Cursor, u64, String)>,
@@ -284,6 +290,8 @@ pub struct VastgridApp {
     name_box: String,
     /// The formula bar's text field while not editing (reused, refilled on change).
     formula_buf: String,
+    /// Colour emoji over the formula bar's text.
+    bar_emoji: crate::emoji::EmojiLayer,
     cut: Option<Cut>,
     /// The Paste Special dialog.
     paste_special: Option<PasteSpecialDialog>,
@@ -350,6 +358,8 @@ impl VastgridApp {
             goto: None,
             filter: None,
             sort: None,
+            pivot: None,
+            pivot_run: None,
             links: None,
             insdel: None,
             recent_checked: false,
@@ -358,10 +368,12 @@ impl VastgridApp {
             summary_for: None,
             toasts: Vec::new(),
             actions: Vec::new(),
+            charts: Default::default(),
             formula: None,
             formula_req: None,
             name_box: String::new(),
             formula_buf: String::new(),
+            bar_emoji: Default::default(),
             cut: None,
             paste_special: None,
             format: FormatUi::default(),
@@ -517,6 +529,10 @@ impl VastgridApp {
         self.goto = None;
         self.filter = None;
         self.sort = None;
+        self.pivot = None;
+        if let Some(r) = self.pivot_run.take() {
+            r.job.cancel();
+        }
         self.insdel = None;
         self.confirm_open = None;
         self.paste_special = None;
@@ -531,6 +547,7 @@ impl VastgridApp {
         self.seeker = Some(EdgeSeeker::new(host.grid(), host.edge_fn(), notify));
         self.jump_since = None;
         self.host = Some(host);
+        self.charts.reset();
         self.grid.reset();
         self.find.reset_hits();
         self.find.note = None;
@@ -683,6 +700,61 @@ impl VastgridApp {
 
     /// A dialog that owns the keyboard is open (Go To, Filter, Sort, Insert/Delete, a
     /// confirmation): global shortcuts and grid keys wait until it closes.
+    /// Keeps the chart layer in step with the document; Delete removes the selected chart and
+    /// Esc deselects it (before the grid sees those keys).
+    fn chart_keys(&mut self, ctx: &Context) {
+        let notify: Arc<dyn Notifier> = self.notifier(ctx);
+        let Some(host) = self.host.as_deref() else {
+            return;
+        };
+        self.charts.sync(host, &notify);
+        let Some(index) = self.charts.selected_index() else {
+            return;
+        };
+        let grid_keys = ctx.memory(|m| m.focused().is_none_or(|f| f == GridView::id()));
+        if self.modal_open() || self.grid.editor.is_some() || !grid_keys {
+            return;
+        }
+        let (del, esc) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Delete)
+                    || i.consume_key(Modifiers::NONE, Key::Backspace),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if esc {
+            self.charts.deselect();
+        }
+        if del {
+            self.charts.deselect();
+            if let Some(h) = self.host.as_mut() {
+                if let Err(e) = h.delete_chart(index) {
+                    self.toast(e, true);
+                }
+            }
+        }
+    }
+
+    /// Insert > chart: a chart of `kind` over the selected cells.
+    fn insert_chart(&mut self, kind: vg_core::ChartKind) {
+        let Some(range) = selected_ranges(&self.grid.sel).into_iter().next() else {
+            return;
+        };
+        if range.rows() == 1 && range.cols() == 1 {
+            self.toast(
+                "Select the cells to chart first (with their headings)",
+                true,
+            );
+            return;
+        }
+        let Some(h) = self.host.as_mut() else {
+            return;
+        };
+        if let Err(e) = h.insert_chart(kind, range) {
+            self.toast(e, true);
+        }
+    }
+
     fn modal_open(&self) -> bool {
         self.goto.is_some()
             || self.filter.is_some()
@@ -759,12 +831,24 @@ impl VastgridApp {
         if self.stats.is_some() {
             self.stats_panel(ctx, &pal);
         }
+        self.chart_keys(ctx);
+        let view_active = self.host.as_ref().is_some_and(|h| h.view_active());
+        self.grid.extent = if view_active {
+            (0, 0)
+        } else {
+            self.charts.extent()
+        };
+        let dark = ctx.style().visuals.dark_mode;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(pal.bg))
             .show(ctx, |ui| {
                 if let Some(svc) = &self.svc {
                     let rect = ui.available_rect_before_wrap();
+                    if let Some((c, _, text)) = &self.formula {
+                        self.grid.set_active_formula(*c, text);
+                    }
                     self.grid.show(ui, rect, svc, &pal, &mut self.actions);
+                    self.charts.show(ui, &self.grid, view_active, dark);
                 } else {
                     self.empty_state(ui);
                 }
@@ -1916,6 +2000,38 @@ impl VastgridApp {
                         self.run_command(cmd, ctx);
                     }
                 });
+                ui.menu_button("Insert", |ui| {
+                    let can = self
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.supports(EditOp::Charts));
+                    let mut run = None;
+                    for (kind, text) in [
+                        (vg_core::ChartKind::Column, "Column Chart"),
+                        (vg_core::ChartKind::Bar, "Bar Chart"),
+                        (vg_core::ChartKind::Line, "Line Chart"),
+                        (vg_core::ChartKind::Area, "Area Chart"),
+                        (vg_core::ChartKind::Pie, "Pie Chart"),
+                        (vg_core::ChartKind::Scatter, "Scatter Chart"),
+                    ] {
+                        if item(ui, can, text, "") {
+                            run = Some(kind);
+                        }
+                    }
+                    if let Some(kind) = run {
+                        ui.close_menu();
+                        self.insert_chart(kind);
+                    }
+                    ui.separator();
+                    let can = self
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.supports(EditOp::Pivots));
+                    if item(ui, can, "PivotTable…", "") {
+                        ui.close_menu();
+                        self.open_pivot();
+                    }
+                });
                 ui.menu_button("Data", |ui| {
                     if item(ui, has_doc, "Sort…", "") {
                         ui.close_menu();
@@ -1929,6 +2045,24 @@ impl VastgridApp {
                     if item(ui, active, "Clear sort/filter", "") {
                         ui.close_menu();
                         self.run_menu_action(MenuAction::ClearSortFilter, ctx);
+                    }
+                    ui.separator();
+                    let cell = self.grid.sel.active_cell();
+                    let in_pivot = self.host.as_ref().is_some_and(|h| {
+                        h.pivot_at(CellRef {
+                            row: cell.row,
+                            col: cell.col,
+                        })
+                        .is_some()
+                    });
+                    if item(
+                        ui,
+                        in_pivot && self.pivot_run.is_none(),
+                        "Refresh PivotTable",
+                        "",
+                    ) {
+                        ui.close_menu();
+                        self.refresh_pivot();
                     }
                     ui.separator();
                     if item(ui, has_doc, "Edit Links…", "") {
@@ -2047,6 +2181,7 @@ impl VastgridApp {
         let name_box_for = &mut self.name_box_for;
         let editor = &mut self.grid.editor;
         let formula_buf = &mut self.formula_buf;
+        let bar_emoji = &mut self.bar_emoji;
         let fresh_formula = self
             .formula
             .as_ref()
@@ -2061,6 +2196,7 @@ impl VastgridApp {
                         .desired_width(110.0)
                         .font(egui::TextStyle::Monospace),
                 );
+                crate::a11y::set_label(ctx, r.id, "Name box");
                 r.clone()
                     .on_hover_text("Name box: type a cell like B12 and press Enter");
                 if r.lost_focus() {
@@ -2085,7 +2221,10 @@ impl VastgridApp {
                 }
                 match editor {
                     Some(ed) => {
-                        ui.add(field(&mut ed.text, bar_id, width));
+                        let out = field(&mut ed.text, bar_id, width).show(ui);
+                        bar_emoji.paint(ui.painter(), &out.galley, out.galley_pos);
+                        let r = out.response;
+                        crate::a11y::set_label(ctx, r.id, "Formula bar");
                     }
                     None => {
                         // A reused buffer, refilled only when the text changes (no per-frame
@@ -2097,7 +2236,12 @@ impl VastgridApp {
                             formula_buf.clear();
                             formula_buf.push_str(fresh);
                         }
-                        let r = ui.add_enabled(ready, field(formula_buf, bar_id, width));
+                        let out = ui
+                            .add_enabled_ui(ready, |ui| field(formula_buf, bar_id, width).show(ui))
+                            .inner;
+                        bar_emoji.paint(ui.painter(), &out.galley, out.galley_pos);
+                        let r = out.response;
+                        crate::a11y::set_label(ctx, r.id, "Formula bar");
                         if r.gained_focus() || r.changed() {
                             start_edit = Some((formula_buf.clone(), fresh.to_owned()));
                         }
@@ -2299,8 +2443,11 @@ impl VastgridApp {
         egui::TopBottomPanel::bottom("sheet-tabs").show(ctx, |ui| {
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    crate::a11y::set_tab_list(ctx, ui.id(), "Sheets");
                     for t in &tabs {
-                        if ui.selectable_label(t.id == active, &t.name).clicked() {
+                        let r = ui.selectable_label(t.id == active, &t.name);
+                        crate::a11y::set_tab(ctx, r.id, t.id == active);
+                        if r.clicked() {
                             chosen = Some(t.id);
                         }
                     }
@@ -2628,6 +2775,22 @@ impl VastgridApp {
                     self.refresh_links_dialog();
                 }
             }
+            LinksOutcome::RemoveUnused => {
+                let r = self.host.as_mut().map(|h| h.remove_unused_links());
+                match r {
+                    Some(Ok(0)) => self.toast("Every link is still read by a formula", false),
+                    Some(Ok(n)) => self.toast(
+                        format!(
+                            "{n} unused {} removed",
+                            if n == 1 { "link" } else { "links" }
+                        ),
+                        false,
+                    ),
+                    Some(Err(e)) => self.toast(e, true),
+                    None => {}
+                }
+                self.refresh_links_dialog();
+            }
             LinksOutcome::Break(i) => {
                 let r = self.host.as_mut().map(|h| h.break_link(i));
                 match r {
@@ -2946,7 +3109,164 @@ impl VastgridApp {
         });
     }
 
+    /// Insert > PivotTable…: the field list for the pivot under the active cell, or for a new
+    /// one over the selection.
+    fn open_pivot(&mut self) {
+        let Some(range) = selected_ranges(&self.grid.sel).into_iter().next() else {
+            return;
+        };
+        let cell = self.grid.sel.active_cell();
+        let at = CellRef {
+            row: cell.row,
+            col: cell.col,
+        };
+        let Some(h) = self.host.as_ref() else {
+            return;
+        };
+        match h.pivot_draft(at, range) {
+            Ok(d) => {
+                let at_text = format!("{}{}", vg_core::col_name(at.col), at.row + 1);
+                let mut p = crate::pivot_panel::PivotPanel::new(d, at_text);
+                p.new_sheet = true;
+                self.pivot = Some(p);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Data > Refresh PivotTable: recomputes the pivot under the active cell.
+    fn refresh_pivot(&mut self) {
+        let cell = self.grid.sel.active_cell();
+        let at = CellRef {
+            row: cell.row,
+            col: cell.col,
+        };
+        let Some(h) = self.host.as_ref() else {
+            return;
+        };
+        let range = CellRange {
+            r0: at.row,
+            c0: at.col,
+            r1: at.row,
+            c1: at.col,
+        };
+        let started = h.pivot_draft(at, range).and_then(|d| {
+            let spec = d.spec.clone();
+            h.pivot_job(&d.source, &spec).map(|job| PivotRun {
+                job,
+                draft: d,
+                spec,
+                new_sheet: false,
+                at,
+                from_panel: false,
+            })
+        });
+        match started {
+            Ok(r) => self.pivot_run = Some(r),
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// The field list, and the pivot being computed (written once it is done).
+    fn pivot_ui(&mut self, ctx: &Context) {
+        // Undoing a pivot inserted on a new sheet removes that sheet: show the first one.
+        let gone = self.host.as_ref().and_then(|h| {
+            let tabs = h.sheets();
+            let active = h.active_sheet();
+            (!tabs.is_empty() && !tabs.iter().any(|t| t.id == active)).then(|| tabs[0].id)
+        });
+        if let Some(first) = gone {
+            self.switch_sheet(first, ctx);
+        }
+        if let Some(run) = &self.pivot_run {
+            if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
+                p.running = Some(run.job.ctl().progress().fraction());
+            }
+            if let Some(res) = run.job.try_take() {
+                let run = self.pivot_run.take().expect("checked above");
+                let result = res.map_err(|e| e.to_string()).and_then(|out| {
+                    if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
+                        p.learn_items(&out.layout);
+                    }
+                    let h = self.host.as_mut().ok_or("no document")?;
+                    h.pivot_apply(&run.draft, run.spec.clone(), &out, run.new_sheet, run.at)
+                });
+                if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
+                    p.running = None;
+                }
+                match result {
+                    Ok((index, sheet)) => {
+                        if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
+                            p.error = None;
+                            p.draft.existing = Some(index);
+                            p.draft.spec = run.spec.clone();
+                        }
+                        if let Some(id) = sheet {
+                            self.switch_sheet(id, ctx);
+                        }
+                    }
+                    Err(e) if e.contains("cancel") => {}
+                    Err(e) => match self.pivot.as_mut().filter(|_| run.from_panel) {
+                        Some(p) => p.error = Some(e),
+                        None => self.toast(e, true),
+                    },
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        let Some(panel) = &mut self.pivot else {
+            return;
+        };
+        let mut open = true;
+        let mut outcome = crate::pivot_panel::PivotOutcome::None;
+        egui::Window::new("PivotTable Fields")
+            .collapsible(true)
+            .resizable(true)
+            .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 80.0))
+            .open(&mut open)
+            .show(ctx, |ui| outcome = panel.ui(ui));
+        use crate::pivot_panel::PivotOutcome as O;
+        match outcome {
+            O::Apply(spec) => {
+                let (draft, new_sheet) = (panel.draft.clone(), panel.new_sheet);
+                let cell = self.grid.sel.active_cell();
+                let started = self
+                    .host
+                    .as_ref()
+                    .ok_or_else(|| "no document".to_string())
+                    .and_then(|h| h.pivot_job(&draft.source, &spec));
+                match started {
+                    Ok(job) => {
+                        self.pivot_run = Some(PivotRun {
+                            job,
+                            draft,
+                            spec,
+                            new_sheet,
+                            at: CellRef {
+                                row: cell.row,
+                                col: cell.col,
+                            },
+                            from_panel: true,
+                        });
+                    }
+                    Err(e) => panel.error = Some(e),
+                }
+            }
+            O::Stop => {
+                if let Some(r) = self.pivot_run.take() {
+                    r.job.cancel();
+                }
+                panel.running = None;
+            }
+            O::Close => self.pivot = None,
+            O::None if !open => self.pivot = None,
+            O::None => {}
+        }
+    }
+
     fn dialogs(&mut self, ctx: &Context) {
+        self.pivot_ui(ctx);
         if let Some((text, focus)) = &mut self.goto {
             let mut open = true;
             let mut go = false;
@@ -3458,6 +3778,18 @@ impl eframe::App for VastgridApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         VastgridApp::on_exit(self);
     }
+}
+
+/// A pivot being computed in the background.
+struct PivotRun {
+    job: vg_core::JobHandle<vg_core::PivotOutput>,
+    draft: crate::host::PivotDraft,
+    spec: vg_core::PivotSpec,
+    new_sheet: bool,
+    /// The active cell when it started (where a pivot inserted on this sheet goes).
+    at: CellRef,
+    /// Started from the field list (else a refresh).
+    from_panel: bool,
 }
 
 #[cfg(test)]

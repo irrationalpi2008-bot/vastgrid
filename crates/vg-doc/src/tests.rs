@@ -1439,6 +1439,7 @@ fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
         values_for_tables: None,
         table_text: Default::default(),
         range_names: Default::default(),
+        link_prune: None,
         ctx: vg_formula::ParseCtx {
             sheet: S0,
             sheet_names: vec!["s".into()],

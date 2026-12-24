@@ -266,6 +266,8 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 /// (no periodic bulk `retain` stalls while jumping through 100M rows).
 #[derive(Default)]
 struct GalleyCache {
+    /// Colour emoji drawn over the galleys' empty emoji glyphs (see [`crate::emoji`]).
+    emoji: crate::emoji::EmojiLayer,
     cur: HashMap<u64, Arc<Galley>>,
     old: HashMap<u64, Arc<Galley>>,
 }
@@ -558,6 +560,7 @@ fn paint_rich_text(
     if flags.contains(CellFlags::BOLD) {
         painter.galley(pos + vec2(0.7, 0.0), g.clone(), color);
     }
+    galleys.emoji.paint(painter, &g, pos);
     let underline = xf.map_or(Underline::None, |x| x.underline);
     let strike = xf.is_some_and(|x| x.strike);
     if underline != Underline::None || strike {
@@ -630,6 +633,8 @@ pub struct GridView {
     menu: Option<(Col, Pos2, bool)>,
     galleys: GalleyCache,
     headers: Vec<Option<String>>,
+    /// Formula of the active cell for screen readers (set by the app).
+    active_formula: Option<(Cursor, String)>,
     segs: Vec<ColSeg>,
     num_buf: String,
     last_shape: Shape,
@@ -664,6 +669,9 @@ pub struct GridView {
     wheel_lines: f32,
     /// The grid ignores the keyboard this frame (a dialog has key priority).
     pub keys_blocked: bool,
+    /// Rows and columns the sheet can be scrolled to past its data (the floating charts
+    /// reach that far; set by the app every frame).
+    pub extent: (u64, Col),
     /// The user moved the selection or started editing: a pending Ctrl+Arrow jump is stale.
     cancel_jump: bool,
     /// An IME composition (non-empty preedit) is in progress in the editor: Enter, Tab,
@@ -701,6 +709,7 @@ impl GridView {
             menu: None,
             galleys: GalleyCache::default(),
             headers: Vec::new(),
+            active_formula: None,
             segs: Vec::with_capacity(64),
             num_buf: String::with_capacity(32),
             last_shape: Shape::default(),
@@ -721,6 +730,7 @@ impl GridView {
             pending_typed: String::new(),
             wheel_lines: 0.0,
             keys_blocked: false,
+            extent: (0, 0),
             cancel_jump: false,
             ime_composing: false,
         }
@@ -934,7 +944,13 @@ impl GridView {
         );
         self.grid_rect = grid_rect;
         self.vp.size_px = (grid_rect.width().max(0.0), grid_rect.height().max(0.0));
-        self.vp.clamp(&self.metrics, shape);
+        // Scrolling reaches past the data as far as the charts do.
+        let scroll = Shape {
+            rows: shape.rows.max(self.extent.0),
+            cols: shape.cols.max(self.extent.1),
+            ..shape
+        };
+        self.vp.clamp(&self.metrics, scroll);
 
         let id = Self::id();
         let response = ui.interact(grid_rect, id, Sense::click_and_drag());
@@ -955,7 +971,7 @@ impl GridView {
             });
         }
 
-        self.handle_scroll_input(ui, grid_rect, shape);
+        self.handle_scroll_input(ui, grid_rect, scroll);
         self.handle_pointer(ui, grid_rect, &response, svc, shape, actions);
         let vbar = Rect::from_min_max(
             pos2(grid_rect.max.x, rect.min.y + self.metrics.header_h),
@@ -965,7 +981,7 @@ impl GridView {
             pos2(rect.min.x + self.metrics.gutter_w, grid_rect.max.y),
             pos2(grid_rect.max.x, rect.max.y),
         );
-        self.scrollbars(ui, vbar, hbar, svc, shape, pal);
+        self.scrollbars(ui, vbar, hbar, svc, scroll, pal);
         if response.has_focus() && self.editor.is_none() && !self.keys_blocked {
             self.handle_keys(ui, shape, actions);
         }
@@ -984,6 +1000,7 @@ impl GridView {
 
         self.layout_cols(grid_rect, shape);
         self.paint(ui, grid_rect, &win, svc, shape, rows.clone(), pal);
+        self.publish_accessibility(ui, grid_rect, &win, svc, shape, rows.clone());
         if self.fit_rows(ui, &win, rows, win.epoch) {
             ui.ctx().request_repaint();
         }
@@ -992,6 +1009,149 @@ impl GridView {
         self.show_header_menu(ui, actions);
         self.galleys.end_frame();
         response
+    }
+
+    /// Tells the app the formula of the active cell (announced by screen readers). Only
+    /// reallocates when the text changes.
+    pub fn set_active_formula(&mut self, cell: Cursor, text: &str) {
+        match &mut self.active_formula {
+            Some((c, t)) if *c == cell => {
+                if t != text {
+                    t.clear();
+                    t.push_str(text);
+                }
+            }
+            slot => *slot = Some((cell, text.to_owned())),
+        }
+    }
+
+    /// Publishes the visible cells to AccessKit: O(visible rows x columns), and only while a
+    /// screen reader is connected (see [`crate::a11y`]).
+    fn publish_accessibility(
+        &mut self,
+        ui: &Ui,
+        grid_rect: Rect,
+        win: &CellWindow,
+        svc: &ViewportService,
+        shape: Shape,
+        rows: Range<u64>,
+    ) {
+        let ctx = ui.ctx();
+        let act = self.sel.active_cell();
+        let segs: Vec<ColSeg> = self.segs.clone();
+        // A merge is published as one cell at its anchor. When the anchor is scrolled off (above
+        // or to the left) the cell is published at the first visible position of the merge instead,
+        // so the merge stays reachable; its row/column index and address still name the anchor.
+        let anchor_visible = |mg: &vg_core::MergedDisplay| {
+            rows.contains(&mg.range.r0) && segs.iter().any(|s| s.col == mg.range.c0)
+        };
+        let first_visible_col = |mg: &vg_core::MergedDisplay| {
+            segs.iter()
+                .map(|s| s.col)
+                .find(|c| (mg.range.c0..=mg.range.c1).contains(c))
+        };
+        let merge_shown = |mg: &vg_core::MergedDisplay| {
+            let rows_in = mg.range.r0.max(rows.start)
+                <= mg.range.r1.min(rows.end.saturating_sub(1))
+                && !rows.is_empty();
+            rows_in && first_visible_col(mg).is_some()
+        };
+        let act_visible = shape.rows > 0
+            && ((rows.contains(&act.row) && segs.iter().any(|s| s.col == act.col))
+                || win
+                    .merges
+                    .iter()
+                    .any(|mg| (mg.range.r0, mg.range.c0) == (act.row, act.col) && merge_shown(mg)));
+        let tree = crate::a11y::GridTree {
+            grid: Self::id(),
+            label: "Spreadsheet grid",
+            row_count: shape.rows,
+            col_count: shape.cols as u64,
+            active: act_visible.then_some((act.row, act.col)),
+        };
+        if !tree.open(ctx) {
+            return;
+        }
+        let m = &self.metrics;
+        let header_h = m.header_h;
+        let gutter_w = m.gutter_w;
+        let top = grid_rect.min.y;
+        // Fill the header-name cache first so the names can be borrowed while publishing.
+        for s in &segs {
+            Self::header_name(&mut self.headers, svc, s.col);
+        }
+        let headers = &self.headers;
+        tree.within(ctx, || {
+            tree.column_headers(
+                ctx,
+                segs.iter().map(|s| {
+                    let name = headers
+                        .get(s.col as usize)
+                        .and_then(|h| h.as_deref())
+                        .unwrap_or("");
+                    let r = Rect::from_min_size(pos2(s.left, top), vec2(s.width, header_h));
+                    (s.col, name, r.intersect(grid_rect))
+                }),
+            );
+            let formula = self
+                .active_formula
+                .as_ref()
+                .filter(|(c, t)| *c == act && t.starts_with('='))
+                .map(|(_, t)| t.as_str());
+            let mut addr = String::new();
+            for r in rows.clone() {
+                let y = grid_rect.min.y + self.vp.row_top(m, r);
+                let h = m.row_height(r);
+                let hdr = Rect::from_min_size(pos2(grid_rect.min.x, y), vec2(gutter_w, h));
+                tree.row(ctx, r, hdr.intersect(grid_rect), || {
+                    for s in &segs {
+                        // (row, col, text, span) of the cell to publish for this position.
+                        let (cr, cc, text, span) = match win.merge_at(r, s.col) {
+                            Some(mg) => {
+                                let first_pos = if anchor_visible(mg) {
+                                    (r, s.col) == (mg.range.r0, mg.range.c0)
+                                } else {
+                                    r == mg.range.r0.max(rows.start)
+                                        && Some(s.col) == first_visible_col(mg)
+                                };
+                                if !first_pos {
+                                    continue; // covered by a merge published elsewhere
+                                }
+                                (
+                                    mg.range.r0,
+                                    mg.range.c0,
+                                    mg.text.as_str(),
+                                    (
+                                        (mg.range.r1 - mg.range.r0 + 1) as usize,
+                                        (mg.range.c1 - mg.range.c0 + 1) as usize,
+                                    ),
+                                )
+                            }
+                            None => (r, s.col, win.get(r, s.col).map_or("", |(t, _)| t), (1, 1)),
+                        };
+                        addr.clear();
+                        crate::a11y::write_a1(&mut addr, cr, cc);
+                        let rect = Rect::from_min_size(pos2(s.left, y), vec2(s.width, h));
+                        crate::a11y::cell(
+                            ctx,
+                            tree.grid,
+                            &crate::a11y::CellInfo {
+                                row: cr,
+                                col: cc,
+                                address: &addr,
+                                text,
+                                formula: (cr == act.row && cc == act.col)
+                                    .then_some(formula)
+                                    .flatten(),
+                                selected: self.sel.contains(cr, cc),
+                                bounds: rect.intersect(s.clip.intersect(grid_rect)),
+                                span,
+                            },
+                        );
+                    }
+                });
+            }
+        });
     }
 
     fn handle_scroll_input(&mut self, ui: &Ui, grid_rect: Rect, shape: Shape) {
@@ -2095,7 +2255,9 @@ impl GridView {
                             _ => cell_rect.max.x - CELL_PAD - w,
                         };
                         let y = cell_rect.center().y - g.size().y / 2.0;
-                        cp.galley(pos2(snap(x), snap(y)), g, color);
+                        let at = pos2(snap(x), snap(y));
+                        cp.galley(at, g.clone(), color);
+                        self.galleys.emoji.paint(&cp, &g, at);
                         drawn += 1;
                     }
                     None => {
@@ -2490,18 +2652,30 @@ impl GridView {
         }
         let mut lost = false;
         if visible {
-            let resp = ui.put(
-                rect,
-                egui::TextEdit::multiline(&mut ed.text)
-                    .id(id)
-                    .font(self.font.clone())
-                    .margin(vec2(CELL_PAD - 1.0, 3.0))
-                    .desired_width(w)
-                    .desired_rows(1)
-                    // Plain Enter commits (see `editor_keys`); Alt+Enter inserts the newline.
-                    .return_key(None)
-                    .lock_focus(true),
-            );
+            // `ui.put`, spelled out so the galley is at hand for the colour emoji overlay.
+            let out = ui
+                .allocate_new_ui(
+                    egui::UiBuilder::new().max_rect(rect).layout(
+                        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                    ),
+                    |ui| {
+                        egui::TextEdit::multiline(&mut ed.text)
+                            .id(id)
+                            .font(self.font.clone())
+                            .margin(vec2(CELL_PAD - 1.0, 3.0))
+                            .desired_width(w)
+                            .desired_rows(1)
+                            // Plain Enter commits (see `editor_keys`); Alt+Enter inserts the newline.
+                            .return_key(None)
+                            .lock_focus(true)
+                            .show(ui)
+                    },
+                )
+                .inner;
+            self.galleys
+                .emoji
+                .paint(ui.painter(), &out.galley, out.galley_pos);
+            let resp = out.response;
             if ed.focus {
                 resp.request_focus();
                 ed.focus = false;

@@ -384,7 +384,7 @@ impl Ev<'_> {
                 Some(self.ref_array_full(&sr))
             }
             R::Ref(_) => None,
-            R::Union(_) | R::Cube(_) => Some(err(ErrorKind::Value)),
+            R::Union(_) | R::Cube(_) | R::ExtCube(_) => Some(err(ErrorKind::Value)),
         }
     }
 
@@ -625,7 +625,9 @@ impl Ev<'_> {
         let v = match self.eval_any(e, false) {
             Bound::Val(R::V(v)) => v,
             Bound::Val(R::Ref(sr)) => self.ref_array_full(&sr),
-            Bound::Val(R::Union(_) | R::Cube(_)) | Bound::Fn(_) => return Err(ErrorKind::Value),
+            Bound::Val(R::Union(_) | R::Cube(_) | R::ExtCube(_)) | Bound::Fn(_) => {
+                return Err(ErrorKind::Value)
+            }
             Bound::Omitted => Value::Empty,
         };
         let a = match v {
@@ -649,7 +651,9 @@ impl Ev<'_> {
         let v = match b {
             Bound::Val(R::V(v)) => v,
             Bound::Val(R::Ref(sr)) => self.ref_array_full(&sr),
-            Bound::Val(R::Union(_) | R::Cube(_)) => return Ok(err(ErrorKind::Value)),
+            Bound::Val(R::Union(_) | R::Cube(_) | R::ExtCube(_)) => {
+                return Ok(err(ErrorKind::Value))
+            }
             Bound::Fn(_) => return Err(ErrorKind::Calc),
             Bound::Omitted => Value::Empty,
         };
@@ -667,7 +671,9 @@ impl Ev<'_> {
         let v = match self.eval_any(e, false) {
             Bound::Val(R::V(v)) => first_of(v),
             Bound::Val(R::Ref(sr)) => first_of(self.ref_array_full(&sr)),
-            Bound::Val(R::Union(_) | R::Cube(_)) | Bound::Fn(_) => return Err(ErrorKind::Value),
+            Bound::Val(R::Union(_) | R::Cube(_) | R::ExtCube(_)) | Bound::Fn(_) => {
+                return Err(ErrorKind::Value)
+            }
             Bound::Omitted => Value::Empty,
         };
         to_number(&v, Locale::en_us()).map(f64::trunc)

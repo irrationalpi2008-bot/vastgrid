@@ -16,8 +16,9 @@
 //! # Known gaps
 //!
 //! - CJK and emoji glyphs come from system fonts found at startup ([`fonts`]); they render as
-//!   boxes where none is installed, emoji are monochrome, and right-to-left shaping is not
-//!   supported.
+//!   boxes where none is installed, emoji are in colour only with a system colour-bitmap font
+//!   ([`emoji`]; not Windows) and sequences are drawn as their parts, and right-to-left
+//!   shaping is not supported.
 //! - No IME composition in the cell editor beyond what egui's `TextEdit` offers.
 //! - The menu is drawn inside the window on Windows and Linux; on macOS it is the native menu
 //!   bar ([`native_menu`]), which has had no testing on a real Mac yet.
@@ -43,11 +44,14 @@
 //! - Find uses Excel wildcards (`*`, `?`, `~`) for documents opened through vg-doc, and
 //!   inserting or deleting rows/columns is refused (with vg-doc's message) while the sheet is
 //!   sorted or filtered, a job is running, or the file is still loading.
+pub mod a11y;
 pub mod app;
 pub mod args;
+pub mod chart_view;
 pub mod clipboard;
 pub mod clock;
 pub mod col_widths;
+pub mod emoji;
 pub mod filter;
 pub mod find_replace;
 pub mod fmt;
@@ -61,6 +65,7 @@ pub mod links_dialog;
 pub mod native_menu;
 pub mod notifier;
 pub mod paste_special;
+pub mod pivot_panel;
 pub mod save_guard;
 pub mod settings;
 pub mod sort_dialog;

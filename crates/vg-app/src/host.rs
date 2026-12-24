@@ -133,6 +133,24 @@ pub enum EditOp {
     FillSeries,
     /// Paste Special (values / formulas / formats only).
     PasteSpecial,
+    /// Inserting and deleting charts.
+    Charts,
+    /// Inserting, changing and refreshing pivot tables.
+    Pivots,
+}
+
+/// A pivot table being set up (from a selection) or changed (an existing one).
+#[derive(Clone, Debug)]
+pub struct PivotDraft {
+    pub source: vg_core::PivotSource,
+    /// The source as shown (`Data!$A$1:$C$6`, or a table's name).
+    pub source_text: String,
+    /// The source's field names.
+    pub fields: Vec<String>,
+    /// The document's index of the pivot being changed; `None` for a new one.
+    pub existing: Option<usize>,
+    /// Its current layout (empty for a new one).
+    pub spec: vg_core::PivotSpec,
 }
 
 impl EditOp {
@@ -145,6 +163,8 @@ impl EditOp {
             EditOp::InsertDelete => "Insert/delete rows and columns",
             EditOp::FillSeries => "Fill series",
             EditOp::PasteSpecial => "Paste Special",
+            EditOp::Charts => "Charts",
+            EditOp::Pivots => "PivotTables",
         }
     }
 }
@@ -413,6 +433,64 @@ pub trait DocumentHost {
     fn fill_right(&mut self, _range: CellRange) -> Result<(), String> {
         Err(unsupported(EditOp::FillRight))
     }
+    /// Charts of the active sheet with their document indexes (for
+    /// [`DocumentHost::delete_chart`]), in drawing order. Asked again when
+    /// [`DocumentHost::charts_generation`] changes.
+    fn charts(&self) -> Vec<(usize, vg_core::Chart)> {
+        Vec::new()
+    }
+    /// Changes whenever the chart list or the active sheet changes.
+    fn charts_generation(&self) -> u64 {
+        0
+    }
+    /// Changes whenever the values charts read may have changed (edits, recalculation,
+    /// loading).
+    fn data_generation(&self) -> u64 {
+        0
+    }
+    /// A snapshot of the sheets' values for loading chart data on a background thread.
+    fn chart_values(&self) -> Option<Arc<dyn vg_core::ChartValues>> {
+        None
+    }
+    /// Inserts a chart of `kind` over `range` (view coordinates of the active sheet; the
+    /// sheet must not be sorted or filtered). One undo step.
+    fn insert_chart(&mut self, _kind: vg_core::ChartKind, _range: CellRange) -> Result<(), String> {
+        Err(unsupported(EditOp::Charts))
+    }
+    /// Deletes chart `index` (as [`DocumentHost::charts`] numbers it). One undo step.
+    fn delete_chart(&mut self, _index: usize) -> Result<(), String> {
+        Err(unsupported(EditOp::Charts))
+    }
+    /// The pivot table whose cells hold the view cell `at` of the active sheet.
+    fn pivot_at(&self, _at: CellRef) -> Option<usize> {
+        None
+    }
+    /// A draft for Insert > PivotTable: the pivot under the active cell `at` (to change it),
+    /// or a new one over the selection `range` (view coordinates of the active sheet).
+    fn pivot_draft(&self, _at: CellRef, _range: CellRange) -> Result<PivotDraft, String> {
+        Err(unsupported(EditOp::Pivots))
+    }
+    /// Starts computing `spec` over `source` on a background thread.
+    fn pivot_job(
+        &self,
+        _source: &vg_core::PivotSource,
+        _spec: &vg_core::PivotSpec,
+    ) -> Result<JobHandle<vg_core::PivotOutput>, String> {
+        Err(unsupported(EditOp::Pivots))
+    }
+    /// Writes a computed pivot: changes `draft.existing`, or inserts a new one on a new sheet
+    /// or with its top-left cell at `at` of the active sheet. One undo step. Returns the
+    /// pivot's index and the new sheet's id, if one was added.
+    fn pivot_apply(
+        &mut self,
+        _draft: &PivotDraft,
+        _spec: vg_core::PivotSpec,
+        _out: &vg_core::PivotOutput,
+        _new_sheet: bool,
+        _at: CellRef,
+    ) -> Result<(usize, Option<u32>), String> {
+        Err(unsupported(EditOp::Pivots))
+    }
     /// Inserts `count` empty rows before view row `at`. One undo step.
     fn insert_rows(&mut self, _at: u64, _count: u64) -> Result<(), String> {
         Err(unsupported(EditOp::InsertDelete))
@@ -515,6 +593,11 @@ pub trait DocumentHost {
     }
     /// Replaces the formulas reading link `index` with their values (one undo step); how many.
     fn break_link(&mut self, _index: usize) -> Result<usize, String> {
+        Err("this document has no links".into())
+    }
+    /// Drops the links no formula or defined name reads any more (not undoable; a save drops
+    /// them too); how many.
+    fn remove_unused_links(&mut self) -> Result<usize, String> {
         Err("this document has no links".into())
     }
 }
@@ -1095,7 +1178,10 @@ impl DocumentHost for DemoHost {
     }
 
     fn supports(&self, op: EditOp) -> bool {
-        !matches!(op, EditOp::FillSeries | EditOp::PasteSpecial)
+        !matches!(
+            op,
+            EditOp::FillSeries | EditOp::PasteSpecial | EditOp::Charts | EditOp::Pivots
+        )
     }
 
     fn replace_in_cell(
@@ -2099,6 +2185,145 @@ pub mod doc {
             self.track(id, JobKind::Replace);
             Ok(())
         }
+        fn charts(&self) -> Vec<(usize, vg_core::Chart)> {
+            self.doc
+                .charts()
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.sheet == self.sheet)
+                .map(|(i, c)| (i, c.chart.clone()))
+                .collect()
+        }
+        fn charts_generation(&self) -> u64 {
+            self.doc
+                .charts_generation()
+                .wrapping_mul(65_537)
+                .wrapping_add(u64::from(self.sheet.0))
+        }
+        fn data_generation(&self) -> u64 {
+            self.doc
+                .edit_generation()
+                .wrapping_mul(1_000_003)
+                .wrapping_add(self.doc.recalc_generation().wrapping_mul(131))
+                .wrapping_add(self.indexing.len() as u64)
+        }
+        fn chart_values(&self) -> Option<Arc<dyn vg_core::ChartValues>> {
+            Some(Arc::new(self.doc.chart_reader()))
+        }
+        fn insert_chart(
+            &mut self,
+            kind: vg_core::ChartKind,
+            range: CellRange,
+        ) -> Result<(), String> {
+            if self.view_active {
+                return Err(
+                    "Charts plot cells by their place in the sheet: clear the sort or filter \
+                     first"
+                        .into(),
+                );
+            }
+            self.doc
+                .insert_chart(self.sheet, kind, range)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        fn delete_chart(&mut self, index: usize) -> Result<(), String> {
+            self.doc.delete_chart(index).map_err(|e| e.to_string())
+        }
+        fn pivot_at(&self, at: CellRef) -> Option<usize> {
+            if self.view_active {
+                return None;
+            }
+            self.doc.pivot_at(self.sheet, at)
+        }
+        fn pivot_draft(&self, at: CellRef, range: CellRange) -> Result<PivotDraft, String> {
+            if self.view_active {
+                return Err(
+                    "PivotTables read cells by their place in the sheet: clear the sort or \
+                     filter first"
+                        .into(),
+                );
+            }
+            let text = |s: &vg_core::PivotSource| match s {
+                vg_core::PivotSource::Range(r) => r.to_formula(),
+                vg_core::PivotSource::Named(n) => n.clone(),
+            };
+            if let Some(i) = self.doc.pivot_at(self.sheet, at) {
+                let p = &self.doc.pivots()[i];
+                let Some(spec) = p.pivot.spec.clone() else {
+                    return Err(format!(
+                        "PivotTable '{}' uses features this version cannot change; it is \
+                         kept as it is",
+                        p.pivot.name
+                    ));
+                };
+                let fields = self
+                    .doc
+                    .pivot_fields(&p.pivot.source)
+                    .map_err(|e| e.to_string())?;
+                return Ok(PivotDraft {
+                    source_text: text(&p.pivot.source),
+                    source: p.pivot.source.clone(),
+                    fields,
+                    existing: Some(i),
+                    spec,
+                });
+            }
+            let source = self
+                .doc
+                .pivot_source_for(self.sheet, range)
+                .map_err(|e| e.to_string())?;
+            let fields = self.doc.pivot_fields(&source).map_err(|e| e.to_string())?;
+            if fields.iter().all(|f| f.trim().is_empty()) {
+                return Err("The source has no headings: its first row names the fields".into());
+            }
+            Ok(PivotDraft {
+                source_text: text(&source),
+                source,
+                fields,
+                existing: None,
+                spec: vg_core::PivotSpec::default(),
+            })
+        }
+        fn pivot_job(
+            &self,
+            source: &vg_core::PivotSource,
+            spec: &vg_core::PivotSpec,
+        ) -> Result<JobHandle<vg_core::PivotOutput>, String> {
+            self.doc
+                .start_pivot(source, spec)
+                .map_err(|e| e.to_string())
+        }
+        fn pivot_apply(
+            &mut self,
+            draft: &PivotDraft,
+            spec: vg_core::PivotSpec,
+            out: &vg_core::PivotOutput,
+            new_sheet: bool,
+            at: CellRef,
+        ) -> Result<(usize, Option<u32>), String> {
+            if let Some(i) = draft.existing {
+                self.doc
+                    .update_pivot(i, spec, out)
+                    .map_err(|e| e.to_string())?;
+                return Ok((i, None));
+            }
+            let target = if new_sheet {
+                vg_doc::PivotTarget::NewSheet
+            } else {
+                if self.view_active {
+                    return Err("clear the sort or filter of the sheet first".into());
+                }
+                vg_doc::PivotTarget::Cell(self.sheet, at)
+            };
+            let before = self.doc.sheets().len();
+            let i = self
+                .doc
+                .insert_pivot(draft.source.clone(), spec, out, target)
+                .map_err(|e| e.to_string())?;
+            let added = (self.doc.sheets().len() > before).then_some(before as u32);
+            Ok((i, added))
+        }
         fn insert_rows(&mut self, at: u64, count: u64) -> Result<(), String> {
             self.doc
                 .insert_rows(self.sheet, at, count)
@@ -2230,6 +2455,9 @@ pub mod doc {
         }
         fn break_link(&mut self, index: usize) -> Result<usize, String> {
             self.doc.break_link(index).map_err(|e| e.to_string())
+        }
+        fn remove_unused_links(&mut self) -> Result<usize, String> {
+            self.doc.remove_unused_links().map_err(|e| e.to_string())
         }
         fn poll(&mut self) -> Vec<HostEvent> {
             let mut out = std::mem::take(&mut self.pending);
@@ -2536,6 +2764,9 @@ pub mod doc {
             assert_eq!(h.break_link(1).unwrap(), 5);
             assert!(h.undo());
             assert_eq!(h.break_link(1).unwrap(), 5);
+            // Nothing is left that reads the link now: Remove Unused drops it.
+            assert_eq!(h.remove_unused_links().unwrap(), 1);
+            assert_eq!(h.remove_unused_links().unwrap(), 0);
         }
 
         /// A file still loading is `busy` from the moment it is opened (before any `poll`)

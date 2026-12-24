@@ -31,6 +31,10 @@
 //! the caller moves them with [`KeptParts::remap_sheet`] (or drops comments and conditional
 //! formats with [`KeptParts::retain_sheets`]). Threaded comments (with the workbook's persons
 //! part) travel with the legacy comments they shadow.
+//! Charts of the worksheets' drawings are read when the file opens ([`XlsxBook::sheet_charts`])
+//! and written back through [`KeptSheet::charts`]: the file's parts are kept byte for byte and only
+//! the anchors and series formulas of moved charts are rewritten; new charts are generated from
+//! their model.
 //! [`XlsxBook::dropped_on_save`] assumes they are carried over and lists only what is lost anyway
 //! (extended conditional-format and validation rules, charts, ...).
 //!
@@ -55,10 +59,12 @@ use vg_core::{Cancel, DateSystem, DefinedName, ListObject, Result, SheetFeed, St
 mod anchored;
 mod book;
 mod budget;
+mod chart;
 mod datefmt;
 mod external;
 mod keep;
 mod opc;
+mod pivot;
 mod reader;
 mod rich;
 mod scan;
@@ -73,10 +79,12 @@ mod xlpm;
 mod zipout;
 
 pub use budget::BudgetStop;
+pub use chart::{FileChart, SheetChart};
 pub use external::{write_link, KeptExternalLink};
 pub use keep::{
     AxisRemap, FormulaEdit, KeptComments, KeptHyperlink, KeptParts, KeptSheet, KeptValidation, Rect,
 };
+pub use pivot::{FilePivot, FilePivotCache, SheetPivot};
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
 pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};
@@ -197,7 +205,9 @@ pub struct WriteBook<'a> {
     /// Comments and conditional formats of the opened file to carry over
     /// ([`XlsxBook::kept_parts`], filtered by the caller for sheets it changed structurally);
     /// indexed like `sheets`. `None` writes none. A sheet whose feed has a header row, and the
-    /// continuation sheets of a split sheet, never get any.
+    /// continuation sheets of a split sheet, never get any, except charts
+    /// ([`KeptSheet::charts`]): those are written on the first worksheet of every sheet, at
+    /// the cells their models name (a caller writing a header row places them accordingly).
     pub keep: Option<&'a KeptParts>,
 }
 

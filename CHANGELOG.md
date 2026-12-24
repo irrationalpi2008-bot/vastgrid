@@ -7,12 +7,77 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 
 ## [Unreleased]
 
+### Changed
+- Release workflow: optional Azure Trusted Signing for the Windows `.exe` and `.msi` (alongside the
+  existing `.pfx` method), a check that notarization finished `Accepted` and that the stapled `.dmg`
+  validates, Authenticode verification of the signed `.exe` and `.msi`, and release notes that mention
+  unsigned binaries only for platforms that were not signed. Signing steps never run for pull
+  requests and are skipped when their secrets are absent. New guide: `docs/signing.md`.
+
 ### Added
+- Pivot tables. Insert > PivotTable… opens a field list over the selection (the Excel table it is
+  in, or the whole sheet for a single cell; a CSV's own header row names the fields): fields go to
+  rows, columns or report filters and are summarised as Sum, Count, Average, Min or Max values.
+  The summary is computed in one streaming pass on a background thread (memory bounded by the
+  number of items and groups, never by the source's size: 3 million rows take about 3.5 s in a
+  debug build of the test; progress and Stop in the field list), laid out in Excel's tabular form with
+  grand totals, and written into cells on a new sheet or at the active cell as one undo step
+  (with the new sheet). Apply changes the layout of an existing pivot; Data > Refresh PivotTable
+  recomputes it after the data changed. The pivot tables of an XLSX are kept on save: table
+  definitions, cache definitions and records (cache definitions and records byte for byte; the tables' `cacheId`s are renumbered on save and the pivot parts' relationships regenerated, so those are not byte-identical) (records over 16 MB are left out and
+  the cache is refreshed by the application that opens the file), the workbook's `pivotCaches`,
+  relationships and content types; when rows or columns are inserted or deleted only the pivot's
+  `location` and its cache's `worksheetSource` are rewritten (and the cache marked
+  `refreshOnLoad`), and a pivot an edit cuts through, or whose source loses its heading row or
+  changes its columns, is removed (undoable) and listed in the save warning with the reason; a pivot
+  that reads a sheet split into several worksheets on save is not saved, and the split warning
+  says so. New
+  pivots are saved as pivot table and cache parts (shared items of the fields on an axis, empty
+  records, `refreshOnLoad`) that LibreOffice and openpyxl read; the interop harness checks them
+  through a LibreOffice round trip.
+- Colour emoji in cells, the formula bar and the cell editor, where the system has a colour-bitmap
+  emoji font (Noto Color Emoji on Linux, Apple Color Emoji on macOS). egui draws single-colour
+  outlines only, so egui lays the emoji out with the font's advance widths (text measurement,
+  alignment, wrapping and cursors are unchanged) and the font's PNG bitmaps are painted over the
+  empty glyphs, shrunk once to the drawn size and cached as textures (at most six prepared per
+  frame; a screenful of cached emoji costs about 0.5 ms in a debug build). The font is
+  memory-mapped, not bundled or copied, so no font licence is added to the repository. The colour font claims only the default-emoji characters (`Emoji_Presentation`), so text
+  symbols such as `✓ ♥ ‼ ↔` keep their monochrome glyphs and widths, and U+FE0F/U+FE0E/ZWJ take no
+  room. Limits of this first version: ZWJ families, skin tones and flags are drawn as their parts
+  (people side by side, base plus tone swatch, two letter tiles), not as joined glyphs; a text
+  symbol made an emoji by U+FE0F (`❤️`, `✔️`) stays monochrome; Windows keeps the monochrome
+  Segoe UI Emoji.
+- Charts. The column, bar (clustered, stacked, 100% stacked), line, area, pie and scatter charts
+  of an XLSX are read from its drawings and drawn as floating objects over the grid, anchored to
+  their cells (they scroll with the sheet, and the sheet scrolls as far as they reach), from the
+  cells' current values: a background load reads the series (formula results included) and folds
+  series of millions of points into at most 2,048 buckets (count, sum, extremes in order), and the
+  layout folds them again into pixel columns, so a frame's cost depends on the chart's size only
+  (laying out 4M-point charts stays under 4 ms). Saving as XLSX writes the file's charts back byte
+  for byte (drawing anchors, chart parts, style and colour parts); after rows or columns were
+  inserted or deleted, only their anchors and series formulas are rewritten, as for other
+  anchored objects: they move and resize with their cells, their references grow and shrink like
+  Excel's, and a chart whose cells or plotted data were all deleted is removed (undoable) and
+  listed in the save warning with the reason. Insert > Column/Bar/Line/Area/Pie/Scatter Chart
+  charts the selection the way Excel lays it out (series names from a heading row, categories or
+  X values from the first column) and writes standard chart parts that Excel and LibreOffice
+  open; a chart is selected with a click and removed with Delete. Charts that cannot be carried
+  over (chartex charts, charts with embedded workbooks or user shapes, absolute anchors, shapes
+  in the drawing) are still dropped and reported. The interop harness checks the charts with
+  openpyxl and through a LibreOffice round trip.
+- Screen-reader support through egui's AccessKit integration. The grid is published as a table
+  (`Grid` with the sheet's row and column counts) of `Row`s holding `RowHeader`, `ColumnHeader`
+  and `Cell` nodes; each cell has its A1 address as name, its formatted text as value, its
+  selected state and its merged span, and the grid's active descendant is the active cell, whose
+  formula is announced as its description. The name box, formula bar, sheet tabs (a tab list) and
+  dialogs (windows) are labelled. Nodes exist only for the visible rows and columns, so the cost
+  is independent of the sheet size, and nothing is built while no screen reader is connected.
 - On macOS the menus (File, Edit, View, Insert, Format, Data, Window, Help, and an app menu with
   About and Quit) are now the native menu bar at the top of the screen, with the usual Cmd
   shortcuts, Open Recent, and enabled and checked marks that follow the document. Items run the
   same code as the in-window menu, which stays on Windows and Linux. While a cell or the formula
-  bar is being edited, Cmd+C/X/V/A/Z reach that text field. Ctrl+Shift+symbol number formats stay
+  bar is being edited, Cmd+C/X/V/A/Z reach that text field. In a text field only Open, Save,
+  Find, Replace, Go To and Quit run; while a dialog is open only Quit does. Ctrl+Shift+symbol number formats stay
   grid-only shortcuts. Not yet tried on a real Mac (`unverified`); it compiles for
   `aarch64-apple-darwin`.
 - `GROUPBY` and `PIVOTBY` group a table by one or more key columns and aggregate its values with
@@ -58,6 +123,15 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   saving writes the link parts back unchanged. Structural edits leave such references alone.
 - Data > Edit Links: list the links with their status, update their values from the linked
   XLSX/CSV (on request only), change a link's source, or break a link (one undo step).
+
+- 3D references into an external workbook (`=SUM([Book.xlsx]Jan:Mar!A1)`, stored as
+  `[1]Jan:Mar!A1`): they parse, calculate from the values cached for each sheet of the span (in the
+  linked workbook's tab order, in the functions that take 3D references) and round-trip through
+  XLSX. Elsewhere they read `#VALUE!`, as local 3D references do.
+- Links no formula or defined name reads any more are dropped: an XLSX save leaves out their
+  `externalLink` parts and renumbers `[n]` in the formulas and names, and Data > Edit Links has a
+  Remove Unused button (not undoable). Links that a kept validation or conditional format, or a
+  formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
 - Ordinary formulas of an XLSX file (a plain `<f>`, no dynamic-array flag) are evaluated with
