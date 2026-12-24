@@ -695,8 +695,15 @@ fn csv_formatted_budgets() {
     b.frame();
     push_key(&mut b, Key::Space, Modifiers::COMMAND);
     b.frame();
-    for key in [Key::B, Key::I, Key::U, Key::Num5] {
-        push_key(&mut b, key, Modifiers::COMMAND);
+    // Excel for Mac strikes through with Cmd+Shift+X; Ctrl+5 elsewhere.
+    let strike = if cfg!(target_os = "macos") {
+        (Key::X, Modifiers::COMMAND | Modifiers::SHIFT)
+    } else {
+        (Key::Num5, Modifiers::COMMAND)
+    };
+    let cmd = Modifiers::COMMAND;
+    for (key, mods) in [(Key::B, cmd), (Key::I, cmd), (Key::U, cmd), strike] {
+        push_key(&mut b, key, mods);
         b.frame();
     }
     b.frame();
