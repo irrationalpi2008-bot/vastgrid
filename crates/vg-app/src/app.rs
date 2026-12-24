@@ -1261,6 +1261,9 @@ impl VastgridApp {
                 self.actions.push(GridAction::OpenFilter(col));
             }
             MenuAction::ClearSortFilter => self.actions.push(GridAction::ClearFilter),
+            MenuAction::InsertChart(kind) => self.insert_chart(kind),
+            MenuAction::InsertPivot => self.open_pivot(),
+            MenuAction::RefreshPivot => self.refresh_pivot(),
             MenuAction::EditLinks => self.open_links_dialog(),
             MenuAction::SetTheme(t) => {
                 if t != self.settings.theme {
@@ -1291,6 +1294,19 @@ impl VastgridApp {
         ctx.request_repaint();
     }
 
+    fn can_edit(&self, op: EditOp) -> bool {
+        self.host.as_ref().is_some_and(|h| h.supports(op))
+    }
+
+    fn can_refresh_pivot(&self) -> bool {
+        let cell = self.grid.sel.active_cell();
+        let at = CellRef {
+            row: cell.row,
+            col: cell.col,
+        };
+        self.pivot_run.is_none() && self.host.as_ref().is_some_and(|h| h.pivot_at(at).is_some())
+    }
+
     /// What the enabled and checked marks of the menu items depend on.
     #[cfg(target_os = "macos")]
     fn menu_state(&self) -> MenuState {
@@ -1303,6 +1319,9 @@ impl VastgridApp {
             can_fill_right: supports(EditOp::FillRight),
             can_insert_delete: supports(EditOp::InsertDelete),
             can_format: self.can_format(),
+            can_chart: supports(EditOp::Charts),
+            can_pivot: supports(EditOp::Pivots),
+            can_refresh_pivot: self.can_refresh_pivot(),
             view_active: self.host.as_ref().is_some_and(|h| h.view_active()),
             theme: self.settings.theme,
             frozen_first_col: self.grid.metrics.frozen_cols > 0,
@@ -2001,10 +2020,7 @@ impl VastgridApp {
                     }
                 });
                 ui.menu_button("Insert", |ui| {
-                    let can = self
-                        .host
-                        .as_ref()
-                        .is_some_and(|h| h.supports(EditOp::Charts));
+                    let can = self.can_edit(EditOp::Charts);
                     let mut run = None;
                     for (kind, text) in [
                         (vg_core::ChartKind::Column, "Column Chart"),
@@ -2020,16 +2036,12 @@ impl VastgridApp {
                     }
                     if let Some(kind) = run {
                         ui.close_menu();
-                        self.insert_chart(kind);
+                        self.run_menu_action(MenuAction::InsertChart(kind), ctx);
                     }
                     ui.separator();
-                    let can = self
-                        .host
-                        .as_ref()
-                        .is_some_and(|h| h.supports(EditOp::Pivots));
-                    if item(ui, can, "PivotTable…", "") {
+                    if item(ui, self.can_edit(EditOp::Pivots), "PivotTable…", "") {
                         ui.close_menu();
-                        self.open_pivot();
+                        self.run_menu_action(MenuAction::InsertPivot, ctx);
                     }
                 });
                 ui.menu_button("Data", |ui| {
@@ -2047,22 +2059,9 @@ impl VastgridApp {
                         self.run_menu_action(MenuAction::ClearSortFilter, ctx);
                     }
                     ui.separator();
-                    let cell = self.grid.sel.active_cell();
-                    let in_pivot = self.host.as_ref().is_some_and(|h| {
-                        h.pivot_at(CellRef {
-                            row: cell.row,
-                            col: cell.col,
-                        })
-                        .is_some()
-                    });
-                    if item(
-                        ui,
-                        in_pivot && self.pivot_run.is_none(),
-                        "Refresh PivotTable",
-                        "",
-                    ) {
+                    if item(ui, self.can_refresh_pivot(), "Refresh PivotTable", "") {
                         ui.close_menu();
-                        self.refresh_pivot();
+                        self.run_menu_action(MenuAction::RefreshPivot, ctx);
                     }
                     ui.separator();
                     if item(ui, has_doc, "Edit Links…", "") {

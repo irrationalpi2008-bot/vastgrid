@@ -8,6 +8,7 @@
 //! [`Command`] must spell the same chord as [`shortcut_label`] (checked by a test).
 use crate::keymap::{Command, FormatCmd};
 use crate::settings::ThemeChoice;
+use vg_core::ChartKind;
 
 /// What a menu item does.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -33,6 +34,12 @@ pub enum MenuAction {
     Sort,
     Filter,
     ClearSortFilter,
+    /// Insert > chart of this kind over the selection.
+    InsertChart(ChartKind),
+    /// Insert > PivotTable…
+    InsertPivot,
+    /// Data > Refresh PivotTable.
+    RefreshPivot,
     EditLinks,
     SetTheme(ThemeChoice),
     ToggleFreezeFirstColumn,
@@ -93,6 +100,10 @@ pub struct MenuState {
     pub can_fill_right: bool,
     pub can_insert_delete: bool,
     pub can_format: bool,
+    pub can_chart: bool,
+    pub can_pivot: bool,
+    /// The active cell is in a PivotTable and no refresh is running.
+    pub can_refresh_pivot: bool,
     pub view_active: bool,
     pub theme: ThemeChoice,
     pub frozen_first_col: bool,
@@ -109,6 +120,9 @@ impl MenuState {
         can_fill_right: false,
         can_insert_delete: false,
         can_format: false,
+        can_chart: false,
+        can_pivot: false,
+        can_refresh_pivot: false,
         view_active: false,
         theme: ThemeChoice::System,
         frozen_first_col: false,
@@ -135,6 +149,9 @@ pub fn enabled(a: MenuAction, s: &MenuState) -> bool {
         | ToggleColumnStats
         | ResetColumnWidths => s.has_doc,
         ClearSortFilter => s.view_active,
+        InsertChart(_) => s.can_chart,
+        InsertPivot => s.can_pivot,
+        RefreshPivot => s.can_refresh_pivot,
         Cmd(c) => match c {
             Command::PasteSpecial => s.can_paste_special,
             Command::Replace => s.has_doc && s.can_replace,
@@ -390,6 +407,45 @@ pub fn menus() -> Vec<Menu> {
                     c(C::DeleteCells),
                     Some("Cmd+-"),
                 ),
+                Entry::Separator,
+                item(
+                    "insert.chart_column",
+                    "Column Chart",
+                    A::InsertChart(ChartKind::Column),
+                    None,
+                ),
+                item(
+                    "insert.chart_bar",
+                    "Bar Chart",
+                    A::InsertChart(ChartKind::Bar),
+                    None,
+                ),
+                item(
+                    "insert.chart_line",
+                    "Line Chart",
+                    A::InsertChart(ChartKind::Line),
+                    None,
+                ),
+                item(
+                    "insert.chart_area",
+                    "Area Chart",
+                    A::InsertChart(ChartKind::Area),
+                    None,
+                ),
+                item(
+                    "insert.chart_pie",
+                    "Pie Chart",
+                    A::InsertChart(ChartKind::Pie),
+                    None,
+                ),
+                item(
+                    "insert.chart_scatter",
+                    "Scatter Chart",
+                    A::InsertChart(ChartKind::Scatter),
+                    None,
+                ),
+                Entry::Separator,
+                item("insert.pivot", "PivotTable…", A::InsertPivot, None),
             ],
         },
         Menu {
@@ -436,6 +492,13 @@ pub fn menus() -> Vec<Menu> {
                     "data.clear_view",
                     "Clear sort/filter",
                     A::ClearSortFilter,
+                    None,
+                ),
+                Entry::Separator,
+                item(
+                    "data.refresh_pivot",
+                    "Refresh PivotTable",
+                    A::RefreshPivot,
                     None,
                 ),
                 Entry::Separator,
@@ -732,6 +795,14 @@ mod tests {
             Sort,
             Filter,
             ClearSortFilter,
+            InsertChart(ChartKind::Column),
+            InsertChart(ChartKind::Bar),
+            InsertChart(ChartKind::Line),
+            InsertChart(ChartKind::Area),
+            InsertChart(ChartKind::Pie),
+            InsertChart(ChartKind::Scatter),
+            InsertPivot,
+            RefreshPivot,
             EditLinks,
             ToggleFreezeFirstColumn,
             ToggleColumnStats,
@@ -854,6 +925,32 @@ mod tests {
             &full
         ));
         assert!(enabled(MenuAction::ClearSortFilter, &full));
+        for (a, on) in [
+            (
+                MenuAction::InsertChart(ChartKind::Pie),
+                MenuState {
+                    can_chart: true,
+                    ..doc
+                },
+            ),
+            (
+                MenuAction::InsertPivot,
+                MenuState {
+                    can_pivot: true,
+                    ..doc
+                },
+            ),
+            (
+                MenuAction::RefreshPivot,
+                MenuState {
+                    can_refresh_pivot: true,
+                    ..doc
+                },
+            ),
+        ] {
+            assert!(!enabled(a, &doc), "{a:?}");
+            assert!(enabled(a, &on), "{a:?}");
+        }
     }
 
     #[test]
