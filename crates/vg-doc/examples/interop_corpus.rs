@@ -1263,7 +1263,12 @@ fn pivots(dir: &Path) -> Case {
     let mut c = case("pivots.xlsx", &["Data", "Report", "Sheet3"]);
     save_doc(&mut doc, &dir.join(&c.file));
     // The refreshed pivot.
-    for (a, v) in [("A4", "East"), ("A5", "North"), ("A6", "South"), ("A7", "West")] {
+    for (a, v) in [
+        ("A4", "East"),
+        ("A5", "North"),
+        ("A6", "South"),
+        ("A7", "West"),
+    ] {
         c.cells.push(s("Report", a, v));
     }
     c.cells.push(n("Report", "B4", 48.0));
@@ -1299,8 +1304,7 @@ fn pivots(dir: &Path) -> Case {
         ("Report", "G3:H6"),
         ("Sheet3", "A3:G10"),
     ] {
-        c.pivots
-            .push((sheet.into(), loc.into(), "A1:C8".into()));
+        c.pivots.push((sheet.into(), loc.into(), "A1:C8".into()));
     }
     c
 }
