@@ -7,6 +7,13 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 
 ## [Unreleased]
 
+### Changed
+- Release workflow: optional Azure Trusted Signing for the Windows `.exe` and `.msi` (alongside the
+  existing `.pfx` method), a check that notarization finished `Accepted` and that the stapled `.dmg`
+  validates, Authenticode verification of the signed `.exe` and `.msi`, and release notes that mention
+  unsigned binaries only for platforms that were not signed. Signing steps never run for pull
+  requests and are skipped when their secrets are absent. New guide: `docs/signing.md`.
+
 ### Added
 - Charts. The column, bar (clustered, stacked, 100% stacked), line, area, pie and scatter charts
   of an XLSX are read from its drawings and drawn as floating objects over the grid, anchored to

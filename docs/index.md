@@ -103,7 +103,8 @@ Still open:
   type is drawn), axis titles and the remaining chart types (radar, stock, surface and others are
   kept but shown as a placeholder); charts while the sheet is sorted or filtered (they are hidden);
   charts on a sheet split into several worksheets (they are not saved).
-- Code-signed and notarized builds.
+- Code-signed and notarized builds: the release workflow supports them, but they stay off until
+  the maintainer adds certificates (see [Code signing](signing.md)).
 
 ## Benchmarks
 
@@ -114,7 +115,8 @@ results are in the README's
 ## For contributors and maintainers
 
 - [Contributing guide](https://github.com/irrationalpi2008-bot/vastgrid/blob/main/CONTRIBUTING.md)
-- [Releasing and code signing](releasing.md)
+- [Releasing](releasing.md)
+- [Code signing and notarization](signing.md)
 - [Changelog](https://github.com/irrationalpi2008-bot/vastgrid/blob/main/CHANGELOG.md)
 
 vastgrid is licensed under MIT OR Apache-2.0. It is not affiliated with Microsoft; "Excel" is used
