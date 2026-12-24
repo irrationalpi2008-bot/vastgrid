@@ -1,0 +1,541 @@
+//! Pivot tables in the document: read from an XLSX, inserted (on a new or an existing sheet)
+//! from a range, a table or a CSV with headers, refreshed, moved or removed by row and column
+//! edits (undoable, and listed by `dropped_on_save` when a file pivot goes), and saved.
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use vg_core::{
+    CellRange, CellRef, ChartRef, ChartValues, NoopNotifier, Notifier, PivotAgg, PivotFilter,
+    PivotOutput, PivotSource, PivotSpec, PivotValue, Raw, SheetId,
+};
+use vg_doc::{DocEvent, Document, JobId, JobResult, PivotTarget, SaveFormat, SaveScope};
+
+fn noop() -> Arc<dyn Notifier> {
+    Arc::new(NoopNotifier)
+}
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/pivots.xlsx")
+}
+
+fn wait_job(doc: &mut Document, id: JobId) -> JobResult {
+    let start = Instant::now();
+    loop {
+        for e in doc.poll() {
+            if let DocEvent::JobDone { id: i, result } = e {
+                if i == id {
+                    return result;
+                }
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "job timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_loaded(doc: &Document, sheet: u32) {
+    let g = doc.grid(SheetId(sheet));
+    let start = Instant::now();
+    while !g.shape().rows_exact {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn save(doc: &mut Document, out: &Path) {
+    let id = doc.save(out, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    let r = wait_job(doc, id);
+    assert!(matches!(r, JobResult::Saved(_)), "{r:?}");
+}
+
+fn open(p: &Path) -> Document {
+    let doc = Document::open(p, noop()).unwrap();
+    for i in 0..doc.sheets().len() as u32 {
+        wait_loaded(&doc, i);
+    }
+    doc
+}
+
+fn open_copy(dir: &Path) -> Document {
+    let p = dir.join("pivots.xlsx");
+    std::fs::copy(fixture(), &p).unwrap();
+    open(&p)
+}
+
+/// Cell texts of `range` (`Sheet!A1:B2`), row by row.
+fn cells(doc: &Document, range: &str) -> Vec<String> {
+    let r = doc.chart_reader();
+    let mut out = Vec::new();
+    r.read(
+        &ChartRef::parse(range).unwrap(),
+        &vg_core::Cancel::new(),
+        &mut |_, v| {
+            out.push(match v {
+                Raw::Number(x) => x.to_string(),
+                Raw::Text(t) => t.to_string(),
+                _ => String::new(),
+            })
+        },
+    )
+    .unwrap();
+    out
+}
+
+fn compute(doc: &Document, src: &PivotSource, spec: &PivotSpec) -> PivotOutput {
+    doc.start_pivot(src, spec).unwrap().wait().unwrap()
+}
+
+fn data_source(r1: u64) -> PivotSource {
+    PivotSource::Range(ChartRef {
+        sheet: "Data".into(),
+        range: CellRange {
+            r0: 0,
+            c0: 0,
+            r1,
+            c1: 2,
+        },
+    })
+}
+
+fn by_region() -> PivotSpec {
+    PivotSpec {
+        rows: vec![0],
+        cols: vec![],
+        values: vec![PivotValue {
+            field: 2,
+            agg: PivotAgg::Sum,
+        }],
+        filters: vec![],
+    }
+}
+
+fn range(r0: u64, c0: u32, r1: u64, c1: u32) -> CellRange {
+    CellRange { r0, c0, r1, c1 }
+}
+
+#[test]
+fn file_pivots_are_kept_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    assert_eq!(doc.pivots().len(), 2);
+    assert!(doc
+        .pivots()
+        .iter()
+        .all(|p| p.sheet == SheetId(1) && p.from_file()));
+    assert!(doc.pivots()[0].refreshable());
+    assert!(!doc.dropped_on_save().iter().any(|d| d.contains("pivot")));
+    assert_eq!(
+        doc.pivot_at(SheetId(1), CellRef { row: 0, col: 1 }),
+        Some(0)
+    );
+    assert_eq!(
+        doc.pivot_at(SheetId(1), CellRef { row: 4, col: 4 }),
+        Some(1)
+    );
+    assert_eq!(
+        doc.pivot_at(SheetId(1), CellRef { row: 1, col: 0 }),
+        Some(0)
+    );
+    assert_eq!(doc.pivot_at(SheetId(1), CellRef { row: 7, col: 0 }), None);
+    let out = dir.path().join("out.xlsx");
+    save(&mut doc, &out);
+    assert!(
+        doc.dropped_by_last_save().is_empty(),
+        "{:?}",
+        doc.dropped_by_last_save()
+    );
+    let back = open(&out);
+    assert_eq!(back.pivots().len(), 2);
+    assert_eq!(back.pivots()[0].pivot, doc.pivots()[0].pivot);
+    assert_eq!(
+        cells(&back, "Report!A4:B7"),
+        [
+            "East",
+            "40",
+            "North",
+            "5",
+            "West",
+            "60",
+            "Grand Total",
+            "105"
+        ]
+    );
+}
+
+#[test]
+fn row_and_column_edits_move_pivots_and_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    // Rows inserted inside the source grow it; rows above the pivots move them.
+    doc.insert_rows(SheetId(0), 3, 2).unwrap();
+    assert_eq!(doc.pivots()[0].pivot.source, data_source(7));
+    doc.insert_rows(SheetId(1), 0, 1).unwrap();
+    assert_eq!(doc.pivots()[0].pivot.location, range(3, 0, 7, 1));
+    assert_eq!(doc.pivots()[1].pivot.location, range(3, 3, 6, 4));
+    // A column inserted left of both moves them.
+    doc.insert_cols(SheetId(1), 0, 1).unwrap();
+    assert_eq!(doc.pivots()[0].pivot.location, range(3, 1, 7, 2));
+    // Undo puts everything back, redo moves them again.
+    assert!(doc.undo() && doc.undo() && doc.undo());
+    assert_eq!(doc.pivots()[0].pivot.location, range(2, 0, 6, 1));
+    assert_eq!(doc.pivots()[0].pivot.source, data_source(5));
+    assert!(doc.redo() && doc.redo() && doc.redo());
+    let out = dir.path().join("moved.xlsx");
+    save(&mut doc, &out);
+    let back = open(&out);
+    assert_eq!(back.pivots()[0].pivot.location, range(3, 1, 7, 2));
+    assert_eq!(back.pivots()[0].pivot.source, data_source(7));
+    assert!(back.pivots()[0].from_file());
+    assert_eq!(cells(&back, "Report!B5:C5"), ["East", "40"]);
+}
+
+#[test]
+fn edits_through_a_pivot_drop_it_and_report_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    let g = doc.pivots_generation();
+    // A row deleted inside PivotTable1 (and PivotTable2).
+    doc.delete_rows(SheetId(1), 4, 1).unwrap();
+    assert!(doc.pivots().is_empty());
+    assert!(doc.pivots_generation() > g);
+    let d = doc.dropped_on_save();
+    assert!(
+        d.iter().any(|x| x == "pivot table 'PivotTable1' on Report (rows or columns were inserted or deleted inside it)"),
+        "{d:?}"
+    );
+    let out = dir.path().join("cut.xlsx");
+    save(&mut doc, &out);
+    assert!(doc
+        .dropped_by_last_save()
+        .iter()
+        .any(|x| x.contains("PivotTable2")));
+    assert!(open(&out).pivots().is_empty());
+    // The source's columns changed: dropped too.
+    let mut doc = open_copy(dir.path());
+    doc.insert_cols(SheetId(0), 1, 1).unwrap();
+    assert!(doc.pivots().is_empty());
+    assert!(doc
+        .dropped_on_save()
+        .iter()
+        .any(|x| x.contains("columns were inserted or deleted in its source data")));
+    assert!(doc.undo());
+    assert_eq!(doc.pivots().len(), 2);
+    assert!(!doc.dropped_on_save().iter().any(|x| x.contains("pivot")));
+}
+
+#[test]
+fn insert_on_a_new_sheet_undo_redo_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    let src = doc.pivot_source_for(SheetId(0), range(0, 0, 5, 2)).unwrap();
+    assert_eq!(src, data_source(5));
+    assert_eq!(
+        doc.pivot_fields(&src).unwrap(),
+        ["Region", "Product", "Sales"]
+    );
+    let spec = PivotSpec {
+        rows: vec![0],
+        cols: vec![1],
+        values: vec![PivotValue {
+            field: 2,
+            agg: PivotAgg::Average,
+        }],
+        filters: vec![],
+    };
+    let out = compute(&doc, &src, &spec);
+    let i = doc
+        .insert_pivot(src.clone(), spec.clone(), &out, PivotTarget::NewSheet)
+        .unwrap();
+    assert_eq!(doc.sheets().len(), 3);
+    assert_eq!(doc.sheets()[2].name, "Sheet3");
+    let p = &doc.pivots()[i];
+    assert_eq!(p.sheet, SheetId(2));
+    assert_eq!(p.pivot.name, "PivotTable1");
+    assert_eq!(p.pivot.location, range(2, 0, 7, 3));
+    assert_eq!(
+        cells(&doc, "Sheet3!A3:D5"),
+        [
+            "Average of Sales",
+            "Product",
+            "",
+            "",
+            "Region",
+            "A",
+            "B",
+            "Grand Total",
+            "East",
+            "10",
+            "30",
+            "20"
+        ]
+    );
+    assert!(doc.undo());
+    assert_eq!(doc.sheets().len(), 2);
+    assert_eq!(doc.pivots().len(), 2);
+    assert!(doc.redo());
+    assert_eq!(doc.sheets().len(), 3);
+    assert_eq!(cells(&doc, "Sheet3!A6:D6"), ["North", "5", "", "5"]);
+    let path = dir.path().join("new.xlsx");
+    save(&mut doc, &path);
+    assert!(
+        doc.dropped_by_last_save().is_empty(),
+        "{:?}",
+        doc.dropped_by_last_save()
+    );
+    let back = open(&path);
+    assert_eq!(back.pivots().len(), 3);
+    let q = back
+        .pivots()
+        .iter()
+        .find(|p| p.sheet == SheetId(2))
+        .unwrap();
+    assert_eq!(q.pivot.spec.as_ref(), Some(&spec));
+    assert_eq!(q.pivot.location, range(2, 0, 7, 3));
+    assert_eq!(q.pivot.source, src);
+    assert_eq!(
+        cells(&back, "Sheet3!A8:D8"),
+        ["Grand Total", "18.333333333333332", "25", "21"]
+    );
+}
+
+#[test]
+fn refresh_after_an_edit_and_change_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    doc.set_cell(SheetId(0), 1, 2, "100").unwrap();
+    let src = doc.pivots()[0].pivot.source.clone();
+    let spec = doc.pivots()[0].pivot.spec.clone().unwrap();
+    let out = compute(&doc, &src, &spec);
+    assert_eq!(out.page_rows, 2);
+    doc.update_pivot(0, spec.clone(), &out).unwrap();
+    assert!(!doc.pivots()[0].from_file());
+    assert_eq!(cells(&doc, "Report!A1:B1"), ["Product", "(All)"]);
+    assert_eq!(cells(&doc, "Report!B4"), ["130"]);
+    assert_eq!(cells(&doc, "Report!B7"), ["195"]);
+    // A smaller layout clears the cells it no longer covers; a filter shows above it.
+    let mut spec2 = by_region();
+    spec2.filters = vec![PivotFilter {
+        field: 1,
+        hidden: vec!["B".into()],
+    }];
+    let out2 = compute(&doc, &src, &spec2);
+    doc.update_pivot(0, spec2, &out2).unwrap();
+    assert_eq!(cells(&doc, "Report!A1:B1"), ["Product", "A"]);
+    assert_eq!(
+        cells(&doc, "Report!A4:B7"),
+        [
+            "East",
+            "100",
+            "North",
+            "5",
+            "West",
+            "40",
+            "Grand Total",
+            "145"
+        ]
+    );
+    // An overlapping layout is refused.
+    let wide = PivotSpec {
+        rows: vec![0],
+        cols: vec![1],
+        values: vec![PivotValue {
+            field: 2,
+            agg: PivotAgg::Max,
+        }],
+        filters: vec![],
+    };
+    let out3 = compute(&doc, &src, &wide);
+    assert!(doc.update_pivot(0, wide, &out3).is_err());
+    assert!(doc.undo());
+    assert_eq!(cells(&doc, "Report!B4"), ["130"]);
+    assert!(doc.undo());
+    assert!(doc.pivots()[0].from_file());
+    assert_eq!(cells(&doc, "Report!B4"), ["40"]);
+}
+
+#[test]
+fn insert_on_an_existing_sheet_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    let src = data_source(5);
+    let out = compute(&doc, &src, &by_region());
+    // Over PivotTable2: refused.
+    let at = PivotTarget::Cell(SheetId(1), CellRef { row: 4, col: 4 });
+    assert!(doc
+        .insert_pivot(src.clone(), by_region(), &out, at)
+        .is_err());
+    // A field on both rows and filters is refused.
+    let mut bad = by_region();
+    bad.filters.push(PivotFilter {
+        field: 0,
+        hidden: vec![],
+    });
+    assert!(doc.start_pivot(&src, &bad).is_err());
+    let at = PivotTarget::Cell(SheetId(0), CellRef { row: 0, col: 5 });
+    let i = doc.insert_pivot(src, by_region(), &out, at).unwrap();
+    assert_eq!(doc.pivots()[i].pivot.name, "PivotTable1");
+    assert_eq!(cells(&doc, "Data!F1:G1"), ["Region", "Sum of Sales"]);
+    doc.delete_pivot(i).unwrap();
+    assert_eq!(doc.pivots().len(), 2);
+    assert_eq!(cells(&doc, "Data!F1:G1"), Vec::<String>::new());
+    assert!(doc.undo());
+    assert_eq!(doc.pivots().len(), 3);
+}
+
+#[test]
+fn csv_with_headers_streams_and_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("big.csv");
+    let rows = 400_000u64;
+    let mut text = String::from("city,kind,amount\n");
+    let cities = ["Oslo", "Lima", "Pune", "Kyiv"];
+    for r in 0..rows {
+        text.push_str(&format!(
+            "{},{},{}\n",
+            cities[(r % 4) as usize],
+            r % 3,
+            r % 10
+        ));
+    }
+    std::fs::write(&csv, text).unwrap();
+    let mut doc = open(&csv);
+    let src = doc.pivot_source_for(SheetId(0), range(5, 1, 5, 1)).unwrap();
+    assert_eq!(
+        src,
+        PivotSource::Range(ChartRef {
+            sheet: doc.sheets()[0].name.clone(),
+            range: range(0, 0, rows, 2)
+        })
+    );
+    assert_eq!(doc.pivot_fields(&src).unwrap(), ["city", "kind", "amount"]);
+    let spec = PivotSpec {
+        rows: vec![0],
+        cols: vec![1],
+        values: vec![PivotValue {
+            field: 2,
+            agg: PivotAgg::Sum,
+        }],
+        filters: vec![],
+    };
+    // Starting the job does not wait for the rows.
+    let t = Instant::now();
+    let job = doc.start_pivot(&src, &spec).unwrap();
+    assert!(t.elapsed() < Duration::from_millis(500));
+    let out = job.wait().unwrap();
+    assert_eq!(out.layout.records, rows);
+    let total: f64 = (0..rows).map(|r| (r % 10) as f64).sum();
+    assert_eq!(out.cells.last().unwrap()[4], vg_core::Value::Number(total));
+    doc.insert_pivot(src.clone(), spec.clone(), &out, PivotTarget::NewSheet)
+        .unwrap();
+    let path = dir.path().join("big.xlsx");
+    save(&mut doc, &path);
+    let back = open(&path);
+    assert_eq!(back.pivots().len(), 1);
+    assert_eq!(back.pivots()[0].pivot.source, src);
+    assert_eq!(back.pivots()[0].pivot.spec.as_ref(), Some(&spec));
+    // The pivot's cells were saved as numbers.
+    assert_eq!(
+        cells(&back, "Sheet2!A9:E9"),
+        ["Grand Total", "600003", "599997", "600000", "1800000"]
+    );
+}
+
+#[test]
+fn table_sources_follow_the_table() {
+    use vg_core::{
+        Cancel, DateSystem, ListColumn, ListObject, MemTable, SheetFeed, StyleSheet, Value,
+    };
+    use vg_xlsx::{TableFeed, WriteBook, WriteOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("table.xlsx");
+    let t = |s: &str| Value::Text(s.into());
+    let n = Value::Number;
+    let col = |s: &str| ListColumn {
+        name: s.into(),
+        ..Default::default()
+    };
+    let table = ListObject {
+        name: "Orders".into(),
+        sheet: SheetId(0),
+        range: range(0, 0, 4, 1),
+        header_rows: 1,
+        totals_rows: 0,
+        columns: vec![col("Item"), col("Qty")],
+        auto_filter: true,
+        filter: Default::default(),
+        removed_columns: Vec::new(),
+        dxfs: Default::default(),
+        style: None,
+    };
+    let mem = MemTable::from_rows(
+        None,
+        vec![
+            vec![t("Item"), t("Qty")],
+            vec![t("Fig"), n(2.0)],
+            vec![t("Pear"), n(4.0)],
+            vec![t("Fig"), n(10.0)],
+            vec![t("Plum"), n(1.0)],
+        ],
+    );
+    let feed = TableFeed::new(&mem, "Orders".to_string());
+    let refs: Vec<&dyn SheetFeed> = vec![&feed];
+    vg_xlsx::write_workbook(
+        &path,
+        &WriteBook {
+            sheets: &refs,
+            styles: &StyleSheet::default(),
+            names: &[],
+            tables: std::slice::from_ref(&table),
+            keep: None,
+        },
+        &WriteOptions {
+            full_calc_on_load: false,
+            date_system: DateSystem::Y1900,
+            split_over_limit: false,
+            max_rows: vg_core::MAX_ROWS_XLSX,
+        },
+        &Cancel::new(),
+        &|_| {},
+    )
+    .unwrap();
+    let mut doc = open(&path);
+    // A cell of the table, or the whole table: the table by name.
+    let src = doc.pivot_source_for(SheetId(0), range(2, 1, 2, 1)).unwrap();
+    assert_eq!(src, PivotSource::Named("Orders".into()));
+    assert_eq!(
+        doc.pivot_source_for(SheetId(0), range(0, 0, 4, 1)).unwrap(),
+        src
+    );
+    // Part of it: that range.
+    assert!(matches!(
+        doc.pivot_source_for(SheetId(0), range(0, 0, 2, 1)).unwrap(),
+        PivotSource::Range(_)
+    ));
+    let spec = PivotSpec {
+        rows: vec![0],
+        cols: vec![],
+        values: vec![PivotValue {
+            field: 1,
+            agg: PivotAgg::Sum,
+        }],
+        filters: vec![],
+    };
+    let out = compute(&doc, &src, &spec);
+    doc.insert_pivot(
+        src.clone(),
+        spec.clone(),
+        &out,
+        PivotTarget::Cell(SheetId(0), CellRef { row: 0, col: 4 }),
+    )
+    .unwrap();
+    assert_eq!(
+        cells(&doc, "Orders!E2:F4"),
+        ["Fig", "12", "Pear", "4", "Plum", "1"]
+    );
+    let saved = dir.path().join("table_pivot.xlsx");
+    save(&mut doc, &saved);
+    let back = open(&saved);
+    assert_eq!(back.pivots()[0].pivot.source, src);
+    let again = compute(&back, &src, &spec);
+    assert_eq!(again.cells, out.cells);
+}

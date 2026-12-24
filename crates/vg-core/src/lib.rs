@@ -9,6 +9,7 @@ pub mod eval;
 pub mod grid;
 pub mod job;
 pub mod memtable;
+pub mod pivot;
 pub mod query;
 pub mod rowmap;
 pub mod styles;
@@ -25,6 +26,10 @@ pub use eval::*;
 pub use grid::*;
 pub use job::*;
 pub use memtable::MemTable;
+pub use pivot::{
+    item_text, next_pivot_name, Pivot, PivotAgg, PivotFilter, PivotItems, PivotLayout, PivotLoss,
+    PivotMove, PivotOutput, PivotRows, PivotSource, PivotSpec, PivotValue,
+};
 pub use query::*;
 pub use rowmap::*;
 pub use styles::*;

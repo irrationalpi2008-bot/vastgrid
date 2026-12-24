@@ -107,6 +107,8 @@ pub struct XlsxBook {
     charts: Vec<Vec<Arc<crate::FileChart>>>,
     /// Per sheet: what of its drawing is not carried over (shapes), as `dropped_on_save` words.
     drawing_lost: Vec<Option<String>>,
+    /// Per sheet: the pivot tables the writer carries over.
+    pivots: Vec<Vec<Arc<crate::FilePivot>>>,
     /// Workbooks the formulas link to (`xl/externalLinks`), in file order.
     external: Vec<vg_core::ExternalBook>,
     /// The link parts and their relationships, verbatim (written back on save).
@@ -138,8 +140,15 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// `linked`: external-link parts the workbook lists (and the writer carries over): only the
 /// others count as lost. So do `charts` chart parts and `drawings` drawing parts (those that
-/// hold the charts carried over).
-fn package_features(pkg: &Package, linked: usize, charts: usize, drawings: usize) -> Vec<String> {
+/// hold the charts carried over), and the pivot tables and pivot caches carried over
+/// (`pivots_kept`).
+fn package_features(
+    pkg: &Package,
+    linked: usize,
+    charts: usize,
+    drawings: usize,
+    pivots_kept: (usize, usize),
+) -> Vec<String> {
     let count = |suffix: &str| {
         pkg.part_names()
             .filter(|n| {
@@ -171,8 +180,9 @@ fn package_features(pkg: &Package, linked: usize, charts: usize, drawings: usize
     if embedded > 0 {
         v.push(plural(embedded, "embedded object", "embedded objects"));
     }
-    let pivots = count("spreadsheetml.pivottable+xml");
-    let caches = count("spreadsheetml.pivotcachedefinition+xml");
+    // Pivot tables (and their caches) that are carried over are not lost.
+    let pivots = count("spreadsheetml.pivottable+xml").saturating_sub(pivots_kept.0);
+    let caches = count("spreadsheetml.pivotcachedefinition+xml").saturating_sub(pivots_kept.1);
     if pivots > 0 {
         v.push(plural(pivots, "pivot table", "pivot tables"));
     } else if caches > 0 {
@@ -432,7 +442,31 @@ impl XlsxBook {
         }
         let kept_charts = charts.iter().map(Vec::len).sum();
         let kept_drawings = charts.iter().filter(|c| !c.is_empty()).count();
-        let mut pkg_features = package_features(&pkg, links.kept.len(), kept_charts, kept_drawings);
+        // Pivot tables of the worksheets (with their caches; records within the same cap).
+        let mut pivot_caches = Default::default();
+        let mut pivots = Vec::with_capacity(st.sheets.len());
+        for e in &st.sheets {
+            let mut sp = crate::pivot::SheetPivots::default();
+            if let (Some(p), SheetKind::Work) = (&e.part, e.kind) {
+                sp = crate::pivot::read_sheet_pivots(
+                    &mut pkg,
+                    p,
+                    &e.name,
+                    &mut pivot_caches,
+                    &mut cap.left,
+                );
+            }
+            pivots.push(sp.pivots);
+        }
+        let kept_pivots: usize = pivots.iter().map(Vec::len).sum();
+        let kept_caches = pivot_caches.values().filter(|c| c.is_some()).count();
+        let mut pkg_features = package_features(
+            &pkg,
+            links.kept.len(),
+            kept_charts,
+            kept_drawings,
+            (kept_pivots, kept_caches),
+        );
         pkg_features.extend(styles.features.iter().cloned());
         let shared = Arc::new(BookShared {
             src,
@@ -506,6 +540,7 @@ impl XlsxBook {
             rel_features,
             charts,
             drawing_lost,
+            pivots,
             external: links.books,
             external_kept: Arc::new(links.kept),
             kept: OnceLock::new(),
@@ -573,6 +608,20 @@ impl XlsxBook {
         })
     }
 
+    /// The pivot tables of sheet `index` that a save carries over (read when the file was
+    /// opened), at their places in the file.
+    pub fn sheet_pivots(&self, index: usize) -> Vec<crate::SheetPivot> {
+        self.pivots.get(index).map_or_else(Vec::new, |v| {
+            v.iter()
+                .map(|f| crate::SheetPivot {
+                    model: f.model.clone(),
+                    file: Some(f.clone()),
+                    layout: None,
+                })
+                .collect()
+        })
+    }
+
     /// Whether [`XlsxBook::kept_parts`] (and so `dropped_on_save`) answers without waiting.
     pub fn kept_ready(&self) -> bool {
         self.kept.get().is_some()
@@ -623,6 +672,7 @@ impl XlsxBook {
             let info = t.keep_info();
             let mut k = KeptSheet {
                 charts: self.sheet_charts(i),
+                pivots: self.sheet_pivots(i),
                 ..KeptSheet::default()
             };
             if loaded && !info.cf_overflow {
