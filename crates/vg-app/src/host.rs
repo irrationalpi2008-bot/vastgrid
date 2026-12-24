@@ -135,6 +135,22 @@ pub enum EditOp {
     PasteSpecial,
     /// Inserting and deleting charts.
     Charts,
+    /// Inserting, changing and refreshing pivot tables.
+    Pivots,
+}
+
+/// A pivot table being set up (from a selection) or changed (an existing one).
+#[derive(Clone, Debug)]
+pub struct PivotDraft {
+    pub source: vg_core::PivotSource,
+    /// The source as shown (`Data!$A$1:$C$6`, or a table's name).
+    pub source_text: String,
+    /// The source's field names.
+    pub fields: Vec<String>,
+    /// The document's index of the pivot being changed; `None` for a new one.
+    pub existing: Option<usize>,
+    /// Its current layout (empty for a new one).
+    pub spec: vg_core::PivotSpec,
 }
 
 impl EditOp {
@@ -148,6 +164,7 @@ impl EditOp {
             EditOp::FillSeries => "Fill series",
             EditOp::PasteSpecial => "Paste Special",
             EditOp::Charts => "Charts",
+            EditOp::Pivots => "PivotTables",
         }
     }
 }
@@ -443,6 +460,36 @@ pub trait DocumentHost {
     /// Deletes chart `index` (as [`DocumentHost::charts`] numbers it). One undo step.
     fn delete_chart(&mut self, _index: usize) -> Result<(), String> {
         Err(unsupported(EditOp::Charts))
+    }
+    /// The pivot table whose cells hold the view cell `at` of the active sheet.
+    fn pivot_at(&self, _at: CellRef) -> Option<usize> {
+        None
+    }
+    /// A draft for Insert > PivotTable: the pivot under the active cell `at` (to change it),
+    /// or a new one over the selection `range` (view coordinates of the active sheet).
+    fn pivot_draft(&self, _at: CellRef, _range: CellRange) -> Result<PivotDraft, String> {
+        Err(unsupported(EditOp::Pivots))
+    }
+    /// Starts computing `spec` over `source` on a background thread.
+    fn pivot_job(
+        &self,
+        _source: &vg_core::PivotSource,
+        _spec: &vg_core::PivotSpec,
+    ) -> Result<JobHandle<vg_core::PivotOutput>, String> {
+        Err(unsupported(EditOp::Pivots))
+    }
+    /// Writes a computed pivot: changes `draft.existing`, or inserts a new one on a new sheet
+    /// or with its top-left cell at `at` of the active sheet. One undo step. Returns the
+    /// pivot's index and the new sheet's id, if one was added.
+    fn pivot_apply(
+        &mut self,
+        _draft: &PivotDraft,
+        _spec: vg_core::PivotSpec,
+        _out: &vg_core::PivotOutput,
+        _new_sheet: bool,
+        _at: CellRef,
+    ) -> Result<(usize, Option<u32>), String> {
+        Err(unsupported(EditOp::Pivots))
     }
     /// Inserts `count` empty rows before view row `at`. One undo step.
     fn insert_rows(&mut self, _at: u64, _count: u64) -> Result<(), String> {
@@ -1133,7 +1180,7 @@ impl DocumentHost for DemoHost {
     fn supports(&self, op: EditOp) -> bool {
         !matches!(
             op,
-            EditOp::FillSeries | EditOp::PasteSpecial | EditOp::Charts
+            EditOp::FillSeries | EditOp::PasteSpecial | EditOp::Charts | EditOp::Pivots
         )
     }
 
@@ -2182,6 +2229,100 @@ pub mod doc {
         }
         fn delete_chart(&mut self, index: usize) -> Result<(), String> {
             self.doc.delete_chart(index).map_err(|e| e.to_string())
+        }
+        fn pivot_at(&self, at: CellRef) -> Option<usize> {
+            if self.view_active {
+                return None;
+            }
+            self.doc.pivot_at(self.sheet, at)
+        }
+        fn pivot_draft(&self, at: CellRef, range: CellRange) -> Result<PivotDraft, String> {
+            if self.view_active {
+                return Err(
+                    "PivotTables read cells by their place in the sheet: clear the sort or \
+                     filter first"
+                        .into(),
+                );
+            }
+            let text = |s: &vg_core::PivotSource| match s {
+                vg_core::PivotSource::Range(r) => r.to_formula(),
+                vg_core::PivotSource::Named(n) => n.clone(),
+            };
+            if let Some(i) = self.doc.pivot_at(self.sheet, at) {
+                let p = &self.doc.pivots()[i];
+                let Some(spec) = p.pivot.spec.clone() else {
+                    return Err(format!(
+                        "PivotTable '{}' uses features this version cannot change; it is \
+                         kept as it is",
+                        p.pivot.name
+                    ));
+                };
+                let fields = self
+                    .doc
+                    .pivot_fields(&p.pivot.source)
+                    .map_err(|e| e.to_string())?;
+                return Ok(PivotDraft {
+                    source_text: text(&p.pivot.source),
+                    source: p.pivot.source.clone(),
+                    fields,
+                    existing: Some(i),
+                    spec,
+                });
+            }
+            let source = self
+                .doc
+                .pivot_source_for(self.sheet, range)
+                .map_err(|e| e.to_string())?;
+            let fields = self.doc.pivot_fields(&source).map_err(|e| e.to_string())?;
+            if fields.iter().all(|f| f.trim().is_empty()) {
+                return Err("The source has no headings: its first row names the fields".into());
+            }
+            Ok(PivotDraft {
+                source_text: text(&source),
+                source,
+                fields,
+                existing: None,
+                spec: vg_core::PivotSpec::default(),
+            })
+        }
+        fn pivot_job(
+            &self,
+            source: &vg_core::PivotSource,
+            spec: &vg_core::PivotSpec,
+        ) -> Result<JobHandle<vg_core::PivotOutput>, String> {
+            self.doc
+                .start_pivot(source, spec)
+                .map_err(|e| e.to_string())
+        }
+        fn pivot_apply(
+            &mut self,
+            draft: &PivotDraft,
+            spec: vg_core::PivotSpec,
+            out: &vg_core::PivotOutput,
+            new_sheet: bool,
+            at: CellRef,
+        ) -> Result<(usize, Option<u32>), String> {
+            if let Some(i) = draft.existing {
+                self.doc
+                    .update_pivot(i, spec, out)
+                    .map_err(|e| e.to_string())?;
+                return Ok((i, None));
+            }
+            let target = if new_sheet {
+                vg_doc::PivotTarget::NewSheet
+            } else {
+                if self.view_active {
+                    return Err("clear the sort or filter of the sheet first".into());
+                }
+                vg_doc::PivotTarget::Cell(self.sheet, at)
+            };
+            let before = self.doc.sheets().len();
+            let i = self
+                .doc
+                .insert_pivot(draft.source.clone(), spec, out, target)
+                .map_err(|e| e.to_string())?;
+            let added = (self.doc.sheets().len() > before).then_some(before as u32);
+            Ok((i, added))
         }
         fn insert_rows(&mut self, at: u64, count: u64) -> Result<(), String> {
             self.doc

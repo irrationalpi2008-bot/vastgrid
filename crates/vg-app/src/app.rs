@@ -227,6 +227,10 @@ pub struct VastgridApp {
     goto: Option<(String, bool)>,
     filter: Option<FilterDialog>,
     sort: Option<SortDialog>,
+    /// Insert > PivotTable: the field list.
+    pub pivot: Option<crate::pivot_panel::PivotPanel>,
+    /// A pivot being computed in the background (from the field list, or a refresh).
+    pivot_run: Option<PivotRun>,
     /// The Edit Links dialog.
     links: Option<LinksDialog>,
     insdel: Option<InsDelDialog>,
@@ -313,6 +317,8 @@ impl VastgridApp {
             goto: None,
             filter: None,
             sort: None,
+            pivot: None,
+            pivot_run: None,
             links: None,
             insdel: None,
             recent_checked: false,
@@ -480,6 +486,10 @@ impl VastgridApp {
         self.goto = None;
         self.filter = None;
         self.sort = None;
+        self.pivot = None;
+        if let Some(r) = self.pivot_run.take() {
+            r.job.cancel();
+        }
         self.insdel = None;
         self.confirm_open = None;
         self.paste_special = None;
@@ -1824,6 +1834,15 @@ impl VastgridApp {
                         ui.close_menu();
                         self.insert_chart(kind);
                     }
+                    ui.separator();
+                    let can = self
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.supports(EditOp::Pivots));
+                    if item(ui, can, "PivotTable…", "") {
+                        ui.close_menu();
+                        self.open_pivot();
+                    }
                 });
                 ui.menu_button("Data", |ui| {
                     if item(ui, has_doc, "Sort…", "") {
@@ -1839,6 +1858,24 @@ impl VastgridApp {
                     if item(ui, active, "Clear sort/filter", "") {
                         ui.close_menu();
                         self.actions.push(GridAction::ClearFilter);
+                    }
+                    ui.separator();
+                    let cell = self.grid.sel.active_cell();
+                    let in_pivot = self.host.as_ref().is_some_and(|h| {
+                        h.pivot_at(CellRef {
+                            row: cell.row,
+                            col: cell.col,
+                        })
+                        .is_some()
+                    });
+                    if item(
+                        ui,
+                        in_pivot && self.pivot_run.is_none(),
+                        "Refresh PivotTable",
+                        "",
+                    ) {
+                        ui.close_menu();
+                        self.refresh_pivot();
                     }
                     ui.separator();
                     if item(ui, has_doc, "Edit Links…", "") {
@@ -2885,7 +2922,155 @@ impl VastgridApp {
         });
     }
 
+    /// Insert > PivotTable…: the field list for the pivot under the active cell, or for a new
+    /// one over the selection.
+    fn open_pivot(&mut self) {
+        let Some(range) = selected_ranges(&self.grid.sel).into_iter().next() else {
+            return;
+        };
+        let cell = self.grid.sel.active_cell();
+        let at = CellRef {
+            row: cell.row,
+            col: cell.col,
+        };
+        let Some(h) = self.host.as_ref() else {
+            return;
+        };
+        match h.pivot_draft(at, range) {
+            Ok(d) => {
+                let at_text = format!("{}{}", vg_core::col_name(at.col), at.row + 1);
+                let mut p = crate::pivot_panel::PivotPanel::new(d, at_text);
+                p.new_sheet = true;
+                self.pivot = Some(p);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Data > Refresh PivotTable: recomputes the pivot under the active cell.
+    fn refresh_pivot(&mut self) {
+        let cell = self.grid.sel.active_cell();
+        let at = CellRef {
+            row: cell.row,
+            col: cell.col,
+        };
+        let Some(h) = self.host.as_ref() else {
+            return;
+        };
+        let range = CellRange {
+            r0: at.row,
+            c0: at.col,
+            r1: at.row,
+            c1: at.col,
+        };
+        let started = h.pivot_draft(at, range).and_then(|d| {
+            let spec = d.spec.clone();
+            h.pivot_job(&d.source, &spec).map(|job| PivotRun {
+                job,
+                draft: d,
+                spec,
+                new_sheet: false,
+                at,
+                from_panel: false,
+            })
+        });
+        match started {
+            Ok(r) => self.pivot_run = Some(r),
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// The field list, and the pivot being computed (written once it is done).
+    fn pivot_ui(&mut self, ctx: &Context) {
+        if let Some(run) = &self.pivot_run {
+            if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
+                p.running = Some(run.job.ctl().progress().fraction());
+            }
+            if let Some(res) = run.job.try_take() {
+                let run = self.pivot_run.take().expect("checked above");
+                let result = res.map_err(|e| e.to_string()).and_then(|out| {
+                    if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
+                        p.learn_items(&out.layout);
+                    }
+                    let h = self.host.as_mut().ok_or("no document")?;
+                    h.pivot_apply(&run.draft, run.spec.clone(), &out, run.new_sheet, run.at)
+                });
+                if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
+                    p.running = None;
+                }
+                match result {
+                    Ok((index, sheet)) => {
+                        if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
+                            p.error = None;
+                            p.draft.existing = Some(index);
+                            p.draft.spec = run.spec.clone();
+                        }
+                        if let Some(id) = sheet {
+                            self.switch_sheet(id, ctx);
+                        }
+                    }
+                    Err(e) if e.contains("cancel") => {}
+                    Err(e) => match self.pivot.as_mut().filter(|_| run.from_panel) {
+                        Some(p) => p.error = Some(e),
+                        None => self.toast(e, true),
+                    },
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        let Some(panel) = &mut self.pivot else {
+            return;
+        };
+        let mut open = true;
+        let mut outcome = crate::pivot_panel::PivotOutcome::None;
+        egui::Window::new("PivotTable Fields")
+            .collapsible(true)
+            .resizable(true)
+            .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 80.0))
+            .open(&mut open)
+            .show(ctx, |ui| outcome = panel.ui(ui));
+        use crate::pivot_panel::PivotOutcome as O;
+        match outcome {
+            O::Apply(spec) => {
+                let (draft, new_sheet) = (panel.draft.clone(), panel.new_sheet);
+                let cell = self.grid.sel.active_cell();
+                let started = self
+                    .host
+                    .as_ref()
+                    .ok_or_else(|| "no document".to_string())
+                    .and_then(|h| h.pivot_job(&draft.source, &spec));
+                match started {
+                    Ok(job) => {
+                        self.pivot_run = Some(PivotRun {
+                            job,
+                            draft,
+                            spec,
+                            new_sheet,
+                            at: CellRef {
+                                row: cell.row,
+                                col: cell.col,
+                            },
+                            from_panel: true,
+                        });
+                    }
+                    Err(e) => panel.error = Some(e),
+                }
+            }
+            O::Stop => {
+                if let Some(r) = self.pivot_run.take() {
+                    r.job.cancel();
+                }
+                panel.running = None;
+            }
+            O::Close => self.pivot = None,
+            O::None if !open => self.pivot = None,
+            O::None => {}
+        }
+    }
+
     fn dialogs(&mut self, ctx: &Context) {
+        self.pivot_ui(ctx);
         if let Some((text, focus)) = &mut self.goto {
             let mut open = true;
             let mut go = false;
@@ -3397,6 +3582,18 @@ impl eframe::App for VastgridApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         VastgridApp::on_exit(self);
     }
+}
+
+/// A pivot being computed in the background.
+struct PivotRun {
+    job: vg_core::JobHandle<vg_core::PivotOutput>,
+    draft: crate::host::PivotDraft,
+    spec: vg_core::PivotSpec,
+    new_sheet: bool,
+    /// The active cell when it started (where a pivot inserted on this sheet goes).
+    at: CellRef,
+    /// Started from the field list (else a refresh).
+    from_panel: bool,
 }
 
 #[cfg(test)]
