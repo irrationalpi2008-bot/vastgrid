@@ -2982,6 +2982,15 @@ impl VastgridApp {
 
     /// The field list, and the pivot being computed (written once it is done).
     fn pivot_ui(&mut self, ctx: &Context) {
+        // Undoing a pivot inserted on a new sheet removes that sheet: show the first one.
+        let gone = self.host.as_ref().and_then(|h| {
+            let tabs = h.sheets();
+            let active = h.active_sheet();
+            (!tabs.is_empty() && !tabs.iter().any(|t| t.id == active)).then(|| tabs[0].id)
+        });
+        if let Some(first) = gone {
+            self.switch_sheet(first, ctx);
+        }
         if let Some(run) = &self.pivot_run {
             if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
                 p.running = Some(run.job.ctl().progress().fraction());

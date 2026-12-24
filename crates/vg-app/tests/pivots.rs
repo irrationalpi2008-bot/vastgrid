@@ -2,14 +2,16 @@
 //! the background and writes it on a new sheet; Data > Refresh PivotTable recomputes it.
 mod common;
 
+use common::keys::chord;
 use common::{CpuRenderer, TexStore};
-use egui::{pos2, Event, Modifiers, PointerButton, Pos2};
+use egui::{pos2, Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use vg_app::args::Args;
+use vg_app::keymap::Command;
 use vg_app::pivot_panel::Area;
 use vg_app::settings::{Settings, ThemeChoice};
 use vg_app::{AppOptions, VastgridApp};
@@ -147,4 +149,32 @@ fn insert_pivot_on_a_new_sheet_and_refresh_it() {
         ui.h.state().toast_texts()
     );
     assert!(ui.h.state().host().unwrap().is_dirty());
+}
+
+#[test]
+fn undo_of_a_pivot_on_a_new_sheet_returns_to_a_sheet_that_exists() {
+    let mut ui = open_fixture();
+    let a1 = ui.cell_pos(0, 0);
+    ui.click_at(a1);
+    ui.menu("Insert", "PivotTable…");
+    {
+        let p = ui.h.state_mut().pivot.as_mut().unwrap();
+        p.set_area(0, Area::Rows);
+        p.set_value(2, true);
+    }
+    ui.h.run_steps(2);
+    ui.h.get_by_label("Create").click();
+    common::wait::until(&mut ui.h, "the pivot on a new sheet", |a: &VastgridApp| {
+        a.host().is_some_and(|h| h.active_sheet() == 2)
+    });
+    ui.h.get_by_label("Close").click();
+    ui.h.run_steps(2);
+    // Ctrl+Z (Cmd+Z) on the grid.
+    let c = ui.cell_pos(1, 1);
+    ui.click_at(c);
+    ui.h.press_key_modifiers(chord(Key::Z, Command::Undo), Key::Z);
+    common::wait::until(&mut ui.h, "a sheet that exists", |a: &VastgridApp| {
+        a.host()
+            .is_some_and(|h| h.sheets().len() == 2 && h.active_sheet() == 0)
+    });
 }

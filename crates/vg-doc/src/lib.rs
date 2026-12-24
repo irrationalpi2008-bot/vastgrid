@@ -813,6 +813,15 @@ impl Document {
             }
         }
         for s in &plan.sheets {
+            for p in &self.pivots.list {
+                if p.pivot.source.range().is_some_and(|r| r.is_on(&s.name)) {
+                    out.push(format!(
+                        "pivot table '{}' is not saved (it reads {}, which is split into several \
+                         worksheets)",
+                        p.pivot.name, s.name
+                    ));
+                }
+            }
             if self.pivots.list.iter().any(|p| p.sheet == s.id) {
                 out.push(format!(
                     "{}: its pivot tables are not saved (their cells move to other worksheets)",

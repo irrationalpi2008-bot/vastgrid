@@ -340,3 +340,18 @@ fn new_pivot_with_a_filter_and_a_named_source() {
         }]
     );
 }
+
+#[test]
+fn a_source_larger_than_a_worksheet_is_not_written() {
+    let b = open_all(fixture());
+    let mut keep = (*b.kept_parts()).clone();
+    let mut p = new_pivot();
+    p.model.source = data_source(vg_core::MAX_ROWS_XLSX + 5);
+    keep.sheets[1].pivots.push(p);
+    // A file pivot whose source grew past the grid is not written either.
+    keep.sheets[1].pivots[0].model.source = data_source(vg_core::MAX_ROWS_XLSX);
+    let out = rewrite(&b, &keep);
+    let m = models(&open_all(out), 1);
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].name, "PivotTable2");
+}

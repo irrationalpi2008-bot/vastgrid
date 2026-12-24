@@ -539,6 +539,11 @@ pub(crate) fn edit_elements(xml: &[u8], edits: &[ElementEdit<'_>]) -> Option<Vec
     Some(w.into_inner())
 }
 
+/// Whether a range fits a worksheet (a source of a sheet split on save may not).
+fn fits(r: &CellRange) -> bool {
+    r.r1 < vg_core::MAX_ROWS_XLSX && r.c1 < vg_core::MAX_COLS_XLSX
+}
+
 /// A1 text of a range.
 fn a1(r: &CellRange) -> String {
     Rect {
@@ -682,6 +687,9 @@ impl PivotParts {
 
 /// The table part of a file's pivot: its `cacheId` renumbered, its location moved.
 fn file_table(f: &FilePivot, model: &Pivot, cache_id: usize) -> Option<Vec<u8>> {
+    if !fits(&model.location) {
+        return None;
+    }
     let id = cache_id.to_string();
     let loc = a1(&model.location);
     let mut edits: Vec<ElementEdit<'_>> = Vec::new();
@@ -697,6 +705,7 @@ fn file_table(f: &FilePivot, model: &Pivot, cache_id: usize) -> Option<Vec<u8>> 
 /// The cache definition of a file's pivot, its source moved when it did.
 fn file_cache(f: &FilePivot, model: &Pivot) -> Option<Vec<u8>> {
     match (&model.source, &f.cache.source) {
+        (PivotSource::Range(now), _) if !fits(&now.range) => None,
         (PivotSource::Range(now), PivotSource::Range(was)) if now != was => {
             let r = a1(&now.range);
             edit_elements(
@@ -782,6 +791,7 @@ fn shared_items(items: &[Value]) -> String {
 /// The cache definition of a new pivot (no records; refreshed when the file is opened).
 fn new_cache(model: &Pivot, layout: &PivotLayout) -> Option<String> {
     let source = match &model.source {
+        PivotSource::Range(r) if !fits(&r.range) => return None,
         PivotSource::Range(r) => format!(
             "<worksheetSource ref=\"{}\" sheet=\"{}\"/>",
             a1(&r.range),
@@ -844,6 +854,9 @@ fn item_lines(tuples: &[Vec<u32>], data: &dyn Fn(usize) -> usize, out: &mut Stri
 /// the cells written into the sheet).
 fn new_table(model: &Pivot, layout: &PivotLayout, cache_id: usize) -> Option<String> {
     let spec = model.spec.as_ref()?;
+    if !fits(&model.location) {
+        return None;
+    }
     let nv = spec.values.len();
     let nc = spec.cols.len();
     let mut s = String::with_capacity(4096);

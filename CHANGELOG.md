@@ -19,8 +19,8 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   in, or the whole sheet for a single cell; a CSV's own header row names the fields): fields go to
   rows, columns or report filters and are summarised as Sum, Count, Average, Min or Max values.
   The summary is computed in one streaming pass on a background thread (memory bounded by the
-  number of items and groups, never by the source's size: a 400,000-row CSV takes about a second
-  in a debug build; progress and Stop in the field list), laid out in Excel's tabular form with
+  number of items and groups, never by the source's size: 3 million rows take about 3.5 s in a
+  debug build of the test; progress and Stop in the field list), laid out in Excel's tabular form with
   grand totals, and written into cells on a new sheet or at the active cell as one undo step
   (with the new sheet). Apply changes the layout of an existing pivot; Data > Refresh PivotTable
   recomputes it after the data changed. The pivot tables of an XLSX are kept on save: table
@@ -29,7 +29,9 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   relationships and content types; when rows or columns are inserted or deleted only the pivot's
   `location` and its cache's `worksheetSource` are rewritten (and the cache marked
   `refreshOnLoad`), and a pivot an edit cuts through, or whose source loses its heading row or
-  changes its columns, is removed (undoable) and listed in the save warning with the reason. New
+  changes its columns, is removed (undoable) and listed in the save warning with the reason; a pivot
+  that reads a sheet split into several worksheets on save is not saved, and the split warning
+  says so. New
   pivots are saved as pivot table and cache parts (shared items of the fields on an axis, empty
   records, `refreshOnLoad`) that LibreOffice and openpyxl read; the interop harness checks them
   through a LibreOffice round trip.
