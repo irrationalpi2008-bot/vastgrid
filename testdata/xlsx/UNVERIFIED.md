@@ -59,3 +59,17 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
   group with values but no numbers shows 0, Average #DIV/0!, Min and Max 0, and an error in the
   values shows that error except for Count.
 - unverified: report filters show `(All)`, the single item shown, or `(Multiple Items)`.
+- unverified: after rows or columns move on a sheet that a conditional format or validation reads, a
+  relative reference in its formula follows the cell it means for the top-left cell of the area (one
+  formula serves the whole area, so rows inserted in the middle of the other sheet's range are not
+  told apart per cell).
+- unverified: a conditional format or validation whose formula refers to a deleted cell is removed
+  and reported; Excel keeps it with `#REF!`.
+- unverified: a 3D reference in such a formula stays as it is when one of its sheets is edited, as in
+  a cell formula.
+- unverified: an extended (x14) conditional format is written with the prefixes `x14` and `xm`, without
+  its nested `extLst` and revision ids (`xr:uid`), in the `<extLst>` of the worksheet; an extended rule
+  without a priority is taken for the other half of the plain data bar that names its `id`, and the
+  two are kept or dropped together.
+- not Excel behaviour (vastgrid policy): in an export of a sorted or filtered view, comments below the
+  data stay the same distance below it.
