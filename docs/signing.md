@@ -58,7 +58,7 @@ without a stapled ticket, so its first launch needs a network connection for Gat
 ## Windows
 
 Either method signs `vastgrid.exe` before it is zipped and wrapped in the `.msi`, then signs the
-`.msi`, and the job verifies the `.msi` with `Get-AuthenticodeSignature`.
+`.msi`, and the job verifies the `.exe` and `.msi` with `Get-AuthenticodeSignature` (the `.exe` and the `.msi`).
 
 ### Certificate (`.pfx`)
 

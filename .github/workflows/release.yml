@@ -152,6 +152,11 @@ jobs:
           name: vastgrid-macos
           path: dist/*
           if-no-files-found: error
+      - name: Remove the temporary keychain and certificate
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/sign.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.json"
 
   windows:
     needs: meta
@@ -198,7 +203,7 @@ jobs:
           }
       - name: Sign vastgrid.exe with Azure Trusted Signing (only if configured)
         if: env.WINDOWS_SIGN_METHOD == 'azure'
-        uses: azure/trusted-signing-action@v0.5.11
+        uses: azure/trusted-signing-action@1d365fec12862c4aa68fcac418143d73f0cea293 # v0.5.11
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -218,7 +223,7 @@ jobs:
         run: ./packaging/windows/package.ps1 -Exe target/x86_64-pc-windows-msvc/release/vastgrid.exe -Version $env:VERSION -Out dist
       - name: Sign the .msi with Azure Trusted Signing (only if configured)
         if: env.WINDOWS_SIGN_METHOD == 'azure'
-        uses: azure/trusted-signing-action@v0.5.11
+        uses: azure/trusted-signing-action@1d365fec12862c4aa68fcac418143d73f0cea293 # v0.5.11
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -231,13 +236,13 @@ jobs:
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
-      - name: Verify Authenticode signatures (only if signed)
+      - name: Verify Authenticode signatures of the .exe and .msi (only if signed)
         if: env.WINDOWS_SIGN_METHOD != 'none'
         shell: pwsh
         run: |
-          $bad = Get-ChildItem dist -Filter *.msi | ForEach-Object { Get-AuthenticodeSignature $_.FullName } |
-            Where-Object { $_.Status -ne 'Valid' }
-          if ($bad) { $bad | Format-List Path, Status, StatusMessage; throw 'msi signature is not valid' }
+          $files = @(Get-ChildItem dist -Filter *.msi) + @(Get-Item target/x86_64-pc-windows-msvc/release/vastgrid.exe)
+          $bad = $files | ForEach-Object { Get-AuthenticodeSignature $_.FullName } | Where-Object { $_.Status -ne 'Valid' }
+          if ($bad) { $bad | Format-List Path, Status, StatusMessage; throw 'a signature is not valid' }
       - name: Smoke test
         shell: pwsh
         run: ./packaging/smoke/windows.ps1 -Dist dist -Version $env:VERSION
@@ -246,6 +251,10 @@ jobs:
           name: vastgrid-windows
           path: dist/*
           if-no-files-found: error
+      - name: Remove the decoded signing certificate
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP 'sign.pfx')
 
   checksums:
     needs: [meta, linux, macos, windows]
