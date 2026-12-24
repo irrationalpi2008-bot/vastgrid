@@ -718,6 +718,8 @@ struct Writer<'a> {
     drawings: Vec<(usize, usize, crate::chart::DrawingOut)>,
     /// Chart parts numbered so far.
     chart_count: usize,
+    /// Sheets with pivot tables: (sheet part number, first free relationship number, feed).
+    pivot_sheets: Vec<(usize, usize, usize)>,
     /// The feed being written when it may hold rich text, and the feed's number of the row
     /// being written (None: write plain text, e.g. for a table header row).
     rich_feed: Option<&'a dyn SheetFeed>,
@@ -1101,6 +1103,17 @@ impl Writer<'_> {
                 next_rid += 1;
             }
             self.buf.extend_from_slice(b"</tableParts>");
+        }
+        // Pivot tables are only relationships of the sheet; like charts, written for the first
+        // part of a sheet (the caller placed them).
+        let has_pivots = self.part_no == 1
+            && self
+                .keep
+                .and_then(|k| k.sheets.get(self.feed_idx))
+                .is_some_and(|s| !s.pivots.is_empty());
+        if has_pivots {
+            self.pivot_sheets
+                .push((self.sheets.len(), next_rid, self.feed_idx));
         }
         self.buf.extend_from_slice(b"</worksheet>");
         self.flush()
@@ -1691,6 +1704,7 @@ fn write_inner(
         threaded: Vec::new(),
         drawings: Vec::new(),
         chart_count: 0,
+        pivot_sheets: Vec::new(),
         rich_feed: None,
         rich_row: None,
     };
@@ -1886,6 +1900,27 @@ fn write_inner(
         ));
     }
 
+    // Pivot tables with their caches.
+    let pivot_lists: Vec<(usize, usize, &[crate::SheetPivot])> = w
+        .pivot_sheets
+        .iter()
+        .filter_map(|(n, rid, feed)| {
+            book.keep
+                .and_then(|k| k.sheets.get(*feed))
+                .map(|s| (*n, *rid, s.pivots.as_slice()))
+        })
+        .collect();
+    let pivots = crate::pivot::build_pivots(&pivot_lists);
+    for name in &pivots.failed {
+        w.warn(format!("pivot table '{name}' could not be written"));
+    }
+    for (path, bytes) in &pivots.files {
+        w.small(path, bytes)?;
+    }
+    for (sheet, rel) in &pivots.sheet_rels {
+        sheet_rels.entry(*sheet).or_default().push_str(rel);
+    }
+
     // Workbook.
     let mut wb = Vec::with_capacity(1024);
     wb.extend_from_slice(XML_DECL.as_bytes());
@@ -1997,7 +2032,19 @@ fn write_inner(
     if opts.full_calc_on_load {
         wb.extend_from_slice(b" fullCalcOnLoad=\"1\"");
     }
-    wb.extend_from_slice(b"/></workbook>");
+    wb.extend_from_slice(b"/>");
+    // CT_Workbook: calcPr, oleSize, customWorkbookViews, pivotCaches, ...
+    let pivot_rid = |k: usize| link_base + links.len() + k;
+    if pivots.caches > 0 {
+        wb.extend_from_slice(b"<pivotCaches>");
+        for k in 1..=pivots.caches {
+            wb.extend_from_slice(
+                format!("<pivotCache cacheId=\"{k}\" r:id=\"rId{}\"/>", pivot_rid(k)).as_bytes(),
+            );
+        }
+        wb.extend_from_slice(b"</pivotCaches>");
+    }
+    wb.extend_from_slice(b"</workbook>");
     w.small("xl/workbook.xml", &wb)?;
 
     let n = w.sheets.len();
@@ -2083,6 +2130,12 @@ fn write_inner(
             link_base + links.len()
         ));
     }
+    for k in 1..=pivots.caches {
+        rels.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"{NS_R}/pivotCacheDefinition\" Target=\"pivotCache/pivotCacheDefinition{k}.xml\"/>",
+            pivot_rid(k)
+        ));
+    }
     rels.push_str("</Relationships>");
     w.small("xl/_rels/workbook.xml.rels", rels.as_bytes())?;
 
@@ -2142,6 +2195,11 @@ fn write_inner(
             "<Override PartName=\"{}\" ContentType=\"{}\"/>",
             String::from_utf8_lossy(&n),
             String::from_utf8_lossy(&t)
+        ));
+    }
+    for (name, typ) in &pivots.types {
+        ct.push_str(&format!(
+            "<Override PartName=\"{name}\" ContentType=\"{typ}\"/>"
         ));
     }
     ct.push_str("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>");

@@ -80,6 +80,10 @@ pub struct KeptSheet {
     /// moved by [`KeptParts::remap_sheet`] (their references name sheets: see
     /// [`vg_core::Chart::moved`]).
     pub charts: Vec<crate::SheetChart>,
+    /// The sheet's pivot tables: those of the opened file ([`crate::XlsxBook::sheet_pivots`];
+    /// their models say where they are now) and new ones. Kept by
+    /// [`KeptParts::retain_sheets`] and not moved by [`KeptParts::remap_sheet`], like charts.
+    pub pivots: Vec<crate::SheetPivot>,
 }
 
 /// A rectangle of cells, 0-based and inclusive.
@@ -368,6 +372,7 @@ impl KeptParts {
                             validations: s.validations.clone(),
                             hyperlinks: s.hyperlinks.clone(),
                             charts: s.charts.clone(),
+                            pivots: s.pivots.clone(),
                             ..KeptSheet::default()
                         }
                     }
