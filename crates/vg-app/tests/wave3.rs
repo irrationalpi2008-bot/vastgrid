@@ -83,6 +83,32 @@ fn ctrl_alt_v_opens_paste_special_and_values_pastes() {
     assert_eq!(text(&h, 1, 0), "99", "{:?}", h.state().toast_texts());
 }
 
+/// The real window (egui-winit) turns any Ctrl/Cmd chord with V into a Paste event without a key
+/// press; with Paste Special's modifiers held it must open the dialog, not paste.
+#[test]
+fn a_paste_event_with_the_paste_special_modifiers_opens_the_dialog() {
+    let (_d, mut h) = open("a,b\n1,2\n3,4\n");
+    h.state_mut().grid.sel = Selection::cell(1, 0);
+    h.run_steps(2);
+    let before = text(&h, 1, 0);
+    h.input_mut().modifiers = paste_special_mods();
+    h.input_mut().events.push(Event::Paste("99".into()));
+    h.step();
+    h.input_mut().modifiers = Modifiers::NONE;
+    settle(&mut h);
+    h.get_by_label("Formats");
+    assert_eq!(text(&h, 1, 0), before);
+    // The plain chord still pastes.
+    h.press_key(Key::Escape);
+    h.run_steps(4);
+    h.input_mut().modifiers = Modifiers::COMMAND;
+    h.input_mut().events.push(Event::Paste("99".into()));
+    h.step();
+    h.input_mut().modifiers = Modifiers::NONE;
+    settle(&mut h);
+    assert_eq!(text(&h, 1, 0), "99");
+}
+
 #[test]
 fn dragging_the_fill_handle_fills_the_series_and_selects_it() {
     let (_d, mut h) = open("n\n1\n2\n\n\n\n\n");
