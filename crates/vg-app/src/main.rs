@@ -59,6 +59,8 @@ fn main() -> eframe::Result<()> {
             if let Some(clip) = vg_app::clipboard::ArboardClipboard::new() {
                 app.set_clipboard(Box::new(clip));
             }
+            // macOS: the menu bar lives at the top of the screen (a no-op elsewhere).
+            app.install_native_menu(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

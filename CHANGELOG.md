@@ -72,6 +72,14 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula is announced as its description. The name box, formula bar, sheet tabs (a tab list) and
   dialogs (windows) are labelled. Nodes exist only for the visible rows and columns, so the cost
   is independent of the sheet size, and nothing is built while no screen reader is connected.
+- On macOS the menus (File, Edit, View, Insert, Format, Data, Window, Help, and an app menu with
+  About and Quit) are now the native menu bar at the top of the screen, with the usual Cmd
+  shortcuts, Open Recent, and enabled and checked marks that follow the document. Items run the
+  same code as the in-window menu, which stays on Windows and Linux. While a cell or the formula
+  bar is being edited, Cmd+C/X/V/A/Z reach that text field. In a text field only Open, Save,
+  Find, Replace, Go To and Quit run; while a dialog is open only Quit does. Ctrl+Shift+symbol number formats stay
+  grid-only shortcuts. Not yet tried on a real Mac (`unverified`); it compiles for
+  `aarch64-apple-darwin`.
 - `GROUPBY` and `PIVOTBY` group a table by one or more key columns and aggregate its values with
   any function passed by name (`SUM`, `AVERAGE`, `PERCENTOF`, ...) or a `LAMBDA`, and spill the
   result: `field_headers` (detected when omitted), grand totals and subtotals at the bottom or top

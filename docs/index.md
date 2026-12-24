@@ -106,7 +106,7 @@ Still open:
 - Rejoining the worksheets of a split save when the file is reopened (each part opens as its own
   sheet); keeping formula references, defined names, comments and conditional formats correct
   across the parts of a split sheet (they are reported and left out today).
-- Native macOS menu bar; colour emoji on Windows (Segoe UI Emoji is a layered COLR font, drawn in
+- Colour emoji on Windows (Segoe UI Emoji is a layered COLR font, drawn in
   one colour there) and joined ZWJ/flag/skin-tone glyphs (they are drawn as their parts); screen-reader announcements of whole selected ranges
   (the active cell is announced, other selected cells are only marked as selected).
 - Pivot tables, phase 2: compact and outline layouts, subtotals, sorting by value, grouping of

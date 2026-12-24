@@ -20,7 +20,8 @@
 //!   ([`emoji`]; not Windows) and sequences are drawn as their parts, and right-to-left
 //!   shaping is not supported.
 //! - No IME composition in the cell editor beyond what egui's `TextEdit` offers.
-//! - No native macOS menu bar: the menu is drawn inside the window on every platform.
+//! - The menu is drawn inside the window on Windows and Linux; on macOS it is the native menu
+//!   bar ([`native_menu`]), which has had no testing on a real Mac yet.
 //! - Partial accessibility: the grid is exposed as one widget, not as individual cells.
 //! - egui's painting allocates every frame (shape lists, tessellated meshes, labels), and so
 //!   does the "Row N" label while the scrollbar thumb is dragged. The grid's own per-frame path
@@ -61,6 +62,7 @@ pub mod host;
 pub mod insert_delete;
 pub mod keymap;
 pub mod links_dialog;
+pub mod native_menu;
 pub mod notifier;
 pub mod paste_special;
 pub mod pivot_panel;
