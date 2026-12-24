@@ -164,7 +164,7 @@ on top when the CSV was opened with a header row); the save dialog names the spl
 on such a sheet are reported because their references cannot stay right across worksheets (so are
 formulas of other sheets that refer into it; its comments, conditional formats, validations,
 hyperlinks, tables that do not fit the first worksheet and defined names that reach past it are not
-saved, and the dialog lists them), and a reopened file shows the parts as separate sheets (they are not rejoined); no native macOS menu bar; screen readers announce the active cell but not whole selected ranges; CJK and emoji text is drawn with fonts found on the system (no colour emoji, weak
+saved, and the dialog lists them), and a reopened file shows the parts as separate sheets (they are not rejoined); no native macOS menu bar; screen readers announce the active cell but not whole selected ranges; CJK and emoji text is drawn with fonts found on the system (colour emoji only where a colour-bitmap emoji font is installed, i.e. Linux and macOS; weak
 shaping of complex scripts).
 
 **Limits worth knowing**

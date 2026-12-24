@@ -22,6 +22,9 @@ vg-grid.workspace = true
 # accesskit: required for feature unification with egui_kittest (and gives screen-reader support).
 eframe = { workspace = true, features = ["accesskit"] }
 egui.workspace = true
+ab_glyph.workspace = true
+png.workspace = true
+memmap2.workspace = true
 rfd.workspace = true
 directories.workspace = true
 arboard.workspace = true

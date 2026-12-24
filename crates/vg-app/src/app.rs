@@ -246,6 +246,8 @@ pub struct VastgridApp {
     name_box: String,
     /// The formula bar's text field while not editing (reused, refilled on change).
     formula_buf: String,
+    /// Colour emoji over the formula bar's text.
+    bar_emoji: crate::emoji::EmojiLayer,
     cut: Option<Cut>,
     /// The Paste Special dialog.
     paste_special: Option<PasteSpecialDialog>,
@@ -321,6 +323,7 @@ impl VastgridApp {
             formula_req: None,
             name_box: String::new(),
             formula_buf: String::new(),
+            bar_emoji: Default::default(),
             cut: None,
             paste_special: None,
             format: FormatUi::default(),
@@ -1863,6 +1866,7 @@ impl VastgridApp {
         let name_box_for = &mut self.name_box_for;
         let editor = &mut self.grid.editor;
         let formula_buf = &mut self.formula_buf;
+        let bar_emoji = &mut self.bar_emoji;
         let fresh_formula = self
             .formula
             .as_ref()
@@ -1902,7 +1906,9 @@ impl VastgridApp {
                 }
                 match editor {
                     Some(ed) => {
-                        let r = ui.add(field(&mut ed.text, bar_id, width));
+                        let out = field(&mut ed.text, bar_id, width).show(ui);
+                        bar_emoji.paint(ui.painter(), &out.galley, out.galley_pos);
+                        let r = out.response;
                         crate::a11y::set_label(ctx, r.id, "Formula bar");
                     }
                     None => {
@@ -1915,7 +1921,11 @@ impl VastgridApp {
                             formula_buf.clear();
                             formula_buf.push_str(fresh);
                         }
-                        let r = ui.add_enabled(ready, field(formula_buf, bar_id, width));
+                        let out = ui
+                            .add_enabled_ui(ready, |ui| field(formula_buf, bar_id, width).show(ui))
+                            .inner;
+                        bar_emoji.paint(ui.painter(), &out.galley, out.galley_pos);
+                        let r = out.response;
                         crate::a11y::set_label(ctx, r.id, "Formula bar");
                         if r.gained_focus() || r.changed() {
                             start_edit = Some((formula_buf.clone(), fresh.to_owned()));

@@ -7,8 +7,11 @@
 //! binary. Fonts that are missing or fail to load are skipped silently (a debug build prints
 //! a note to stderr).
 //!
-//! egui draws glyph outlines in one colour, so colour-bitmap emoji fonts (Noto Color Emoji,
-//! Apple Color Emoji) are not used; monochrome ones are (Segoe UI Emoji, Noto Emoji).
+//! egui draws glyph outlines in one colour, so a colour-bitmap emoji font (Noto Color Emoji,
+//! Apple Color Emoji) cannot be drawn by egui itself. It is still installed in egui's families,
+//! ahead of the bundled monochrome emoji, so that egui lays emoji out with its advance widths;
+//! [`crate::emoji`] then paints the font's bitmaps over the glyphs egui left empty. Without such
+//! a font the monochrome ones are used (Segoe UI Emoji, Noto Emoji).
 use egui::{Context, FontData, FontDefinitions, FontFamily};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +27,9 @@ pub enum Group {
     Hangul,
     /// Monochrome emoji and symbols.
     Emoji,
+    /// A colour-bitmap (CBDT/sbix) emoji font, drawn by [`crate::emoji`]. It is memory-mapped,
+    /// not read, because Apple's is about 180 MB.
+    ColourEmoji,
 }
 
 /// A font file name to look for, case-insensitively, and the face to use from it.
@@ -53,6 +59,7 @@ pub const WANTED: &[Wanted] = &[
     w(Group::Kana, "YuGothR.ttc"),
     w(Group::Kana, "meiryo.ttc"),
     w(Group::Hangul, "malgun.ttf"),
+    // (Segoe UI Emoji is a layered COLR font, which cannot be drawn here: monochrome only.)
     w(Group::Emoji, "seguiemj.ttf"),
     // macOS
     w(Group::Cjk, "PingFang.ttc"),
@@ -60,6 +67,7 @@ pub const WANTED: &[Wanted] = &[
     w(Group::Kana, "ヒラギノ角ゴシック W3.ttc"),
     w(Group::Hangul, "AppleSDGothicNeo.ttc"),
     w(Group::Cjk, "Arial Unicode.ttf"),
+    w(Group::ColourEmoji, "Apple Color Emoji.ttc"),
     // Linux
     w(Group::Cjk, "NotoSansCJK-Regular.ttc"),
     w(Group::Cjk, "NotoSansCJKsc-Regular.otf"),
@@ -67,6 +75,7 @@ pub const WANTED: &[Wanted] = &[
     w(Group::Cjk, "wqy-microhei.ttc"),
     w(Group::Cjk, "wqy-zenhei.ttc"),
     w(Group::Cjk, "DroidSansFallbackFull.ttf"),
+    w(Group::ColourEmoji, "NotoColorEmoji.ttf"),
     w(Group::Emoji, "NotoEmoji-Regular.ttf"),
     w(Group::Emoji, "Symbola.ttf"),
     w(Group::Emoji, "Symbola_hint.ttf"),
@@ -141,10 +150,16 @@ fn find_file(dir: &Path, file: &str, depth: usize) -> Option<PathBuf> {
 
 /// Finds, for each group, the first font of `wanted` that exists below one of `roots`. A file
 /// that serves several groups (a CJK collection) is returned once, for the first of them.
-/// Results are ordered Cjk, Kana, Hangul, Emoji. Only directory listings and file sizes are read.
+/// Results are ordered Cjk, Kana, Hangul, Emoji, ColourEmoji. Only directory listings and file sizes are read.
 pub fn discover(roots: &[PathBuf], wanted: &[Wanted]) -> Vec<Found> {
     let mut found: Vec<Found> = Vec::new();
-    for group in [Group::Cjk, Group::Kana, Group::Hangul, Group::Emoji] {
+    for group in [
+        Group::Cjk,
+        Group::Kana,
+        Group::Hangul,
+        Group::Emoji,
+        Group::ColourEmoji,
+    ] {
         let hit = wanted.iter().filter(|w| w.group == group).find_map(|w| {
             roots.iter().find_map(|r| {
                 find_file(r, w.file, MAX_DEPTH).map(|path| Found {
@@ -168,6 +183,10 @@ pub fn discover(roots: &[PathBuf], wanted: &[Wanted]) -> Vec<Found> {
 pub fn append_fallbacks(defs: &mut FontDefinitions, found: &[Found]) -> usize {
     let mut added = 0;
     for (n, f) in found.iter().enumerate() {
+        if f.group == Group::ColourEmoji {
+            added += usize::from(append_colour(defs, f, n));
+            continue;
+        }
         let bytes = match std::fs::read(&f.path) {
             Ok(b) => b,
             Err(e) => {
@@ -192,6 +211,37 @@ pub fn append_fallbacks(defs: &mut FontDefinitions, found: &[Found]) -> usize {
         added += 1;
     }
     added
+}
+
+/// Installs the colour emoji font `f`: memory-mapped for the life of the process (egui and
+/// [`crate::emoji`] share the one mapping), placed right after the first bundled font so it
+/// comes before the bundled monochrome emoji but after the Latin text font, which keeps ASCII
+/// and Latin out of it (an emoji font also maps digits and `#`).
+fn append_colour(defs: &mut FontDefinitions, f: &Found, n: usize) -> bool {
+    let Ok(file) = std::fs::File::open(&f.path) else {
+        return false;
+    };
+    // SAFETY: the mapping is read-only and a system font is not rewritten while the program
+    // runs; a font replaced in place by a package update could at worst show garbage glyphs
+    // (the sfnt header is checked below, and egui and ab_glyph parse defensively).
+    let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else {
+        return false;
+    };
+    let bytes: &'static [u8] = Box::leak(Box::new(map));
+    if !looks_like_font(bytes, f.index) || !crate::emoji::install(bytes, f.index) {
+        debug(&format!("colour font {}: unusable", f.path.display()));
+        return false;
+    }
+    let name = format!("vg-colour-emoji-{n}");
+    let mut data = FontData::from_static(bytes);
+    data.index = f.index;
+    defs.font_data.insert(name.clone(), Arc::new(data));
+    for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+        let list = defs.families.entry(fam).or_default();
+        let at = list.len().min(1);
+        list.insert(at, name.clone());
+    }
+    true
 }
 
 /// Cheap sanity check of the sfnt header (egui panics on a font it cannot parse, so garbage
@@ -238,6 +288,7 @@ pub fn spawn_fallback_loader(ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Color32, Pos2};
     use std::fs;
 
     fn touch(p: &Path, bytes: &[u8]) {
@@ -360,5 +411,75 @@ mod tests {
         assert!(append_fallbacks(&mut defs, &found) > 0);
         ctx.set_fonts(defs);
         assert!(has(&ctx));
+    }
+
+    /// With a real colour emoji font installed (skipped where there is none): egui lays emoji
+    /// out with the font's advance widths but draws nothing for them, the Latin text font keeps
+    /// ASCII, sequences stay measurable, and [`crate::emoji::EmojiLayer`] prepares bitmaps for
+    /// exactly the empty glyphs.
+    #[test]
+    fn installed_colour_emoji_font_is_laid_out_and_painted() {
+        let found = discover(&system_font_dirs(), WANTED);
+        if !found.iter().any(|f| f.group == Group::ColourEmoji) {
+            eprintln!("no system colour emoji font; skipped");
+            return;
+        }
+        let ctx = Context::default();
+        let mut defs = FontDefinitions::default();
+        assert!(append_fallbacks(&mut defs, &found) > 0);
+        let list = &defs.families[&FontFamily::Proportional];
+        assert!(
+            list[1].starts_with("vg-colour-emoji"),
+            "colour font right after the text font"
+        );
+        ctx.set_fonts(defs);
+        assert!(crate::emoji::available());
+        let font = egui::FontId::proportional(14.0);
+        let mut layer = crate::emoji::EmojiLayer::default();
+        let mut measured = Vec::new();
+        let mut first_pass = true;
+        for _ in 0..3 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                let lay = |t: &str| {
+                    ctx.fonts(|f| f.layout_no_wrap(t.into(), font.clone(), Color32::WHITE))
+                };
+                let p = ctx.layer_painter(egui::LayerId::background());
+                let samples = [
+                    "a",
+                    "😀",
+                    "😀😀",
+                    "👍🏽",
+                    "👨\u{200d}👩\u{200d}👧",
+                    "🇮🇳",
+                    "✔\u{fe0f}",
+                    "7\u{fe0f}\u{20e3}",
+                ];
+                if first_pass {
+                    measured = samples.iter().map(|t| lay(t).size().x).collect();
+                    first_pass = false;
+                }
+                for t in samples {
+                    let g = lay(t);
+                    layer.paint(&p, &g, Pos2::ZERO);
+                }
+            });
+        }
+        // "a" comes from the Latin font; an emoji has width and two emoji are twice as wide.
+        assert!(measured[0] > 0.0 && measured[1] > measured[0]);
+        assert!((measured[2] - 2.0 * measured[1]).abs() < 0.5);
+        // Sequences stay measurable and wider than a single emoji; nothing collapses to zero.
+        assert!(measured.iter().all(|w| *w > 0.0));
+        assert!(
+            measured[4] > measured[1],
+            "ZWJ family degrades to its parts"
+        );
+        // The emoji got bitmaps (several chars each: smile, thumb, tone, people, tiles...).
+        assert!(layer.cached() >= 5, "cached {}", layer.cached());
+        // Glyph lookup for sample emoji in the colour font.
+        for c in ['😀', '👍', '🏽', '👨', '\u{1F1EE}', '\u{1F1F3}', '❤'] {
+            assert!(crate::emoji::has_glyph(c), "{c:?}");
+            assert!(crate::emoji::glyph_bitmap(c, 28).is_some(), "{c:?}");
+        }
+        assert!(!crate::emoji::has_glyph('中'));
     }
 }

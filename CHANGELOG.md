@@ -8,6 +8,15 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Added
+- Colour emoji in cells, the formula bar and the cell editor, where the system has a colour-bitmap
+  emoji font (Noto Color Emoji on Linux, Apple Color Emoji on macOS). egui draws single-colour
+  outlines only, so egui lays the emoji out with the font's advance widths (text measurement,
+  alignment, wrapping and cursors are unchanged) and the font's PNG bitmaps are painted over the
+  empty glyphs, shrunk once to the drawn size and cached as textures (at most six prepared per
+  frame; a screenful of cached emoji costs about 0.5 ms in a debug build). The font is
+  memory-mapped, not bundled or copied, so no font licence is added to the repository. ZWJ
+  sequences, skin tones and flags are drawn as their parts, not as joined glyphs; Windows keeps the
+  monochrome Segoe UI Emoji.
 - Screen-reader support through egui's AccessKit integration. The grid is published as a table
   (`Grid` with the sheet's row and column counts) of `Row`s holding `RowHeader`, `ColumnHeader`
   and `Cell` nodes; each cell has its A1 address as name, its formatted text as value, its
