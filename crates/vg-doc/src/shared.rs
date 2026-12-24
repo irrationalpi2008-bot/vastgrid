@@ -93,6 +93,9 @@ pub struct SheetState {
     pub data: Arc<LogicalTable>,
     /// None = identity over the live row count.
     pub view: Option<RowMap>,
+    /// The rows the view's filter left, in sheet order (`None`: it only sorts). Meaningful
+    /// while there is a `view`.
+    pub shown: Option<RowMap>,
     pub blocks: Vec<Block>,
 }
 
@@ -122,6 +125,12 @@ impl SheetState {
             None
         };
         self.data = Arc::new(LogicalTable::new(self.data.src.clone(), Arc::new(o), base));
+    }
+
+    /// The rows a filter leaves on screen.
+    pub fn shown_rows(&self) -> vg_core::ShownRows {
+        let shown = self.view.as_ref().and(self.shown.clone());
+        vg_core::ShownRows::new(shown, self.data.rows())
     }
 
     pub fn view_len(&self) -> u64 {
@@ -171,6 +180,7 @@ impl Sheet {
             state: RwLock::new(SheetState {
                 data: Arc::new(LogicalTable::new(src, Arc::new(Overlay::default()), None)),
                 view: None,
+                shown: None,
                 blocks: Vec::new(),
             }),
             epoch: AtomicU64::new(1),

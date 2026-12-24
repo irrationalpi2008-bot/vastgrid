@@ -36,6 +36,8 @@ pub enum MenuAction {
     ClearSortFilter,
     /// Insert > chart of this kind over the selection.
     InsertChart(ChartKind),
+    /// Insert > Edit Chart…: the window for the selected chart.
+    EditChart,
     /// Insert > PivotTable…
     InsertPivot,
     /// Data > Refresh PivotTable.
@@ -101,6 +103,8 @@ pub struct MenuState {
     pub can_insert_delete: bool,
     pub can_format: bool,
     pub can_chart: bool,
+    /// A chart is selected.
+    pub can_edit_chart: bool,
     pub can_pivot: bool,
     /// The active cell is in a PivotTable and no refresh is running.
     pub can_refresh_pivot: bool,
@@ -121,6 +125,7 @@ impl MenuState {
         can_insert_delete: false,
         can_format: false,
         can_chart: false,
+        can_edit_chart: false,
         can_pivot: false,
         can_refresh_pivot: false,
         view_active: false,
@@ -150,6 +155,7 @@ pub fn enabled(a: MenuAction, s: &MenuState) -> bool {
         | ResetColumnWidths => s.has_doc,
         ClearSortFilter => s.view_active,
         InsertChart(_) => s.can_chart,
+        EditChart => s.can_edit_chart,
         InsertPivot => s.can_pivot,
         RefreshPivot => s.can_refresh_pivot,
         Cmd(c) => match c {
@@ -444,6 +450,7 @@ pub fn menus() -> Vec<Menu> {
                     A::InsertChart(ChartKind::Scatter),
                     None,
                 ),
+                item("insert.edit_chart", "Edit Chart…", A::EditChart, None),
                 Entry::Separator,
                 item("insert.pivot", "PivotTable…", A::InsertPivot, None),
             ],
@@ -801,6 +808,7 @@ mod tests {
             InsertChart(ChartKind::Area),
             InsertChart(ChartKind::Pie),
             InsertChart(ChartKind::Scatter),
+            EditChart,
             InsertPivot,
             RefreshPivot,
             EditLinks,
@@ -930,6 +938,13 @@ mod tests {
                 MenuAction::InsertChart(ChartKind::Pie),
                 MenuState {
                     can_chart: true,
+                    ..doc
+                },
+            ),
+            (
+                MenuAction::EditChart,
+                MenuState {
+                    can_edit_chart: true,
                     ..doc
                 },
             ),

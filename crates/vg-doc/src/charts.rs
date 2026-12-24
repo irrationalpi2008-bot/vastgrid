@@ -14,6 +14,13 @@
 //!
 //! Values are read live from the sheets by a [`ChartReader`] on a background thread
 //! (`vg_grid::chart::load_chart` folds long series).
+//!
+//! # Sorted and filtered sheets
+//!
+//! A sort or filter is a view of the sheet; formulas, and charts, go on referring to the same
+//! cells. A chart plots them in the order the view shows them and leaves out the rows a filter
+//! hides (unless its `plotVisOnly` is 0), which is what Excel shows once it has moved the rows.
+//! Every sheet a chart reads counts with its own view.
 use crate::calc::Provider;
 use crate::overlay::LogicalTable;
 use crate::shared::DocShared;
@@ -23,12 +30,15 @@ use crate::{DocError, Document};
 use std::sync::Arc;
 use vg_core::{
     Cancel, CellRange, CellRef, Chart, ChartAnchor, ChartKind, ChartLoss, ChartMove, ChartRef,
-    ChartValues, Col, CoreError, Raw, SheetId, SpanMap, TableSource, Value,
+    ChartValues, Col, CoreError, Raw, RowMap, SheetId, ShownRows, SpanMap, TableSource, Value,
 };
 
 /// One chart of the document.
 #[derive(Clone, Debug)]
 pub struct DocChart {
+    /// Names the chart for as long as the document is open: it keeps it when charts before it
+    /// are deleted, and gets it back when its deletion is undone.
+    pub id: usize,
     pub sheet: SheetId,
     /// Where it is now and what it reads (document coordinates).
     pub chart: Chart,
@@ -45,7 +55,8 @@ impl DocChart {
 
 impl PartialEq for DocChart {
     fn eq(&self, o: &Self) -> bool {
-        self.sheet == o.sheet
+        self.id == o.id
+            && self.sheet == o.sheet
             && self.chart == o.chart
             && match (&self.file, &o.file) {
                 (None, None) => true,
@@ -71,6 +82,7 @@ impl ChartSet {
             for i in 0..sheets {
                 for c in b.sheet_charts(i) {
                     list.push(DocChart {
+                        id: list.len(),
                         sheet: SheetId(i as u32),
                         chart: c.model,
                         file: c.file,
@@ -95,7 +107,10 @@ impl ChartSet {
                 ChartMove::Same => out.list.push(c.clone()),
                 ChartMove::Moved(chart) => {
                     changed = true;
-                    out.list.push(DocChart { chart, ..c.clone() });
+                    out.list.push(DocChart {
+                        chart: *chart,
+                        ..c.clone()
+                    });
                 }
                 ChartMove::Gone(why) => {
                     changed = true;
@@ -167,11 +182,25 @@ const CHUNK: u64 = 65_536;
 /// One sheet of a [`ChartReader`]: lower-case name, data, formula blocks.
 pub(crate) type ReaderSheet = (String, Arc<LogicalTable>, Vec<crate::shared::Block>);
 
+/// The sort and filter of one sheet of a [`ChartReader`].
+struct ReaderView {
+    /// The rows in the order shown; `None` when they are not sorted.
+    sorted: Option<RowMap>,
+    shown: ShownRows,
+}
+
+/// Rows read in one pass over a sorted or filtered sheet.
+const VIEW_ROWS: usize = 1 << 21;
+/// Rows not asked for that are read through rather than starting another read.
+const GAP: u64 = 64;
+
 /// Reads chart values from a snapshot of the document's sheets (see [`ChartValues`]).
 pub struct ChartReader {
     shared: Arc<DocShared>,
     /// Per sheet: lower-case name, data, formula blocks (virtual calculated cells).
     sheets: Vec<ReaderSheet>,
+    /// Per sheet, its sort or filter when it has one.
+    views: Vec<Option<ReaderView>>,
     provider: Option<Provider>,
     /// The sheets are a CSV's: their text cells that read as numbers are numbers to a pivot.
     pub(crate) coerce_text: bool,
@@ -232,9 +261,62 @@ impl ChartReader {
             },
         ))
     }
+
+    /// Visits the cells of `rows` (each with its place among the plotted rows, sorted by row)
+    /// and columns `g.c0..=g.c1`.
+    fn read_rows(
+        &self,
+        id: SheetId,
+        g: &CellRange,
+        rows: &[(u64, u64)],
+        cancel: &Cancel,
+        f: &mut dyn FnMut(u64, &Raw<'_>),
+    ) -> vg_core::Result<()> {
+        let (name, _, _) = &self.sheets[id.0 as usize];
+        let width = u64::from(g.cols());
+        let mut i = 0;
+        while i < rows.len() {
+            let mut j = i + 1;
+            while j < rows.len()
+                && rows[j].0 - rows[j - 1].0 <= GAP
+                && rows[j].0 - rows[i].0 < CHUNK
+            {
+                j += 1;
+            }
+            let run = &rows[i..j];
+            let from = run[0].0;
+            let r = ChartRef {
+                sheet: name.clone(),
+                range: CellRange {
+                    r0: from,
+                    r1: run[run.len() - 1].0,
+                    ..*g
+                },
+            };
+            let mut at = 0;
+            self.read(&r, cancel, &mut |k, v| {
+                let row = from + k / width;
+                while run.get(at).is_some_and(|x| x.0 < row) {
+                    at += 1;
+                }
+                if let Some(x) = run.get(at).filter(|x| x.0 == row) {
+                    f(x.1 * width + k % width, v);
+                }
+            })?;
+            i = j;
+        }
+        Ok(())
+    }
 }
 
 impl ChartValues for ChartReader {
+    fn text_number(&self, t: &str) -> Option<f64> {
+        if !self.coerce_text {
+            return None;
+        }
+        vg_query::parse_num(t)
+    }
+
     fn len(&self, r: &ChartRef) -> Option<u64> {
         let (_, g) = self.clip(r)?;
         if g.r1 < g.r0 || g.c1 < g.c0 {
@@ -297,6 +379,102 @@ impl ChartValues for ChartReader {
         }
         Ok(())
     }
+
+    fn plotted_len(&self, r: &ChartRef, hidden: bool) -> Option<u64> {
+        let (id, g) = self.clip(r)?;
+        match &self.views[id.0 as usize] {
+            Some(v) if !hidden && g.r0 <= g.r1 && g.c0 <= g.c1 => {
+                let rows = v.shown.above(g.r1 + 1) - v.shown.above(g.r0);
+                Some(rows * u64::from(g.cols()))
+            }
+            _ => self.len(r),
+        }
+    }
+
+    fn read_plotted(
+        &self,
+        r: &ChartRef,
+        hidden: bool,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(u64, &Raw<'_>),
+    ) -> vg_core::Result<()> {
+        let Some((id, g)) = self.clip(r) else {
+            return Ok(());
+        };
+        let v = match &self.views[id.0 as usize] {
+            Some(v) if g.r0 <= g.r1 && g.c0 <= g.c1 => v,
+            _ => return self.read(r, cancel, f),
+        };
+        if v.sorted.is_none() && (hidden || v.shown.all()) {
+            return self.read(r, cancel, f);
+        }
+        let (k0, k1) = (v.shown.above(g.r0), v.shown.above(g.r1 + 1));
+        let mut rows: Vec<(u64, u64)> = Vec::new();
+        let mut flush = |rows: &mut Vec<(u64, u64)>| {
+            rows.sort_unstable();
+            let done = self.read_rows(id, &g, rows, cancel, f);
+            rows.clear();
+            done
+        };
+        // The place of the `n`th row shown: among all rows when the hidden ones are plotted
+        // too (they stay where they are while the sort moves the others), else its number.
+        let place = |n: u64| {
+            if hidden {
+                v.shown.nth(k0 + n) - g.r0
+            } else {
+                n
+            }
+        };
+        let stop = |i: u64| i % (1 << 16) == 0 && cancel.is_cancelled();
+        let mut n = 0;
+        match &v.sorted {
+            None => {
+                for k in k0..k1 {
+                    if stop(k) {
+                        return Err(CoreError::Cancelled);
+                    }
+                    rows.push((v.shown.nth(k), place(n)));
+                    n += 1;
+                    if rows.len() == VIEW_ROWS {
+                        flush(&mut rows)?;
+                    }
+                }
+            }
+            Some(m) => {
+                for k in 0..m.len() {
+                    if stop(k) {
+                        return Err(CoreError::Cancelled);
+                    }
+                    let row = m.get(k);
+                    if (g.r0..=g.r1).contains(&row) {
+                        rows.push((row, place(n)));
+                        n += 1;
+                        if rows.len() == VIEW_ROWS {
+                            flush(&mut rows)?;
+                        }
+                    }
+                }
+                // Rows below the ones sorted.
+                while n < k1 - k0 {
+                    let row = v.shown.nth(k0 + n);
+                    rows.push((row, place(n)));
+                    n += 1;
+                    if rows.len() == VIEW_ROWS {
+                        flush(&mut rows)?;
+                    }
+                }
+            }
+        }
+        if hidden {
+            for row in (g.r0..=g.r1).filter(|r| !v.shown.is_shown(*r)) {
+                rows.push((row, row - g.r0));
+                if rows.len() == VIEW_ROWS {
+                    flush(&mut rows)?;
+                }
+            }
+        }
+        flush(&mut rows)
+    }
 }
 
 fn is_number(v: &Raw<'_>) -> bool {
@@ -313,6 +491,33 @@ impl Document {
         &self.charts.list
     }
 
+    /// Position in [`Self::charts`] of the chart with this [`DocChart::id`].
+    pub fn chart_index(&self, id: usize) -> Option<usize> {
+        self.charts.list.iter().position(|c| c.id == id)
+    }
+
+    /// The charts of the file as it was just saved, under the ids they had: a save writes the
+    /// charts of a sheet in order.
+    pub(crate) fn rebase_charts(&mut self, mut set: ChartSet) {
+        for i in 0..self.meta.len() {
+            let sheet = SheetId(i as u32);
+            let on = |l: &[DocChart]| l.iter().filter(|c| c.sheet == sheet).count();
+            let same = on(&self.charts.list) == on(&set.list);
+            let mut old = self.charts.list.iter().filter(|c| c.sheet == sheet);
+            for c in set.list.iter_mut().filter(|c| c.sheet == sheet) {
+                match old.next().filter(|_| same) {
+                    Some(o) => c.id = o.id,
+                    None => {
+                        c.id = self.next_chart_id;
+                        self.next_chart_id += 1;
+                    }
+                }
+            }
+        }
+        self.charts = set;
+        self.charts_gen += 1;
+    }
+
     /// Changes whenever the chart list changes (insert, delete, a row or column edit that
     /// moved charts, undo, redo, a reopen).
     pub fn charts_generation(&self) -> u64 {
@@ -323,6 +528,12 @@ impl Document {
     /// values charts show may have changed).
     pub fn edit_generation(&self) -> u64 {
         self.edit_gen
+    }
+
+    /// Like [`Self::edit_generation`], but not changed by moving or editing charts: what
+    /// charts plot is still the same.
+    pub fn values_generation(&self) -> u64 {
+        self.edit_gen.wrapping_sub(self.chart_edits)
     }
 
     /// A reader of the sheets' current values for loading chart data on a background thread
@@ -338,13 +549,61 @@ impl Document {
                 (m.name.to_lowercase(), st.data.clone(), st.blocks.clone())
             })
             .collect();
+        let views = self
+            .shared
+            .sheet_list()
+            .iter()
+            .zip(&self.views)
+            .map(|(s, spec)| {
+                let st = s.state.read().unwrap_or_else(|e| e.into_inner());
+                let view = st.view.clone()?;
+                Some(ReaderView {
+                    sorted: (!spec.sort.is_empty()).then_some(view),
+                    shown: st.shown_rows(),
+                })
+            })
+            .collect();
         let any_blocks = sheets.iter().any(|s| !s.2.is_empty());
         ChartReader {
             shared: self.shared.clone(),
             provider: any_blocks.then(|| self.shared.provider()),
             coerce_text: matches!(self.kind, crate::SourceKind::Csv { .. }),
             sheets,
+            views,
         }
+    }
+
+    /// Changes whenever a sort or filter of any sheet takes effect or is cleared: charts plot
+    /// other rows then, and those on the sheet are drawn elsewhere.
+    pub fn views_generation(&self) -> u64 {
+        self.views_gen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The rows of `sheet` its filter leaves on screen.
+    pub fn shown_rows(&self, sheet: SheetId) -> ShownRows {
+        match self.shared.sheet(sheet) {
+            Some(s) => {
+                let st = s.state.read().unwrap_or_else(|e| e.into_inner());
+                st.shown_rows()
+            }
+            None => ShownRows::new(None, 0),
+        }
+    }
+
+    /// The cells of `sheet` under the view range `range`, for a chart: those between its first
+    /// and last row (with the hidden ones among them). `None` while the sheet is sorted, when
+    /// cells next to each other on screen are not in the sheet.
+    pub fn charted_range(&self, sheet: SheetId, range: CellRange) -> Option<CellRange> {
+        let sorted = self
+            .views
+            .get(sheet.0 as usize)
+            .is_some_and(|v| !v.sort.is_empty());
+        let shown = self.shown_rows(sheet);
+        (!sorted).then(|| CellRange {
+            r0: shown.nth(range.r0),
+            r1: shown.nth(range.r1),
+            ..range
+        })
     }
 
     /// Inserts a chart of `kind` over the cells `range` of `sheet`, laid out as Excel lays out
@@ -397,8 +656,10 @@ impl Document {
             &mut |_, cells| first_col.push(cells[0].to_value()),
         )
         .map_err(DocError::Core)?;
+        let csv = matches!(self.kind, crate::SourceKind::Csv { .. });
         let raw = |v: &Value| -> Raw<'static> {
             match v {
+                Value::Text(t) if csv && vg_query::parse_num(t).is_some() => Raw::Number(0.0),
                 Value::Number(x) => Raw::Number(*x),
                 Value::Text(t) => Raw::Text(t.to_string().into()),
                 _ => Raw::Empty,
@@ -457,10 +718,12 @@ impl Document {
         let before = self.charts.clone();
         let mut after = before.clone();
         after.list.push(DocChart {
+            id: self.next_chart_id,
             sheet,
             chart,
             file: None,
         });
+        self.next_chart_id += 1;
         let idx = after.list.len() - 1;
         self.change_charts(before, after);
         Ok(idx)
@@ -477,6 +740,80 @@ impl Document {
         let before = self.charts.clone();
         let mut after = before.clone();
         after.list[index].chart.anchor = anchor;
+        self.change_charts(before, after);
+        Ok(())
+    }
+
+    /// Replaces chart `index` of [`Self::charts`] with an edited copy of it: its type, series,
+    /// titles or legend. One undo step (none when nothing changed). Refused when a range that
+    /// changed names a sheet the workbook does not have, or when no series is left.
+    ///
+    /// Series of a chart from the file keep their [`vg_core::ChartSeries::file_id`] and their
+    /// order: a save finds the parts of the file to rewrite by them.
+    pub fn set_chart(&mut self, index: usize, mut chart: Chart) -> Result<(), DocError> {
+        let refuse = |why: &str| Err(DocError::Unsupported(why.into()));
+        let Some(c) = self.charts.list.get(index) else {
+            return refuse(&format!("no chart {index}"));
+        };
+        let old = &c.chart;
+        if *old == chart {
+            return Ok(());
+        }
+        if chart.series.is_empty() {
+            return refuse("a chart needs at least one series");
+        }
+        if chart.series.iter().any(|s| {
+            s.val.is_none()
+                && !old
+                    .series
+                    .iter()
+                    .any(|o| o.file_id == s.file_id && o.val.is_none())
+        }) {
+            return refuse("every series needs a range of values");
+        }
+        if chart.kind == ChartKind::Other && *old != chart {
+            let added = chart.series.iter().any(|s| s.file_id.is_none());
+            if added || old.kind != ChartKind::Other {
+                return refuse("this chart type cannot be edited that way");
+            }
+        }
+        if chart.sources().any(|s| {
+            s.range.as_ref().is_some_and(|r| {
+                !self.meta.iter().any(|m| r.is_on(&m.name))
+                    && !old.sources().any(|o| o.range.as_ref() == Some(r))
+            })
+        }) {
+            return refuse("a range is on a sheet this workbook does not have");
+        }
+        let known = |c: &Chart| -> Vec<u32> { c.series.iter().filter_map(|s| s.file_id).collect() };
+        let (was, now) = (known(old), known(&chart));
+        if !now.windows(2).all(|w| w[0] < w[1]) || now.iter().any(|i| !was.contains(i)) {
+            return refuse("the series of a file's chart cannot be reordered");
+        }
+        // Titles and names given as cells carry the text they have now into the file.
+        let mut reader = None;
+        for s in chart.texts_mut().filter(|s| s.cache.is_empty()) {
+            let Some(r) = &s.range else { continue };
+            let first = ChartRef {
+                sheet: r.sheet.clone(),
+                range: CellRange {
+                    r1: r.range.r0,
+                    c1: r.range.c0,
+                    ..r.range
+                },
+            };
+            let mut v = Value::Empty;
+            let reader = reader.get_or_insert_with(|| self.chart_reader());
+            reader
+                .read(&first, &Cancel::new(), &mut |_, x| v = x.to_value())
+                .map_err(DocError::Core)?;
+            if matches!(v, Value::Text(_) | Value::Number(_)) {
+                s.cache = Arc::from(vec![v]);
+            }
+        }
+        let before = self.charts.clone();
+        let mut after = before.clone();
+        after.list[index].chart = chart;
         self.change_charts(before, after);
         Ok(())
     }

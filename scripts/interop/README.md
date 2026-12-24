@@ -41,7 +41,9 @@ inserted on both sheets: checked from the package itself, as openpyxl does not r
 extensions, and kept by LibreOffice's re-save and vastgrid's re-save of that), `charts` (the
 repository's chart fixture after rows were inserted into its data, plus a new chart of every kind
 inserted from a selection: openpyxl must read every chart with its type and series formulas, and
-LibreOffice's re-save, and vastgrid's re-save of that, must keep all of them), `pivots` (the repository's pivot fixture after rows were added to its source
+LibreOffice's re-save, and vastgrid's re-save of that, must keep all of them with their types and ranges), `charts_edited`
+(the combination chart fixture with ranges, titles, legend, anchor and a chart type edited and a series
+added), `charts_types_a` to `_c` (its three charts changed to other types), `pivots` (the repository's pivot fixture after rows were added to its source
 and one of its pivots was refreshed, a new pivot on a new sheet and a filtered one on an existing
 sheet: openpyxl must read every pivot with its location and source range, LibreOffice must recalculate
 the expected values, and its re-save, and vastgrid's re-save of that, must keep all of them), `sheets` (12 sheets whose

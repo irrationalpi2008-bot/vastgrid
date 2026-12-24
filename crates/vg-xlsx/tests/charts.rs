@@ -162,7 +162,7 @@ fn moved_charts_rewrite_only_their_anchor_and_formulas() {
     for (i, s) in keep.sheets.iter_mut().enumerate() {
         for c in &mut s.charts {
             if let ChartMove::Moved(m) = c.model.moved(i == 0, "Data", &Insert3(4)) {
-                c.model = m;
+                c.model = *m;
             }
         }
     }
