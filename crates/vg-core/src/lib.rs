@@ -18,7 +18,7 @@ pub mod value;
 pub use addr::*;
 pub use chart::{
     AnchorMode, AnchorPoint, Chart, ChartAnchor, ChartGrouping, ChartKind, ChartLoss, ChartMove,
-    ChartRef, ChartSeries, ChartSource, ChartValues, SpanMap,
+    ChartRef, ChartSeries, ChartSource, ChartValues, SpanMap, EMU_PER_PX,
 };
 pub use error::{CoreError, Result};
 pub use eval::*;

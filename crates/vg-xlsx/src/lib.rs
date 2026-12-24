@@ -31,6 +31,10 @@
 //! the caller moves them with [`KeptParts::remap_sheet`] (or drops comments and conditional
 //! formats with [`KeptParts::retain_sheets`]). Threaded comments (with the workbook's persons
 //! part) travel with the legacy comments they shadow.
+//! Charts of the worksheets' drawings are read when the file opens ([`XlsxBook::sheet_charts`])
+//! and written back through [`KeptSheet::charts`]: the file's parts are kept byte for byte and only
+//! the anchors and series formulas of moved charts are rewritten; new charts are generated from
+//! their model.
 //! [`XlsxBook::dropped_on_save`] assumes they are carried over and lists only what is lost anyway
 //! (extended conditional-format and validation rules, charts, ...).
 //!

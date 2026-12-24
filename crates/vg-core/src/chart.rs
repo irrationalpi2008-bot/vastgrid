@@ -133,7 +133,9 @@ pub fn quote_sheet(name: &str) -> String {
             .chars()
             .next()
             .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
         && parse_cell(name).is_none()
         && !looks_r1c1(name);
     if plain {
@@ -400,8 +402,7 @@ pub trait ChartValues: Send + Sync {
     /// Visits the cells of `r` (cut like [`ChartValues::len`]) in order: down the column for a
     /// one-column range, along the row for a one-row range, row by row otherwise, with their
     /// index in that order. Checks `cancel` regularly.
-    fn read(&self, r: &ChartRef, cancel: &Cancel, f: &mut dyn FnMut(u64, &Raw<'_>))
-        -> Result<()>;
+    fn read(&self, r: &ChartRef, cancel: &Cancel, f: &mut dyn FnMut(u64, &Raw<'_>)) -> Result<()>;
 }
 
 /// Why a chart cannot follow a row or column edit.
@@ -434,12 +435,14 @@ impl Chart {
     }
 
     fn sources_mut(&mut self) -> impl Iterator<Item = &mut ChartSource> {
-        self.title.iter_mut().chain(self.series.iter_mut().flat_map(|s| {
-            s.name
-                .iter_mut()
-                .chain(s.cat.iter_mut())
-                .chain(s.val.iter_mut())
-        }))
+        self.title
+            .iter_mut()
+            .chain(self.series.iter_mut().flat_map(|s| {
+                s.name
+                    .iter_mut()
+                    .chain(s.cat.iter_mut())
+                    .chain(s.val.iter_mut())
+            }))
     }
 
     /// Points the references to sheet `old` at sheet `new` instead.
@@ -483,7 +486,8 @@ impl Chart {
             let cols = if whole_rows {
                 Some((g.c0, g.c1))
             } else {
-                m.cols(g.c0, g.c1).map(|(a, b)| (a, b.min(MAX_COLS_XLSX - 1)))
+                m.cols(g.c0, g.c1)
+                    .map(|(a, b)| (a, b.min(MAX_COLS_XLSX - 1)))
             };
             let (Some((r0, r1)), Some((c0, c1))) = (rows, cols) else {
                 return ChartMove::Gone(ChartLoss::Data);
@@ -532,8 +536,7 @@ impl Chart {
             let c0 = range.c0 + Col::from(labels && range.cols() > 1);
             for c in c0..=range.c1 {
                 series.push(ChartSeries {
-                    name: (r0 > range.r0)
-                        .then(|| ChartSource::of(at(range.r0, c, range.r0, c))),
+                    name: (r0 > range.r0).then(|| ChartSource::of(at(range.r0, c, range.r0, c))),
                     cat: (c0 > range.c0)
                         .then(|| ChartSource::of(at(r0, range.c0, range.r1, range.c0))),
                     val: Some(ChartSource::of(at(r0, c, range.r1, c))),
@@ -544,8 +547,7 @@ impl Chart {
             let r0 = range.r0 + u64::from(labels && range.rows() > 1);
             for r in r0..=range.r1 {
                 series.push(ChartSeries {
-                    name: (c0 > range.c0)
-                        .then(|| ChartSource::of(at(r, range.c0, r, range.c0))),
+                    name: (c0 > range.c0).then(|| ChartSource::of(at(r, range.c0, r, range.c0))),
                     cat: (r0 > range.r0)
                         .then(|| ChartSource::of(at(range.r0, c0, range.r0, range.c1))),
                     val: Some(ChartSource::of(at(r, c0, r, range.c1))),
@@ -751,7 +753,10 @@ mod tests {
         let c = sample();
         assert_eq!(c.series.len(), 2);
         let s = &c.series[0];
-        assert_eq!(s.name.as_ref().unwrap().formula.as_deref(), Some("Data!$B$1"));
+        assert_eq!(
+            s.name.as_ref().unwrap().formula.as_deref(),
+            Some("Data!$B$1")
+        );
         assert_eq!(
             s.cat.as_ref().unwrap().formula.as_deref(),
             Some("Data!$A$2:$A$11")
@@ -919,7 +924,11 @@ mod tests {
         let ChartMove::Moved(n) = c.moved(true, "Data", &ins) else {
             panic!()
         };
-        assert_eq!(n.anchor.to.unwrap().row, 12, "one-cell anchors keep their size");
+        assert_eq!(
+            n.anchor.to.unwrap().row,
+            12,
+            "one-cell anchors keep their size"
+        );
         c.anchor.mode = AnchorMode::Absolute;
         let ChartMove::Moved(n) = c.moved(true, "Data", &ins) else {
             panic!()

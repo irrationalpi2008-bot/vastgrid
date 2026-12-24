@@ -1051,7 +1051,11 @@ impl Writer<'_> {
             _ => &[],
         };
         if !charts.is_empty() {
-            let name = self.sheets.last().map(|s| s.name.clone()).unwrap_or_default();
+            let name = self
+                .sheets
+                .last()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
             match crate::chart::build_drawing(charts, self.chart_count + 1) {
                 Some(d) => {
                     if d.failed > 0 {

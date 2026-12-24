@@ -92,7 +92,11 @@ fn the_files_charts_are_there_and_read_live_values() {
         vec![0, 0, 1]
     );
     assert!(c.iter().all(|c| c.from_file()));
-    assert!(doc.dropped_on_save().is_empty(), "{:?}", doc.dropped_on_save());
+    assert!(
+        doc.dropped_on_save().is_empty(),
+        "{:?}",
+        doc.dropped_on_save()
+    );
     assert_eq!(values(&doc, "Data!$B$2:$B$4"), vec!["120", "135", "150"]);
     assert_eq!(values(&doc, "'my summary'!$A$1"), vec!["Total"]);
     let r = doc.chart_reader();
@@ -127,7 +131,10 @@ fn insert_chart_from_a_selection_is_one_undo_step() {
     assert_eq!(c.kind, ChartKind::Line);
     assert_eq!(c.series.len(), 2);
     let s = &c.series[1];
-    assert_eq!(s.name.as_ref().unwrap().formula.as_deref(), Some("Data!$C$1"));
+    assert_eq!(
+        s.name.as_ref().unwrap().formula.as_deref(),
+        Some("Data!$C$1")
+    );
     assert_eq!(
         s.cat.as_ref().unwrap().formula.as_deref(),
         Some("Data!$A$2:$A$11")
@@ -137,6 +144,12 @@ fn insert_chart_from_a_selection_is_one_undo_step() {
     assert_eq!(doc.charts().len(), 3);
     assert!(doc.redo());
     assert_eq!(doc.charts().len(), 4);
+    let moved = vg_core::ChartAnchor::cells(40, 1, 10, 6);
+    doc.set_chart_anchor(i, moved).unwrap();
+    assert_eq!(doc.charts()[i].chart.anchor, moved);
+    assert!(doc.undo());
+    assert_eq!(doc.charts()[i].chart.anchor.from.col, 4);
+    assert!(doc.set_chart_anchor(99, moved).is_err());
     doc.delete_chart(0).unwrap();
     assert_eq!(doc.charts().len(), 3);
     assert!(doc.undo());
@@ -149,11 +162,15 @@ fn insert_chart_from_a_selection_is_one_undo_step() {
         r1: 10,
         c1: 2,
     };
-    let i = doc.insert_chart(SheetId(0), ChartKind::Column, nums).unwrap();
+    let i = doc
+        .insert_chart(SheetId(0), ChartKind::Column, nums)
+        .unwrap();
     let c = &doc.charts()[i].chart;
     assert_eq!(c.series.len(), 2);
     assert!(c.series[0].name.is_none() && c.series[0].cat.is_none());
-    let i = doc.insert_chart(SheetId(0), ChartKind::Scatter, nums).unwrap();
+    let i = doc
+        .insert_chart(SheetId(0), ChartKind::Scatter, nums)
+        .unwrap();
     let c = &doc.charts()[i].chart;
     assert_eq!(c.series.len(), 1);
     assert_eq!(
@@ -178,7 +195,11 @@ fn row_and_column_edits_move_charts_and_saving_keeps_them() {
     assert_eq!(doc.charts()[0].chart.anchor.to.unwrap().row, 17);
     assert_eq!(doc.charts()[1].chart.anchor.from.row, 19);
     assert_eq!(doc.charts()[2].chart.anchor.from.row, 2, "another sheet");
-    assert!(doc.dropped_on_save().is_empty(), "{:?}", doc.dropped_on_save());
+    assert!(
+        doc.dropped_on_save().is_empty(),
+        "{:?}",
+        doc.dropped_on_save()
+    );
     let out = dir.path().join("out.xlsx");
     save(&mut doc, &out);
     let back = Document::open(&out, noop()).unwrap();
@@ -186,8 +207,14 @@ fn row_and_column_edits_move_charts_and_saving_keeps_them() {
     for (a, b) in back.charts().iter().zip(doc.charts()) {
         assert_eq!(a.chart.anchor, b.chart.anchor);
         assert_eq!(
-            a.chart.sources().map(|s| s.formula.clone()).collect::<Vec<_>>(),
-            b.chart.sources().map(|s| s.formula.clone()).collect::<Vec<_>>()
+            a.chart
+                .sources()
+                .map(|s| s.formula.clone())
+                .collect::<Vec<_>>(),
+            b.chart
+                .sources()
+                .map(|s| s.formula.clone())
+                .collect::<Vec<_>>()
         );
     }
     assert!(back.dropped_on_save().is_empty());
@@ -281,7 +308,8 @@ fn a_new_workbook_and_a_csv_save_their_charts() {
         r1: 2,
         c1: 1,
     };
-    doc.insert_chart(SheetId(0), ChartKind::Column, data).unwrap();
+    doc.insert_chart(SheetId(0), ChartKind::Column, data)
+        .unwrap();
     let before = doc.charts()[0].chart.clone();
     let out = dir.path().join("sales.xlsx");
     save(&mut doc, &out);
@@ -292,9 +320,22 @@ fn a_new_workbook_and_a_csv_save_their_charts() {
     let r = c.series[0].val.as_ref().unwrap().range.as_ref().unwrap();
     assert_eq!(
         r.range.r0,
-        before.series[0].val.as_ref().unwrap().range.as_ref().unwrap().range.r0 + u64::from(shift)
+        before.series[0]
+            .val
+            .as_ref()
+            .unwrap()
+            .range
+            .as_ref()
+            .unwrap()
+            .range
+            .r0
+            + u64::from(shift)
     );
-    assert!(back.dropped_on_save().is_empty(), "{:?}", back.dropped_on_save());
+    assert!(
+        back.dropped_on_save().is_empty(),
+        "{:?}",
+        back.dropped_on_save()
+    );
     let vals = values(&back, &r.to_formula());
     assert_eq!(vals, vec!["5", "7", "9"]);
 }

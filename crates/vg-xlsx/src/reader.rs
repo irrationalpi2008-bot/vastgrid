@@ -432,8 +432,7 @@ impl XlsxBook {
         }
         let kept_charts = charts.iter().map(Vec::len).sum();
         let kept_drawings = charts.iter().filter(|c| !c.is_empty()).count();
-        let mut pkg_features =
-            package_features(&pkg, links.kept.len(), kept_charts, kept_drawings);
+        let mut pkg_features = package_features(&pkg, links.kept.len(), kept_charts, kept_drawings);
         pkg_features.extend(styles.features.iter().cloned());
         let shared = Arc::new(BookShared {
             src,

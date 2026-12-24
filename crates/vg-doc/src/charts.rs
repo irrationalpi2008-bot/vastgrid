@@ -95,10 +95,7 @@ impl ChartSet {
                 ChartMove::Same => out.list.push(c.clone()),
                 ChartMove::Moved(chart) => {
                     changed = true;
-                    out.list.push(DocChart {
-                        chart,
-                        ..c.clone()
-                    });
+                    out.list.push(DocChart { chart, ..c.clone() });
                 }
                 ChartMove::Gone(why) => {
                     changed = true;
@@ -167,16 +164,19 @@ impl SpanMap for EditSpans {
 /// Rows a range reads at most when a sheet's values are fetched in one go.
 const CHUNK: u64 = 65_536;
 
+/// One sheet of a [`ChartReader`]: lower-case name, data, formula blocks.
+type ReaderSheet = (String, Arc<LogicalTable>, Vec<crate::shared::Block>);
+
 /// Reads chart values from a snapshot of the document's sheets (see [`ChartValues`]).
 pub struct ChartReader {
     shared: Arc<DocShared>,
     /// Per sheet: lower-case name, data, formula blocks (virtual calculated cells).
-    sheets: Vec<(String, Arc<LogicalTable>, Vec<crate::shared::Block>)>,
+    sheets: Vec<ReaderSheet>,
     provider: Option<Provider>,
 }
 
 impl ChartReader {
-    fn sheet(&self, name: &str) -> Option<(SheetId, &(String, Arc<LogicalTable>, Vec<crate::shared::Block>))> {
+    fn sheet(&self, name: &str) -> Option<(SheetId, &ReaderSheet)> {
         let low = name.to_lowercase();
         self.sheets
             .iter()
@@ -304,6 +304,12 @@ impl Document {
         self.charts_gen
     }
 
+    /// Changes with every edit, undo and redo (with [`Self::recalc_generation`], tells when the
+    /// values charts show may have changed).
+    pub fn edit_generation(&self) -> u64 {
+        self.edit_gen
+    }
+
     /// A reader of the sheets' current values for loading chart data on a background thread
     /// (a snapshot: take a new one after edits or a recalculation).
     pub fn chart_reader(&self) -> ChartReader {
@@ -345,11 +351,9 @@ impl Document {
             .get(sheet.0 as usize)
             .map(|m| m.name.clone())
             .ok_or_else(|| DocError::Unsupported(format!("no sheet {}", sheet.0)))?;
-        if range.r1 >= vg_core::MAX_ROWS_XLSX || range.c1 >= vg_core::MAX_COLS_XLSX {
+        if range.c1 >= vg_core::MAX_COLS_XLSX {
             return Err(DocError::Unsupported(
-                "a chart can only plot cells inside an Excel worksheet's 1,048,576 rows and \
-                 16,384 columns"
-                    .into(),
+                "a chart can only plot the first 16,384 columns".into(),
             ));
         }
         let data = self.sheet(sheet)?.data();
@@ -402,7 +406,11 @@ impl Document {
         } else {
             range.cols() > 1 && names_are_text
         };
-        let cats = if by_cols { &first_col[..] } else { &first_row[..] };
+        let cats = if by_cols {
+            &first_col[..]
+        } else {
+            &first_row[..]
+        };
         let cat_skip = usize::from(header);
         let labels = if kind == ChartKind::Scatter {
             if by_cols {
@@ -440,6 +448,21 @@ impl Document {
         let idx = after.list.len() - 1;
         self.change_charts(before, after);
         Ok(idx)
+    }
+
+    /// Moves (and resizes) chart `index` of [`Self::charts`] to `anchor`. One undo step.
+    pub fn set_chart_anchor(&mut self, index: usize, anchor: ChartAnchor) -> Result<(), DocError> {
+        let Some(c) = self.charts.list.get(index) else {
+            return Err(DocError::Unsupported(format!("no chart {index}")));
+        };
+        if c.chart.anchor == anchor {
+            return Ok(());
+        }
+        let before = self.charts.clone();
+        let mut after = before.clone();
+        after.list[index].chart.anchor = anchor;
+        self.change_charts(before, after);
+        Ok(())
     }
 
     /// Removes chart `index` of [`Self::charts`]. One undo step.

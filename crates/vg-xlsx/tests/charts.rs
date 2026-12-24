@@ -5,8 +5,7 @@ use common::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use vg_core::{
-    Cancel, CellRange, Chart, ChartAnchor, ChartKind, ChartMove, ChartRef, SpanMap,
-    WorkbookSource,
+    Cancel, CellRange, Chart, ChartAnchor, ChartKind, ChartMove, ChartRef, SpanMap, WorkbookSource,
 };
 use vg_xlsx::{write_workbook, KeptParts, SheetChart, WriteBook, WriteOptions, XlsxBook};
 
@@ -87,7 +86,11 @@ fn charts_are_read_from_the_drawings() {
         vg_core::Value::Text(Arc::from("Costs by month"))
     );
     let d = b.dropped_on_save();
-    assert!(!d.iter().any(|f| f.contains("chart") || f.contains("drawing")), "{d:?}");
+    assert!(
+        !d.iter()
+            .any(|f| f.contains("chart") || f.contains("drawing")),
+        "{d:?}"
+    );
 }
 
 #[test]
@@ -109,7 +112,10 @@ fn unedited_charts_are_written_back_unchanged() {
         assert_eq!(raw_part(&src, from), raw_part(&out, to), "{from}");
     }
     let rels = part(&out, "xl/charts/_rels/chart1.xml.rels");
-    assert!(rels.contains(r#"Id="rId1""#) && rels.contains("chartStyle"), "{rels}");
+    assert!(
+        rels.contains(r#"Id="rId1""#) && rels.contains("chartStyle"),
+        "{rels}"
+    );
     let ct = part(&out, "[Content_Types].xml");
     for want in [
         "/xl/drawings/drawing1.xml",
@@ -125,7 +131,11 @@ fn unedited_charts_are_written_back_unchanged() {
     let again = open_all(out.clone());
     assert_eq!(models(&again, 0), models(&b, 0));
     assert_eq!(models(&again, 1), models(&b, 1));
-    assert!(again.dropped_on_save().is_empty(), "{:?}", again.dropped_on_save());
+    assert!(
+        again.dropped_on_save().is_empty(),
+        "{:?}",
+        again.dropped_on_save()
+    );
     assert_same_parts(&out, &rewrite(&again, &again.kept_parts()));
 }
 
@@ -173,7 +183,10 @@ fn moved_charts_rewrite_only_their_anchor_and_formulas() {
         raw_part(&out, "xl/drawings/drawing2.xml")
     );
     let again = open_all(out);
-    assert_eq!(again.sheet_charts(0)[0].model, keep.sheets[0].charts[0].model);
+    assert_eq!(
+        again.sheet_charts(0)[0].model,
+        keep.sheets[0].charts[0].model
+    );
 }
 
 #[test]
@@ -272,7 +285,9 @@ fn what_cannot_be_kept_is_dropped_and_reported() {
     );
     book.sheet_rels.push((
         0,
-        format!(r#"<Relationship Id="rId1" Type="{NS_R}/drawing" Target="../drawings/drawing1.xml"/>"#),
+        format!(
+            r#"<Relationship Id="rId1" Type="{NS_R}/drawing" Target="../drawings/drawing1.xml"/>"#
+        ),
     ));
     let wsdr = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#;
     let drawing = format!(
@@ -296,8 +311,10 @@ fn what_cannot_be_kept_is_dropped_and_reported() {
     .iter()
     .enumerate()
     {
-        book.extra_parts
-            .push((format!("xl/charts/chart{}.xml", i + 1), x.as_bytes().to_vec()));
+        book.extra_parts.push((
+            format!("xl/charts/chart{}.xml", i + 1),
+            x.as_bytes().to_vec(),
+        ));
         book.extra_overrides.push_str(&format!(
             r#"<Override PartName="/xl/charts/chart{}.xml" ContentType="{CT_CHART}"/>"#,
             i + 1

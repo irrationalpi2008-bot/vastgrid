@@ -78,7 +78,10 @@ fn millions_of_points_load_folded_and_lay_out_within_budget() {
         let t = Instant::now();
         let d = load_chart(&c, &src, &Cancel::new()).unwrap();
         let load = t.elapsed();
-        assert!(load < Duration::from_secs(60), "{kind:?}: load took {load:?}");
+        assert!(
+            load < Duration::from_secs(60),
+            "{kind:?}: load took {load:?}"
+        );
         assert_eq!(d.len, rows - 1);
         for s in &d.series {
             assert!(s.buckets.len() <= BUCKETS);
@@ -102,7 +105,10 @@ fn millions_of_points_load_folded_and_lay_out_within_budget() {
         }
         times.sort();
         let p99 = times[times.len() * 99 / 100];
-        assert!(p99 < budget, "{kind:?}: layout p99 {p99:?} exceeds {budget:?}");
+        assert!(
+            p99 < budget,
+            "{kind:?}: layout p99 {p99:?} exceeds {budget:?}"
+        );
         // Bounded by the pixels, not by the 4M points.
         assert!(prims < 60_000, "{kind:?}: {prims} points to paint");
     }

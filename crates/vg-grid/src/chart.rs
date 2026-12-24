@@ -13,9 +13,7 @@
 //! as it would with every point drawn), bars show each column's extreme, stacked charts the
 //! column's mean.
 use std::f64::consts::PI;
-use vg_core::{
-    Cancel, Chart, ChartGrouping, ChartKind, ChartSource, ChartValues, CoreError, Raw,
-};
+use vg_core::{Cancel, Chart, ChartGrouping, ChartKind, ChartSource, ChartValues, CoreError, Raw};
 
 /// Most buckets a series is folded into (series up to twice as long are kept point by point).
 pub const BUCKETS: usize = 2048;
@@ -257,7 +255,8 @@ pub fn load_chart(
             match &s.cat {
                 Some(c) => visit(c, src, cancel, &mut |i, v| {
                     if i % stride == 0 {
-                        if let (Some(slot), Some(x)) = (xs.get_mut((i / stride) as usize), raw_number(v))
+                        if let (Some(slot), Some(x)) =
+                            (xs.get_mut((i / stride) as usize), raw_number(v))
                         {
                             *slot = x;
                         }
@@ -272,7 +271,9 @@ pub fn load_chart(
             let mut ys = vec![f64::NAN; kept];
             visit(val, src, cancel, &mut |i, v| {
                 if i % stride == 0 {
-                    if let (Some(slot), Some(y)) = (ys.get_mut((i / stride) as usize), raw_number(v)) {
+                    if let (Some(slot), Some(y)) =
+                        (ys.get_mut((i / stride) as usize), raw_number(v))
+                    {
                         *slot = y;
                     }
                 }
@@ -356,8 +357,14 @@ pub enum Prim {
         width: f32,
     },
     /// A convex polygon, filled.
-    Poly { pts: Vec<[f32; 2]>, fill: Ink },
-    Marker { at: [f32; 2], ink: Ink },
+    Poly {
+        pts: Vec<[f32; 2]>,
+        fill: Ink,
+    },
+    Marker {
+        at: [f32; 2],
+        ink: Ink,
+    },
     /// Text whose vertical centre is at `at.1`.
     Text {
         at: [f32; 2],
@@ -381,7 +388,7 @@ fn text_w(s: &str, size: f32) -> f32 {
 
 /// A "nice" step for about `ticks` intervals over `span`.
 fn nice_step(span: f64, ticks: f64) -> f64 {
-    if !(span > 0.0) || !span.is_finite() {
+    if span.is_nan() || span <= 0.0 || !span.is_finite() {
         return 1.0;
     }
     let raw = span / ticks.max(1.0);
@@ -725,7 +732,12 @@ fn category_layout(
     let horizontal = chart.kind == ChartKind::Bar;
     let stacked = chart.grouping != ChartGrouping::Standard;
     let percent = chart.grouping == ChartGrouping::PercentStacked;
-    let nb = data.series.iter().map(|s| s.buckets.len()).max().unwrap_or(0);
+    let nb = data
+        .series
+        .iter()
+        .map(|s| s.buckets.len())
+        .max()
+        .unwrap_or(0);
     if nb == 0 {
         return;
     }
@@ -924,7 +936,12 @@ fn category_layout(
                     let Some(b) = b.filter(|b| b.n > 0) else {
                         continue;
                     };
-                    let start = cpos(c, 0.5) + if horizontal { group / 2.0 } else { -group / 2.0 };
+                    let start = cpos(c, 0.5)
+                        + if horizontal {
+                            group / 2.0
+                        } else {
+                            -group / 2.0
+                        };
                     let off = if stacked { 0.0 } else { k as f32 * bw };
                     let (ca, cb) = if horizontal {
                         (start - off - bw, start - off)
@@ -933,7 +950,11 @@ fn category_layout(
                     };
                     let (va, vb) = if stacked {
                         let v = stack_val(c, b.mean());
-                        let base = if v >= 0.0 { &mut base_pos } else { &mut base_neg };
+                        let base = if v >= 0.0 {
+                            &mut base_pos
+                        } else {
+                            &mut base_neg
+                        };
                         let from = base[c];
                         base[c] += v;
                         (vpos(from), vpos(base[c]))
@@ -964,29 +985,30 @@ fn category_layout(
             for (k, s) in folded.iter().enumerate() {
                 let mut run: Vec<[f32; 2]> = Vec::new();
                 let mut lower: Vec<[f32; 2]> = Vec::new();
-                let flush = |run: &mut Vec<[f32; 2]>, lower: &mut Vec<[f32; 2]>, p: &mut Vec<Prim>| {
-                    if area {
-                        for i in 1..run.len() {
-                            p.push(Prim::Poly {
-                                pts: vec![lower[i - 1], run[i - 1], run[i], lower[i]],
-                                fill: Ink::Series(k as u16),
+                let flush =
+                    |run: &mut Vec<[f32; 2]>, lower: &mut Vec<[f32; 2]>, p: &mut Vec<Prim>| {
+                        if area {
+                            for i in 1..run.len() {
+                                p.push(Prim::Poly {
+                                    pts: vec![lower[i - 1], run[i - 1], run[i], lower[i]],
+                                    fill: Ink::Series(k as u16),
+                                });
+                            }
+                        } else if run.len() > 1 {
+                            p.push(Prim::Line {
+                                pts: std::mem::take(run),
+                                ink: Ink::Series(k as u16),
+                                width: 2.0,
+                            });
+                        } else if run.len() == 1 {
+                            p.push(Prim::Marker {
+                                at: run[0],
+                                ink: Ink::Series(k as u16),
                             });
                         }
-                    } else if run.len() > 1 {
-                        p.push(Prim::Line {
-                            pts: std::mem::take(run),
-                            ink: Ink::Series(k as u16),
-                            width: 2.0,
-                        });
-                    } else if run.len() == 1 {
-                        p.push(Prim::Marker {
-                            at: run[0],
-                            ink: Ink::Series(k as u16),
-                        });
-                    }
-                    run.clear();
-                    lower.clear();
-                };
+                        run.clear();
+                        lower.clear();
+                    };
                 for (c, b) in s.iter().enumerate() {
                     let Some(b) = b.filter(|b| b.n > 0) else {
                         // A gap (blank cells), except under a stack, which reads them as 0.
@@ -997,7 +1019,11 @@ fn category_layout(
                     };
                     let x = cpos(c, 0.5);
                     if stacked || area {
-                        let v = if stacked { stack_val(c, b.mean()) } else { b.mean() };
+                        let v = if stacked {
+                            stack_val(c, b.mean())
+                        } else {
+                            b.mean()
+                        };
                         let base = if stacked { base_pos[c] } else { 0.0 };
                         if stacked {
                             base_pos[c] += v;
@@ -1103,7 +1129,10 @@ mod tests {
         assert_eq!(d.series[0].buckets.len(), 10);
         assert_eq!(d.series[1].buckets[3].sum, 8.0);
         assert_eq!(d.labels[0], "r1");
-        assert_eq!(d.series[0].name, "0", "names read from the header row (numbers here)");
+        assert_eq!(
+            d.series[0].name, "0",
+            "names read from the header row (numbers here)"
+        );
     }
 
     #[test]
@@ -1119,7 +1148,11 @@ mod tests {
         assert_eq!(b.len(), BUCKETS);
         let n: u64 = b.iter().map(|b| u64::from(b.n)).sum();
         assert_eq!(n, 1_000_000);
-        assert_eq!(b.iter().map(|b| b.max).fold(0.0, f64::max), 1e6, "spike kept");
+        assert_eq!(
+            b.iter().map(|b| b.max).fold(0.0, f64::max),
+            1e6,
+            "spike kept"
+        );
         assert_eq!(d.labels.len(), BUCKETS);
         // Laid out in a few hundred pixels: bounded number of points.
         let s = layout_chart(&c, &d, 600.0, 300.0);
@@ -1214,21 +1247,25 @@ mod tests {
                         Prim::Marker { at, .. } | Prim::Text { at, .. } => vec![*at],
                     };
                     for q in pts {
-                        assert!(
-                            q[0].is_finite() && q[1].is_finite(),
-                            "{kind:?} {g:?} {p:?}"
-                        );
+                        assert!(q[0].is_finite() && q[1].is_finite(), "{kind:?} {g:?} {p:?}");
                         assert!(
                             (-1.0..=481.0).contains(&q[0]) && (-1.0..=301.0).contains(&q[1]),
                             "{kind:?} {g:?} {p:?}"
                         );
                     }
                 }
-                let marks = count(&s, |p| match p {
-                    Prim::Rect { fill: Ink::Series(_), .. } => true,
-                    Prim::Line { ink: Ink::Series(_), .. } => true,
-                    Prim::Poly { .. } | Prim::Marker { .. } => true,
-                    _ => false,
+                let marks = count(&s, |p| {
+                    matches!(
+                        p,
+                        Prim::Rect {
+                            fill: Ink::Series(_),
+                            ..
+                        } | Prim::Line {
+                            ink: Ink::Series(_),
+                            ..
+                        } | Prim::Poly { .. }
+                            | Prim::Marker { .. }
+                    )
                 });
                 if kind != ChartKind::Other {
                     assert!(marks > 0, "{kind:?} {g:?}");
@@ -1338,7 +1375,10 @@ mod tests {
             b.add(3 + i as u64, v);
         }
         a.merge(&b);
-        assert_eq!((a.min, a.max, a.n, a.first, a.last), (1.0, 9.0, 5, 5.0, 4.0));
+        assert_eq!(
+            (a.min, a.max, a.n, a.first, a.last),
+            (1.0, 9.0, 5, 5.0, 4.0)
+        );
         assert!(a.min_first(), "1 comes before 9");
     }
 }

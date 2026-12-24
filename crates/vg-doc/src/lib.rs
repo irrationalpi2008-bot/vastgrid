@@ -2711,7 +2711,6 @@ pub(crate) fn parse_tsv(s: &str) -> Vec<Vec<String>> {
     rows
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The charts as an XLSX save writes them: a sheet saved with a header row (a CSV opened with
 /// headers) has its data one row lower, so charts on it and references into it move down one
 /// row; references name the sheets as the writer names them.
@@ -2728,7 +2727,9 @@ fn charts_for_save(set: &charts::ChartSet, names: &[String], headers: &[bool]) -
             n: 1,
         });
         for c in &mut out.list {
-            if let vg_core::ChartMove::Moved(m) = c.chart.moved(c.sheet.0 as usize == i, name, &down) {
+            if let vg_core::ChartMove::Moved(m) =
+                c.chart.moved(c.sheet.0 as usize == i, name, &down)
+            {
                 c.chart = m;
             }
         }
@@ -2745,6 +2746,7 @@ fn charts_for_save(set: &charts::ChartSet, names: &[String], headers: &[bool]) -
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_job(
     shared: &Arc<DocShared>,
     ctl: &vg_core::JobCtl,

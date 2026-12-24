@@ -20,12 +20,14 @@ use vg_core::{
     ChartSource, Value,
 };
 
-pub(crate) const NS_XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+pub(crate) const NS_XDR: &str =
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
 pub(crate) const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 pub(crate) const NS_C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 pub(crate) const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 pub(crate) const CT_DRAWING: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
-pub(crate) const CT_CHART: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+pub(crate) const CT_CHART: &str =
+    "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 
 /// Largest drawing or chart part read.
 const MAX_PART: u64 = 16 << 20;
@@ -64,7 +66,6 @@ pub struct FileChart {
     /// The chart as read (file coordinates).
     pub model: Chart,
 }
-
 
 /// One chart of a sheet as a save writes it: `model` says where it is and what it reads; a
 /// chart from the opened file (`file`) keeps everything else of its parts.
@@ -228,10 +229,12 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
                                 b"graphicData" => {
                                     chart_uri = local_attr(e, b"uri").as_deref() == Some(NS_C);
                                 }
-                                b"chart" if chart_uri && parent == b"graphicData" => {
-                                    if a.chart_rid.is_none() {
-                                        a.chart_rid = rel_id(e);
-                                    }
+                                b"chart"
+                                    if chart_uri
+                                        && parent == b"graphicData"
+                                        && a.chart_rid.is_none() =>
+                                {
+                                    a.chart_rid = rel_id(e);
                                 }
                                 _ => {}
                             }
@@ -311,7 +314,8 @@ pub(crate) fn patch_anchor(raw: &[u8], a: &ChartAnchor, rid: &str) -> Option<Vec
             Event::Start(e) | Event::Empty(e) => {
                 let ln = e.local_name().as_ref().to_vec();
                 if ln == b"chart" && rel_id(e).is_some() {
-                    let mut b = BytesStart::new(String::from_utf8_lossy(e.name().as_ref()).into_owned());
+                    let mut b =
+                        BytesStart::new(String::from_utf8_lossy(e.name().as_ref()).into_owned());
                     for at in e.attributes().with_checks(false).flatten() {
                         let k = at.key.as_ref();
                         if k.ends_with(b":id") && !k.starts_with(b"xmlns") {
@@ -617,9 +621,8 @@ pub(crate) fn parse_chart(xml: &[u8], anchor: ChartAnchor) -> Option<Chart> {
         kind = ChartKind::Bar;
     }
     let title = title.and_then(|mut b| {
-        if b.formula.is_none() && !title_text.is_empty() {
-            b.cache = vec![Value::Text(Arc::from(title_text.as_str()))];
-        } else if b.formula.is_some() && b.cache.is_empty() && !title_text.is_empty() {
+        // Rich text, or the cached text of a referenced title.
+        if !title_text.is_empty() && (b.formula.is_none() || b.cache.is_empty()) {
             b.cache = vec![Value::Text(Arc::from(title_text.as_str()))];
         }
         b.finish()
@@ -734,7 +737,9 @@ pub(crate) fn drawing_xml(charts: &[SheetChart], rids: &[String]) -> Option<Vec<
         .max()
         .unwrap_or(1)
         .max(1);
-    let first_root = charts.iter().find_map(|c| c.file.as_ref().map(|f| f.root.clone()));
+    let first_root = charts
+        .iter()
+        .find_map(|c| c.file.as_ref().map(|f| f.root.clone()));
     for (c, rid) in charts.iter().zip(rids) {
         match &c.file {
             // Anchors of the same drawing only: their prefixes are the root's.
@@ -773,6 +778,28 @@ pub(crate) fn chart_part(c: &SheetChart) -> Option<Arc<[u8]>> {
         return Some(f.xml.clone());
     }
     patch_formulas(&f.xml, &map).map(Arc::from)
+}
+
+/// Office's default series colours, written explicitly into new charts: a package without a
+/// theme part (vastgrid writes none) would otherwise leave LibreOffice without fills.
+const COLORS: [&str; 10] = [
+    "4472C4", "ED7D31", "A5A5A5", "FFC000", "5B9BD5", "70AD47", "264478", "9E480E", "636363",
+    "997300",
+];
+
+fn color(i: usize) -> &'static str {
+    COLORS[i % COLORS.len()]
+}
+
+/// Number of points `s` reads (its cells, or its literal values).
+fn points(s: Option<&ChartSource>) -> usize {
+    match s {
+        Some(ChartSource { range: Some(r), .. }) => {
+            (r.range.rows() * u64::from(r.range.cols())) as usize
+        }
+        Some(s) => s.cache.len(),
+        None => 0,
+    }
 }
 
 fn esc(s: &str) -> String {
@@ -836,7 +863,10 @@ fn data_xml(o: &mut String, tag: &str, s: &ChartSource, numeric: bool) {
         return;
     };
     let r = if numeric { "numRef" } else { "strRef" };
-    o.push_str(&format!("<c:{tag}><c:{r}><c:f>{}</c:f></c:{r}></c:{tag}>", esc(f)));
+    o.push_str(&format!(
+        "<c:{tag}><c:{r}><c:f>{}</c:f></c:{r}></c:{tag}>",
+        esc(f)
+    ));
 }
 
 /// A chart part for a new chart (written the way Excel writes a default chart of that type).
@@ -901,19 +931,37 @@ pub(crate) fn chart_xml(c: &Chart) -> Vec<u8> {
     };
     o.push_str(&open);
     for (i, s) in c.series.iter().enumerate() {
-        o.push_str(&format!("<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/>"));
+        o.push_str(&format!(
+            "<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/>"
+        ));
         if let Some(n) = &s.name {
             tx_xml(&mut o, n, false);
         }
+        let fill = format!(
+            "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
+            color(i)
+        );
         match c.kind {
-            ChartKind::Line => o.push_str("<c:marker><c:symbol val=\"none\"/></c:marker>"),
-            ChartKind::Scatter => o.push_str(
-                "<c:spPr><a:ln w=\"19050\" cap=\"rnd\"><a:noFill/><a:round/></a:ln></c:spPr>",
-            ),
+            ChartKind::Line => o.push_str(&format!(
+                "<c:spPr><a:ln w=\"28575\" cap=\"rnd\">{fill}<a:round/></a:ln></c:spPr><c:marker><c:symbol val=\"none\"/></c:marker>"
+            )),
+            ChartKind::Scatter => o.push_str(&format!(
+                "<c:spPr><a:ln w=\"19050\" cap=\"rnd\"><a:noFill/><a:round/></a:ln></c:spPr><c:marker><c:symbol val=\"circle\"/><c:size val=\"5\"/><c:spPr>{fill}</c:spPr></c:marker>"
+            )),
             ChartKind::Column | ChartKind::Bar | ChartKind::Other => {
-                o.push_str("<c:invertIfNegative val=\"0\"/>")
+                o.push_str(&format!("<c:spPr>{fill}</c:spPr><c:invertIfNegative val=\"0\"/>"))
             }
-            _ => {}
+            ChartKind::Area => o.push_str(&format!("<c:spPr>{fill}</c:spPr>")),
+            ChartKind::Pie => {
+                // One colour per slice.
+                o.push_str("<c:spPr><a:ln w=\"19050\"><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill></a:ln></c:spPr>");
+                for p in 0..points(s.val.as_ref()).min(255) {
+                    o.push_str(&format!(
+                        "<c:dPt><c:idx val=\"{p}\"/><c:bubble3D val=\"0\"/><c:spPr><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></c:spPr></c:dPt>",
+                        color(p)
+                    ));
+                }
+            }
         }
         let (cat, val) = if c.kind == ChartKind::Scatter {
             ("xVal", "yVal")
@@ -1075,7 +1123,11 @@ fn read_part(pkg: &mut Package, part: &str, cap: &mut ReadCap) -> Option<Arc<[u8
 }
 
 /// Charts of the worksheet whose drawing part is `drawing`.
-pub(crate) fn read_sheet_charts(pkg: &mut Package, drawing: &str, cap: &mut ReadCap) -> SheetCharts {
+pub(crate) fn read_sheet_charts(
+    pkg: &mut Package,
+    drawing: &str,
+    cap: &mut ReadCap,
+) -> SheetCharts {
     let mut out = SheetCharts::default();
     let Some(xml) = read_part(pkg, drawing, cap) else {
         out.unreadable = true;
@@ -1091,7 +1143,9 @@ pub(crate) fn read_sheet_charts(pkg: &mut Package, drawing: &str, cap: &mut Read
         let chart = (|| {
             let rid = a.chart_rid.as_ref()?;
             let anchor = a.anchor?;
-            let rel = rels.iter().find(|r| &r.id == rid && !r.external && r.is("chart"))?;
+            let rel = rels
+                .iter()
+                .find(|r| &r.id == rid && !r.external && r.is("chart"))?;
             let part = rel.target.clone();
             if !pkg
                 .content_type(&part)
@@ -1188,7 +1242,10 @@ mod tests {
         assert_eq!(t.cache[0], Value::Text(Arc::from("Sales & costs")));
         assert_eq!(c.series.len(), 2, "only the first plot group is read");
         let s = &c.series[0];
-        assert_eq!(s.name.as_ref().unwrap().formula.as_deref(), Some("Data!$B$1"));
+        assert_eq!(
+            s.name.as_ref().unwrap().formula.as_deref(),
+            Some("Data!$B$1")
+        );
         let cat = s.cat.as_ref().unwrap();
         assert_eq!(cat.range.as_ref().unwrap().range.r1, 3);
         assert_eq!(cat.cache.len(), 3);
@@ -1196,7 +1253,10 @@ mod tests {
         let val = s.val.as_ref().unwrap();
         assert_eq!(val.cache[0], Value::Number(1.5));
         let lit = &c.series[1];
-        assert_eq!(lit.name.as_ref().unwrap().cache[0], Value::Text(Arc::from("Literal")));
+        assert_eq!(
+            lit.name.as_ref().unwrap().cache[0],
+            Value::Text(Arc::from("Literal"))
+        );
         let v = lit.val.as_ref().unwrap();
         assert!(v.formula.is_none());
         assert_eq!(v.cache.to_vec(), vec![Value::Empty, Value::Number(7.0)]);
@@ -1212,7 +1272,10 @@ mod tests {
         assert_eq!(patch_anchor(raw, &a, "rId1").unwrap(), raw);
         a.from.row = 7;
         let p = String::from_utf8(patch_anchor(raw, &a, "rId9").unwrap()).unwrap();
-        assert!(p.contains("<xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"), "{p}");
+        assert!(
+            p.contains("<xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"),
+            "{p}"
+        );
         assert!(p.contains("<xdr:row>16</xdr:row>"), "{p}");
         assert!(p.contains(r#"r:id="rId9""#), "{p}");
         let mut map = FxHashMap::default();

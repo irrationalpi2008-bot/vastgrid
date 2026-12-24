@@ -10,6 +10,8 @@
 //! - [`fill_target`] / [`handle_hit`]: fill-handle hit testing and drag-to-target-range math.
 //! - [`toggle_reference`]: F4 reference anchoring while editing a formula.
 //! - [`selection_to_tsv`] / [`parse_tsv`] / [`autofit_width`]: clipboard and auto-fit helpers.
+//! - [`chart`]: chart data loading (folding series of millions of points into buckets) and
+//!   layout into paint primitives.
 pub mod chart;
 mod demo;
 mod edge;
