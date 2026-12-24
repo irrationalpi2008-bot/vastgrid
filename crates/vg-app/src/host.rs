@@ -133,6 +133,8 @@ pub enum EditOp {
     FillSeries,
     /// Paste Special (values / formulas / formats only).
     PasteSpecial,
+    /// Inserting and deleting charts.
+    Charts,
 }
 
 impl EditOp {
@@ -145,6 +147,7 @@ impl EditOp {
             EditOp::InsertDelete => "Insert/delete rows and columns",
             EditOp::FillSeries => "Fill series",
             EditOp::PasteSpecial => "Paste Special",
+            EditOp::Charts => "Charts",
         }
     }
 }
@@ -412,6 +415,34 @@ pub trait DocumentHost {
     /// Ctrl+R: copies the left column of `range` into the columns right of it. One undo step.
     fn fill_right(&mut self, _range: CellRange) -> Result<(), String> {
         Err(unsupported(EditOp::FillRight))
+    }
+    /// Charts of the active sheet with their document indexes (for
+    /// [`DocumentHost::delete_chart`]), in drawing order. Asked again when
+    /// [`DocumentHost::charts_generation`] changes.
+    fn charts(&self) -> Vec<(usize, vg_core::Chart)> {
+        Vec::new()
+    }
+    /// Changes whenever the chart list or the active sheet changes.
+    fn charts_generation(&self) -> u64 {
+        0
+    }
+    /// Changes whenever the values charts read may have changed (edits, recalculation,
+    /// loading).
+    fn data_generation(&self) -> u64 {
+        0
+    }
+    /// A snapshot of the sheets' values for loading chart data on a background thread.
+    fn chart_values(&self) -> Option<Arc<dyn vg_core::ChartValues>> {
+        None
+    }
+    /// Inserts a chart of `kind` over `range` (view coordinates of the active sheet; the
+    /// sheet must not be sorted or filtered). One undo step.
+    fn insert_chart(&mut self, _kind: vg_core::ChartKind, _range: CellRange) -> Result<(), String> {
+        Err(unsupported(EditOp::Charts))
+    }
+    /// Deletes chart `index` (as [`DocumentHost::charts`] numbers it). One undo step.
+    fn delete_chart(&mut self, _index: usize) -> Result<(), String> {
+        Err(unsupported(EditOp::Charts))
     }
     /// Inserts `count` empty rows before view row `at`. One undo step.
     fn insert_rows(&mut self, _at: u64, _count: u64) -> Result<(), String> {
@@ -1100,7 +1131,10 @@ impl DocumentHost for DemoHost {
     }
 
     fn supports(&self, op: EditOp) -> bool {
-        !matches!(op, EditOp::FillSeries | EditOp::PasteSpecial)
+        !matches!(
+            op,
+            EditOp::FillSeries | EditOp::PasteSpecial | EditOp::Charts
+        )
     }
 
     fn replace_in_cell(
@@ -2103,6 +2137,51 @@ pub mod doc {
             let id = self.doc.replace_all(self.find_query(&q), &with);
             self.track(id, JobKind::Replace);
             Ok(())
+        }
+        fn charts(&self) -> Vec<(usize, vg_core::Chart)> {
+            self.doc
+                .charts()
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.sheet == self.sheet)
+                .map(|(i, c)| (i, c.chart.clone()))
+                .collect()
+        }
+        fn charts_generation(&self) -> u64 {
+            self.doc
+                .charts_generation()
+                .wrapping_mul(65_537)
+                .wrapping_add(u64::from(self.sheet.0))
+        }
+        fn data_generation(&self) -> u64 {
+            self.doc
+                .edit_generation()
+                .wrapping_mul(1_000_003)
+                .wrapping_add(self.doc.recalc_generation().wrapping_mul(131))
+                .wrapping_add(self.indexing.len() as u64)
+        }
+        fn chart_values(&self) -> Option<Arc<dyn vg_core::ChartValues>> {
+            Some(Arc::new(self.doc.chart_reader()))
+        }
+        fn insert_chart(
+            &mut self,
+            kind: vg_core::ChartKind,
+            range: CellRange,
+        ) -> Result<(), String> {
+            if self.view_active {
+                return Err(
+                    "Charts plot cells by their place in the sheet: clear the sort or filter \
+                     first"
+                        .into(),
+                );
+            }
+            self.doc
+                .insert_chart(self.sheet, kind, range)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        fn delete_chart(&mut self, index: usize) -> Result<(), String> {
+            self.doc.delete_chart(index).map_err(|e| e.to_string())
         }
         fn insert_rows(&mut self, at: u64, count: u64) -> Result<(), String> {
             self.doc
