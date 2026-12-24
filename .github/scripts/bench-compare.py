@@ -2,7 +2,7 @@
 """Compare vg-bench runs of a baseline and a new build made on the same machine.
 
     bench-compare.py --base base-1.json base-2.json ... --new new-1.json new-2.json ...
-                     [--threshold 1.10] [--summary FILE]
+                     [--threshold 1.10] [--title TEXT] [--summary FILE]
     bench-compare.py --self-test
 
 Each file is `vg-bench run --json` output (smaller is better). The best (smallest) value over the
@@ -70,6 +70,7 @@ def main():
     p.add_argument("--base", nargs="+")
     p.add_argument("--new", nargs="+")
     p.add_argument("--threshold", type=float, default=1.10)
+    p.add_argument("--title", default="the baseline build")
     p.add_argument("--summary")
     p.add_argument("--self-test", action="store_true")
     a = p.parse_args()
@@ -92,10 +93,10 @@ def main():
     table = "\n".join(
         ["| metric | baseline | this build | ratio | |", "|---|---|---|---|---|", *rows]
     )
-    print(table)
+    print(f"Against {a.title}:\n{table}")
     if a.summary:
         with open(a.summary, "a", encoding="utf-8") as f:
-            f.write(f"### Benchmark against the baseline build\n\n{table}\n")
+            f.write(f"### Benchmark against {a.title}\n\n{table}\n\n")
     if bad:
         limit = f"{(a.threshold - 1) * 100:.0f}%"
         print(f"::error::regression over {limit}: {', '.join(bad)}")

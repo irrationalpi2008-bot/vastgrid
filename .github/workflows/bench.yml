@@ -24,43 +24,51 @@ jobs:
       - run: cargo build --release -p vg-bench
       - name: Generate 5 GB file on the runner disk (nothing is stored in git)
         run: ./target/release/vg-bench gen --rows 60000000 --cols 12 --profile numeric --seed 1 --out "$RUNNER_TEMP/big.csv"
-      # The baseline is the vg-bench binary of the last main build that passed, kept in the Actions
-      # cache. It is measured again here, next to the new one: hosted runners differ by up to 2x from
-      # one night to the next, so numbers stored from another machine cannot carry a 10% threshold.
+      # Two baseline builds of vg-bench are kept in the Actions cache: `last`, the last main build
+      # that passed, and `fixed`, which only accept_baseline replaces and which catches a slow drift
+      # of less than 10% per night. They are measured again here, next to the new build: hosted
+      # runners differ by up to 2x from one night to the next, so numbers stored from another
+      # machine cannot carry a 10% threshold.
       - uses: actions/cache/restore@v4
         if: ${{ !inputs.accept_baseline }}
         with:
           path: bench-baseline
           key: bench-baseline-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: bench-baseline-${{ runner.os }}-
-      - name: Measure (baseline and new build take turns)
+      - name: Measure (the builds take turns)
         run: |
           python3 .github/scripts/bench-compare.py --self-test
-          mkdir -p results
+          mkdir -p results bench-baseline
+          cp target/release/vg-bench bench-baseline/new
           for i in 1 2 3 4 5; do
-            if [ -x bench-baseline/vg-bench ]; then
-              echo "baseline, round $i"
-              ./bench-baseline/vg-bench run "$RUNNER_TEMP/big.csv" --json "results/base-$i.json"
-            fi
-            echo "new build, round $i"
-            ./target/release/vg-bench run "$RUNNER_TEMP/big.csv" --json "results/new-$i.json"
+            for b in fixed last new; do
+              [ -x "bench-baseline/$b" ] || continue
+              echo "$b, round $i"
+              "./bench-baseline/$b" run "$RUNNER_TEMP/big.csv" --json "results/$b-$i.json"
+            done
           done
       - name: Fail on a regression over 10%
         if: ${{ !inputs.accept_baseline }}
         run: |
-          if [ ! -x bench-baseline/vg-bench ]; then
-            echo "::warning::no baseline build in the cache: nothing was compared"
-            exit 0
-          fi
-          python3 .github/scripts/bench-compare.py --threshold 1.10 --summary "$GITHUB_STEP_SUMMARY" \
-            --base results/base-*.json --new results/new-*.json
+          failed=0
+          for b in last fixed; do
+            if [ ! -x "bench-baseline/$b" ]; then
+              msg="No '$b' baseline build in the cache: nothing was compared with it. On main this build becomes that baseline, so check its numbers against an earlier run."
+              echo "::warning::$msg"
+              printf '### :warning: Benchmark not compared\n\n%s\n\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            python3 .github/scripts/bench-compare.py --threshold 1.10 --summary "$GITHUB_STEP_SUMMARY" \
+              --title "the '$b' baseline build" --base results/$b-*.json --new results/new-*.json || failed=1
+          done
+          exit $failed
       # Reached only when the comparison passed, so a regression keeps failing until it is fixed
       # or accepted.
       - name: Make this build the baseline
         if: github.ref == 'refs/heads/main'
         run: |
-          mkdir -p bench-baseline
-          cp target/release/vg-bench bench-baseline/vg-bench
+          mv bench-baseline/new bench-baseline/last
+          [ -x bench-baseline/fixed ] || cp bench-baseline/last bench-baseline/fixed
       - uses: actions/cache/save@v4
         if: github.ref == 'refs/heads/main'
         with:

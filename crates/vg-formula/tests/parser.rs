@@ -710,40 +710,66 @@ fn display_print_uses_user_spelling() {
     assert_eq!(plain("1E+20"), "100000000000000000000");
 }
 
-/// Found by the `parse_eval` fuzz target: the operands of a range operator that were apart in the
-/// source (`z: D:XX`) must not run together into another reference when printed (`z:D` is the
-/// columns Z to D).
+/// Spaces around ':' mean nothing (the `parse_eval` fuzz target found `z: D:XX` printed as `z:D:XX`
+/// and read back as something else).
+#[test]
+fn spaces_around_a_colon_mean_nothing() {
+    for (src, want) in [
+        ("SUM(A : B)", "SUM(A:B)"),
+        ("SUM($A :B)", "SUM($A:B)"),
+        ("SUM(1 : 3)", "SUM(1:3)"),
+        ("SUM(1: $3)", "SUM(1:$3)"),
+        ("Sheet2!A : B", "Sheet2!A:B"),
+        ("[1]Sheet1!A : B", "[1]Sheet1!A:B"),
+        ("A1 : B2", "A1:B2"),
+        ("z:\n D:xx", "Z:D:xx"),
+        ("rate:z: d", "rate:Z:D"),
+        ("A:B (B1:C3)", "A:B B1:C3"),
+    ] {
+        assert_eq!(rt(src), want, "{src:?}");
+        assert_eq!(p(src), p(want), "{src:?}");
+    }
+}
+
+/// The operands of a range operator must not run together into another reference when printed.
 #[test]
 fn printed_range_operands_do_not_fuse() {
     for (src, want) in [
-        ("z:\n D:xx", "z:(D:XX)"),
-        ("z: d", "z:(d)"),
-        ("rate:z: d", "rate:z:(d)"),
-        ("z: IF(1,A1)", "z:(IF(1,A1))"),
+        ("(z):(d)", "z:(d)"),
+        ("(z):D:XX", "z:(D:XX)"),
         ("(1):(2)", "1:(2)"),
         // `Foo:Bar!A1` is a 3D reference.
         ("Foo: Bar!A1", "Foo:(Bar!A1)"),
         ("A:B: Bar!A1", "A:B:(Bar!A1)"),
         // Nothing to fuse: no parentheses.
-        ("A1: B2", "A1:B2"),
+        ("z:IF(1,A1)", "z:IF(1,A1)"),
         ("A:B:C:D", "A:B:C:D"),
-        ("Rate: d", "Rate:d"),
+        ("Rate:d", "Rate:d"),
         ("Rate:B5", "Rate:B5"),
         ("A1:Bar!B2", "A1:Bar!B2"),
         ("A1:INDEX(B:B,3)", "A1:INDEX(B:B,3)"),
     ] {
         let e = p(src);
         assert_eq!(print(&e), want, "{src:?}");
-        assert_eq!(rt(want), want, "{src:?}");
+        assert_eq!(p(want), e, "{src:?}");
     }
-    for src in [
-        "z: d",
-        "z: IF(1,A1)",
-        "(1):(2)",
-        "Foo: Bar!A1",
-        "A:B: Bar!A1",
+}
+
+/// `@` binds looser than the reference operators, so as an operand it needs parentheses.
+#[test]
+fn at_operands_of_reference_operators_keep_their_parentheses() {
+    for (src, want) in [
+        ("(@A1):B2", "(@A1):B2"),
+        ("(@A1:A3) B2", "(@A1:A3) B2"),
+        ("B2 (@A1)", "B2 (@A1)"),
+        ("@A1:B2", "@A1:B2"),
+        ("@A1*2", "@A1*2"),
+        ("-@A1", "-@A1"),
     ] {
-        assert_eq!(p(&rt(src)), p(src), "{src:?}");
+        let e = p(src);
+        assert_eq!(print_with_at(&e), want, "{src:?}");
+        assert_eq!(p(want), e, "{src:?}");
+        assert_eq!(p(&print(&e)), e, "{src:?}");
     }
 }
 
@@ -765,6 +791,8 @@ fn printed_intersections_parse_back() {
     for (src, want) in [
         ("AA: 2 (21)", "AA:2 (21)"),
         ("(AA) (21)", "(AA) (21)"),
+        ("[1]!z 1:B", "[1]!z 1:B"),
+        ("([1]!z) (21)", "([1]!z) (21)"),
         ("A1 (21)", "A1 (21)"),
         ("A1 (\"x\")", "A1 (\"x\")"),
         ("A1:B2 (B:B)", "A1:B2 B:B"),
