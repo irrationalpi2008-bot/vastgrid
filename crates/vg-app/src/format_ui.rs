@@ -2,8 +2,9 @@
 //!
 //! Both produce [`FormatAction`]s that the app applies to the selection through the
 //! [`crate::host::DocumentHost`] formatting methods; nothing here touches a document.
+use crate::grid_view::MAC;
 use crate::host::{Border, BorderOp, CellFormat, MergeKind, StylePatch};
-use crate::keymap::FormatCmd;
+use crate::keymap::{shortcut_label, Command, FormatCmd};
 use egui::{Color32, RichText, Ui};
 use vg_core::{BorderStyle, HAlign, Underline, VAlign};
 
@@ -247,6 +248,14 @@ fn palette(ui: &mut Ui, none_label: &str) -> Option<Option<[u8; 3]>> {
     out
 }
 
+/// Tooltip text with the platform's shortcut: "Bold (Ctrl+B)", "Bold (Cmd+B)" on macOS.
+fn hint(name: &str, cmd: FormatCmd) -> String {
+    match shortcut_label(Command::Format(cmd), MAC) {
+        Some(keys) => format!("{name} ({keys})"),
+        None => name.to_owned(),
+    }
+}
+
 /// A button of the bar that can be "on".
 fn toggle(ui: &mut Ui, text: RichText, on: bool, tip: &str) -> bool {
     ui.add(
@@ -343,7 +352,12 @@ impl FormatUi {
                 .response
                 .on_hover_text("Font size");
             ui.separator();
-            if toggle(ui, RichText::new("B").strong(), x.bold, "Bold (Ctrl+B)") {
+            if toggle(
+                ui,
+                RichText::new("B").strong(),
+                x.bold,
+                &hint("Bold", FormatCmd::Bold),
+            ) {
                 out.push(patch(StylePatch {
                     bold: Some(!x.bold),
                     ..StylePatch::default()
@@ -353,7 +367,7 @@ impl FormatUi {
                 ui,
                 RichText::new("I").italics(),
                 x.italic,
-                "Italic (Ctrl+I)",
+                &hint("Italic", FormatCmd::Italic),
             ) {
                 out.push(patch(StylePatch {
                     italic: Some(!x.italic),
@@ -364,7 +378,7 @@ impl FormatUi {
                 ui,
                 RichText::new("U").underline(),
                 x.underline != Underline::None,
-                "Underline (Ctrl+U)",
+                &hint("Underline", FormatCmd::Underline),
             ) {
                 out.push(patch(StylePatch {
                     underline: Some(if x.underline == Underline::None {
@@ -379,7 +393,7 @@ impl FormatUi {
                 ui,
                 RichText::new("S").strikethrough(),
                 x.strike,
-                "Strikethrough (Ctrl+5)",
+                &hint("Strikethrough", FormatCmd::Strikethrough),
             ) {
                 out.push(patch(StylePatch {
                     strike: Some(!x.strike),
@@ -549,7 +563,7 @@ impl FormatUi {
             }
             if ui
                 .small_button("More…")
-                .on_hover_text("Format Cells (Ctrl+1)")
+                .on_hover_text(hint("Format Cells", FormatCmd::FormatCells))
                 .clicked()
             {
                 out.push(FormatAction::OpenDialog);

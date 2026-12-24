@@ -134,6 +134,10 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Paste Special's shortcut (`Ctrl+Alt+V`, `Ctrl+Cmd+V` on macOS) opened a plain paste, because the
+  window layer reports it as a paste without a key press; it now opens the dialog. The same applies to
+  Strikethrough's `Cmd+Shift+X` on macOS, which could cut instead. Toolbar tooltips and the README show
+  the macOS shortcuts where they differ.
 - Ordinary formulas of an XLSX file (a plain `<f>`, no dynamic-array flag) are evaluated with
   legacy implicit intersection, as Excel 365 does: `=SUM(H1:H3*2)` in row 7 is `#VALUE!`, not 12.
   The formula bar shows the intersection with `@` (`=SUM(@H1:H3*2)`), copy and fill keep it, and
