@@ -19,6 +19,9 @@ use crate::insert_delete::{
 };
 use crate::keymap::{grid_command, shortcut_label, Command, FormatCmd};
 use crate::links_dialog::{LinksDialog, LinksOutcome};
+use crate::native_menu::MenuAction;
+#[cfg(target_os = "macos")]
+use crate::native_menu::{self, Gate, MenuState, TextKey};
 use crate::notifier::EguiNotifier;
 use crate::paste_special::{PasteSpecialDialog, PasteSpecialOutcome};
 use crate::save_guard::{open_warning, save_action, SaveAction};
@@ -49,6 +52,41 @@ fn fill_seeker(model: Arc<dyn vg_core::GridModel>, notify: Arc<dyn Notifier>) ->
     let fast: vg_grid::EdgeFn =
         Arc::new(move |from, _key, cancel| vg_grid::scan_fill_end(&*m, from, cancel));
     EdgeSeeker::new(model, Some(fast), notify)
+}
+
+/// Hands a clipboard or undo chord to the focused text field as the key event egui reads.
+#[cfg(target_os = "macos")]
+fn replay_in_text_field(ctx: &Context, k: TextKey) {
+    let (key, shift) = match k {
+        TextKey::Cut => {
+            ctx.input_mut(|i| i.events.push(Event::Cut));
+            return;
+        }
+        TextKey::Copy => {
+            ctx.input_mut(|i| i.events.push(Event::Copy));
+            return;
+        }
+        TextKey::Paste => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            return;
+        }
+        TextKey::SelectAll => (Key::A, false),
+        TextKey::Undo => (Key::Z, false),
+        TextKey::Redo => (Key::Z, true),
+    };
+    let modifiers = Modifiers {
+        shift,
+        ..Modifiers::MAC_CMD
+    };
+    ctx.input_mut(|i| {
+        i.events.push(Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+    });
 }
 
 const TOAST_TIME: Duration = Duration::from_secs(5);
@@ -283,6 +321,9 @@ pub struct VastgridApp {
     show_about: bool,
     confirm_close: bool,
     allow_close: bool,
+    /// The native macOS menu bar; `None` where the in-window menu is used.
+    #[cfg(target_os = "macos")]
+    native_menu: Option<native_menu::NativeMenu>,
 }
 
 impl VastgridApp {
@@ -348,6 +389,8 @@ impl VastgridApp {
             applied_theme: None,
             index_progress: None,
             show_about: false,
+            #[cfg(target_os = "macos")]
+            native_menu: None,
             confirm_close: false,
             allow_close: false,
         }
@@ -767,7 +810,10 @@ impl VastgridApp {
                 ctx.request_repaint();
             }
         }
-        self.menu_bar(ctx);
+        self.pump_native_menu(ctx);
+        if !self.native_menu_active() {
+            self.menu_bar(ctx);
+        }
         self.info_bar(ctx);
         self.grid.fill_enabled = self
             .host
@@ -1171,6 +1217,152 @@ impl VastgridApp {
         for c in cmds {
             self.run_command(c, ctx);
         }
+    }
+
+    /// Performs a menu item: the one place both the in-window menu and the native macOS menu
+    /// bar end up in. Keyboard commands shared with the grid go through [`Self::run_command`].
+    pub fn run_menu_action(&mut self, action: MenuAction, ctx: &Context) {
+        match action {
+            MenuAction::Open => self.open_dialog(),
+            MenuAction::OpenRecent(n) => {
+                if let Some(p) = self.settings.recent.get(n) {
+                    self.pending_open = Some(OpenReq::File(p.clone()));
+                }
+            }
+            MenuAction::ClearRecent => {
+                self.settings.recent.clear();
+                self.save_settings();
+            }
+            MenuAction::OpenDemo(big) => {
+                let (rows, cols) = if big { DEMO_BIG } else { DEMO_SMALL };
+                self.open_demo(rows, cols);
+            }
+            MenuAction::SaveCsv => self.save_dialog(SaveKind::Csv, ctx),
+            MenuAction::SaveXlsx => self.save_dialog(SaveKind::Xlsx, ctx),
+            MenuAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            MenuAction::Cut => self.actions.push(GridAction::Cut),
+            MenuAction::Copy => self.actions.push(GridAction::Copy),
+            MenuAction::Paste => {
+                ctx.memory_mut(|m| m.request_focus(GridView::id()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            MenuAction::ClearContents => self
+                .actions
+                .push(GridAction::Clear(selected_ranges(&self.grid.sel))),
+            MenuAction::SelectAll => {
+                let shape = self.shape();
+                self.grid.sel.select_all(shape);
+                self.cancel_jump();
+            }
+            MenuAction::Cmd(cmd) => self.run_command(cmd, ctx),
+            MenuAction::Sort => self.open_sort_dialog(),
+            MenuAction::Filter => {
+                let col = self.grid.sel.active_cell().col;
+                self.actions.push(GridAction::OpenFilter(col));
+            }
+            MenuAction::ClearSortFilter => self.actions.push(GridAction::ClearFilter),
+            MenuAction::EditLinks => self.open_links_dialog(),
+            MenuAction::SetTheme(t) => {
+                if t != self.settings.theme {
+                    self.settings.theme = t;
+                    self.save_settings();
+                }
+            }
+            MenuAction::ToggleFreezeFirstColumn => {
+                let frozen = self.grid.metrics.frozen_cols == 0;
+                self.grid.metrics.frozen_cols = u32::from(frozen);
+                let f = self.grid.metrics.frozen_cols;
+                self.grid.vp.first_col = self.grid.vp.first_col.max(f);
+            }
+            MenuAction::ToggleColumnStats => {
+                if self.stats.is_some() {
+                    self.stats = None;
+                } else {
+                    let col = self.grid.sel.active_cell().col;
+                    self.actions.push(GridAction::Stats(col));
+                }
+            }
+            MenuAction::ResetColumnWidths => {
+                self.grid.metrics.col_w.clear();
+                self.grid.col_log.clear();
+            }
+            MenuAction::About => self.show_about = true,
+        }
+        ctx.request_repaint();
+    }
+
+    /// What the enabled and checked marks of the menu items depend on.
+    #[cfg(target_os = "macos")]
+    fn menu_state(&self) -> MenuState {
+        let supports = |op| self.host.as_ref().is_some_and(|h| h.supports(op));
+        MenuState {
+            has_doc: self.host.is_some(),
+            can_paste_special: supports(EditOp::PasteSpecial),
+            can_replace: supports(EditOp::Replace),
+            can_fill_down: supports(EditOp::FillDown),
+            can_fill_right: supports(EditOp::FillRight),
+            can_insert_delete: supports(EditOp::InsertDelete),
+            can_format: self.can_format(),
+            view_active: self.host.as_ref().is_some_and(|h| h.view_active()),
+            theme: self.settings.theme,
+            frozen_first_col: self.grid.metrics.frozen_cols > 0,
+            stats_shown: self.stats.is_some(),
+        }
+    }
+
+    /// The native menu bar is installed, so the in-window one is not drawn.
+    fn native_menu_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.native_menu.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Installs the native menu bar (macOS; elsewhere a no-op). Call once the event loop runs.
+    pub fn install_native_menu(&mut self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        {
+            self.native_menu = native_menu::NativeMenu::install(ctx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = ctx;
+    }
+
+    /// Runs what was chosen in the native menu and refreshes its enabled marks.
+    fn pump_native_menu(&mut self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(menu) = &self.native_menu else {
+                return;
+            };
+            let chosen = menu.drain();
+            for a in chosen {
+                // Asked per action: the one before may have opened a dialog.
+                match native_menu::gate(a, self.modal_open(), self.text_field_focused(ctx)) {
+                    Gate::Run => self.run_menu_action(a, ctx),
+                    Gate::Replay(k) => replay_in_text_field(ctx, k),
+                    Gate::Ignore => {}
+                }
+            }
+            let state = self.menu_state();
+            let recent = self.settings.recent.clone();
+            if let Some(menu) = &mut self.native_menu {
+                menu.sync(&state, &recent);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = ctx;
+    }
+
+    /// A cell or the formula bar is being edited: the keyboard belongs to a text field.
+    #[cfg(target_os = "macos")]
+    fn text_field_focused(&self, ctx: &Context) -> bool {
+        self.grid.editor.is_some()
+            || ctx.memory(|m| m.focused().is_some_and(|id| id != GridView::id()))
     }
 
     /// Runs an application-level shortcut or menu command.
@@ -1643,7 +1835,7 @@ impl VastgridApp {
                 ui.menu_button("File", |ui| {
                     if item(ui, true, "Open…", label(Command::Open)) {
                         ui.close_menu();
-                        self.open_dialog();
+                        self.run_menu_action(MenuAction::Open, ctx);
                     }
                     let recent = ui.menu_button("Open Recent", |ui| {
                         if !self.recent_checked {
@@ -1688,26 +1880,26 @@ impl VastgridApp {
                     ui.menu_button("Open Demo", |ui| {
                         if ui.button("1,000,000 rows × 26 columns").clicked() {
                             ui.close_menu();
-                            self.open_demo(DEMO_SMALL.0, DEMO_SMALL.1);
+                            self.run_menu_action(MenuAction::OpenDemo(false), ctx);
                         }
                         if ui.button("100,000,000 rows × 30 columns").clicked() {
                             ui.close_menu();
-                            self.open_demo(DEMO_BIG.0, DEMO_BIG.1);
+                            self.run_menu_action(MenuAction::OpenDemo(true), ctx);
                         }
                     });
                     ui.separator();
                     if item(ui, has_doc, "Save As CSV…", label(Command::Save)) {
                         ui.close_menu();
-                        self.save_dialog(SaveKind::Csv, ctx);
+                        self.run_menu_action(MenuAction::SaveCsv, ctx);
                     }
                     if item(ui, has_doc, "Save As Excel Workbook…", "") {
                         ui.close_menu();
-                        self.save_dialog(SaveKind::Xlsx, ctx);
+                        self.run_menu_action(MenuAction::SaveXlsx, ctx);
                     }
                     ui.separator();
                     if ui.button("Exit").clicked() {
                         ui.close_menu();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.run_menu_action(MenuAction::Quit, ctx);
                     }
                 });
                 ui.menu_button("Edit", |ui| {
@@ -1723,16 +1915,15 @@ impl VastgridApp {
                     ui.separator();
                     if item(ui, has_doc, "Cut", &clip("X")) {
                         ui.close_menu();
-                        self.actions.push(GridAction::Cut);
+                        self.run_menu_action(MenuAction::Cut, ctx);
                     }
                     if item(ui, has_doc, "Copy", &clip("C")) {
                         ui.close_menu();
-                        self.actions.push(GridAction::Copy);
+                        self.run_menu_action(MenuAction::Copy, ctx);
                     }
                     if item(ui, has_doc, "Paste", &clip("V")) {
                         ui.close_menu();
-                        ctx.memory_mut(|m| m.request_focus(GridView::id()));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        self.run_menu_action(MenuAction::Paste, ctx);
                     }
                     if item(
                         ui,
@@ -1744,8 +1935,7 @@ impl VastgridApp {
                     }
                     if item(ui, has_doc, "Clear Contents", label(Command::ClearContents)) {
                         ui.close_menu();
-                        self.actions
-                            .push(GridAction::Clear(selected_ranges(&self.grid.sel)));
+                        self.run_menu_action(MenuAction::ClearContents, ctx);
                     }
                     ui.separator();
                     for (cmd, text, enabled) in [
@@ -1759,9 +1949,7 @@ impl VastgridApp {
                     ui.separator();
                     if item(ui, has_doc, "Select All", label(Command::SelectAll)) {
                         ui.close_menu();
-                        let shape = self.shape();
-                        self.grid.sel.select_all(shape);
-                        self.cancel_jump();
+                        self.run_menu_action(MenuAction::SelectAll, ctx);
                     }
                     for (cmd, text, enabled) in [
                         (Command::Find, "Find…", has_doc),
@@ -1847,17 +2035,16 @@ impl VastgridApp {
                 ui.menu_button("Data", |ui| {
                     if item(ui, has_doc, "Sort…", "") {
                         ui.close_menu();
-                        self.open_sort_dialog();
+                        self.run_menu_action(MenuAction::Sort, ctx);
                     }
                     if item(ui, has_doc, "Filter…", label(Command::ToggleFilter)) {
                         ui.close_menu();
-                        let col = self.grid.sel.active_cell().col;
-                        self.actions.push(GridAction::OpenFilter(col));
+                        self.run_menu_action(MenuAction::Filter, ctx);
                     }
                     let active = self.host.as_ref().is_some_and(|h| h.view_active());
                     if item(ui, active, "Clear sort/filter", "") {
                         ui.close_menu();
-                        self.actions.push(GridAction::ClearFilter);
+                        self.run_menu_action(MenuAction::ClearSortFilter, ctx);
                     }
                     ui.separator();
                     let cell = self.grid.sel.active_cell();
@@ -1880,7 +2067,7 @@ impl VastgridApp {
                     ui.separator();
                     if item(ui, has_doc, "Edit Links…", "") {
                         ui.close_menu();
-                        self.open_links_dialog();
+                        self.run_menu_action(MenuAction::EditLinks, ctx);
                     }
                 });
                 ui.menu_button("View", |ui| {
@@ -1920,7 +2107,7 @@ impl VastgridApp {
                 ui.menu_button("Help", |ui| {
                     if ui.button("About vastgrid").clicked() {
                         ui.close_menu();
-                        self.show_about = true;
+                        self.run_menu_action(MenuAction::About, ctx);
                     }
                 });
             });
