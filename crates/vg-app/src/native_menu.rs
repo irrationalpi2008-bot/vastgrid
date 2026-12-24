@@ -183,6 +183,42 @@ pub fn text_key(a: MenuAction) -> Option<TextKey> {
     })
 }
 
+/// What to do with an action chosen in the native menu.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Perform it with [`crate::app::VastgridApp::run_menu_action`].
+    Run,
+    /// Send the key to the focused text field instead.
+    Replay(TextKey),
+    /// Drop it: the keyboard belongs to a dialog or a text field.
+    Ignore,
+}
+
+/// Gates a native menu action like the app's global shortcuts, because native accelerators
+/// ignore focus and modals. A focused text field gets its own editing keys; under a modal
+/// nothing else runs; in a text field only Open, Save, Find, Replace and Go To run. Quit always
+/// runs, as the window's close button does.
+pub fn gate(a: MenuAction, modal_open: bool, text_focused: bool) -> Gate {
+    use MenuAction as A;
+    if let Some(k) = text_key(a).filter(|_| text_focused) {
+        return Gate::Replay(k);
+    }
+    let global = matches!(
+        a,
+        A::Open
+            | A::OpenRecent(_)
+            | A::OpenDemo(_)
+            | A::SaveCsv
+            | A::SaveXlsx
+            | A::Cmd(Command::Find | Command::Replace | Command::GoTo)
+    );
+    match a {
+        A::Quit => Gate::Run,
+        _ if modal_open || (text_focused && !global) => Gate::Ignore,
+        _ => Gate::Run,
+    }
+}
+
 const fn item(
     id: &'static str,
     label: &'static str,
@@ -850,5 +886,61 @@ mod tests {
         assert_eq!(text_key(MenuAction::SelectAll), Some(TextKey::SelectAll));
         assert_eq!(text_key(MenuAction::Cmd(Command::Find)), None);
         assert_eq!(text_key(MenuAction::Open), None);
+    }
+
+    const FORMAT_CELLS: MenuAction = MenuAction::Cmd(Command::Format(FormatCmd::FormatCells));
+    const GLOBAL: [MenuAction; 9] = [
+        MenuAction::Open,
+        MenuAction::OpenRecent(0),
+        MenuAction::OpenDemo(false),
+        MenuAction::SaveCsv,
+        MenuAction::SaveXlsx,
+        MenuAction::Cmd(Command::Find),
+        MenuAction::Cmd(Command::Replace),
+        MenuAction::Cmd(Command::GoTo),
+        MenuAction::Quit,
+    ];
+    const GRID_ONLY: [MenuAction; 6] = [
+        MenuAction::Cmd(Command::FillDown),
+        MenuAction::Cmd(Command::FillRight),
+        MenuAction::Cmd(Command::Format(FormatCmd::Bold)),
+        FORMAT_CELLS,
+        MenuAction::ClearContents,
+        MenuAction::Sort,
+    ];
+
+    #[test]
+    fn cell_editing_runs_only_global_actions_and_replays_text_keys() {
+        for a in GLOBAL {
+            assert_eq!(gate(a, false, true), Gate::Run, "{a:?}");
+        }
+        for a in GRID_ONLY {
+            assert_eq!(gate(a, false, true), Gate::Ignore, "{a:?}");
+        }
+        assert_eq!(
+            gate(MenuAction::Cmd(Command::Undo), false, true),
+            Gate::Replay(TextKey::Undo)
+        );
+    }
+
+    #[test]
+    fn an_open_modal_runs_nothing_but_quit() {
+        for text_focused in [false, true] {
+            for i in items(&menus()) {
+                let got = gate(i.action, true, text_focused);
+                match text_key(i.action).filter(|_| text_focused) {
+                    Some(k) => assert_eq!(got, Gate::Replay(k), "{}", i.id),
+                    None if i.action == MenuAction::Quit => assert_eq!(got, Gate::Run),
+                    None => assert_eq!(got, Gate::Ignore, "{}", i.id),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grid_focus_runs_every_action() {
+        for i in items(&menus()) {
+            assert_eq!(gate(i.action, false, false), Gate::Run, "{}", i.id);
+        }
     }
 }

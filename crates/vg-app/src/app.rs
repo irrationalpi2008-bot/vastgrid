@@ -1257,9 +1257,11 @@ impl VastgridApp {
             };
             let chosen = menu.drain();
             for a in chosen {
-                match native_menu::text_key(a).filter(|_| self.text_field_focused(ctx)) {
-                    Some(k) => replay_in_text_field(ctx, k),
-                    None => self.run_menu_action(a, ctx),
+                // Asked per action: the one before may have opened a dialog.
+                match native_menu::gate(a, self.modal_open(), self.text_field_focused(ctx)) {
+                    Gate::Run => self.run_menu_action(a, ctx),
+                    Gate::Replay(k) => replay_in_text_field(ctx, k),
+                    Gate::Ignore => {}
                 }
             }
             let state = self.menu_state();
