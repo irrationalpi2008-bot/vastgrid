@@ -21,7 +21,7 @@ use crate::keymap::{grid_command, shortcut_label, Command, FormatCmd};
 use crate::links_dialog::{LinksDialog, LinksOutcome};
 use crate::native_menu::MenuAction;
 #[cfg(target_os = "macos")]
-use crate::native_menu::{self, MenuState, TextKey};
+use crate::native_menu::{self, Gate, MenuState, TextKey};
 use crate::notifier::EguiNotifier;
 use crate::paste_special::{PasteSpecialDialog, PasteSpecialOutcome};
 use crate::save_guard::{open_warning, save_action, SaveAction};
