@@ -5,8 +5,9 @@ use common::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use vg_core::{
-    Cancel, CellRange, ChartRef, Pivot, PivotAgg, PivotFilter, PivotItems, PivotLayout,
-    PivotSource, PivotSpec, PivotValue, Value, WorkbookSource,
+    Cancel, CellRange, ChartRef, Pivot, PivotAgg, PivotFieldOptions, PivotFilter, PivotForm,
+    PivotItems, PivotLayout, PivotLine, PivotLineKind, PivotSource, PivotSpec, PivotValue, Value,
+    WorkbookSource,
 };
 use vg_xlsx::{write_workbook, KeptParts, SheetPivot, WriteBook, WriteOptions, XlsxBook};
 
@@ -91,14 +92,18 @@ fn pivots_are_read_with_their_layout() {
         Some(PivotSpec {
             rows: vec![0],
             cols: vec![],
-            values: vec![PivotValue {
-                field: 2,
-                agg: PivotAgg::Sum
-            }],
+            values: vec![PivotValue::new(2, PivotAgg::Sum)],
             filters: vec![PivotFilter {
                 field: 1,
                 hidden: vec![]
             }],
+            form: PivotForm::Compact,
+            options: vec![PivotFieldOptions {
+                field: 0,
+                subtotal: true,
+                ..Default::default()
+            }],
+            ..Default::default()
         })
     );
     assert_eq!(p[1].location, range(2, 3, 5, 4));
@@ -207,6 +212,22 @@ fn t(s: &str) -> Value {
     Value::Text(Arc::from(s))
 }
 
+/// Lines with these items, and the grand total.
+fn lines(items: &[&[u32]]) -> Vec<PivotLine> {
+    let mut v: Vec<PivotLine> = items
+        .iter()
+        .map(|i| PivotLine {
+            kind: PivotLineKind::Items,
+            items: i.to_vec(),
+        })
+        .collect();
+    v.push(PivotLine {
+        kind: PivotLineKind::Grand,
+        items: vec![],
+    });
+    v
+}
+
 /// A new pivot of Data: rows Region, columns Product, Sum and Count of Sales, nothing hidden.
 fn new_pivot() -> SheetPivot {
     let layout = PivotLayout {
@@ -215,15 +236,17 @@ fn new_pivot() -> SheetPivot {
                 field: 0,
                 items: vec![t("East"), t("North"), t("West")],
                 hidden: vec![false; 3],
+                ..Default::default()
             },
             PivotItems {
                 field: 1,
                 items: vec![t("A"), t("B")],
                 hidden: vec![false; 2],
+                ..Default::default()
             },
         ],
-        row_tuples: vec![vec![0], vec![1], vec![2]],
-        col_tuples: vec![vec![0], vec![1]],
+        row_lines: lines(&[&[0], &[1], &[2]]),
+        col_lines: lines(&[&[0], &[1]]),
         header_rows: 3,
         label_cols: 1,
         records: 5,
@@ -238,16 +261,11 @@ fn new_pivot() -> SheetPivot {
                 rows: vec![0],
                 cols: vec![1],
                 values: vec![
-                    PivotValue {
-                        field: 2,
-                        agg: PivotAgg::Sum,
-                    },
-                    PivotValue {
-                        field: 2,
-                        agg: PivotAgg::Count,
-                    },
+                    PivotValue::new(2, PivotAgg::Sum),
+                    PivotValue::new(2, PivotAgg::Count),
                 ],
                 filters: vec![],
+                ..Default::default()
             }),
             fields: vec!["Region".into(), "Product".into(), "Sales".into()],
         },
@@ -312,7 +330,10 @@ fn new_pivot_with_a_filter_and_a_named_source() {
         hidden: vec!["A".into()],
     }];
     let mut l = (**p.layout.as_ref().unwrap()).clone();
-    l.col_tuples = vec![vec![]];
+    l.col_lines = vec![PivotLine {
+        kind: PivotLineKind::Items,
+        items: vec![],
+    }];
     l.header_rows = 1;
     l.items[1].hidden = vec![true, false];
     p.layout = Some(Arc::new(l));

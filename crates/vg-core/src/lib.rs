@@ -27,8 +27,10 @@ pub use grid::*;
 pub use job::*;
 pub use memtable::MemTable;
 pub use pivot::{
-    item_text, next_pivot_name, Pivot, PivotAgg, PivotFilter, PivotItems, PivotLayout, PivotLoss,
-    PivotMove, PivotOutput, PivotRows, PivotSource, PivotSpec, PivotValue,
+    item_cmp, item_text, next_pivot_name, Pivot, PivotAgg, PivotBase, PivotDateUnit,
+    PivotFieldOptions, PivotFilter, PivotForm, PivotGroup, PivotGroupBy, PivotGroupRange,
+    PivotItems, PivotLayout, PivotLine, PivotLineKind, PivotLoss, PivotMove, PivotOutput,
+    PivotRows, PivotShow, PivotSort, PivotSource, PivotSpec, PivotValue,
 };
 pub use query::*;
 pub use rowmap::*;

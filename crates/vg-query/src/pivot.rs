@@ -1,20 +1,28 @@
 //! Pivot-table aggregation: one streaming pass over the source rows groups them by their row
 //! and column items and summarises the value fields, then the groups are laid out the way
-//! Excel lays out a pivot in tabular form (no subtotals, grand totals for rows and columns).
+//! Excel lays out a pivot (compact, outline or tabular form, subtotals, grand totals) and the
+//! "show values as" calculations are applied to the summaries.
 //!
 //! Memory depends on the number of distinct items and groups, never on the number of source
 //! rows: a multi-gigabyte source is read once, in the order its rows are stored, with
-//! constant memory per row. The pass is cancellable and reports progress.
+//! constant memory per row. The pass is cancellable and reports progress. Subtotals are merges
+//! of the groups' summaries (sums, extremes, products, and mean and variance by their moments),
+//! so they need no second pass.
 //!
 //! Items are grouped like Excel's: text without regard to case (the first spelling seen is
 //! shown), numbers by value, blanks as `(blank)`. Items are sorted numbers first, then text,
 //! logicals, errors, and the blank item last.
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::cmp::Ordering;
+//!
+//! Dates are grouped as they are read. So are numbers when the first bin's start is given;
+//! otherwise it is the smallest value, known only at the end of the pass, so the distinct
+//! numbers are the groups until then (and count towards [`PIVOT_MAX_GROUPS`]).
+use crate::pivot_items::{group_items, plain_items, Slot, SlotKind};
+use crate::pivot_layout::lay_out;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vg_core::{
     item_text, Cancel, CellRange, CoreError, ErrorKind, JobCtl, JobHandle, Notifier, PivotAgg,
-    PivotItems, PivotLayout, PivotOutput, PivotRows, PivotSpec, Raw, Result, Value,
+    PivotItems, PivotOutput, PivotRows, PivotSpec, Raw, Result, Value,
 };
 
 /// Most (row line, column entry) groups a pivot may have.
@@ -23,6 +31,8 @@ pub const PIVOT_MAX_GROUPS: usize = 4_000_000;
 pub const PIVOT_MAX_ROWS: usize = 1_048_000;
 /// Most columns a pivot's output may have (a worksheet has 16,384).
 pub const PIVOT_MAX_COLS: usize = 16_000;
+/// Most value cells a pivot's output may have.
+pub const PIVOT_MAX_CELLS: usize = 4_000_000;
 
 /// Runs [`compute_pivot`] on a background thread.
 pub fn pivot(
@@ -38,14 +48,34 @@ pub fn pivot(
 }
 
 /// Running summary of one value field in one group (mergeable, so totals are merges).
-#[derive(Clone, Copy, Debug, Default)]
-struct Acc {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Acc {
     sum: f64,
-    nums: u64,
-    all: u64,
+    product: f64,
+    /// Mean and sum of squared deviations (Welford).
+    mean: f64,
+    m2: f64,
     min: f64,
     max: f64,
+    nums: u64,
+    all: u64,
     err: Option<ErrorKind>,
+}
+
+impl Default for Acc {
+    fn default() -> Self {
+        Acc {
+            sum: 0.0,
+            product: 1.0,
+            mean: 0.0,
+            m2: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            nums: 0,
+            all: 0,
+            err: None,
+        }
+    }
 }
 
 impl Acc {
@@ -53,15 +83,14 @@ impl Acc {
         match v {
             Raw::Empty => return,
             Raw::Number(x) => {
-                if self.nums == 0 {
-                    self.min = *x;
-                    self.max = *x;
-                } else {
-                    self.min = self.min.min(*x);
-                    self.max = self.max.max(*x);
-                }
+                self.min = self.min.min(*x);
+                self.max = self.max.max(*x);
                 self.sum += x;
+                self.product *= x;
                 self.nums += 1;
+                let d = x - self.mean;
+                self.mean += d / self.nums as f64;
+                self.m2 += d * (x - self.mean);
             }
             Raw::Error(e) => {
                 self.err.get_or_insert(*e);
@@ -71,17 +100,17 @@ impl Acc {
         self.all += 1;
     }
 
-    fn merge(&mut self, o: &Acc) {
+    pub(crate) fn merge(&mut self, o: &Acc) {
         if o.nums > 0 {
-            if self.nums == 0 {
-                self.min = o.min;
-                self.max = o.max;
-            } else {
-                self.min = self.min.min(o.min);
-                self.max = self.max.max(o.max);
-            }
+            let (a, b) = (self.nums as f64, o.nums as f64);
+            let d = o.mean - self.mean;
+            self.mean += d * b / (a + b);
+            self.m2 += o.m2 + d * d * a * b / (a + b);
         }
+        self.min = self.min.min(o.min);
+        self.max = self.max.max(o.max);
         self.sum += o.sum;
+        self.product *= o.product;
         self.nums += o.nums;
         self.all += o.all;
         if self.err.is_none() {
@@ -90,127 +119,43 @@ impl Acc {
     }
 
     /// The cell's value: blank when no row fell into the group.
-    fn value(&self, agg: PivotAgg) -> Value {
+    pub(crate) fn value(&self, agg: PivotAgg) -> Value {
         if self.all == 0 {
             return Value::Empty;
         }
-        if agg == PivotAgg::Count {
-            return Value::Number(self.all as f64);
+        match agg {
+            PivotAgg::Count => return Value::Number(self.all as f64),
+            PivotAgg::CountNums => return Value::Number(self.nums as f64),
+            _ => {}
         }
         if let Some(e) = self.err {
             return Value::Error(e);
         }
-        Value::Number(match agg {
-            PivotAgg::Sum => self.sum,
-            PivotAgg::Average if self.nums == 0 => return Value::Error(ErrorKind::Div0),
-            PivotAgg::Average => self.sum / self.nums as f64,
-            PivotAgg::Min if self.nums == 0 => 0.0,
-            PivotAgg::Min => self.min,
-            PivotAgg::Max if self.nums == 0 => 0.0,
-            PivotAgg::Max => self.max,
-            PivotAgg::Count => unreachable!(),
-        })
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum OtherKey {
-    Blank,
-    Bool(bool),
-    Err(ErrorKind),
-}
-
-/// The distinct items of one field, numbered as they are first seen.
-#[derive(Default)]
-struct Interner {
-    text: FxHashMap<Box<str>, u32>,
-    num: FxHashMap<u64, u32>,
-    other: FxHashMap<OtherKey, u32>,
-    values: Vec<Value>,
-    hidden: Vec<bool>,
-    /// Lower-case display texts of the items a filter hides.
-    hide: Option<FxHashSet<String>>,
-}
-
-impl Interner {
-    fn push(&mut self, v: Value) -> u32 {
-        let id = self.values.len() as u32;
-        let hidden = self
-            .hide
-            .as_ref()
-            .is_some_and(|h| h.contains(&item_text(&v).to_lowercase()));
-        self.values.push(v);
-        self.hidden.push(hidden);
-        id
-    }
-
-    fn id(&mut self, v: &Raw<'_>, buf: &mut String) -> u32 {
-        match v {
-            Raw::Number(x) => {
-                let x = if *x == 0.0 { 0.0 } else { *x };
-                if let Some(&i) = self.num.get(&x.to_bits()) {
-                    return i;
-                }
-                let i = self.push(Value::Number(x));
-                self.num.insert(x.to_bits(), i);
-                i
+        let n = self.nums as f64;
+        let ratio = |x: f64, d: f64| {
+            if d > 0.0 {
+                Value::Number(x / d)
+            } else {
+                Value::Error(ErrorKind::Div0)
             }
-            Raw::Text(t) => {
-                let key: &str = if t.bytes().any(|b| b.is_ascii_uppercase() || b >= 0x80) {
-                    buf.clear();
-                    for c in t.chars() {
-                        buf.extend(c.to_lowercase());
-                    }
-                    buf
-                } else {
-                    t
-                };
-                if let Some(&i) = self.text.get(key) {
-                    return i;
-                }
-                let key: Box<str> = key.into();
-                let i = self.push(Value::Text(Arc::from(&**t)));
-                self.text.insert(key, i);
-                i
-            }
-            Raw::Empty | Raw::Bool(_) | Raw::Error(_) => {
-                let (k, val) = match v {
-                    Raw::Bool(b) => (OtherKey::Bool(*b), Value::Bool(*b)),
-                    Raw::Error(e) => (OtherKey::Err(*e), Value::Error(*e)),
-                    _ => (OtherKey::Blank, Value::Empty),
-                };
-                if let Some(&i) = self.other.get(&k) {
-                    return i;
-                }
-                let i = self.push(val);
-                self.other.insert(k, i);
-                i
-            }
+        };
+        let root = |v: Value| match v {
+            Value::Number(x) => Value::Number(x.sqrt()),
+            v => v,
+        };
+        match agg {
+            PivotAgg::Sum => Value::Number(self.sum),
+            PivotAgg::Average => ratio(self.sum, n),
+            PivotAgg::Var => ratio(self.m2, n - 1.0),
+            PivotAgg::Varp => ratio(self.m2, n),
+            PivotAgg::StdDev => root(ratio(self.m2, n - 1.0)),
+            PivotAgg::StdDevp => root(ratio(self.m2, n)),
+            _ if self.nums == 0 => Value::Number(0.0),
+            PivotAgg::Min => Value::Number(self.min),
+            PivotAgg::Max => Value::Number(self.max),
+            PivotAgg::Product => Value::Number(self.product),
+            PivotAgg::Count | PivotAgg::CountNums => unreachable!("counted above"),
         }
-    }
-}
-
-/// Excel's order of pivot items.
-pub fn item_cmp(a: &Value, b: &Value) -> Ordering {
-    fn class(v: &Value) -> u8 {
-        match v {
-            Value::Number(_) => 0,
-            Value::Text(_) => 1,
-            Value::Bool(_) => 2,
-            Value::Error(_) => 3,
-            Value::Empty | Value::Array(_) => 4,
-        }
-    }
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.total_cmp(y),
-        (Value::Text(x), Value::Text(y)) => {
-            let lx = x.to_lowercase();
-            let ly = y.to_lowercase();
-            lx.cmp(&ly).then_with(|| x.cmp(y))
-        }
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Error(x), Value::Error(y)) => (*x as u8).cmp(&(*y as u8)),
-        _ => class(a).cmp(&class(b)),
     }
 }
 
@@ -222,9 +167,18 @@ fn heading(v: &Raw<'_>) -> String {
     }
 }
 
+/// The groups of the source rows: per group its key (an item per row field, then per column
+/// field) and its summaries (one per value field, in `accs`).
+pub(crate) struct Groups {
+    pub keys: Vec<(Box<[u32]>, u32)>,
+    pub accs: Vec<Acc>,
+    pub items: Vec<PivotItems>,
+}
+
 /// Summarises rows `range` of sheet `sheet` (its first row holds the field names) as `spec`
-/// says. Errors: an empty spec, a field outside the range, a field without a name, more
-/// groups than [`PIVOT_MAX_GROUPS`] or an output larger than a worksheet.
+/// says. Errors: an empty spec, a field outside the range, a field without a name, a grouped
+/// field with text in its column, more groups than [`PIVOT_MAX_GROUPS`] or an output larger
+/// than a worksheet.
 pub fn compute_pivot(
     rows: &dyn PivotRows,
     sheet: &str,
@@ -232,7 +186,6 @@ pub fn compute_pivot(
     spec: &PivotSpec,
     ctl: &JobCtl,
 ) -> Result<PivotOutput> {
-    let bad = |m: &str| CoreError::Unsupported(m.to_string());
     if spec.is_empty() {
         return Err(bad("the PivotTable has no fields"));
     }
@@ -260,48 +213,74 @@ pub fn compute_pivot(
             "the PivotTable field name is not valid: every field used needs a heading",
         ));
     }
+    let (groups, records) = scan(rows, sheet, range, spec, &fields, ctl)?;
+    let out = lay_out(spec, &fields, groups, records, ctl)?;
+    Ok(PivotOutput { fields, ..out })
+}
 
-    // One interner per field on an axis or filter, in order rows, cols, filters.
-    let mut slot_fields: Vec<u32> = Vec::new();
-    for f in spec
-        .rows
-        .iter()
-        .chain(&spec.cols)
-        .chain(spec.filters.iter().map(|f| &f.field))
-    {
-        if !slot_fields.contains(f) {
-            slot_fields.push(*f);
+pub(crate) fn bad(m: &str) -> CoreError {
+    CoreError::Unsupported(m.to_string())
+}
+
+/// The streaming pass over the rows below the heading.
+fn scan(
+    rows: &dyn PivotRows,
+    sheet: &str,
+    range: CellRange,
+    spec: &PivotSpec,
+    fields: &[String],
+    ctl: &JobCtl,
+) -> Result<(Groups, u64)> {
+    let date = rows.date_system();
+    // One slot per field on an axis or filter, in order rows, cols, filters.
+    let mut slots: Vec<Slot> = Vec::new();
+    for f in spec.axis_fields() {
+        if !slots.iter().any(|s| s.field == f) {
+            slots.push(Slot::new(f, spec, date));
         }
     }
-    let slot = |f: u32| slot_fields.iter().position(|&x| x == f).unwrap_or(0);
-    let mut interners: Vec<Interner> = slot_fields.iter().map(|_| Interner::default()).collect();
-    for flt in &spec.filters {
-        let set = interners[slot(flt.field)]
-            .hide
-            .get_or_insert_with(FxHashSet::default);
-        set.extend(flt.hidden.iter().map(|h| h.to_lowercase()));
+    // Groups of a column none of whose groups is on an axis: read for their items only.
+    let mut unused: Vec<usize> = Vec::new();
+    for g in &spec.groups {
+        if !slots.iter().any(|s| s.field == g.id) {
+            let seen = slots.iter().any(|s| s.col == g.field as usize);
+            slots.push(Slot::new(g.id, spec, date));
+            if !seen {
+                unused.push(slots.len() - 1);
+            }
+        }
     }
-    let row_slots: Vec<(usize, usize)> = spec
+    let find = |f: u32| slots.iter().position(|s| s.field == f).unwrap_or(0);
+    let mut key_slots: Vec<usize> = spec
         .rows
         .iter()
         .chain(&spec.cols)
-        .map(|&f| (slot(f), f as usize))
+        .map(|&f| find(f))
         .collect();
-    let filter_slots: Vec<(usize, usize)> = spec
-        .filters
-        .iter()
-        .map(|f| (slot(f.field), f.field as usize))
-        .collect();
+    let axis_len = key_slots.len();
+    let mut filter_slots: Vec<usize> = Vec::new();
+    let filters: Vec<usize> = spec.filters.iter().map(|f| find(f.field)).collect();
+    for (flt, &s) in spec.filters.iter().zip(&filters) {
+        slots[s].items.hide(&flt.hidden);
+        // The labels of groups are known at the end only: such a filter is part of the key
+        // until then.
+        if matches!(slots[s].kind, SlotKind::Plain) {
+            filter_slots.push(s);
+        } else {
+            key_slots.push(s);
+        }
+    }
     let nv = spec.values.len();
     let value_cols: Vec<usize> = spec.values.iter().map(|v| v.field as usize).collect();
 
     let mut groups: FxHashMap<Box<[u32]>, u32> = FxHashMap::default();
     let mut accs: Vec<Acc> = Vec::new();
-    let mut key: Vec<u32> = Vec::with_capacity(row_slots.len());
+    let mut key: Vec<u32> = Vec::with_capacity(key_slots.len());
     let mut buf = String::new();
     let mut records = 0u64;
     let mut pending = 0u64;
     let mut overflow = false;
+    let mut misfit: Option<usize> = None;
     let stop = Cancel::new();
     ctl.set_total(range.r1 - range.r0);
     if range.r1 > range.r0 {
@@ -319,19 +298,29 @@ pub fn compute_pivot(
                     stop.cancel();
                 }
             }
-            if overflow {
+            if overflow || misfit.is_some() {
                 return;
             }
             let at = |i: usize| cells.get(i).unwrap_or(&Raw::Empty);
-            for &(s, c) in &filter_slots {
-                let id = interners[s].id(at(c), &mut buf);
-                if interners[s].hidden[id as usize] {
+            for &s in &filter_slots {
+                let slot = &mut slots[s];
+                let id = slot.items.id(at(slot.col), &mut buf);
+                if slot.items.hidden[id as usize] {
                     return;
                 }
             }
             key.clear();
-            for &(s, c) in &row_slots {
-                key.push(interners[s].id(at(c), &mut buf));
+            for (j, &s) in key_slots.iter().chain(&unused).enumerate() {
+                let slot = &mut slots[s];
+                match slot.id(at(slot.col), rows, &mut buf) {
+                    Some(_) if j >= key_slots.len() => {}
+                    Some(id) => key.push(id),
+                    None => {
+                        misfit = Some(s);
+                        stop.cancel();
+                        return;
+                    }
+                }
             }
             let g = match groups.get(&key[..]) {
                 Some(&g) => g as usize,
@@ -353,8 +342,24 @@ pub fn compute_pivot(
         });
         ctl.add(pending);
         if overflow {
+            let hint = if slots.iter().any(|s| s.waits_for_start()) {
+                " (give the grouped numbers a starting value)"
+            } else {
+                ""
+            };
             return Err(bad(&format!(
-                "the PivotTable has more than {PIVOT_MAX_GROUPS} combinations of items"
+                "the PivotTable has more than {PIVOT_MAX_GROUPS} combinations of items{hint}"
+            )));
+        }
+        if let Some(s) = misfit {
+            return Err(bad(&format!(
+                "cannot group '{}': its column has cells that are not {}",
+                fields.get(slots[s].col).map_or("", String::as_str),
+                if matches!(slots[s].kind, SlotKind::Number { .. }) {
+                    "numbers"
+                } else {
+                    "dates"
+                }
             )));
         }
         if ctl.cancelled() {
@@ -363,266 +368,68 @@ pub fn compute_pivot(
         res?;
     }
 
-    // Sort each field's items; rank[slot][old id] = new id.
-    let mut items: Vec<PivotItems> = Vec::with_capacity(interners.len());
-    let mut rank: Vec<Vec<u32>> = Vec::with_capacity(interners.len());
-    for (s, it) in interners.into_iter().enumerate() {
-        let mut order: Vec<u32> = (0..it.values.len() as u32).collect();
-        order.sort_by(|&a, &b| item_cmp(&it.values[a as usize], &it.values[b as usize]));
-        let mut r = vec![0u32; order.len()];
-        for (new, &old) in order.iter().enumerate() {
-            r[old as usize] = new as u32;
+    // Each field's items in their order; rank[slot][id while reading] = item.
+    let mut items: Vec<PivotItems> = Vec::with_capacity(slots.len());
+    let mut rank: Vec<Vec<u32>> = Vec::with_capacity(slots.len());
+    // The groups of one column cover the same values, whether they were read or not.
+    for i in 0..slots.len() {
+        if !matches!(slots[i].kind, SlotKind::Plain) && !slots[i].read() {
+            let from = (0..slots.len()).find(|&j| slots[j].col == slots[i].col && slots[j].read());
+            if let Some(j) = from {
+                let covers = slots[j].covers();
+                slots[i].set_covers(covers);
+            }
         }
-        items.push(PivotItems {
-            field: slot_fields[s],
-            items: order
-                .iter()
-                .map(|&o| it.values[o as usize].clone())
-                .collect(),
-            hidden: order.iter().map(|&o| it.hidden[o as usize]).collect(),
-        });
+    }
+    for slot in slots {
+        let sort = spec.option(slot.field).sort;
+        let (it, r) = match slot.kind {
+            SlotKind::Plain => plain_items(slot, &sort),
+            _ => group_items(slot, &sort, date)?,
+        };
+        items.push(it);
         rank.push(r);
     }
-
-    let nr = spec.rows.len();
-    let nc = spec.cols.len();
-    // Groups with their keys in sorted item ids, split into row tuple and column tuple.
-    let mut keyed: Vec<(Vec<u32>, u32)> = groups
-        .into_iter()
-        .map(|(k, g)| {
-            let k: Vec<u32> = k
-                .iter()
-                .zip(&row_slots)
-                .map(|(&id, &(s, _))| rank[s][id as usize])
-                .collect();
-            (k, g)
-        })
-        .collect();
-    keyed.sort_unstable();
-    let mut row_tuples: Vec<Vec<u32>> = keyed.iter().map(|(k, _)| k[..nr].to_vec()).collect();
-    row_tuples.sort_unstable();
-    row_tuples.dedup();
-    let mut col_tuples: Vec<Vec<u32>> = keyed.iter().map(|(k, _)| k[nr..].to_vec()).collect();
-    col_tuples.sort_unstable();
-    col_tuples.dedup();
-    if nr == 0 && row_tuples.is_empty() {
-        row_tuples.push(Vec::new());
-    }
-    if nc == 0 && col_tuples.is_empty() {
-        col_tuples.push(Vec::new());
-    }
-    if row_tuples.len() > PIVOT_MAX_ROWS {
-        return Err(bad(&format!(
-            "the PivotTable would have {} rows, more than a worksheet holds",
-            row_tuples.len()
-        )));
-    }
-    let per = nv.max(1);
-    let data_cols = if nc == 0 {
-        nv
-    } else {
-        col_tuples.len() * per + nv
-    };
-    if data_cols + nr + 1 > PIVOT_MAX_COLS {
-        return Err(bad(&format!(
-            "the PivotTable would have {data_cols} columns, more than a worksheet holds"
-        )));
-    }
-    let row_of: FxHashMap<&[u32], usize> = row_tuples
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (&t[..], i))
-        .collect();
-    let col_of: FxHashMap<&[u32], usize> = col_tuples
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (&t[..], i))
-        .collect();
-    let mut cell: FxHashMap<(u32, u32), u32> = FxHashMap::default();
-    let mut row_tot = vec![Acc::default(); row_tuples.len() * nv];
-    let mut col_tot = vec![Acc::default(); col_tuples.len() * nv];
-    let mut grand = vec![Acc::default(); nv];
-    for (k, g) in &keyed {
-        let ri = row_of[&k[..nr]];
-        let ci = col_of[&k[nr..]];
-        cell.insert((ri as u32, ci as u32), *g);
-        for v in 0..nv {
-            let a = accs[*g as usize * nv + v];
-            row_tot[ri * nv + v].merge(&a);
-            col_tot[ci * nv + v].merge(&a);
-            grand[v].merge(&a);
-        }
-    }
-
-    // Layout (tabular form).
-    let text = |s: &str| Value::Text(Arc::from(s));
-    let item = |field: u32, id: u32| -> Value {
-        let it = items
+    let late = key_slots.len() > axis_len;
+    let regroup = late
+        || spec
+            .rows
             .iter()
-            .find(|i| i.field == field)
-            .and_then(|i| i.items.get(id as usize));
-        match it {
-            Some(Value::Empty) | None => text("(blank)"),
-            Some(v) => v.clone(),
+            .chain(&spec.cols)
+            .any(|&f| spec.group(f).is_some());
+    let mut keys: Vec<(Box<[u32]>, u32)> = Vec::with_capacity(groups.len());
+    let mut merged: FxHashMap<Box<[u32]>, u32> = FxHashMap::default();
+    for (n, (mut k, g)) in groups.into_iter().enumerate() {
+        if n % 65_536 == 0 && ctl.cancelled() {
+            return Err(CoreError::Cancelled);
         }
-    };
-    let captions: Vec<String> = spec
-        .values
-        .iter()
-        .map(|v| v.agg.caption(&fields[v.field as usize]))
-        .collect();
-    let label_cols = if nc > 0 { nr.max(1) } else { nr };
-    let header_rows = if nc == 0 {
-        1
-    } else {
-        1 + nc + usize::from(nv > 1)
-    };
-    let w = label_cols + data_cols;
-    let mut out: Vec<Vec<Value>> = Vec::new();
-
-    // Report filters above the body.
-    for flt in &spec.filters {
-        let it = items.iter().find(|i| i.field == flt.field);
-        let shown: Vec<&Value> = it
-            .map(|i| {
-                i.items
-                    .iter()
-                    .zip(&i.hidden)
-                    .filter(|(_, h)| !**h)
-                    .map(|(v, _)| v)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let any_hidden = it.is_some_and(|i| i.hidden.iter().any(|h| *h));
-        let shows = if !any_hidden {
-            text("(All)")
-        } else if shown.len() == 1 {
-            match shown[0] {
-                Value::Empty => text("(blank)"),
-                v => v.clone(),
-            }
-        } else {
-            text("(Multiple Items)")
-        };
-        out.push(vec![text(&fields[flt.field as usize]), shows]);
-    }
-    let page_rows = if spec.filters.is_empty() {
-        0
-    } else {
-        out.push(Vec::new());
-        out.len() as u32
-    };
-
-    // Header rows.
-    let mut head = vec![vec![Value::Empty; w]; header_rows];
-    if nc == 0 {
-        for (i, &f) in spec.rows.iter().enumerate() {
-            head[0][i] = text(&fields[f as usize]);
+        let mut hidden = false;
+        for (j, (x, &s)) in k.iter_mut().zip(&key_slots).enumerate() {
+            *x = rank[s][*x as usize];
+            hidden |= j >= axis_len && items[s].hidden[*x as usize];
         }
-        for (k, c) in captions.iter().enumerate() {
-            head[0][label_cols + k] = text(c);
+        if hidden {
+            continue;
         }
-    } else {
-        if nv == 1 {
-            head[0][0] = text(&captions[0]);
+        if !regroup {
+            keys.push((k, g));
+            continue;
         }
-        for (i, &f) in spec.cols.iter().enumerate() {
-            head[0][label_cols + i] = text(&fields[f as usize]);
-        }
-        if nv > 1 {
-            head[0][label_cols + nc] = text("Values");
-        }
-        for (ci, t) in col_tuples.iter().enumerate() {
-            for l in 0..nc {
-                let first = ci == 0 || col_tuples[ci - 1][..=l] != t[..=l];
-                if first {
-                    head[1 + l][label_cols + ci * per] = item(spec.cols[l], t[l]);
+        let k: Box<[u32]> = k[..axis_len].into();
+        match merged.get(&k) {
+            Some(&to) => {
+                for v in 0..nv {
+                    let a = accs[g as usize * nv + v];
+                    accs[to as usize * nv + v].merge(&a);
                 }
             }
-            if nv > 1 {
-                for (k, c) in captions.iter().enumerate() {
-                    head[1 + nc][label_cols + ci * per + k] = text(c);
-                }
+            None => {
+                merged.insert(k, g);
             }
-        }
-        let tot = label_cols + col_tuples.len() * per;
-        for (k, c) in captions.iter().enumerate() {
-            head[1][tot + k] = if nv == 1 {
-                text("Grand Total")
-            } else {
-                text(&format!("Total {c}"))
-            };
-        }
-        for (i, &f) in spec.rows.iter().enumerate() {
-            head[header_rows - 1][i] = text(&fields[f as usize]);
         }
     }
-    out.extend(head);
-
-    // Data rows.
-    let line = |ri: Option<usize>, out: &mut Vec<Vec<Value>>| {
-        let mut row = vec![Value::Empty; w];
-        let accs_of = |ci: usize, v: usize| -> Acc {
-            match ri {
-                Some(ri) => cell
-                    .get(&(ri as u32, ci as u32))
-                    .map(|&g| accs[g as usize * nv + v])
-                    .unwrap_or_default(),
-                None => col_tot[ci * nv + v],
-            }
-        };
-        match ri {
-            Some(ri) => {
-                let t = &row_tuples[ri];
-                for l in 0..nr {
-                    let first = ri == 0 || row_tuples[ri - 1][..=l] != t[..=l];
-                    if first || l + 1 == nr {
-                        row[l] = item(spec.rows[l], t[l]);
-                    }
-                }
-            }
-            None => row[0] = text("Grand Total"),
-        }
-        if nv > 0 {
-            for ci in 0..col_tuples.len() {
-                for (v, val) in spec.values.iter().enumerate() {
-                    row[label_cols + ci * per + v] = accs_of(ci, v).value(val.agg);
-                }
-            }
-            if nc > 0 {
-                let tot = label_cols + col_tuples.len() * per;
-                for (v, val) in spec.values.iter().enumerate() {
-                    let a = match ri {
-                        Some(ri) => row_tot[ri * nv + v],
-                        None => grand[v],
-                    };
-                    row[tot + v] = a.value(val.agg);
-                }
-            }
-        }
-        out.push(row);
-    };
-    for ri in 0..row_tuples.len() {
-        line(Some(ri), &mut out);
-    }
-    if nr > 0 {
-        line(None, &mut out);
-    }
-    let width = out.iter().map(Vec::len).max().unwrap_or(0) as u32;
-    Ok(PivotOutput {
-        cells: out,
-        page_rows,
-        width,
-        layout: PivotLayout {
-            items,
-            row_tuples,
-            col_tuples,
-            header_rows: header_rows as u32,
-            label_cols: label_cols as u32,
-            records,
-        },
-        fields,
-    })
+    keys.extend(merged);
+    Ok((Groups { keys, accs, items }, records))
 }
 
 #[cfg(test)]
@@ -692,7 +499,7 @@ mod tests {
     }
 
     fn val(field: u32, agg: PivotAgg) -> PivotValue {
-        PivotValue { field, agg }
+        PivotValue::new(field, agg)
     }
 
     #[test]
@@ -721,10 +528,8 @@ mod tests {
         assert_eq!(o.layout.records, 6);
         assert_eq!(o.layout.header_rows, 1);
         assert_eq!(o.layout.label_cols, 1);
-        assert_eq!(
-            o.layout.row_tuples,
-            vec![vec![0], vec![1], vec![2], vec![3]]
-        );
+        let lines: Vec<_> = o.layout.row_lines.iter().map(|l| &l.items[..]).collect();
+        assert_eq!(lines, [&[0][..], &[1], &[2], &[3], &[]]);
         assert_eq!(
             o.layout.items[0].items,
             vec![t("East"), t("North"), t("West"), E]

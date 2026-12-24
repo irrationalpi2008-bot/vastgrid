@@ -35,6 +35,22 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   pivots are saved as pivot table and cache parts (shared items of the fields on an axis, empty
   records, `refreshOnLoad`) that LibreOffice and openpyxl read; the interop harness checks them
   through a LibreOffice round trip.
+- Pivot tables, phase 2. Compact and outline layouts besides tabular (new pivots start compact, like
+  Excel's), subtotals per field (on the line of the outer item or below its group, and for
+  columns), and grand totals that can be left out. Row and column fields sort by label or by the
+  totals of a value field (within their outer item), dates group by years, quarters, months and
+  days (each unit a field of its own; a CSV's text dates too) and numbers in bins. Values can be
+  shown as % of the grand, row or column total, difference from the previous, next or a given
+  item, running total and rank; the functions Product, Count Numbers, StdDev, StdDevp, Var and
+  Varp are new; value fields have number formats, and the same column can be summarised more than
+  once. All of it still comes from one streaming, cancellable background pass: subtotals and
+  variances are merges of the groups' summaries. Bins that start at the smallest value are
+  known at the end of the pass only, so their distinct numbers count towards the limit of
+  4 million groups. The features are written to and read from XLSX, so pivots of a file that use
+  them can be changed and refreshed. A file pivot that uses anything else (label or value filters,
+  hidden or collapsed items on rows and columns, calculated fields, items grouped by hand,
+  custom captions of items, ...) is now always kept read-only; before, refreshing one with
+  hidden items or without grand totals would have shown them. `GETPIVOTDATA` is not part of this.
 - Colour emoji in cells, the formula bar and the cell editor, where the system has a colour-bitmap
   emoji font (Noto Color Emoji on Linux, Apple Color Emoji on macOS). egui draws single-colour
   outlines only, so egui lays the emoji out with the font's advance widths (text measurement,

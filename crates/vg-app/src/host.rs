@@ -2282,7 +2282,11 @@ pub mod doc {
                 source,
                 fields,
                 existing: None,
-                spec: vg_core::PivotSpec::default(),
+                // Excel's layout of a new pivot.
+                spec: vg_core::PivotSpec {
+                    form: vg_core::PivotForm::Compact,
+                    ..Default::default()
+                },
             })
         }
         fn pivot_job(

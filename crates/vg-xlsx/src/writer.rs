@@ -320,6 +320,22 @@ impl StyleOut {
         s
     }
 
+    /// The output id of the number format `code`, added to the table when new.
+    fn numfmt_id(&mut self, code: &str) -> u32 {
+        let builtin = (0..50).find(|&i| vg_numfmt::Format::builtin(i) == Some(code));
+        if let Some(id) = builtin {
+            return id;
+        }
+        match self.numfmts.iter().find(|(_, c)| c == code) {
+            Some((id, _)) => *id,
+            None => {
+                let id = 164 + self.numfmts.len() as u32;
+                self.numfmts.push((id, code.to_string()));
+                id
+            }
+        }
+    }
+
     /// The output format for `xf`, added to the tables when new.
     fn intern(&mut self, xf: &CellXf) -> u32 {
         let numfmt = match self.id_map.get(&xf.numfmt_id) {
@@ -1817,6 +1833,20 @@ fn write_inner(
             "the workbook has {n} distinct cell formats; Excel opens at most {MAX_XFS_XLSX} without repairing the file"
         ));
     }
+    // The number formats of the value fields of new pivots.
+    let mut pivot_fmts: FxHashMap<&str, u32> = FxHashMap::default();
+    for p in book
+        .keep
+        .iter()
+        .flat_map(|k| &k.sheets)
+        .flat_map(|s| &s.pivots)
+    {
+        if let (None, Some(spec)) = (&p.file, &p.model.spec) {
+            for code in spec.values.iter().filter_map(|v| v.format()) {
+                pivot_fmts.insert(code, w.styles.numfmt_id(code));
+            }
+        }
+    }
     let styles = w.styles.xml();
     w.small("xl/styles.xml", &styles)?;
 
@@ -1910,7 +1940,13 @@ fn write_inner(
                 .map(|s| (*n, *rid, s.pivots.as_slice()))
         })
         .collect();
-    let pivots = crate::pivot::build_pivots(&pivot_lists);
+    let pivots = crate::pivot::build_pivots(
+        &pivot_lists,
+        &crate::pivot::FormatIds {
+            id: &|code| pivot_fmts.get(code).copied().unwrap_or(0),
+            date: opts.date_system,
+        },
+    );
     for name in &pivots.failed {
         w.warn(format!("pivot table '{name}' could not be written"));
     }

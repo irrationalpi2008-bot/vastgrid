@@ -14,6 +14,8 @@ use crate::chart::{ChartRef, SpanMap};
 use crate::error::Result;
 use crate::job::Cancel;
 use crate::value::{Raw, Value};
+use std::cmp::Ordering;
+use vg_datetime::DateSystem;
 
 /// How the values of a value field are summarised.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,30 +26,54 @@ pub enum PivotAgg {
     Count,
     /// Mean of the numbers.
     Average,
-    /// Smallest number.
-    Min,
     /// Largest number.
     Max,
+    /// Smallest number.
+    Min,
+    /// Product of the numbers.
+    Product,
+    /// Number of numbers (Excel's "Count Numbers", like `COUNT`).
+    CountNums,
+    /// Sample standard deviation.
+    StdDev,
+    /// Population standard deviation.
+    StdDevp,
+    /// Sample variance.
+    Var,
+    /// Population variance.
+    Varp,
 }
 
 impl PivotAgg {
-    /// Every function, in menu order.
-    pub const ALL: [PivotAgg; 5] = [
+    /// Every function, in Excel's menu order.
+    pub const ALL: [PivotAgg; 11] = [
         PivotAgg::Sum,
         PivotAgg::Count,
         PivotAgg::Average,
-        PivotAgg::Min,
         PivotAgg::Max,
+        PivotAgg::Min,
+        PivotAgg::Product,
+        PivotAgg::CountNums,
+        PivotAgg::StdDev,
+        PivotAgg::StdDevp,
+        PivotAgg::Var,
+        PivotAgg::Varp,
     ];
 
-    /// The name Excel shows (`Sum`, `Count`, ...).
+    /// The name Excel lists (`Sum`, `Count Numbers`, ...).
     pub fn label(self) -> &'static str {
         match self {
             PivotAgg::Sum => "Sum",
             PivotAgg::Count => "Count",
             PivotAgg::Average => "Average",
-            PivotAgg::Min => "Min",
             PivotAgg::Max => "Max",
+            PivotAgg::Min => "Min",
+            PivotAgg::Product => "Product",
+            PivotAgg::CountNums => "Count Numbers",
+            PivotAgg::StdDev => "StdDev",
+            PivotAgg::StdDevp => "StdDevp",
+            PivotAgg::Var => "Var",
+            PivotAgg::Varp => "Varp",
         }
     }
 
@@ -57,57 +83,286 @@ impl PivotAgg {
             PivotAgg::Sum => "sum",
             PivotAgg::Count => "count",
             PivotAgg::Average => "average",
-            PivotAgg::Min => "min",
             PivotAgg::Max => "max",
+            PivotAgg::Min => "min",
+            PivotAgg::Product => "product",
+            PivotAgg::CountNums => "countNums",
+            PivotAgg::StdDev => "stdDev",
+            PivotAgg::StdDevp => "stdDevp",
+            PivotAgg::Var => "var",
+            PivotAgg::Varp => "varp",
         }
     }
 
-    /// Reads a `subtotal` attribute; `None` for the functions not supported (product, stdDev,
-    /// var, countNums, ...).
+    /// Reads a `subtotal` attribute; `None` for an unknown function.
     pub fn from_xlsx(s: &str) -> Option<PivotAgg> {
-        Some(match s {
-            "sum" => PivotAgg::Sum,
-            "count" => PivotAgg::Count,
-            "average" => PivotAgg::Average,
-            "min" => PivotAgg::Min,
-            "max" => PivotAgg::Max,
-            _ => return None,
-        })
+        PivotAgg::ALL.into_iter().find(|a| a.xlsx() == s)
     }
 
-    /// The caption of a value field over the source field `field`: `Sum of Sales`.
+    /// The caption of a value field over the source field `field`: `Sum of Sales` (Excel
+    /// says `Count of Sales` for Count Numbers too).
     pub fn caption(self, field: &str) -> String {
-        format!("{} of {}", self.label(), field)
+        let name = match self {
+            PivotAgg::CountNums => "Count",
+            a => a.label(),
+        };
+        format!("{name} of {field}")
     }
 }
 
-/// One value field: a source column and how it is summarised.
+/// The item a "difference from" is taken from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PivotBase {
+    /// The item before it.
+    Previous,
+    /// The item after it.
+    Next,
+    /// This item, as displayed (compared without regard to case).
+    Item(String),
+}
+
+/// "Show values as": what a value field displays instead of the summary itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PivotShow {
+    /// The summary itself.
+    #[default]
+    Normal,
+    PercentOfGrand,
+    /// Percent of the row's grand total.
+    PercentOfRow,
+    /// Percent of the column's grand total.
+    PercentOfCol,
+    /// Difference from the value at another item of the field `field`.
+    Difference {
+        field: u32,
+        base: PivotBase,
+    },
+    /// Running total along the items of `field`.
+    RunningTotal {
+        field: u32,
+    },
+    /// Rank among the items of `field` (1 = smallest, or largest when `descending`).
+    Rank {
+        field: u32,
+        descending: bool,
+    },
+}
+
+impl PivotShow {
+    /// The base field, for those that have one.
+    pub fn base_field(&self) -> Option<u32> {
+        match self {
+            PivotShow::Difference { field, .. }
+            | PivotShow::RunningTotal { field }
+            | PivotShow::Rank { field, .. } => Some(*field),
+            _ => None,
+        }
+    }
+
+    fn base_field_mut(&mut self) -> Option<&mut u32> {
+        match self {
+            PivotShow::Difference { field, .. }
+            | PivotShow::RunningTotal { field }
+            | PivotShow::Rank { field, .. } => Some(field),
+            _ => None,
+        }
+    }
+
+    /// Whether it shows percentages.
+    pub fn is_percent(&self) -> bool {
+        matches!(
+            self,
+            PivotShow::PercentOfGrand | PivotShow::PercentOfRow | PivotShow::PercentOfCol
+        )
+    }
+}
+
+/// One value field: a source column, how it is summarised and how the summary is shown.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PivotValue {
     /// Source column, 0-based within the source range.
     pub field: u32,
     pub agg: PivotAgg,
+    pub show: PivotShow,
+    /// Its caption, when it is not the usual one (`Sum of Sales`).
+    pub name: Option<String>,
+    /// The number format code of its cells; `None`: General (`0.00%` for percentages).
+    pub num_fmt: Option<String>,
+}
+
+impl PivotValue {
+    /// The summary `agg` of `field`, shown as it is.
+    pub fn new(field: u32, agg: PivotAgg) -> PivotValue {
+        PivotValue {
+            field,
+            agg,
+            show: PivotShow::Normal,
+            name: None,
+            num_fmt: None,
+        }
+    }
+
+    /// The number format code its cells get, if any.
+    pub fn format(&self) -> Option<&str> {
+        match &self.num_fmt {
+            Some(f) => Some(f),
+            None => self.show.is_percent().then_some("0.00%"),
+        }
+    }
 }
 
 /// A report filter: rows whose item in `field` is one of `hidden` are left out.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PivotFilter {
-    /// Source column, 0-based within the source range.
+    /// The field (see [`PivotSpec`]).
     pub field: u32,
     /// Items left out, as displayed (`(blank)` for blank cells); compared without regard to
     /// case, like Excel's items. Items that appear later are shown.
     pub hidden: Vec<String>,
 }
 
-/// How a pivot summarises its source.
+/// How the row fields are laid out (Excel's Report Layout).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PivotForm {
+    /// Every row field in one column, inner items indented below their outer item.
+    Compact,
+    /// A column per row field, inner items below their outer item.
+    Outline,
+    /// A column per row field, the first inner item on the line of its outer item.
+    #[default]
+    Tabular,
+}
+
+impl PivotForm {
+    pub const ALL: [PivotForm; 3] = [PivotForm::Compact, PivotForm::Outline, PivotForm::Tabular];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PivotForm::Compact => "Compact",
+            PivotForm::Outline => "Outline",
+            PivotForm::Tabular => "Tabular",
+        }
+    }
+}
+
+/// The order of a field's items.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PivotSort {
+    /// By label: numbers, text, logicals, errors, blank last.
+    #[default]
+    Ascending,
+    /// By label, reversed (blank still last).
+    Descending,
+    /// By the grand total of value field `value` (index into [`PivotSpec::values`]), within
+    /// the outer item.
+    Value { value: usize, descending: bool },
+    /// In this order (items as displayed); items not listed follow, ascending. What a file
+    /// whose items were dragged into place has.
+    Manual(Vec<String>),
+}
+
+/// Settings of a field on the rows or columns.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PivotFieldOptions {
+    pub field: u32,
+    /// Whether its items get a subtotal (never shown for the innermost field).
+    pub subtotal: bool,
+    pub sort: PivotSort,
+}
+
+/// A calendar unit dates are grouped by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PivotDateUnit {
+    Days,
+    Months,
+    Quarters,
+    Years,
+}
+
+impl PivotDateUnit {
+    /// Every unit, finest first.
+    pub const ALL: [PivotDateUnit; 4] = [
+        PivotDateUnit::Days,
+        PivotDateUnit::Months,
+        PivotDateUnit::Quarters,
+        PivotDateUnit::Years,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PivotDateUnit::Days => "Days",
+            PivotDateUnit::Months => "Months",
+            PivotDateUnit::Quarters => "Quarters",
+            PivotDateUnit::Years => "Years",
+        }
+    }
+
+    /// The `groupBy` attribute of a `<rangePr>`.
+    pub fn xlsx(self) -> &'static str {
+        match self {
+            PivotDateUnit::Days => "days",
+            PivotDateUnit::Months => "months",
+            PivotDateUnit::Quarters => "quarters",
+            PivotDateUnit::Years => "years",
+        }
+    }
+
+    pub fn from_xlsx(s: &str) -> Option<PivotDateUnit> {
+        PivotDateUnit::ALL.into_iter().find(|u| u.xlsx() == s)
+    }
+}
+
+/// What a group's items stand for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PivotGroupBy {
+    /// Dates by calendar unit.
+    Date(PivotDateUnit),
+    /// Numbers in bins of this width (positive).
+    Number(f64),
+}
+
+/// A field whose items are groups of the values of a source column. Grouping dates by several
+/// units makes several fields: the finest keeps the column's own field number, the others get
+/// the numbers after the last source column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PivotGroup {
+    /// The number the grouped field has in the spec: `field` itself, or one past the source's
+    /// columns.
+    pub id: u32,
+    /// The source column.
+    pub field: u32,
+    pub by: PivotGroupBy,
+    /// First value grouped (a date serial or a number); smaller ones share one item. `None`:
+    /// the smallest value.
+    pub start: Option<f64>,
+    /// Last value grouped; `None`: the largest value.
+    pub end: Option<f64>,
+    /// Field name, for `id != field`.
+    pub name: String,
+}
+
+/// How a pivot summarises its source. Fields are source columns, 0-based within the source
+/// range, or the `id`s of [`Self::groups`].
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PivotSpec {
-    /// Row fields, outermost first (source columns).
+    /// Row fields, outermost first.
     pub rows: Vec<u32>,
     /// Column fields, outermost first.
     pub cols: Vec<u32>,
     pub values: Vec<PivotValue>,
     pub filters: Vec<PivotFilter>,
+    pub form: PivotForm,
+    /// Subtotals follow their group (always so in tabular form and for columns) instead of
+    /// being on the line of the outer item.
+    pub subtotals_below: bool,
+    /// Settings of the fields that differ from the default (no subtotal, ascending).
+    pub options: Vec<PivotFieldOptions>,
+    /// Grouped fields, in `id` order.
+    pub groups: Vec<PivotGroup>,
+    /// Leave out the grand totals of the rows (the last columns).
+    pub hide_row_totals: bool,
+    /// Leave out the grand totals of the columns (the last row).
+    pub hide_col_totals: bool,
 }
 
 impl PivotSpec {
@@ -116,19 +371,319 @@ impl PivotSpec {
         self.rows.is_empty() && self.cols.is_empty() && self.values.is_empty()
     }
 
-    /// Every source column it uses.
-    pub fn fields(&self) -> impl Iterator<Item = u32> + '_ {
+    /// Every field on an axis or filter.
+    pub fn axis_fields(&self) -> impl Iterator<Item = u32> + '_ {
         self.rows
             .iter()
             .chain(&self.cols)
             .copied()
-            .chain(self.values.iter().map(|v| v.field))
             .chain(self.filters.iter().map(|f| f.field))
     }
 
-    /// Whether every field is a column of a source `width` columns wide.
+    /// Every source column it uses.
+    pub fn fields(&self) -> impl Iterator<Item = u32> + '_ {
+        self.axis_fields()
+            .map(|f| self.source_col(f))
+            .chain(self.values.iter().map(|v| v.field))
+    }
+
+    /// The group that field `id` is, if it is grouped.
+    pub fn group(&self, id: u32) -> Option<&PivotGroup> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    /// The source column of field `id`.
+    pub fn source_col(&self, id: u32) -> u32 {
+        self.group(id).map_or(id, |g| g.field)
+    }
+
+    /// The settings of field `id`.
+    pub fn option(&self, id: u32) -> PivotFieldOptions {
+        self.options
+            .iter()
+            .find(|o| o.field == id)
+            .cloned()
+            .unwrap_or(PivotFieldOptions {
+                field: id,
+                ..Default::default()
+            })
+    }
+
+    /// Changes the settings of the field `o.field`.
+    pub fn set_option(&mut self, o: PivotFieldOptions) {
+        self.options.retain(|x| x.field != o.field);
+        let plain = PivotFieldOptions {
+            field: o.field,
+            ..Default::default()
+        };
+        if o != plain {
+            self.options.push(o);
+            self.options.sort_by_key(|x| x.field);
+        }
+    }
+
+    /// Whether it is consistent for a source `width` columns wide: every field exists, group
+    /// numbers past the source are consecutive, and each belongs to a grouped column.
     pub fn fits(&self, width: u32) -> bool {
-        self.fields().all(|f| f < width)
+        let known = |f: u32| f < width || self.group(f).is_some();
+        let mut next = width;
+        for g in &self.groups {
+            if g.id != g.field {
+                if g.id != next || self.group(g.field).is_none() {
+                    return false;
+                }
+                next += 1;
+            }
+            let by_ok = match g.by {
+                PivotGroupBy::Number(w) => w.is_finite() && w > 0.0 && g.id == g.field,
+                PivotGroupBy::Date(_) => true,
+            };
+            if g.field >= width || !by_ok {
+                return false;
+            }
+        }
+        self.axis_fields().all(known)
+            && self
+                .values
+                .iter()
+                .all(|v| v.field < width && v.show.base_field().is_none_or(known))
+            && self.options.iter().all(|o| {
+                known(o.field)
+                    && match o.sort {
+                        PivotSort::Value { value, .. } => value < self.values.len(),
+                        _ => true,
+                    }
+            })
+    }
+
+    /// The name of field `id`, given the source's field names.
+    pub fn field_name<'a>(&'a self, id: u32, fields: &'a [String]) -> &'a str {
+        match fields.get(id as usize) {
+            Some(n) => n,
+            None => self.group(id).map_or("", |g| &g.name),
+        }
+    }
+
+    /// The captions of the value fields. They are unique and differ from the source's field
+    /// names (Excel requires both): a second `Sum of Sales` is `Sum of Sales2`.
+    pub fn captions(&self, fields: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(self.values.len());
+        for v in &self.values {
+            let base = match &v.name {
+                Some(n) => n.clone(),
+                None => v.agg.caption(self.field_name(v.field, fields)),
+            };
+            let low = base.to_lowercase();
+            let taken = |n: &str| fields.iter().chain(&out).any(|o| o.to_lowercase() == n);
+            let name = if taken(&low) {
+                (2u32..)
+                    .find(|i| !taken(&format!("{low}{i}")))
+                    .map_or(base.clone(), |i| format!("{base}{i}"))
+            } else {
+                base
+            };
+            out.push(name);
+        }
+        out
+    }
+
+    /// Removes field `id` from the rows, columns and filters.
+    pub fn remove_from_axes(&mut self, id: u32) {
+        self.rows.retain(|&x| x != id);
+        self.cols.retain(|&x| x != id);
+        self.filters.retain(|x| x.field != id);
+    }
+
+    /// Removes value field `index` (a sort by it becomes ascending).
+    pub fn remove_value(&mut self, index: usize) {
+        if index >= self.values.len() {
+            return;
+        }
+        self.values.remove(index);
+        for o in &mut self.options {
+            if let PivotSort::Value { value, .. } = &mut o.sort {
+                if *value == index {
+                    o.sort = PivotSort::Ascending;
+                } else if *value > index {
+                    *value -= 1;
+                }
+            }
+        }
+    }
+
+    /// Swaps two value fields (sorts by them follow).
+    pub fn swap_values(&mut self, a: usize, b: usize) {
+        if a.max(b) >= self.values.len() {
+            return;
+        }
+        self.values.swap(a, b);
+        for o in &mut self.options {
+            if let PivotSort::Value { value, .. } = &mut o.sort {
+                if *value == a {
+                    *value = b;
+                } else if *value == b {
+                    *value = a;
+                }
+            }
+        }
+    }
+
+    /// Ungroups source column `field`: the fields made for its units go away.
+    pub fn ungroup(&mut self, field: u32, width: u32) {
+        let gone: Vec<u32> = self
+            .groups
+            .iter()
+            .filter(|g| g.field == field && g.id != field)
+            .map(|g| g.id)
+            .collect();
+        for &id in &gone {
+            self.remove_from_axes(id);
+            self.options.retain(|o| o.field != id);
+        }
+        for v in &mut self.values {
+            if v.show.base_field().is_some_and(|f| gone.contains(&f)) {
+                v.show = PivotShow::Normal;
+            }
+        }
+        self.groups.retain(|g| g.field != field);
+        // The labels change: hidden and dragged items no longer mean anything.
+        self.forget_items(field);
+        // Close the gaps in the numbers past the source's columns.
+        let mut map: Vec<(u32, u32)> = Vec::new();
+        let mut next = width;
+        for g in &mut self.groups {
+            if g.id != g.field {
+                map.push((g.id, next));
+                g.id = next;
+                next += 1;
+            }
+        }
+        let to = |f: &mut u32| {
+            if let Some((_, n)) = map.iter().find(|(o, _)| o == f) {
+                *f = *n;
+            }
+        };
+        self.rows.iter_mut().for_each(to);
+        self.cols.iter_mut().for_each(to);
+        self.filters.iter_mut().for_each(|x| to(&mut x.field));
+        self.options.iter_mut().for_each(|x| to(&mut x.field));
+        for v in &mut self.values {
+            if let Some(f) = v.show.base_field_mut() {
+                to(f);
+            }
+        }
+    }
+
+    fn forget_items(&mut self, field: u32) {
+        for f in &mut self.filters {
+            if f.field == field {
+                f.hidden.clear();
+            }
+        }
+        for o in &mut self.options {
+            if o.field == field && matches!(o.sort, PivotSort::Manual(_)) {
+                o.sort = PivotSort::Ascending;
+            }
+        }
+        for v in &mut self.values {
+            if let PivotShow::Difference { field: f, base } = &mut v.show {
+                if *f == field && matches!(base, PivotBase::Item(_)) {
+                    *base = PivotBase::Previous;
+                }
+            }
+        }
+    }
+
+    /// Groups source column `field` in bins of `width_of_bin` numbers.
+    pub fn group_numbers(
+        &mut self,
+        field: u32,
+        width_of_bin: f64,
+        start: Option<f64>,
+        end: Option<f64>,
+        width: u32,
+    ) {
+        self.ungroup(field, width);
+        self.groups.push(PivotGroup {
+            id: field,
+            field,
+            by: PivotGroupBy::Number(width_of_bin),
+            start,
+            end,
+            name: String::new(),
+        });
+        self.groups.sort_by_key(|g| g.id);
+    }
+
+    /// Groups the dates of source column `field` by `units`; the coarser units become fields
+    /// of their own, placed before it where it is on the rows or columns, like Excel does.
+    /// `fields` are the source's field names.
+    pub fn group_dates(
+        &mut self,
+        field: u32,
+        units: &[PivotDateUnit],
+        start: Option<f64>,
+        end: Option<f64>,
+        fields: &[String],
+    ) {
+        let width = fields.len() as u32;
+        self.ungroup(field, width);
+        let mut units = units.to_vec();
+        units.sort_unstable();
+        units.dedup();
+        let mut new = Vec::new();
+        for (i, u) in units.iter().enumerate() {
+            let id = if i == 0 {
+                field
+            } else {
+                width + self.groups.iter().filter(|g| g.id != g.field).count() as u32
+            };
+            let name = if i == 0 {
+                String::new()
+            } else {
+                let taken = |n: &str| {
+                    fields
+                        .iter()
+                        .chain(self.groups.iter().map(|g| &g.name))
+                        .any(|f| f.eq_ignore_ascii_case(n))
+                };
+                let base = u.label().to_string();
+                if taken(&base) {
+                    (2u32..)
+                        .map(|k| format!("{base}{k}"))
+                        .find(|n| !taken(n))
+                        .unwrap_or(base)
+                } else {
+                    base
+                }
+            };
+            self.groups.push(PivotGroup {
+                id,
+                field,
+                by: PivotGroupBy::Date(*u),
+                start,
+                end,
+                name,
+            });
+            if i > 0 {
+                new.push(id);
+            }
+        }
+        self.groups.sort_by_key(|g| g.id);
+        let subtotal = self.option(field).subtotal;
+        for axis in [&mut self.rows, &mut self.cols] {
+            if let Some(at) = axis.iter().position(|&f| f == field) {
+                // Coarsest first.
+                axis.splice(at..at, new.iter().rev().copied());
+            }
+        }
+        for id in new {
+            self.set_option(PivotFieldOptions {
+                field: id,
+                subtotal,
+                sort: PivotSort::Ascending,
+            });
+        }
     }
 }
 
@@ -297,18 +852,78 @@ pub trait PivotRows: Send + Sync {
         cancel: &Cancel,
         f: &mut dyn FnMut(u64, &[Raw<'_>]),
     ) -> Result<()>;
+
+    /// The date system of the source's dates.
+    fn date_system(&self) -> DateSystem {
+        DateSystem::Y1900
+    }
+
+    /// The date a text cell stands for, where the source's dates are text (a CSV).
+    fn text_date(&self, _text: &str) -> Option<f64> {
+        None
+    }
 }
 
-/// The distinct items of one field, in the pivot's order.
+/// What the items of a grouped field cover, for the XLSX cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PivotGroupRange {
+    /// First value grouped (given, or found in the data).
+    pub start: f64,
+    /// Last value grouped; for dates found in the data, the day after the last one.
+    pub end: f64,
+    /// Smallest and largest value in the data.
+    pub min: f64,
+    pub max: f64,
+    /// Every value is a whole number.
+    pub integers: bool,
+    /// The column has blank cells.
+    pub blanks: bool,
+}
+
+/// The items of one field, in the order they are shown (for a field sorted by value:
+/// ascending; the lines have the order).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PivotItems {
-    /// Source column.
+    /// The field.
     pub field: u32,
-    /// The items, sorted the way Excel sorts pivot items (numbers, text, logicals, errors,
-    /// blank last); `Value::Empty` is the blank item.
+    /// The items; `Value::Empty` is the blank item. A plain field has the distinct values of
+    /// its column; a grouped one every group, used or not, with one for smaller and one for
+    /// larger values than those grouped.
     pub items: Vec<Value>,
     /// Per item: left out by a report filter.
     pub hidden: Vec<bool>,
+    /// For a grouped field: per item its number in the unsorted list of groups. Empty: the
+    /// items are in that order.
+    pub shared: Vec<u32>,
+    pub group: Option<PivotGroupRange>,
+}
+
+impl PivotItems {
+    /// The number of item `k` in the cache's list of items.
+    pub fn shared_index(&self, k: usize) -> u32 {
+        self.shared.get(k).copied().unwrap_or(k as u32)
+    }
+}
+
+/// What a row line or column entry of a pivot shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PivotLineKind {
+    /// Items: all fields of the axis, or (compact and outline form) the outer ones, on a line
+    /// of their own with their subtotal if it is not below.
+    Items,
+    /// The subtotal of an outer item, after its inner items.
+    Subtotal,
+    Grand,
+}
+
+/// One row line, or one column entry (which has a column per value field).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PivotLine {
+    pub kind: PivotLineKind,
+    /// The item of each field of the axis from the outermost one, as indices into the field's
+    /// [`PivotItems::items`]; fewer than fields for an outer item or a subtotal, none for the
+    /// grand total.
+    pub items: Vec<u32>,
 }
 
 /// How a computed pivot is laid out (what an XLSX pivot table definition describes).
@@ -317,11 +932,10 @@ pub struct PivotLayout {
     /// The items of every field on an axis or filter, in the order the fields first appear
     /// in rows, columns, filters.
     pub items: Vec<PivotItems>,
-    /// The row lines, in order: per row field the index of its item (into that field's
-    /// [`PivotItems::items`]).
-    pub row_tuples: Vec<Vec<u32>>,
-    /// The column entries, the same way for the column fields.
-    pub col_tuples: Vec<Vec<u32>>,
+    /// The lines below the header, in order.
+    pub row_lines: Vec<PivotLine>,
+    /// The column entries, in order.
+    pub col_lines: Vec<PivotLine>,
     /// Header rows at the top of the body.
     pub header_rows: u32,
     /// Columns of row labels at the left of the body.
@@ -361,6 +975,30 @@ pub fn item_text(v: &Value) -> String {
         Value::Text(t) => t.to_string(),
         Value::Error(e) => e.as_str().to_string(),
         Value::Array(_) => String::new(),
+    }
+}
+
+/// Excel's order of pivot items.
+pub fn item_cmp(a: &Value, b: &Value) -> Ordering {
+    fn class(v: &Value) -> u8 {
+        match v {
+            Value::Number(_) => 0,
+            Value::Text(_) => 1,
+            Value::Bool(_) => 2,
+            Value::Error(_) => 3,
+            Value::Empty | Value::Array(_) => 4,
+        }
+    }
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.total_cmp(y),
+        (Value::Text(x), Value::Text(y)) => {
+            let lx = x.to_lowercase();
+            let ly = y.to_lowercase();
+            lx.cmp(&ly).then_with(|| x.cmp(y))
+        }
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Error(x), Value::Error(y)) => (*x as u8).cmp(&(*y as u8)),
+        _ => class(a).cmp(&class(b)),
     }
 }
 
@@ -444,14 +1082,12 @@ mod tests {
             spec: Some(PivotSpec {
                 rows: vec![0],
                 cols: vec![],
-                values: vec![PivotValue {
-                    field: 3,
-                    agg: PivotAgg::Sum,
-                }],
+                values: vec![PivotValue::new(3, PivotAgg::Sum)],
                 filters: vec![PivotFilter {
                     field: 1,
                     hidden: vec![],
                 }],
+                ..Default::default()
             }),
             fields: vec!["a".into(), "b".into(), "c".into(), "d".into()],
         }
@@ -610,5 +1246,83 @@ mod tests {
         }
         assert!(pivot().spec.unwrap().fits(4));
         assert!(!pivot().spec.unwrap().fits(3));
+    }
+
+    fn names() -> Vec<String> {
+        ["Date", "Qty", "years"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn grouping_dates_adds_fields_and_ungrouping_renumbers() {
+        use PivotDateUnit::*;
+        let mut s = PivotSpec {
+            rows: vec![1, 0],
+            values: vec![PivotValue::new(1, PivotAgg::Sum)],
+            ..Default::default()
+        };
+        s.group_dates(0, &[Years, Months, Quarters], None, None, &names());
+        // Months keep the column's number; Years is taken by a column.
+        assert_eq!(s.rows, vec![1, 4, 3, 0]);
+        assert_eq!(s.field_name(4, &names()), "Years2");
+        assert_eq!(s.field_name(3, &names()), "Quarters");
+        assert_eq!(s.source_col(4), 0);
+        assert!(s.fits(3));
+        // A second grouped column gets the next numbers; they close up when the first goes.
+        s.group_dates(2, &[Years, Days], None, None, &names());
+        s.filters.push(PivotFilter {
+            field: 5,
+            hidden: vec![],
+        });
+        s.values[0].show = PivotShow::RunningTotal { field: 5 };
+        assert!(s.fits(3));
+        s.ungroup(0, 3);
+        assert_eq!(s.rows, vec![1, 0]);
+        assert_eq!(s.filters[0].field, 3);
+        assert_eq!(s.values[0].show.base_field(), Some(3));
+        assert!(s.fits(3), "{s:?}");
+        s.ungroup(2, 3);
+        assert!(s.filters.is_empty() && s.groups.is_empty());
+        assert_eq!(s.values[0].show, PivotShow::Normal);
+        s.group_numbers(1, 0.0, None, None, 3);
+        assert!(!s.fits(3), "a bin needs a width");
+    }
+
+    #[test]
+    fn captions_are_unique() {
+        let mut s = PivotSpec {
+            values: vec![PivotValue::new(1, PivotAgg::Sum); 3],
+            ..Default::default()
+        };
+        s.values[2].name = Some("Total".into());
+        s.values.push(PivotValue::new(1, PivotAgg::CountNums));
+        assert_eq!(
+            s.captions(&names()),
+            ["Sum of Qty", "Sum of Qty2", "Total", "Count of Qty"]
+        );
+    }
+
+    #[test]
+    fn sorts_follow_their_value_field() {
+        let sort = |value| PivotSort::Value {
+            value,
+            descending: true,
+        };
+        let mut s = PivotSpec {
+            rows: vec![0],
+            values: vec![PivotValue::new(1, PivotAgg::Sum); 3],
+            ..Default::default()
+        };
+        s.set_option(PivotFieldOptions {
+            field: 0,
+            subtotal: false,
+            sort: sort(2),
+        });
+        s.swap_values(1, 2);
+        assert_eq!(s.option(0).sort, sort(1));
+        s.remove_value(0);
+        assert_eq!(s.option(0).sort, sort(0));
+        assert!(s.fits(3));
+        s.remove_value(0);
+        assert_eq!(s.option(0).sort, PivotSort::Ascending);
     }
 }

@@ -3919,6 +3919,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "tempfile",
  "vg-core",
+ "vg-datetime",
 ]
 
 [[package]]

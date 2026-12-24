@@ -445,6 +445,10 @@ impl XlsxBook {
         // Pivot tables of the worksheets (with their caches; records within the same cap).
         let mut pivot_caches = Default::default();
         let mut pivots = Vec::with_capacity(st.sheets.len());
+        let formats = crate::pivot_spec::Formats {
+            styles: &styles.sheet,
+            date: st.props.date_system,
+        };
         for e in &st.sheets {
             let mut sp = crate::pivot::SheetPivots::default();
             if let (Some(p), SheetKind::Work) = (&e.part, e.kind) {
@@ -453,6 +457,7 @@ impl XlsxBook {
                     p,
                     &e.name,
                     &mut pivot_caches,
+                    &formats,
                     &mut cap.left,
                 );
             }

@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{
-    CellRange, CellRef, ChartRef, ChartValues, NoopNotifier, Notifier, PivotAgg, PivotFilter,
-    PivotOutput, PivotSource, PivotSpec, PivotValue, Raw, SheetId,
+    CellRange, CellRef, ChartRef, ChartValues, NoopNotifier, Notifier, PivotAgg, PivotBase,
+    PivotDateUnit, PivotFieldOptions, PivotFilter, PivotForm, PivotOutput, PivotShow, PivotSort,
+    PivotSource, PivotSpec, PivotValue, Raw, SheetId,
 };
 use vg_doc::{DocEvent, Document, JobId, JobResult, PivotTarget, SaveFormat, SaveScope};
 
@@ -101,11 +102,9 @@ fn by_region() -> PivotSpec {
     PivotSpec {
         rows: vec![0],
         cols: vec![],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Sum,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Sum)],
         filters: vec![],
+        ..Default::default()
     }
 }
 
@@ -236,11 +235,9 @@ fn insert_on_a_new_sheet_undo_redo_and_save() {
     let spec = PivotSpec {
         rows: vec![0],
         cols: vec![1],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Average,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Average)],
         filters: vec![],
+        ..Default::default()
     };
     let out = compute(&doc, &src, &spec);
     let i = doc
@@ -338,11 +335,9 @@ fn refresh_after_an_edit_and_change_layout() {
     let wide = PivotSpec {
         rows: vec![0],
         cols: vec![1],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Max,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Max)],
         filters: vec![],
+        ..Default::default()
     };
     let out3 = compute(&doc, &src, &wide);
     assert!(doc.update_pivot(0, wide, &out3).is_err());
@@ -411,11 +406,9 @@ fn csv_with_headers_streams_and_saves() {
     let spec = PivotSpec {
         rows: vec![0],
         cols: vec![1],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Sum,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Sum)],
         filters: vec![],
+        ..Default::default()
     };
     // Starting the job does not wait for the rows.
     let t = Instant::now();
@@ -514,11 +507,9 @@ fn table_sources_follow_the_table() {
     let spec = PivotSpec {
         rows: vec![0],
         cols: vec![],
-        values: vec![PivotValue {
-            field: 1,
-            agg: PivotAgg::Sum,
-        }],
+        values: vec![PivotValue::new(1, PivotAgg::Sum)],
         filters: vec![],
+        ..Default::default()
     };
     let out = compute(&doc, &src, &spec);
     doc.insert_pivot(
@@ -538,4 +529,257 @@ fn table_sources_follow_the_table() {
     assert_eq!(back.pivots()[0].pivot.source, src);
     let again = compute(&back, &src, &spec);
     assert_eq!(again.cells, out.cells);
+}
+
+/// Types date, city, amount into Data!E1:G5 and returns that source.
+fn dated(doc: &mut Document) -> PivotSource {
+    let rows = [
+        ["date", "city", "amount"],
+        ["2023-11-05", "Oslo", "10"],
+        ["2024-02-29", "Lima", "20"],
+        ["1/15/2024", "Oslo", "30"],
+        ["2024-02-01", "Oslo", "44"],
+    ];
+    for (r, row) in rows.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            doc.set_cell(SheetId(0), r as u64, 4 + c as u32, v).unwrap();
+        }
+    }
+    PivotSource::Range(ChartRef {
+        sheet: "Data".into(),
+        range: range(0, 4, 4, 6),
+    })
+}
+
+/// The dates of a CSV are text in the file: they are grouped as Excel would read them.
+#[test]
+fn csv_dates_are_grouped() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("dated.csv");
+    std::fs::write(&csv, "date,n\n2023-11-05,10\n1/15/2024,30\n2024-02-01,44\n").unwrap();
+    let doc = open(&csv);
+    let src = doc.pivot_source_for(SheetId(0), range(0, 0, 0, 0)).unwrap();
+    let mut spec = PivotSpec {
+        rows: vec![0],
+        values: vec![PivotValue::new(1, PivotAgg::Sum)],
+        ..Default::default()
+    };
+    let fields = doc.pivot_fields(&src).unwrap();
+    spec.group_dates(0, &[PivotDateUnit::Years], None, None, &fields);
+    let out = compute(&doc, &src, &spec);
+    let body: Vec<String> = out.cells[1..3]
+        .iter()
+        .flatten()
+        .map(vg_core::item_text)
+        .collect();
+    assert_eq!(body, ["2023", "10", "2024", "74"]);
+}
+
+fn opt(field: u32, subtotal: bool, sort: PivotSort) -> PivotFieldOptions {
+    PivotFieldOptions {
+        field,
+        subtotal,
+        sort,
+    }
+}
+
+/// Every layout option, sort, grouping, function and "show values as" comes back from a saved
+/// file, where the pivot can be changed and refreshed to the same cells.
+#[test]
+fn layouts_survive_a_save_and_stay_refreshable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    let src = dated(&mut doc);
+    let fields = doc.pivot_fields(&src).unwrap();
+    let base = |form, rows: Vec<u32>| PivotSpec {
+        rows,
+        values: vec![PivotValue::new(2, PivotAgg::Sum)],
+        form,
+        ..Default::default()
+    };
+    let by_value = PivotSort::Value {
+        value: 0,
+        descending: true,
+    };
+    let mut specs = Vec::new();
+    // Dates by three units, subtotals, compact.
+    let mut s = base(PivotForm::Compact, vec![0, 1]);
+    s.set_option(opt(0, true, PivotSort::Ascending));
+    s.group_dates(
+        0,
+        &[
+            PivotDateUnit::Months,
+            PivotDateUnit::Quarters,
+            PivotDateUnit::Years,
+        ],
+        None,
+        None,
+        &fields,
+    );
+    specs.push(s);
+    // Outline, subtotals below, sorted by value; every function.
+    let mut s = base(PivotForm::Outline, vec![1, 2]);
+    s.subtotals_below = true;
+    s.set_option(opt(1, true, by_value.clone()));
+    s.set_option(opt(2, false, PivotSort::Descending));
+    s.values = PivotAgg::ALL.map(|a| PivotValue::new(2, a)).to_vec();
+    s.values[3].num_fmt = Some("#,##0.00".into());
+    s.values[4].num_fmt = Some("0.0\" kg\"".into());
+    s.values[5].name = Some("P".into());
+    specs.push(s);
+    // Bins with given limits on the columns, years only (the days are not shown), no totals.
+    let mut s = base(PivotForm::Tabular, vec![0]);
+    s.group_dates(
+        0,
+        &[PivotDateUnit::Days, PivotDateUnit::Years],
+        None,
+        None,
+        &fields,
+    );
+    s.rows = vec![3];
+    s.cols = vec![2];
+    s.group_numbers(2, 25.0, Some(0.0), Some(40.0), 3);
+    s.hide_row_totals = true;
+    s.hide_col_totals = true;
+    specs.push(s);
+    // Show values as, with a column subtotal and a manual order.
+    let mut s = base(PivotForm::Compact, vec![]);
+    s.cols = vec![1, 2];
+    s.set_option(opt(
+        1,
+        true,
+        PivotSort::Manual(vec!["Oslo".into(), "Lima".into()]),
+    ));
+    let shows = [
+        PivotShow::PercentOfGrand,
+        PivotShow::PercentOfRow,
+        PivotShow::PercentOfCol,
+        PivotShow::Difference {
+            field: 1,
+            base: PivotBase::Previous,
+        },
+        PivotShow::Difference {
+            field: 2,
+            base: PivotBase::Item("20".into()),
+        },
+        PivotShow::RunningTotal { field: 2 },
+        PivotShow::Rank {
+            field: 1,
+            descending: true,
+        },
+    ];
+    s.values = shows
+        .map(|show| PivotValue {
+            show,
+            ..PivotValue::new(2, PivotAgg::Sum)
+        })
+        .to_vec();
+    specs.push(s);
+    let mut outs = Vec::new();
+    for spec in &specs {
+        let out = compute(&doc, &src, spec);
+        doc.insert_pivot(src.clone(), spec.clone(), &out, PivotTarget::NewSheet)
+            .unwrap();
+        outs.push(out);
+    }
+    assert_eq!(
+        cells(&doc, "Sheet3!A3:B14"),
+        [
+            "Row Labels",
+            "Sum of amount",
+            "2023",
+            "10",
+            "Qtr4",
+            "10",
+            "Nov",
+            "10",
+            "Oslo",
+            "10",
+            "2024",
+            "94",
+            "Qtr1",
+            "94",
+            "Jan",
+            "30",
+            "Oslo",
+            "30",
+            "Feb",
+            "64",
+            "Lima",
+            "20",
+            "Oslo",
+            "44"
+        ]
+    );
+    let path = dir.path().join("layouts.xlsx");
+    save(&mut doc, &path);
+    assert!(doc.dropped_by_last_save().is_empty());
+    let mut back = open(&path);
+    // After the two pivots of the fixture.
+    assert_eq!(back.pivots().len(), 2 + specs.len());
+    for (i, (spec, out)) in (2..).zip(specs.iter().zip(&outs)) {
+        let p = back.pivots()[i].clone();
+        assert_eq!(p.pivot.spec.as_ref(), Some(spec), "pivot {i}");
+        assert_eq!(p.pivot.fields, fields);
+        let again = compute(&back, &p.pivot.source, spec);
+        assert_eq!(again.cells, out.cells, "pivot {i}");
+        back.update_pivot(i, spec.clone(), &again).unwrap();
+        assert!(!back.pivots()[i].from_file());
+    }
+}
+
+/// Number formats of the value fields and the indents of compact form are cell formats; they
+/// go away when the layout no longer asks for them.
+#[test]
+fn formats_follow_the_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    let src = data_source(5);
+    let mut spec = PivotSpec {
+        rows: vec![0, 1],
+        values: vec![PivotValue::new(2, PivotAgg::Sum); 2],
+        form: PivotForm::Compact,
+        ..Default::default()
+    };
+    spec.values[0].num_fmt = Some("0.000".into());
+    spec.values[1].show = PivotShow::PercentOfGrand;
+    let mut bad = spec.clone();
+    bad.values[0].num_fmt = Some("[Red".into());
+    assert!(doc.start_pivot(&src, &bad).is_err());
+    let out = compute(&doc, &src, &spec);
+    let i = doc
+        .insert_pivot(src.clone(), spec.clone(), &out, PivotTarget::NewSheet)
+        .unwrap();
+    let fmt = |d: &Document, r, c| {
+        d.cell_numfmt(SheetId(2), r, c)
+            .map(|f| f.to_string())
+            .filter(|f| f != "General")
+    };
+    let indent = |d: &Document, r| d.cell_xf(SheetId(2), r, 0).indent;
+    let check = |d: &Document| {
+        assert_eq!(cells(d, "Sheet3!A5"), ["A"]);
+        assert_eq!((indent(d, 3), indent(d, 4)), (0, 1));
+        assert_eq!(fmt(d, 4, 1).as_deref(), Some("0.000"));
+        assert_eq!(fmt(d, 4, 2).as_deref(), Some("0.00%"));
+        assert_eq!(fmt(d, 2, 1), None);
+    };
+    check(&doc);
+    let path = dir.path().join("formats.xlsx");
+    save(&mut doc, &path);
+    check(&open(&path));
+    // The same change on the pivot as inserted and as read from the file.
+    for mut d in [doc, open(&path)] {
+        let mut plain = spec.clone();
+        plain.form = PivotForm::Tabular;
+        plain.values.truncate(1);
+        plain.values[0].num_fmt = None;
+        let out = compute(&d, &src, &plain);
+        d.update_pivot(i, plain, &out).unwrap();
+        for r in 2..9 {
+            assert_eq!(indent(&d, r), 0, "row {r}");
+            assert_eq!((fmt(&d, r, 1), fmt(&d, r, 2)), (None, None), "row {r}");
+        }
+        assert!(d.undo());
+        check(&d);
+    }
 }

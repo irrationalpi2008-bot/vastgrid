@@ -65,6 +65,8 @@ mod external;
 mod keep;
 mod opc;
 mod pivot;
+mod pivot_spec;
+mod pivot_write;
 mod reader;
 mod rich;
 mod scan;
