@@ -37,6 +37,16 @@ CI runs exactly these on Linux, Windows and macOS (`.github/workflows/ci.yml`); 
 must be green before a merge. Pull requests that touch `packaging/` or the release workflow also
 run a full packaging dry run.
 
+### Rust version
+
+`rust-toolchain.toml` pins the exact Rust release for local builds and every workflow, so a new
+release cannot turn unrelated pull requests red with new lints. (Only the fuzz job differs: it needs
+nightly.) To bump it, open a pull request that does only that:
+
+1. Change `channel` in `rust-toolchain.toml` to the new release, for example `1.102.0`.
+2. Run the commands above and fix what the new compiler, clippy and rustfmt report.
+3. Update the version named in `ARCHITECTURE.md`.
+
 ## Ground rules
 
 These are the project rules every contributor (human or agent) follows; [AGENTS.md](AGENTS.md)

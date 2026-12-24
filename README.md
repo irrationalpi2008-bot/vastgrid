@@ -233,7 +233,7 @@ or Mesa's software renderer, works.
 
 ### From source
 
-You need [Rust](https://rustup.rs) (the stable toolchain; `rust-toolchain.toml` selects it).
+You need [Rust](https://rustup.rs) (rustup installs the version pinned in `rust-toolchain.toml`).
 
 ```sh
 git clone https://github.com/irrationalpi2008-bot/vastgrid
@@ -265,23 +265,23 @@ handy for trying the grid. Numbers accept `_`, `,` and `k`/`M` suffixes.
 
 ## Keyboard shortcuts
 
-`Ctrl` is `Cmd` on macOS.
+`Ctrl` is `Cmd` on macOS, except where the table says otherwise.
 
 | Action | Shortcut |
 |---|---|
 | Open file | `Ctrl+O` |
 | Save as CSV | `Ctrl+S` |
-| Find / Replace | `Ctrl+F` / `Ctrl+H`, then `Enter` for the next hit |
+| Find / Replace | `Ctrl+F` / `Ctrl+H` (macOS: `Cmd+Shift+H` or `Ctrl+H`), then `Enter` for the next hit |
 | Fill down / right | `Ctrl+D` / `Ctrl+R` |
 | Insert / delete cells, rows or columns | `Ctrl+Shift+=` / `Ctrl+-` |
-| Go to cell | `Ctrl+G` |
+| Go to cell | `Ctrl+G` or `F5` (also `Ctrl` on macOS) |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` |
 | Cut / Copy / Paste | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
 | Paste Special | `Ctrl+Alt+V` (macOS: `Ctrl+Cmd+V`) |
 | Select all | `Ctrl+A` |
-| Bold / Italic / Underline / Strikethrough | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+5` |
+| Bold / Italic / Underline / Strikethrough | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+5` (macOS: `Cmd+Shift+X`) |
 | Format Cells dialog | `Ctrl+1` |
-| Number formats | `Ctrl+Shift+~` General, `!` Number, `$` Currency, `%` Percentage, `^` Scientific, `#` Date, `@` Time |
+| Number formats (also `Ctrl` on macOS) | `Ctrl+Shift+~` General, `!` Number, `$` Currency, `%` Percentage, `^` Scientific, `#` Date, `@` Time |
 | Move | Arrow keys, `Page Up` / `Page Down`, `Home` / `End` |
 | Jump to the edge of the data | `Ctrl+Arrow`, `Ctrl+Home`, `Ctrl+End` |
 | Extend the selection | `Shift` + any move |
