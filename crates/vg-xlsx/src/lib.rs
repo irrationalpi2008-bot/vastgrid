@@ -64,6 +64,7 @@ mod datefmt;
 mod external;
 mod keep;
 mod opc;
+mod pivot;
 mod reader;
 mod rich;
 mod scan;
@@ -83,6 +84,7 @@ pub use external::{write_link, KeptExternalLink};
 pub use keep::{
     AxisRemap, FormulaEdit, KeptComments, KeptHyperlink, KeptParts, KeptSheet, KeptValidation, Rect,
 };
+pub use pivot::{FilePivot, FilePivotCache, SheetPivot};
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
 pub use writer::{sanitize_sheet_name, write_workbook_report, TableFeed, WriteReport};

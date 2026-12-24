@@ -51,6 +51,12 @@ Windows SmartScreen and macOS Gatekeeper prompts, and how to build from source.
   Insert menu (column, bar, line, area, pie, scatter). Charts float over the sheet, anchored to
   its cells, and show the cells' current values; click one to select it and press `Delete` to
   remove it (`Ctrl+Z` brings it back). Charts of an opened XLSX are shown and saved back.
+- **PivotTables:** select the data with its heading row (or one cell of an Excel table, or one cell
+  to use the whole sheet) and choose Insert > PivotTable…. In the field list, put fields on rows,
+  columns or report filters and tick the ones to summarise (Sum, Count, Average, Min or Max), then
+  Create: the summary is computed in the background, even over a multi-gigabyte CSV, and written on
+  a new sheet or at the active cell. Change the layout and Apply again, or use Data > Refresh
+  PivotTable after the data changed. Pivot tables of an opened XLSX are kept and saved back.
 - **Save** as CSV (`Ctrl+S`) or as an Excel workbook from the File menu.
 
 The full shortcut table is in the
@@ -80,7 +86,12 @@ data validation and hyperlinks are kept and follow inserted or deleted rows and 
 unchanged on save, drawn over the grid from the cells' live values, and follow inserted or deleted
 rows and columns; a chart whose cells or data are all deleted is removed and named in the save
 warning; new charts are inserted from a selection; series of millions of points are folded so a
-frame stays within budget), saving a
+frame stays within budget), pivot tables (those of an XLSX are kept on save with their caches and
+records, follow inserted or deleted rows and columns, and are removed and named in the save
+warning when an edit cuts through one or through its source's columns; new ones are inserted from
+a range, a table or a CSV, with rows, columns, report filters and Sum/Count/Average/Min/Max values,
+computed in one streaming background pass, refreshed on request, and saved as pivot parts that
+Excel and LibreOffice open), saving a
 sheet of more than 1,048,576 rows as several XLSX worksheets (with a confirmation naming the split,
 and the header row repeated on every part), fallback fonts for CJK and emoji (emoji in colour where the system has a colour emoji font: Noto Color Emoji on Linux, Apple Color Emoji on macOS), and screen-reader support through AccessKit (VoiceOver, NVDA,
 JAWS, Orca): the grid is a table with the sheet's row and column counts, the visible cells carry
@@ -98,7 +109,11 @@ Still open:
 - Native macOS menu bar; colour emoji on Windows (Segoe UI Emoji is a layered COLR font, drawn in
   one colour there) and joined ZWJ/flag/skin-tone glyphs (they are drawn as their parts); screen-reader announcements of whole selected ranges
   (the active cell is announced, other selected cells are only marked as selected).
-- Pivot table objects (kept from XLSX, editable).
+- Pivot tables, phase 2: compact and outline layouts, subtotals, sorting by value, grouping of
+  dates and numbers, calculated fields, "show values as", more summary functions (a file pivot that
+  uses them is kept but cannot be changed or refreshed), slicers, `GETPIVOTDATA`, number formats
+  of the value fields, refresh when the file opens; pivots on a sorted or filtered sheet and on a
+  sheet split into several worksheets (they are not saved).
 - Chart editing: moving and resizing with the mouse, changing the type, series, titles and
   formatting; drawing the file's colours and styles, combination charts (only the first chart
   type is drawn), axis titles and the remaining chart types (radar, stock, surface and others are

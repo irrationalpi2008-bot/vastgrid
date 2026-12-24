@@ -50,3 +50,12 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
 - unverified: a bare file name in the formula bar for a name in another workbook
   (`Book2.xlsx!Rate`) is not accepted; vastgrid shows `'C:\dir\Book2.xlsx'!Rate` (with a folder)
   or `[Book2.xlsx]!Rate`, because a local sheet may itself be called `Book2.xlsx`.
+- unverified: Excel opens a generated pivot table (cache definition with `refreshOnLoad`, an empty
+  records part, `sharedItems` only for fields on an axis or filter, tabular layout with
+  `defaultSubtotal="0"`) without a repair prompt and lays it out as the cells vastgrid wrote
+  (LibreOffice and openpyxl read it; `testdata/xlsx/pivots.xlsx` is hand-made, not Excel-authored).
+- unverified: pivot items group text without regard to case (the first spelling seen is shown) and
+  sort numbers, text, logicals, errors, blank last; an empty group shows a blank cell, Sum over a
+  group with values but no numbers shows 0, Average #DIV/0!, Min and Max 0, and an error in the
+  values shows that error except for Count.
+- unverified: report filters show `(All)`, the single item shown, or `(Multiple Items)`.

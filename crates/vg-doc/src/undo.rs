@@ -58,6 +58,10 @@ pub enum Command {
     Structure(Arc<StructureChange>),
     /// The chart list (before, after): a chart inserted or deleted (see `crate::charts`).
     Charts(Arc<(crate::charts::ChartSet, crate::charts::ChartSet)>),
+    /// The pivot list (before, after) (see `crate::pivots`).
+    Pivots(Arc<(crate::pivots::PivotSet, crate::pivots::PivotSet)>),
+    /// A sheet added after the last one (a pivot inserted on a new sheet).
+    AddSheet(Arc<crate::pivots::AddedSheet>),
 }
 
 /// The whole sheet, as far as the formula engine can address it.
@@ -230,7 +234,31 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
         }
         Command::Structure(change) => crate::structure::apply_change(doc, change, forward),
         // Document-level state: swapped by `Document::after_apply`.
-        Command::Charts(_) => {}
+        Command::Charts(_) | Command::Pivots(_) => {}
+        Command::AddSheet(a) => {
+            if forward {
+                if let Ok(mut s) = doc.sheets.write() {
+                    s.push(a.sheet.clone());
+                }
+                if let Ok(mut n) = doc.names.write() {
+                    n.push(a.meta.name.clone());
+                }
+            } else {
+                let last = doc
+                    .sheets
+                    .read()
+                    .ok()
+                    .and_then(|s| s.last().map(|l| Arc::ptr_eq(l, &a.sheet)));
+                if last == Some(true) {
+                    if let Ok(mut s) = doc.sheets.write() {
+                        s.pop();
+                    }
+                    if let Ok(mut n) = doc.names.write() {
+                        n.pop();
+                    }
+                }
+            }
+        }
         Command::Style { sheet, change } => {
             let Some(sh) = doc.sheet(*sheet) else { return };
             if let Ok(mut st) = sh.state.write() {

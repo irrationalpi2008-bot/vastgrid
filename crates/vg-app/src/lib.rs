@@ -63,6 +63,7 @@ pub mod keymap;
 pub mod links_dialog;
 pub mod notifier;
 pub mod paste_special;
+pub mod pivot_panel;
 pub mod save_guard;
 pub mod settings;
 pub mod sort_dialog;

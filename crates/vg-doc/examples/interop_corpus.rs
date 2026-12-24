@@ -98,6 +98,8 @@ struct Case {
     /// Charts per sheet in drawing order: (sheet, openpyxl tag such as `barChart`, the value
     /// formula of each series).
     charts: Vec<(String, String, Vec<String>)>,
+    /// Pivot tables per sheet: (sheet, location ref, source ref).
+    pivots: Vec<(String, String, String)>,
     /// Too big for openpyxl's normal mode and LibreOffice by default.
     big: bool,
     /// Cells whose value must be present but that LibreOffice must not be asked about
@@ -214,8 +216,20 @@ impl Case {
                 )
             })
             .collect();
+        let pivots: Vec<String> = self
+            .pivots
+            .iter()
+            .map(|(s, l, r)| {
+                format!(
+                    "{{\"sheet\":{},\"location\":{},\"source\":{}}}",
+                    jstr(s),
+                    jstr(l),
+                    jstr(r)
+                )
+            })
+            .collect();
         format!(
-            "{{\"file\":{},\"big\":{},\"lo_values\":{},\"note\":{},\"sheets\":[{}],\"cells\":[\n{}\n],\"tables\":[{}],\"names\":[{}],\"comments\":[{}],\"cond_formats\":[{}],\"charts\":[{}]}}",
+            "{{\"file\":{},\"big\":{},\"lo_values\":{},\"note\":{},\"sheets\":[{}],\"cells\":[\n{}\n],\"tables\":[{}],\"names\":[{}],\"comments\":[{}],\"cond_formats\":[{}],\"charts\":[{}],\"pivots\":[{}]}}",
             jstr(&self.file),
             self.big,
             self.lo_values,
@@ -226,7 +240,8 @@ impl Case {
             names.join(","),
             comments.join(","),
             cfs.join(","),
-            charts.join(",")
+            charts.join(","),
+            pivots.join(",")
         )
     }
 }
@@ -1175,6 +1190,125 @@ fn charts(dir: &Path) -> Case {
     c
 }
 
+/// The repository's pivot fixture after rows were added to its source and one of its pivots
+/// was refreshed, plus a new pivot on a new sheet (rows, columns, two value fields) and one
+/// with a report filter on an existing sheet. Expected cells written from Excel's semantics.
+fn pivots(dir: &Path) -> Case {
+    use vg_core::{PivotAgg, PivotFilter, PivotSpec, PivotValue};
+    use vg_doc::PivotTarget;
+    let src = dir.join("_src_pivots.xlsx");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/pivots.xlsx");
+    std::fs::copy(&fixture, &src).expect("copy the pivot fixture");
+    let mut doc = open_ready(&src);
+    doc.insert_rows(SheetId(0), 3, 2).expect("insert rows");
+    for (a, v) in [
+        ("A4", "South"),
+        ("B4", "B"),
+        ("C4", "50"),
+        ("A5", "East"),
+        ("B5", "A"),
+        ("C5", "8"),
+    ] {
+        set(&mut doc, 0, a, v);
+    }
+    let run = |doc: &Document, src: &vg_core::PivotSource, spec: &PivotSpec| {
+        doc.start_pivot(src, spec)
+            .expect("start pivot")
+            .wait()
+            .expect("compute pivot")
+    };
+    // Refresh PivotTable1 (it grows by a row: South).
+    let p = doc.pivots()[0].pivot.clone();
+    let spec = p.spec.clone().expect("understood");
+    let out = run(&doc, &p.source, &spec);
+    doc.update_pivot(0, spec, &out).expect("refresh");
+    let sum = |field| PivotValue {
+        field,
+        agg: PivotAgg::Sum,
+    };
+    // A new pivot on a new sheet.
+    let wide = PivotSpec {
+        rows: vec![0],
+        cols: vec![1],
+        values: vec![
+            sum(2),
+            PivotValue {
+                field: 2,
+                agg: PivotAgg::Count,
+            },
+        ],
+        filters: vec![],
+    };
+    let out = run(&doc, &p.source, &wide);
+    doc.insert_pivot(p.source.clone(), wide, &out, PivotTarget::NewSheet)
+        .expect("insert pivot");
+    // A filtered one on Report.
+    let filtered = PivotSpec {
+        rows: vec![1],
+        cols: vec![],
+        values: vec![sum(2)],
+        filters: vec![PivotFilter {
+            field: 0,
+            hidden: vec!["West".into()],
+        }],
+    };
+    let out = run(&doc, &p.source, &filtered);
+    doc.insert_pivot(
+        p.source.clone(),
+        filtered,
+        &out,
+        PivotTarget::Cell(SheetId(1), vg_core::CellRef { row: 0, col: 6 }),
+    )
+    .expect("insert filtered pivot");
+    let mut c = case("pivots.xlsx", &["Data", "Report", "Sheet3"]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    // The refreshed pivot.
+    for (a, v) in [
+        ("A4", "East"),
+        ("A5", "North"),
+        ("A6", "South"),
+        ("A7", "West"),
+    ] {
+        c.cells.push(s("Report", a, v));
+    }
+    c.cells.push(n("Report", "B4", 48.0));
+    c.cells.push(n("Report", "B6", 50.0));
+    c.cells.push(n("Report", "B8", 163.0));
+    // The new sheet: Sum and Count of Sales by Region (rows) and Product (columns).
+    c.cells.push(s("Sheet3", "A6", "East"));
+    for (a, v) in [
+        ("B6", 18.0),
+        ("C6", 2.0),
+        ("D6", 30.0),
+        ("E6", 1.0),
+        ("F6", 48.0),
+        ("G6", 3.0),
+        ("B10", 63.0),
+        ("C10", 4.0),
+        ("D10", 100.0),
+        ("E10", 3.0),
+        ("F10", 163.0),
+        ("G10", 7.0),
+    ] {
+        c.cells.push(n("Sheet3", a, v));
+    }
+    // The filtered pivot: West left out.
+    c.cells.push(s("Report", "G1", "Region"));
+    c.cells.push(s("Report", "G4", "A"));
+    c.cells.push(n("Report", "H4", 23.0));
+    c.cells.push(n("Report", "H5", 80.0));
+    c.cells.push(n("Report", "H6", 103.0));
+    for (sheet, loc) in [
+        ("Report", "A3:B8"),
+        ("Report", "D3:E6"),
+        ("Report", "G3:H6"),
+        ("Sheet3", "A3:G10"),
+    ] {
+        c.pivots.push((sheet.into(), loc.into(), "A1:C8".into()));
+    }
+    c
+}
+
 /// Sheet names that need quoting in formulas, with formulas across them.
 fn sheets(dir: &Path) -> Case {
     let src = dir.join("_src_sheets.xlsx");
@@ -1327,6 +1461,7 @@ fn main() {
         tables(&dir),
         comments_cf(&dir),
         charts(&dir),
+        pivots(&dir),
         sheets(&dir),
     ];
     cases.extend(wide_tall(&dir, big));
