@@ -3,6 +3,7 @@
 mod common;
 use common::*;
 use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 use quick_xml::events::Event;
 use quick_xml::name::{Namespace, ResolveResult};
 use vg_core::{Cancel, WorkbookSource};
@@ -91,6 +92,15 @@ fn legal(s: &str) {
     );
 }
 
+fn name(n: &[u8]) {
+    let n = std::str::from_utf8(n).unwrap();
+    assert!(
+        n.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && n.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c)),
+        "{n:?} is no name"
+    );
+}
+
 /// The sheet is well-formed, every element is in a known namespace, extended elements are ones the
 /// writer knows, and the ids of data bars and their extensions agree.
 fn check(xml: &str) {
@@ -109,9 +119,12 @@ fn check(xml: &str) {
                 };
                 let ns = std::str::from_utf8(ns).unwrap();
                 assert!([NS, X14, XM].contains(&ns), "{ns}: {xml}");
+                name(e.local_name().as_ref());
                 in_id = ns == X14 && e.local_name().as_ref() == b"id";
                 for a in e.attributes() {
                     let a = a.unwrap_or_else(|e| panic!("{e}: {xml}"));
+                    name(a.key.local_name().as_ref());
+                    assert!(!a.value.contains(&b'<'), "{a:?}");
                     legal(&a.unescape_value().unwrap());
                 }
                 let get = |k: &str| {
@@ -124,6 +137,7 @@ fn check(xml: &str) {
                 }
             }
             Event::Text(t) => {
+                assert!(!t.windows(3).any(|w| w == b"]]>"), "{xml}");
                 let t = t.unescape().unwrap();
                 legal(&t);
                 if in_id {
@@ -255,6 +269,68 @@ fn damaged_extensions_are_reported_and_the_sheet_is_read() {
 }
 
 #[test]
+fn names_xml_does_not_allow_are_not_copied() {
+    let plain = |b: &str| base(ID).replace("<dataBar>", &format!("{b}<dataBar>"));
+    for b in [r#"<b 1a="1"/>"#, r#"<b a<b="1"/>"#, r#"<1b/>"#] {
+        let (lost, xml) = round_trip(&plain(b));
+        assert_eq!(lost, ["conditional formatting on Data"], "{b}");
+        assert!(!xml.contains("conditionalFormatting"), "{xml}");
+    }
+    // Characters that may not stand for themselves are escaped.
+    let (lost, xml) = round_trip(&plain("<b a='<'>]]></b>"));
+    assert_eq!(lost, Vec::<String>::new());
+    assert!(xml.contains(r#"<b a="&lt;">]]&gt;</b>"#), "{xml}");
+}
+
+#[test]
+fn settings_left_out_of_a_kept_rule_are_reported() {
+    let cut = ["some settings of extended rules (this version does not know them) on Data"];
+    let bar = cf_ext(&bar(ID));
+    for (ext, gone) in [
+        (bar.replace("gradient=", "newer=\"1\" gradient="), "newer"),
+        (
+            bar.replace(
+                "</x14:cfRule>",
+                "<x14:extLst><x14:ext><x14:n/></x14:ext></x14:extLst></x14:cfRule>",
+            ),
+            "x14:n/",
+        ),
+        (
+            dv_ext().replace("allowBlank=", "newer=\"1\" allowBlank="),
+            "newer",
+        ),
+    ] {
+        let own = if ext.contains(ID) {
+            base(ID)
+        } else {
+            String::new()
+        };
+        let (lost, xml) = round_trip(&(own + &ext_lst(&ext)));
+        assert_eq!(lost, cut, "{ext}");
+        assert!(xml.contains("<ext ") && !xml.contains(gone), "{xml}");
+    }
+}
+
+#[test]
+fn elements_with_absurdly_many_attributes_are_given_up() {
+    // Searching the attributes seen so far for each of these would take minutes.
+    let many: String = (0..200_000).map(|i| format!(" a{i}=\"\"")).collect();
+    let spaces: String = (0..100_000).map(|i| format!(" xmlns:a{i}=\"u\"")).collect();
+    let (lost, xml) = round_trip(&base(ID).replace("<cfRule", &format!("<cfRule{many}")));
+    assert_eq!(lost, ["conditional formatting on Data"]);
+    assert!(!xml.contains("cfRule"));
+    for a in [&many, &spaces] {
+        let ext = cf_ext(&bar(ID)).replace("<x14:cfRule", &format!("<x14:cfRule{a}"));
+        let (lost, xml) = round_trip(&ext_lst(&(ext + &dv_ext())));
+        assert_eq!(lost, [CF_LOST]);
+        assert!(xml.contains("x14:dataValidation ") && !xml.contains("x14:cfRule"));
+    }
+    // On the elements around the rules.
+    let ext = ext_lst(&dv_ext()).replace("<ext ", &format!("<ext{spaces} "));
+    round_trip(&ext);
+}
+
+#[test]
 fn oversized_extensions_are_dropped_and_reported() {
     let many = bar(ID).repeat((8 << 20) / bar(ID).len() + 1);
     let (lost, xml) = round_trip(&(base(ID) + &ext_lst(&(cf_ext(&many) + &dv_ext()))));
@@ -282,6 +358,12 @@ impl AxisRemap for Down {
 
 proptest! {
     #![proptest_config(ProptestConfig {
+        // Always the same cases, so a failure repeats; PROPTEST_RNG_SEED and PROPTEST_CASES try
+        // others.
+        rng_seed: match std::env::var("PROPTEST_RNG_SEED") {
+            Ok(_) => ProptestConfig::default().rng_seed,
+            Err(_) => RngSeed::Fixed(14),
+        },
         failure_persistence: None,
         ..ProptestConfig::default()
     })]
@@ -290,7 +372,7 @@ proptest! {
     /// written back as a valid file.
     #[test]
     fn mutated_extensions_never_make_an_invalid_file(
-        edits in prop::collection::vec((any::<prop::sample::Index>(), 0usize..40, 0usize..12), 1..4)
+        edits in prop::collection::vec((any::<prop::sample::Index>(), 0usize..40, 0usize..17), 1..4)
     ) {
         let own = r#"<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="expression" priority="2" id="{22222222-2222-3333-4444-555555555555}"><xm:f>Other!A1&gt;1</xm:f><x14:dxf><font><b/><color rgb="FF9C0006"/></font></x14:dxf></x14:cfRule><xm:sqref>B1:B2 D4</xm:sqref></x14:conditionalFormatting>"#;
         let mut x = base(ID) + &ext_lst(&(cf_ext(&(bar(ID) + own)) + &dv_ext()));
@@ -303,7 +385,10 @@ proptest! {
                     let t = x[i..j].to_string();
                     x.insert_str(i, &t);
                 }
-                k => x.insert_str(i, ["<a>", "</ext>", "&#1;", "\"", "<x14:f/>"][k - 7]),
+                k => x.insert_str(i, [
+                    "<a>", "</ext>", "&#1;", "\"", "<x14:f/>", "<b 1a=\"1\"/>",
+                    " a<b=\"1\"", " c='<\"'", "]]>", "<1/>",
+                ][k - 7]),
             }
         }
         let bytes = Book::new()

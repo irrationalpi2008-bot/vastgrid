@@ -16,7 +16,6 @@
 use crate::overlay::Inverse;
 use crate::SaveScope;
 use rustc_hash::FxHashMap;
-use std::cell::OnceCell;
 use vg_core::{RowMap, SheetId, MAX_COLS_XLSX, MAX_ROWS_XLSX};
 use vg_formula::{Axis, Expr, ParseCtx, RefExpr, RefKind};
 use vg_xlsx::{AxisRemap, FormulaEdit, KeptParts};
@@ -58,6 +57,8 @@ pub(crate) struct BookRemap {
     /// The names formulas of the file use, and where each (in lower case) is.
     names: Vec<String>,
     index: FxHashMap<String, usize>,
+    /// Parses the formulas of every sheet (a parsed reference keeps its sheet's name as written).
+    ctx: ParseCtx,
     /// The sheets' names in the saved file, `None` for one that is not in it.
     written: Vec<Option<String>>,
 }
@@ -75,16 +76,16 @@ impl BookRemap {
                 .map(|(i, n)| (n.to_lowercase(), i))
                 .collect(),
             names: names.to_vec(),
+            ctx: ParseCtx {
+                sheet: SheetId(0),
+                sheet_names: names.to_vec(),
+            },
             written: written.into_iter().map(Some).collect(),
         }
     }
 
     fn sheet(&self, i: usize) -> SheetRemap<'_> {
-        SheetRemap {
-            book: self,
-            i,
-            ctx: OnceCell::new(),
-        }
+        SheetRemap { book: self, i }
     }
 
     /// The sheet a formula calls `name` (sheet names ignore case).
@@ -106,14 +107,15 @@ impl BookRemap {
             return k;
         }
         let (rows, cols) = (MAX_ROWS_XLSX as u32, MAX_COLS_XLSX);
-        for (i, s) in self.sheets.iter().enumerate().take(kept.sheets.len()) {
+        // In place: a copy of all the parts per sheet would make this quadratic.
+        for (i, (s, k)) in self.sheets.iter().zip(&mut k.sheets).enumerate() {
             if s.view.is_some() {
-                k = k.only_comments(i);
+                k.keep_only_comments();
             }
             if s.moved() {
-                k = k.remap_sheet(i, &self.sheet(i), rows, cols);
-            } else if k.mentions_sheets(i) {
-                k = k.remap_rules(i, &self.sheet(i), rows, cols);
+                k.remap(&self.sheet(i), rows, cols);
+            } else if k.mentions_sheets() {
+                k.remap_rules(&self.sheet(i), rows, cols);
             }
         }
         k
@@ -194,8 +196,6 @@ impl BookRemap {
 pub(crate) struct SheetRemap<'a> {
     book: &'a BookRemap,
     i: usize,
-    /// Parses the sheet's formulas; made for the first one.
-    ctx: OnceCell<ParseCtx>,
 }
 
 impl SheetRemap<'_> {
@@ -380,11 +380,7 @@ impl AxisRemap for SheetRemap<'_> {
         if still && (d_row, d_col) == (0, 0) && !text.contains('!') {
             return FormulaEdit::Same;
         }
-        let ctx = self.ctx.get_or_init(|| ParseCtx {
-            sheet: SheetId(self.i as u32),
-            sheet_names: self.book.names.clone(),
-        });
-        let Ok(e) = vg_formula::parse(text, ctx) else {
+        let Ok(e) = vg_formula::parse(text, &self.book.ctx) else {
             return FormulaEdit::Unsupported;
         };
         let mut changed = false;
@@ -402,7 +398,8 @@ impl AxisRemap for SheetRemap<'_> {
         match self.walk(&e, &mut changed) {
             None => FormulaEdit::Unsupported,
             Some(_) if !changed => FormulaEdit::Same,
-            Some(n) => FormulaEdit::Changed(vg_formula::print(&n)),
+            // Printing leaves out the prefixes files put on newer functions.
+            Some(n) => FormulaEdit::Changed(vg_xlsx::file_formula(&vg_formula::print(&n))),
         }
     }
 }
@@ -564,6 +561,28 @@ mod tests {
         assert_eq!(edit(&b, 2, "\"A!A1\"=A1"), FormulaEdit::Same);
         // 3D references stay, as Excel's do.
         assert_eq!(edit(&b, 2, "SUM('A:C'!A5)"), FormulaEdit::Same);
+    }
+
+    #[test]
+    fn rewritten_formulas_keep_the_prefixes_files_use() {
+        let b = rows_book(&map(|m| m.insert(0, 1)));
+        for (f, want) in [
+            ("_xlfn.IFS(A!$A$5>1,TRUE)", "_xlfn.IFS(A!$A$6>1,TRUE)"),
+            (
+                "SUM(_xlfn._xlws.FILTER(A!A1:A3,A!A1:A3>1))",
+                "SUM(_xlfn._xlws.FILTER(A!A2:A4,A!A2:A4>1))",
+            ),
+            (
+                "_xlfn.LET(_xlpm.x,A!A1,_xlpm.x>1)",
+                "_xlfn.LET(_xlpm.x,A!A2,_xlpm.x>1)",
+            ),
+            // A function this version does not know.
+            ("_xlfn.NEWER(A!A1)", "_xlfn.NEWER(A!A2)"),
+            ("\"IFS(\"&A!A1", "\"IFS(\"&A!A2"),
+        ] {
+            assert_eq!(changed(&b, 2, f), want);
+        }
+        assert_eq!(changed(&b, 0, "_xlfn.XOR(A1,B1)"), "_xlfn.XOR(A2,B2)");
     }
 
     #[test]

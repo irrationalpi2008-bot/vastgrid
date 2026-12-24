@@ -11,7 +11,7 @@
 //! rule in an `x14:id`, and the extended rule with that id. The halves are kept or dropped
 //! together.
 use crate::anchored::{edit_formula, reanchor, Mapper};
-use crate::keep::{AxisRemap, KeptValidation, Rect};
+use crate::keep::{is_name, AxisRemap, KeptValidation, Rect, MAX_ATTRS};
 use crate::util::{parse_sqref, push_xml_attr, push_xml_text};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, ResolveResult};
@@ -283,17 +283,36 @@ fn spec(name: &str) -> Option<Spec> {
     })
 }
 
+/// Removes nested `extLst`s, noting in `cut` that one held something.
+fn cut_ext_lst(n: &mut Node, cut: &mut bool) {
+    n.kids.retain(|k| {
+        let ext = &*k.name == "extLst";
+        *cut |= ext && !k.kids.is_empty();
+        !ext
+    });
+}
+
+/// Keeps the attributes called one of `known`, noting in `cut` that there were others.
+fn cut_attrs(n: &mut Node, known: &[&str], cut: &mut bool) {
+    let all = n.attrs.len();
+    n.attrs.retain(|(k, _)| known.contains(&&**k));
+    *cut |= n.attrs.len() < all;
+}
+
 /// Checks `n` (and what is below) against the schema, leaving out attributes it does not know and
-/// nested `extLst`s. False when an element does not belong where it is.
-fn conform(n: &mut Node) -> bool {
+/// nested `extLst`s (then `cut` is set). False when an element does not belong where it is.
+fn conform(n: &mut Node, cut: &mut bool) -> bool {
     match n.ns {
         // Formats are written like those of styles.xml: main namespace only, no text.
         Ns::Main => {
-            n.kids.retain(|k| &*k.name != "extLst");
-            n.text.is_empty() && n.kids.iter_mut().all(|k| k.ns == Ns::Main && conform(k))
+            cut_ext_lst(n, cut);
+            n.text.is_empty()
+                && n.kids
+                    .iter_mut()
+                    .all(|k| k.ns == Ns::Main && conform(k, cut))
         }
         Ns::Xm => {
-            n.attrs.clear();
+            cut_attrs(n, &[], cut);
             &*n.name == "f" && n.kids.is_empty() && !n.text.trim().is_empty()
         }
         Ns::Other => false,
@@ -301,8 +320,8 @@ fn conform(n: &mut Node) -> bool {
             let Some((attrs, kids)) = spec(&n.name) else {
                 return false;
             };
-            n.attrs.retain(|(k, _)| attrs.contains(&&**k));
-            n.kids.retain(|k| &*k.name != "extLst");
+            cut_attrs(n, attrs, cut);
+            cut_ext_lst(n, cut);
             if !n.text.is_empty() {
                 return false;
             }
@@ -332,14 +351,15 @@ fn conform(n: &mut Node) -> bool {
                 "cfIcon" => n.attr("iconSet").is_some() && n.attr("iconId").is_some(),
                 _ => true,
             };
-            complete && n.kids.iter_mut().all(conform)
+            complete && n.kids.iter_mut().all(|k| conform(k, cut))
         }
     }
 }
 
 impl ExtRule {
-    fn new(mut node: Node) -> Option<ExtRule> {
-        if !conform(&mut node) {
+    /// `cut` is set when a setting of the rule is left out.
+    fn new(mut node: Node, cut: &mut bool) -> Option<ExtRule> {
+        if !conform(&mut node, cut) {
             return None;
         }
         if node
@@ -348,7 +368,10 @@ impl ExtRule {
         {
             return None;
         }
-        node.attrs.retain(|(k, v)| &**k != "id" || is_guid(v));
+        if node.attr("id").is_some_and(|i| !is_guid(i)) {
+            node.attrs.retain(|(k, _)| &**k != "id");
+            *cut = true;
+        }
         // Neither a rule of its own nor the other half of one.
         if node.attr("priority").is_none() && node.attr("id").is_none() {
             return None;
@@ -533,12 +556,19 @@ pub(crate) fn strip_links(cf: &[u8], keep: &FxHashSet<String>) -> Vec<u8> {
 /// Namespace declarations in scope, inner ones last.
 pub(crate) type Scope = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// Most namespace declarations in scope that are followed.
+const MAX_SCOPE: usize = 128;
+
 /// Adds the declarations of `e` to `scope`.
 pub(crate) fn declare(scope: &mut Scope, e: &BytesStart<'_>) {
     for a in e.attributes().with_checks(false).flatten() {
         let k = a.key.as_ref();
         if k == b"xmlns" || k.starts_with(b"xmlns:") {
             scope.retain(|(o, _)| o != k);
+            // Far more than any writer declares; each one is searched for every name.
+            if scope.len() >= MAX_SCOPE {
+                return;
+            }
             scope.push((k.to_vec(), a.value.to_vec()));
         }
     }
@@ -547,7 +577,8 @@ pub(crate) fn declare(scope: &mut Scope, e: &BytesStart<'_>) {
 /// Copies one element of the sheet with everything below it, as it is written in the file.
 pub(crate) struct ExtCapture {
     out: Vec<u8>,
-    stack: Vec<Vec<u8>>,
+    /// Names of the open elements, and how many namespaces each declares.
+    stack: Vec<(Vec<u8>, usize)>,
     overflow: bool,
 }
 
@@ -578,6 +609,26 @@ impl ExtCapture {
     /// Feeds the next event (the first is the element's start or empty tag).
     pub fn feed(&mut self, ev: &Event<'_>) -> crate::keep::Capture {
         use crate::keep::Capture;
+        // More attributes on an element, or namespaces in scope, than any rule has: both are searched
+        // over and over, so the block is given up like one that is too large.
+        if let Event::Start(e) | Event::Empty(e) = ev {
+            let (mut attrs, mut spaces) = (0, 0);
+            for a in e.attributes().with_checks(false).flatten() {
+                attrs += 1;
+                spaces += usize::from(a.key.as_ref().starts_with(b"xmlns"));
+            }
+            let open: usize = self.stack.iter().map(|s| s.1).sum();
+            if attrs > MAX_ATTRS || open + spaces > MAX_SCOPE {
+                self.overflow = true;
+                self.out = Vec::new();
+            }
+            if let Event::Start(e) = ev {
+                if self.stack.len() >= MAX_DEPTH {
+                    return Capture::Abort;
+                }
+                self.stack.push((e.name().as_ref().to_vec(), spaces));
+            }
+        }
         let mut push = |parts: &[&[u8]]| {
             if !self.overflow {
                 parts.iter().for_each(|p| self.out.extend_from_slice(p));
@@ -589,16 +640,10 @@ impl ExtCapture {
         };
         match ev {
             Event::Eof => return Capture::Abort,
-            Event::Start(e) => {
-                if self.stack.len() >= MAX_DEPTH {
-                    return Capture::Abort;
-                }
-                push(&[b"<", e, b">"]);
-                self.stack.push(e.name().as_ref().to_vec());
-            }
+            Event::Start(e) => push(&[b"<", e, b">"]),
             Event::Empty(e) => push(&[b"<", e, b"/>"]),
             Event::End(e) => {
-                if self.stack.last().map(Vec::as_slice) != Some(e.name().as_ref()) {
+                if self.stack.last().map(|s| s.0.as_slice()) != Some(e.name().as_ref()) {
                     return Capture::Abort;
                 }
                 self.stack.pop();
@@ -635,6 +680,8 @@ pub(crate) struct ExtRules {
     pub validations: Vec<KeptValidation>,
     /// Something in it could not be kept.
     pub lost: bool,
+    /// Settings of rules and validations that are kept were left out.
+    pub cut: bool,
 }
 
 /// Reads the output of [`ExtCapture::finish`].
@@ -687,9 +734,9 @@ fn parse_into(raw: &[u8], out: &mut ExtRules) -> Option<()> {
         let mut left = MAX_NODES;
         let node = read_node(&mut r, ns, e.clone().into_owned(), empty, 0, &mut left)?;
         if node.is(Ns::X14, "conditionalFormatting") {
-            out.lost |= !ext_format(node, &mut out.formats);
+            out.lost |= !ext_format(node, &mut out.formats, &mut out.cut);
         } else if node.is(Ns::X14, "dataValidation") {
-            match ext_validation(node) {
+            match ext_validation(node, &mut out.cut) {
                 Some(v) => out.validations.push(v),
                 None => out.lost = true,
             }
@@ -712,6 +759,8 @@ fn read_node(
         return None;
     }
     let mut attrs: Vec<(Box<str>, String)> = Vec::new();
+    // Names XML does not allow belong to no schema.
+    let mut valid = is_name(e.local_name().as_ref());
     for a in e.attributes().with_checks(false) {
         let a = a.ok()?;
         let k = std::str::from_utf8(a.key.as_ref()).ok()?;
@@ -722,10 +771,11 @@ fn read_node(
         if !xml_chars(&v) {
             return None;
         }
+        valid &= is_name(k.as_bytes());
         attrs.push((k.into(), v.into_owned()));
     }
     let mut n = Node {
-        ns,
+        ns: if valid { ns } else { Ns::Other },
         name: std::str::from_utf8(e.local_name().as_ref()).ok()?.into(),
         attrs,
         kids: Vec::new(),
@@ -777,19 +827,21 @@ fn take_ranges(n: &mut Node) -> Vec<Rect> {
 }
 
 /// Adds the format; false when some of it (or all) could not be kept.
-fn ext_format(mut n: Node, out: &mut Vec<KeptExtFormat>) -> bool {
+fn ext_format(mut n: Node, out: &mut Vec<KeptExtFormat>, cut: &mut bool) -> bool {
     let ranges = take_ranges(&mut n);
     if ranges.is_empty() {
         return false;
     }
     let pivot = matches!(n.attr("pivot"), Some("1" | "true"));
+    cut_attrs(&mut n, &["pivot"], cut);
+    cut_ext_lst(&mut n, cut);
     let mut whole = true;
     let mut rules = Vec::new();
     for k in std::mem::take(&mut n.kids) {
-        if &*k.name == "extLst" {
-            continue;
-        }
-        let rule = k.is(Ns::X14, "cfRule").then(|| ExtRule::new(k)).flatten();
+        let rule = k
+            .is(Ns::X14, "cfRule")
+            .then(|| ExtRule::new(k, cut))
+            .flatten();
         match rule {
             Some(r) => rules.push(r),
             None => whole = false,
@@ -806,17 +858,15 @@ fn ext_format(mut n: Node, out: &mut Vec<KeptExtFormat>) -> bool {
 }
 
 /// The validation in the form of the plain ones: `<formula1>text</formula1>` as its content.
-fn ext_validation(mut n: Node) -> Option<KeptValidation> {
+fn ext_validation(mut n: Node, cut: &mut bool) -> Option<KeptValidation> {
     let ranges = take_ranges(&mut n);
     if ranges.is_empty() {
         return None;
     }
+    cut_attrs(&mut n, VALIDATION, cut);
+    cut_ext_lst(&mut n, cut);
     let mut body = Vec::new();
-    let mut next = 1;
-    for k in &n.kids {
-        if &*k.name == "extLst" {
-            continue;
-        }
+    for (next, k) in (1..).zip(&n.kids) {
         let name = format!("formula{next}");
         let [f] = k.kids.as_slice() else {
             return None;
@@ -827,14 +877,12 @@ fn ext_validation(mut n: Node) -> Option<KeptValidation> {
         body.extend_from_slice(format!("<{name}>").as_bytes());
         push_xml_text(&mut body, &f.text);
         body.extend_from_slice(format!("</{name}>").as_bytes());
-        next += 1;
     }
     Some(KeptValidation {
         ranges,
         attrs: n
             .attrs
             .into_iter()
-            .filter(|(k, _)| VALIDATION.contains(&&**k))
             .map(|(k, v)| (k.into_string(), v))
             .collect(),
         body: Arc::from(body),
@@ -882,7 +930,8 @@ mod tests {
         let r = cf(&format!(
             r#"<x:cfRule type="expression" priority="1" id="{ID}" odd="1" m:p="2"><m:f>A1&gt;1</m:f><x:dxf><font><b/></font></x:dxf><x:extLst><x:ext/></x:extLst></x:cfRule>"#
         ));
-        assert!(!r.lost);
+        // The odd attribute and the nested extension are left out, the rule stays.
+        assert!(!r.lost && r.cut);
         let w = written(&r);
         assert!(
             w.contains(&format!(
@@ -907,6 +956,9 @@ mod tests {
             r#"<x:cfRule type="dataBar"/>"#,
             r#"<x:cfRule type="dataBar" id="7"/>"#,
             r#"<x:cfRule type="expression" priority="x"><m:f>1</m:f></x:cfRule>"#,
+            // Names XML does not allow.
+            r#"<x:cfRule type="expression" priority="1"><x:dxf><font><b a<b="1"/></font></x:dxf></x:cfRule>"#,
+            r#"<x:cfRule type="expression" priority="1"><x:dxf><font><b 1a="1"/></font></x:dxf></x:cfRule>"#,
             // A character XML does not allow, an unknown entity.
             r#"<x:cfRule type="expression" priority="1"><m:f>"&#1;"</m:f></x:cfRule>"#,
             r#"<x:cfRule type="expression" priority="1" text="&nope;"><m:f>1</m:f></x:cfRule>"#,
@@ -955,7 +1007,7 @@ mod tests {
         let r = dv(
             "<x:formula1><m:f>S!A1&amp;1</m:f></x:formula1><x:formula2><m:f>2</m:f></x:formula2>",
         );
-        assert!(!r.lost);
+        assert!(!r.lost && r.cut);
         assert!(written(&r).contains(
             r#"<x14:dataValidation type="whole"><x14:formula1><xm:f>S!A1&amp;1</xm:f></x14:formula1><x14:formula2><xm:f>2</xm:f></x14:formula2><xm:sqref>A1</xm:sqref></x14:dataValidation>"#
         ));

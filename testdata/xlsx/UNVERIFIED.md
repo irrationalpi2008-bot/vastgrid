@@ -68,7 +68,7 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
 - unverified: a 3D reference in such a formula stays as it is when one of its sheets is edited, as in
   a cell formula.
 - unverified: an extended (x14) conditional format is written with the prefixes `x14` and `xm`, without
-  its nested `extLst` and revision ids (`xr:uid`), in the `<extLst>` of the worksheet; an extended rule
+  its revision ids (`xr:uid`) and, reported, settings this version does not know and nested `extLst`s, in the `<extLst>` of the worksheet; an extended rule
   without a priority is taken for the other half of the plain data bar that names its `id`, and the
   two are kept or dropped together.
 - not Excel behaviour (vastgrid policy): in an export of a sorted or filtered view, comments below the

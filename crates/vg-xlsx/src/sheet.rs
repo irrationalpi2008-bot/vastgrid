@@ -1620,6 +1620,11 @@ impl<'a> Parser<'a> {
                 if r.lost {
                     self.feature(self.ext_kind);
                 }
+                if r.cut {
+                    self.feature(
+                        "some settings of extended rules (this version does not know them)",
+                    );
+                }
             }
             _ => self.feature(self.ext_kind),
         }

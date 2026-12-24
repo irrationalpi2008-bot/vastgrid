@@ -94,6 +94,13 @@ pub use writer::{
 };
 pub use x14::KeptExtFormat;
 
+/// A formula as files store it: functions newer than Excel 2007 and LET/LAMBDA parameters get the
+/// prefixes (`_xlfn.`, `_xlfn._xlws.`, `_xlpm.`) that parsing and printing a formula takes off.
+/// Prefixes that are there already stay.
+pub fn file_formula(text: &str) -> String {
+    shift::restore_xlfn(text)
+}
+
 /// Whether two ranges share a cell.
 pub(crate) fn tables_overlap(a: vg_core::CellRange, b: vg_core::CellRange) -> bool {
     a.r0 <= b.r1 && b.r0 <= a.r1 && a.c0 <= b.c1 && b.c0 <= a.c1

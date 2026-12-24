@@ -184,8 +184,38 @@ impl KeptSheet {
         }
     }
 
-    /// Whether a formula of a conditional format or validation may name a sheet.
-    fn mentions_sheets(&self) -> bool {
+    /// Moves what is on the sheet: [`KeptParts::remap_sheet`] in place, for a caller that moves
+    /// many sheets.
+    pub fn remap(&mut self, m: &dyn AxisRemap, rows: u32, cols: u32) {
+        self.comments = self.comments.as_ref().and_then(|c| c.remap(m, rows, cols));
+        self.remap_rules(m, rows, cols);
+        self.hyperlinks.retain_mut(|h| {
+            let new = h.range.remap(m).and_then(|r| r.clamp(rows, cols));
+            h.range = new.unwrap_or(h.range);
+            new.is_some()
+        });
+    }
+
+    /// [`KeptParts::remap_rules`] in place.
+    pub fn remap_rules(&mut self, m: &dyn AxisRemap, rows: u32, cols: u32) {
+        self.remap_formats(m, rows, cols);
+        self.remap_validations(m, rows, cols);
+    }
+
+    /// Leaves only the comments (and the charts and pivots, which the caller places) on the
+    /// sheet: its rows are written in another order, which ranges cannot follow.
+    pub fn keep_only_comments(&mut self) {
+        *self = KeptSheet {
+            comments: self.comments.take(),
+            charts: std::mem::take(&mut self.charts),
+            pivots: std::mem::take(&mut self.pivots),
+            ..KeptSheet::default()
+        };
+    }
+
+    /// Whether a formula of a conditional format or validation may name a sheet, so that edits
+    /// elsewhere concern it ([`KeptSheet::remap_rules`]).
+    pub fn mentions_sheets(&self) -> bool {
         // `!`, or a character reference that could stand for one.
         let raw = |b: &[u8]| b.contains(&b'!') || memchr::memmem::find(b, b"&#").is_some();
         self.cond_formats.as_ref().is_some_and(|c| raw(c))
@@ -462,27 +492,6 @@ impl KeptParts {
         crate::anchored::count_elements(cf, b"cfRule") + own
     }
 
-    /// Whether a conditional-format or validation formula of sheet `i` may name a sheet, so that
-    /// edits elsewhere concern it ([`KeptParts::remap_rules`]).
-    pub fn mentions_sheets(&self, i: usize) -> bool {
-        self.sheets.get(i).is_some_and(KeptSheet::mentions_sheets)
-    }
-
-    /// A copy with only the comments of sheet `i` left on it (the charts and pivots, which the
-    /// caller places, stay): its rows are written in another order, which ranges cannot follow.
-    pub fn only_comments(&self, i: usize) -> KeptParts {
-        let mut k = self.clone();
-        if let Some(s) = k.sheets.get_mut(i) {
-            *s = KeptSheet {
-                comments: s.comments.take(),
-                charts: std::mem::take(&mut s.charts),
-                pivots: std::mem::take(&mut s.pivots),
-                ..KeptSheet::default()
-            };
-        }
-        k
-    }
-
     /// A copy with nothing carried over for the sheets for which `drop(index)` is true: no
     /// comments, conditional formats, validations or hyperlinks (a sheet saved in several
     /// worksheets, whose cell addresses no longer match the file's).
@@ -548,20 +557,9 @@ impl KeptParts {
     /// conditional formats are dropped whole.
     pub fn remap_sheet(&self, i: usize, m: &dyn AxisRemap, rows: u32, cols: u32) -> KeptParts {
         let mut k = self.clone();
-        let Some(s) = k.sheets.get_mut(i) else {
-            return k;
-        };
-        let go = |r: Rect| r.remap(m).and_then(|r| r.clamp(rows, cols));
-        s.comments = s.comments.as_ref().and_then(|c| c.remap(m, rows, cols));
-        s.remap_formats(m, rows, cols);
-        s.remap_validations(m, rows, cols);
-        s.hyperlinks = std::mem::take(&mut s.hyperlinks)
-            .into_iter()
-            .filter_map(|mut h| {
-                h.range = go(h.range)?;
-                Some(h)
-            })
-            .collect();
+        if let Some(s) = k.sheets.get_mut(i) {
+            s.remap(m, rows, cols);
+        }
         k
     }
 
@@ -571,8 +569,7 @@ impl KeptParts {
     pub fn remap_rules(&self, i: usize, m: &dyn AxisRemap, rows: u32, cols: u32) -> KeptParts {
         let mut k = self.clone();
         if let Some(s) = k.sheets.get_mut(i) {
-            s.remap_formats(m, rows, cols);
-            s.remap_validations(m, rows, cols);
+            s.remap_rules(m, rows, cols);
         }
         k
     }
@@ -616,6 +613,19 @@ pub(crate) const MAX_KEPT_TOTAL: u64 = 64 << 20;
 
 /// Deepest element nesting a capture follows before it gives up.
 const MAX_CAPTURE_DEPTH: usize = 64;
+
+/// Most attributes of one element that is carried over (the schema's elements have under 30).
+/// It also bounds the search for duplicates.
+pub(crate) const MAX_ATTRS: usize = 128;
+
+/// Whether `n` is a name without a prefix that XML allows, of ASCII characters: every name of
+/// the schemas is.
+pub(crate) fn is_name(n: &[u8]) -> bool {
+    let start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    n.first().is_some_and(|c| start(*c))
+        && n.iter()
+            .all(|c| start(*c) || c.is_ascii_digit() || matches!(c, b'-' | b'.'))
+}
 
 /// Elements that can only be worksheet-level siblings, never part of a conditional format:
 /// meeting one means the capture ran past its element's end.
@@ -809,6 +819,8 @@ pub(crate) struct RawCapture {
     /// Over the limit, or it ended with something no XML may hold: nothing is buffered any more,
     /// only the nesting is followed.
     pub overflow: bool,
+    /// It holds something that cannot be written back.
+    bad: bool,
     /// Inside the extension that names a rule's extended half.
     in_link: bool,
     /// Text of its `<id>` while that is open, then the id.
@@ -825,6 +837,7 @@ impl RawCapture {
             limit,
             stop,
             overflow: false,
+            bad: false,
             in_link: false,
             link_text: None,
             link: None,
@@ -837,9 +850,14 @@ impl RawCapture {
         }
         self.out.push(b'<');
         self.out.extend_from_slice(e.local_name().as_ref());
+        self.bad |= !is_name(e.local_name().as_ref());
         let mut seen: Vec<&[u8]> = Vec::new();
         for a in e.attributes().with_checks(false).flatten() {
             let k = a.key.0;
+            if seen.len() >= MAX_ATTRS {
+                self.bad = true;
+                break;
+            }
             // Twice the same attribute is not well-formed: the first counts.
             if seen.contains(&k) {
                 continue;
@@ -850,14 +868,15 @@ impl RawCapture {
             if (k.contains(&b':') && k != b"xml:space") || k.starts_with(b"xmlns") {
                 continue;
             }
+            self.bad |= k != b"xml:space" && !is_name(k);
             self.out.push(b' ');
             self.out.extend_from_slice(k);
             self.out.extend_from_slice(b"=\"");
             for &b in a.value.iter() {
-                if b == b'"' {
-                    self.out.extend_from_slice(b"&quot;");
-                } else {
-                    self.out.push(b);
+                match b {
+                    b'"' => self.out.extend_from_slice(b"&quot;"),
+                    b'<' => self.out.extend_from_slice(b"&lt;"),
+                    _ => self.out.push(b),
                 }
             }
             self.out.push(b'"');
@@ -898,7 +917,7 @@ impl RawCapture {
     /// Feeds the next event (the first must be the root's start or empty tag).
     pub fn feed(&mut self, ev: &Event<'_>) -> Capture {
         let r = self.feed_inner(ev);
-        let bad = r == Capture::Done && !crate::x14::valid_refs(&self.out);
+        let bad = self.bad || (r == Capture::Done && !crate::x14::valid_refs(&self.out));
         if (self.out.len() > self.limit || bad) && !self.overflow {
             self.overflow = true;
             self.out = Vec::new();
@@ -981,7 +1000,13 @@ impl RawCapture {
                 Capture::More
             }
             Event::Text(t) if self.skip == 0 && !self.overflow => {
-                self.out.extend_from_slice(t.as_ref());
+                // `>` may stand for itself in text, but not after `]]`.
+                for (i, part) in t.split(|b| *b == b'>').enumerate() {
+                    if i > 0 {
+                        self.out.extend_from_slice(b"&gt;");
+                    }
+                    self.out.extend_from_slice(part);
+                }
                 Capture::More
             }
             Event::CData(t) if self.skip == 0 && !self.overflow => {
