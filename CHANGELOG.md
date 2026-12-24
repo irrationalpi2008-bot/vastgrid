@@ -179,6 +179,8 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Saving the same workbook twice as XLSX gives the same compressed sheets again: the bytes (not the
+  contents) could depend on how the compression threads were scheduled.
 - Charts on a CSV plot its numbers: cells that read as numbers (as the grid shows them) were
   plotted as zero.
 - A press on a chart, a window or a menu no longer reaches the cells under it (it changed the
