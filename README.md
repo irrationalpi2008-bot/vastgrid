@@ -150,11 +150,13 @@ refreshed only on request (Data > Edit Links); `GETPIVOTDATA`, `WEBSERVICE`,
 cell comments (legacy notes with their VML drawing, and threaded comments with their persons
 part), conditional formatting (with the `dxf` styles it uses), data validation, hyperlinks, defined
 names and Excel tables. On a sheet where rows or columns were inserted or deleted, comments (and
-the threads and their fallback notes) move with their cells, conditional-format areas follow like
-Excel's and the formulas of their rules are rewritten (and re-anchored when the area's top-left cell was deleted); what cannot follow is dropped and listed in
-the save warning: comments of deleted cells, conditional-format rules whose areas were deleted,
-that refer to another sheet or read a deleted cell, and data validations whose formulas refer to cells. Extended conditional-format rules
-(x14 data-bar/icon-set extras) and notes that hold form controls are not kept. A table keeps its
+the threads and their fallback notes) move with their cells, the areas of conditional formats and
+validations follow like Excel's and their formulas are rewritten (and re-anchored when the area's
+top-left cell was deleted), also when they read a sheet that was edited; what cannot follow is
+dropped and listed in the save warning: comments of deleted cells, and rules and validations whose
+areas, or cells they read, were deleted. Extended (x14) conditional formats and validations are kept
+the same way; other worksheet extensions (sparklines, for example) and notes that hold form controls
+are not. A table keeps its
 name, range, columns, formulas, totals row, filter buttons, filter and sort state, style and column
 formatting (filter settings of a deleted column are dropped, and the save warning says so). Charts
 and pivot tables are kept and follow inserted or deleted rows and columns. Other

@@ -143,6 +143,10 @@ fn dv_ranges(k: &KeptParts, sheet: usize) -> Vec<Vec<Rect>> {
         .collect()
 }
 
+fn dv_body(k: &KeptParts, i: usize) -> String {
+    String::from_utf8(k.sheets[0].validations[i].body.to_vec()).unwrap()
+}
+
 fn link_ranges(k: &KeptParts, sheet: usize) -> Vec<Rect> {
     k.sheets[sheet].hyperlinks.iter().map(|h| h.range).collect()
 }
@@ -217,19 +221,15 @@ fn inserting_rows_moves_grows_and_keeps_them() {
     let mut doc = open_loaded(&src);
     // Two rows above row 3 (index 2): ranges starting below move, ranges across grow.
     doc.insert_rows(SheetId(0), 2, 2).unwrap();
-    let d = doc.dropped_on_save();
-    // Only the validation that reads `$A$1:$A$3` is reported: its formula is not rewritten.
-    assert_eq!(
-        d,
-        ["data validation on A (it refers to cells, and rows or columns were inserted or deleted in the workbook)"]
-    );
+    assert_eq!(doc.dropped_on_save(), Vec::<String>::new());
     let out = dir.path().join("out.xlsx");
     save(&mut doc, &out);
     let k = kept(&out);
     assert_eq!(
         dv_ranges(&k, 0),
-        vec![vec![r("B2:B7"), r("D2")], vec![r("C1:C5")]]
+        vec![vec![r("B2:B7"), r("D2")], vec![r("C1:C5")], vec![r("E1")]]
     );
+    assert_eq!(dv_body(&k, 2), "<formula1>$A$1:$A$5</formula1>");
     // A1 stays, A3 moves to A5, F2:F4 grows to F2:F6.
     assert_eq!(link_ranges(&k, 0), vec![r("A1"), r("A5"), r("F2:F6")]);
 }
@@ -279,13 +279,19 @@ fn deleting_rows_shrinks_and_drops() {
     let k = kept(&out);
     assert_eq!(
         dv_ranges(&k, 0),
-        vec![vec![r("B2:B3")], vec![r("C1")]],
-        "the list over A1:A3 is dropped with a warning"
+        vec![vec![r("B2:B3")], vec![r("C1")], vec![r("E1")]]
     );
+    assert_eq!(dv_body(&k, 2), "<formula1>$A$1:$A$1</formula1>");
     assert_eq!(link_ranges(&k, 0), vec![r("A1"), r("F2")]);
     // Deleting everything a validation covers removes it.
     let mut doc = open_loaded(&src);
     doc.delete_rows(SheetId(0), 0, 3).unwrap();
+    let d = doc.dropped_on_save();
+    assert!(
+        d.iter()
+            .any(|l| l.starts_with("2 of 3 data validations on A (")),
+        "{d:?}"
+    );
     let out = dir.path().join("all.xlsx");
     save(&mut doc, &out);
     let k = kept(&out);
@@ -306,8 +312,9 @@ fn inserting_and_deleting_columns_follow_too() {
     let k = kept(&out);
     assert_eq!(
         dv_ranges(&k, 0),
-        vec![vec![r("C2:C5"), r("E2")], vec![r("D1:D3")]]
+        vec![vec![r("C2:C5"), r("E2")], vec![r("D1:D3")], vec![r("F1")]]
     );
+    assert_eq!(dv_body(&k, 2), "<formula1>$A$1:$A$3</formula1>");
     assert_eq!(link_ranges(&k, 0), vec![r("A1"), r("A3"), r("G2:G4")]);
     // Delete columns C..D (index 2..=3) of the original: C1:C3 goes, D2 goes, B2:B5 stays.
     let mut doc = open_loaded(&src);
@@ -315,7 +322,7 @@ fn inserting_and_deleting_columns_follow_too() {
     let out = dir.path().join("del.xlsx");
     save(&mut doc, &out);
     let k = kept(&out);
-    assert_eq!(dv_ranges(&k, 0), vec![vec![r("B2:B5")]]);
+    assert_eq!(dv_ranges(&k, 0), vec![vec![r("B2:B5")], vec![r("C1")]]);
     assert_eq!(link_ranges(&k, 0), vec![r("A1"), r("A3"), r("D2:D4")]);
 }
 

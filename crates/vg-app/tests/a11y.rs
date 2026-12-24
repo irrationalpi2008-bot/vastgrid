@@ -343,6 +343,10 @@ fn merge_with_anchor_scrolled_off_is_still_published() {
         },
         Some(dir),
     );
+    // Rows show while the sheet loads; its merges follow them in the file, so they come later.
+    r.until("the merge to load", |r| {
+        r.cell("A2").is_some_and(|n| n.row_span().is_some())
+    });
     // Anchor on screen: one node, spanning the merge.
     let a2 = r.cell("A2").expect("anchor visible at first");
     assert_eq!(a2.row_span(), Some(149));

@@ -594,15 +594,22 @@ impl Document {
 
     /// Features the file has that this version will drop when saving as XLSX (show before save).
     /// Cell comments, conditional formatting, data validation, hyperlinks and charts are
-    /// carried over. Comments and conditional formats are listed for sheets whose rows or
-    /// columns were inserted or deleted; so are validations that refer to cells (their formulas
-    /// are not rewritten). Validations, hyperlinks and charts otherwise follow the edit; charts
-    /// of the file that an edit removed (all the cells under them or all the cells they plot
-    /// were deleted) are listed with the reason. See also [`Self::dropped_by_last_save`].
+    /// carried over and follow inserted and deleted rows and columns, the formulas of formats
+    /// and validations also those of the other sheets they name. Comments, formats and
+    /// validations an edit removed (their cells, or cells their formulas read, were deleted) are
+    /// listed, and so are charts of the file (all the cells under them or all the cells they
+    /// plot were deleted). See also [`Self::dropped_by_last_save`].
     ///
     /// For an XLSX source this waits until every sheet has finished loading (sheet-level
     /// features are only known then), so call it when the user saves, not while opening.
     pub fn dropped_on_save(&self) -> Vec<String> {
+        self.dropped_on_save_as(SaveScope::WholeSheet)
+    }
+
+    /// [`Self::dropped_on_save`] for a save with `scope`. An export of the current view writes
+    /// the rows of a sorted or filtered sheet in another order: its comments go with their rows,
+    /// the other things tied to its cells are left out and listed.
+    pub fn dropped_on_save_as(&self, scope: SaveScope) -> Vec<String> {
         let mut v = self.dropped.clone();
         // Data a source changed while reading it (CSV text cut to a cell's capacity).
         for sh in self.shared.sheet_list() {
@@ -627,97 +634,25 @@ impl Document {
                 v.push(format!("{l} of table '{}' on {name}", t.name));
             }
         }
+        v.extend(self.not_in_view_export(scope));
         // The reader assumes comments, conditional formats, validations and hyperlinks are
         // carried over. They are tied to cell addresses, so what `save_job` drops is listed here.
         if let Some(book) = &self.xlsx {
             let kept = book.kept_parts();
-            let mut edited = vec![false; kept.sheets.len()];
-            for sh in self.shared.sheet_list() {
-                let i = sh.id.0 as usize;
-                let e = sh
-                    .state
-                    .read()
-                    .is_ok_and(|st| st.data.overlay.structurally_edited());
-                if let Some(slot) = edited.get_mut(i) {
-                    *slot = e;
-                }
-            }
             let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
-            let remaps: Vec<Option<keep_remap::SheetRemap>> = self
+            let moves = self
                 .shared
                 .sheet_list()
                 .iter()
                 .map(|sh| {
-                    let st = sh.state.read().ok()?;
-                    keep_remap::remap_of(&st, sh.id, &names)
+                    sh.state
+                        .read()
+                        .map(|st| keep_remap::SheetMoves::of(&st, scope))
+                        .unwrap_or_default()
                 })
                 .collect();
-            let left = keep_remap::adjust_kept((*kept).clone(), &edited, &remaps, &names);
-            let any_edited = edited.iter().any(|e| *e);
-            let ref_ok = kept.without_reference_validations(any_edited, &edited);
-            // `what` for all of a kind lost, `K of N what` for some.
-            let lost = |gone: usize, all: usize, name: &str, all_of: &str, some_of: &str| {
-                if gone >= all {
-                    format!("{all_of} on {name}")
-                } else {
-                    format!("{gone} of {all} {some_of} on {name}")
-                }
-            };
-            for (i, m) in self.meta.iter().enumerate().take(kept.sheets.len()) {
-                let name = m.name.as_str();
-                let (all, now) = (kept.comment_count(i), left.comment_count(i));
-                if now < all {
-                    let why = if edited[i] {
-                        "their cells were deleted, or rows or columns moved where they \
-                         could not be followed"
-                    } else {
-                        "rows or columns were inserted or deleted"
-                    };
-                    let what = lost(all - now, all, name, "comments", "comments");
-                    v.push(format!("{what} ({why})"));
-                }
-                let threaded = |k: &vg_xlsx::KeptParts| {
-                    k.sheets[i]
-                        .comments
-                        .as_ref()
-                        .is_some_and(|c| c.threaded.is_some())
-                };
-                if threaded(&kept) && !threaded(&left) && now > 0 {
-                    v.push(format!(
-                        "threaded comments on {name} (all of its threads were deleted)"
-                    ));
-                }
-                if kept.sheets[i].validations.len() > ref_ok.sheets[i].validations.len() {
-                    v.push(format!(
-                        "data validation on {name} (it refers to cells, and rows or columns \
-                         were inserted or deleted in the workbook)"
-                    ));
-                }
-                let (all, now) = (
-                    kept.cond_format_rule_count(i),
-                    left.cond_format_rule_count(i),
-                );
-                if now < all {
-                    let why = if edited[i] {
-                        "their areas or the cells they refer to were deleted, or they \
-                         refer to another sheet"
-                    } else if all - now == 1 {
-                        "it refers to another sheet, and rows or columns were inserted or \
-                         deleted in the workbook"
-                    } else {
-                        "they refer to another sheet, and rows or columns were inserted or \
-                         deleted in the workbook"
-                    };
-                    let what = lost(
-                        all - now,
-                        all,
-                        name,
-                        "conditional formatting",
-                        "conditional formatting rules",
-                    );
-                    v.push(format!("{what} ({why})"));
-                }
-            }
+            let remap = keep_remap::BookRemap::new(moves, &names);
+            v.extend(remap.losses(&kept, &remap.adjust(&kept)));
         }
         // Sheets that stopped loading short of their file lose the missing rows on save,
         // whether or not the source's own warnings say so.
@@ -736,6 +671,22 @@ impl Document {
             }
         }
         v
+    }
+
+    /// What an export of the current view leaves out whatever the view is.
+    fn not_in_view_export(&self, scope: SaveScope) -> Vec<String> {
+        if scope == SaveScope::WholeSheet {
+            return Vec::new();
+        }
+        [
+            ("charts", self.charts.list.is_empty()),
+            ("pivot tables", self.pivots.list.is_empty()),
+            ("Excel tables", self.tables.is_empty()),
+        ]
+        .into_iter()
+        .filter(|(_, none)| !none)
+        .map(|(what, _)| format!("{what} (they are not part of an exported view)"))
+        .collect()
     }
 
     /// XLSX saves above 1,048,576 rows: true (the default) = continue in extra sheets
@@ -2021,7 +1972,8 @@ impl Document {
         if let Ok(mut l) = lost_slot.lock() {
             l.clear();
         }
-        let pre_dropped = self.dropped.clone();
+        let mut pre_dropped = self.dropped.clone();
+        pre_dropped.extend(self.not_in_view_export(scope));
         let chart_set = self.charts.clone();
         let pivot_set = self.pivots.clone();
         let mut lost_charts = self.lost_charts();
@@ -2029,7 +1981,7 @@ impl Document {
         let links_ready = self.source_formulas_ready();
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
-            save_job(
+            let moved_lost = save_job(
                 &shared,
                 ctl,
                 &out,
@@ -2057,6 +2009,7 @@ impl Document {
                 if let Some(b) = &xlsx {
                     lost.extend(WorkbookSource::dropped_on_save(&**b));
                 }
+                lost.extend(moved_lost);
                 if let Ok(mut l) = lost_slot.lock() {
                     *l = lost;
                 }
@@ -2776,6 +2729,7 @@ fn charts_for_save(set: &charts::ChartSet, names: &[String], headers: &[bool]) -
     out
 }
 
+/// Writes the file; what an XLSX save left out of what the file's sheets carry over.
 #[allow(clippy::too_many_arguments)]
 fn save_job(
     shared: &Arc<DocShared>,
@@ -2798,7 +2752,7 @@ fn save_job(
     links_ready: bool,
     charts: &charts::ChartSet,
     pivots: &pivots::PivotSet,
-) -> vg_core::Result<()> {
+) -> vg_core::Result<Vec<String>> {
     // A whole-sheet save of a file that is still indexing waits for the rest of its rows
     // (the feeds read the row count once; writing early would truncate the file).
     if scope == SaveScope::WholeSheet {
@@ -2848,11 +2802,8 @@ fn save_job(
     out_styles.styles.live = Some(Arc::new(shared::LiveStyles(shared.clone())));
     let sheets = shared.sheet_list();
     let mut parts = Vec::new();
-    // Per sheet: rows or columns were inserted/deleted, so addresses of the file moved.
-    let mut moved = Vec::new();
-    // Per sheet: where the file's rows and columns went (edited sheets only), to move the
-    // validations and hyperlinks.
-    let mut remaps: Vec<Option<keep_remap::SheetRemap>> = Vec::new();
+    // Per sheet: where the file's rows and columns went, to move what is tied to them.
+    let mut moves = Vec::new();
     for s in &sheets {
         if csv_sheet.is_some_and(|c| c != s.id) {
             continue;
@@ -2861,9 +2812,7 @@ fn save_job(
             .state
             .read()
             .map_err(|_| CoreError::Unsupported("poisoned".into()))?;
-        let edited = st.data.overlay.structurally_edited();
-        moved.push(edited);
-        remaps.push(keep_remap::remap_of(&st, s.id, names));
+        moves.push(keep_remap::SheetMoves::of(&st, scope));
         let order = match (scope, &st.view) {
             (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
             _ => feed::Order::All,
@@ -2889,17 +2838,22 @@ fn save_job(
         parts.push((s.id, st.data.clone(), order, st.blocks.clone()));
     }
     // Comments (threaded ones too), conditional formats, data validations and hyperlinks are tied
-    // to cell addresses: carried over only for a whole-sheet save. On sheets whose rows or
-    // columns moved they follow the move; what cannot (rules that refer to other sheets or to
-    // deleted cells, validation formulas) is dropped and listed by `dropped_on_save`.
-    let kept = match (format, xlsx, scope) {
-        (SaveFormat::Xlsx, Some(book), SaveScope::WholeSheet) => Some(keep_remap::adjust_kept(
-            (*book.kept_parts()).clone(),
-            &moved,
-            &remaps,
-            names,
-        )),
-        _ => None,
+    // to cell addresses: they follow rows and columns that moved, and comments the rows of an
+    // exported view. What cannot follow is dropped and listed by `dropped_on_save_as`.
+    let (kept, lost) = match (format, xlsx) {
+        (SaveFormat::Xlsx, Some(book)) => {
+            let file = book.kept_parts();
+            let remap = keep_remap::BookRemap::new(moves, names);
+            let mut kept = remap.adjust(&file);
+            let lost = remap.losses(&file, &kept);
+            // Charts and pivot tables are not part of a view's export.
+            for s in &mut kept.sheets {
+                s.charts.clear();
+                s.pivots.clear();
+            }
+            (Some(kept), lost)
+        }
+        _ => (None, Vec::new()),
     };
     // Charts: the document's list, at the places they are now (a whole-workbook XLSX save).
     // It replaces the file's charts on every sheet, also when it is empty: charts the user
@@ -3031,7 +2985,8 @@ fn save_job(
             };
             backend.write_xlsx(out, &book, ctl.cancel_token(), &progress)
         }
-    }
+    }?;
+    Ok(lost)
 }
 
 /// What `Document::split_on_save` says about a sheet that is split; the app tells these

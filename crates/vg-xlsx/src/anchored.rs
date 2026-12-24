@@ -10,6 +10,7 @@ use crate::keep::{has_references, AxisRemap, FormulaEdit, Rect};
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
+use rustc_hash::FxHashSet;
 
 /// Where a rectangle of the opened file is now; `None` when it is gone.
 pub(crate) type Mapper<'a> = &'a dyn Fn(Rect) -> Option<Rect>;
@@ -320,6 +321,18 @@ struct Rule {
     formula: Option<String>,
 }
 
+impl Rule {
+    /// The id of the extended rule that goes with this one (see [`crate::x14`]).
+    fn link(&self) -> Option<String> {
+        self.events.windows(2).find_map(|w| match w {
+            [Event::Start(e), Event::Text(t)] if e.name().as_ref() == b"x14:id" => {
+                Some(String::from_utf8_lossy(t).into_owned())
+            }
+            _ => None,
+        })
+    }
+}
+
 /// Smallest `x` in `lo..=hi` for which `ok(x)` holds (`ok` is false up to a point and true from
 /// there on; it holds at `hi`).
 fn first_true(lo: u32, hi: u32, ok: impl Fn(u32) -> bool) -> u32 {
@@ -339,7 +352,7 @@ fn first_true(lo: u32, hi: u32, ok: impl Fn(u32) -> bool) -> u32 {
 /// rows or columns at the start of the area are deleted the area's new top-left cell is an old
 /// cell further down or to the right: how far from the old anchor, as (rows, columns). `None`
 /// when no range survives.
-fn reanchor(old: &[Rect], m: &dyn AxisRemap, map: Mapper<'_>) -> Option<(i64, i64)> {
+pub(crate) fn reanchor(old: &[Rect], m: &dyn AxisRemap, map: Mapper<'_>) -> Option<(i64, i64)> {
     let first = old.first()?;
     let k = old.iter().find(|r| map(**r).is_some())?;
     let r = first_true(k.r0, k.r1, |x| m.rows(k.r0, x).is_some());
@@ -351,7 +364,7 @@ fn reanchor(old: &[Rect], m: &dyn AxisRemap, map: Mapper<'_>) -> Option<(i64, i6
 }
 
 /// Text of a formula after the edit; `None` when it must go (the rule with it).
-fn edit_formula(text: &str, shift: (i64, i64), m: &dyn AxisRemap) -> Option<String> {
+pub(crate) fn edit_formula(text: &str, shift: (i64, i64), m: &dyn AxisRemap) -> Option<String> {
     let probe = format!("<f>{}</f>", escape(text));
     if !has_references(probe.as_bytes()) {
         return Some(text.to_string());
@@ -363,14 +376,82 @@ fn edit_formula(text: &str, shift: (i64, i64), m: &dyn AxisRemap) -> Option<Stri
     }
 }
 
+/// The texts of the `<formula1>`, `<formula2>` elements of a validation's content.
+pub(crate) fn formula_texts(body: &[u8]) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut r = Reader::from_reader(body);
+    let mut cur: Option<String> = None;
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(e)) if is_formula(&e) => cur = Some(String::new()),
+            Ok(Event::Text(t)) => {
+                if let (Some(c), Ok(s)) = (cur.as_mut(), t.unescape()) {
+                    c.push_str(&s);
+                }
+            }
+            Ok(Event::End(_)) => v.extend(cur.take()),
+            Ok(Event::Eof) | Err(_) => return v,
+            _ => {}
+        }
+    }
+}
+
+fn is_formula(e: &BytesStart<'_>) -> bool {
+    matches!(e.local_name().as_ref(), b"formula1" | b"formula2")
+}
+
+/// The content of a validation (`<formula1>`, `<formula2>`) with its formulas rewritten by
+/// `m.formula`, untouched when none refers to a cell. `None` when one cannot be rewritten or the
+/// content is not understood: the validation goes.
+pub(crate) fn remap_validation_body(
+    body: &[u8],
+    shift: (i64, i64),
+    m: &dyn AxisRemap,
+) -> Option<Vec<u8>> {
+    if !has_references(body) {
+        return Some(body.to_vec());
+    }
+    let mut r = Reader::from_reader(body);
+    let mut w = Writer::new(Vec::with_capacity(body.len()));
+    let mut formula: Option<String> = None;
+    loop {
+        match r.read_event().ok()? {
+            Event::Eof => break,
+            Event::Start(e) => {
+                if formula.is_some() {
+                    return None;
+                }
+                formula = is_formula(&e).then(String::new);
+                w.write_event(Event::Start(e)).ok()?;
+            }
+            Event::Text(t) => match formula.as_mut() {
+                Some(f) => f.push_str(&t.unescape().ok()?),
+                None => w.write_event(Event::Text(t)).ok()?,
+            },
+            Event::End(e) => {
+                if let Some(f) = formula.take() {
+                    let n = edit_formula(&f, shift, m)?;
+                    w.write_event(Event::Text(BytesText::from_escaped(escape(n.as_str()))))
+                        .ok()?;
+                }
+                w.write_event(Event::End(e)).ok()?;
+            }
+            other => w.write_event(other).ok()?,
+        }
+    }
+    formula.is_none().then(|| w.into_inner())
+}
+
 /// Moves the `<conditionalFormatting>` blocks of a sheet: the `sqref` areas follow `map`, the
 /// formulas of the rules (`<formula>` and `<cfvo type="formula">`) are rewritten by
 /// `m.formula`. A rule whose formulas refer to cells and cannot be rewritten is dropped, a block
-/// without rules or without areas goes. `Some(None)`: nothing is left.
+/// without rules or without areas goes, and so does a rule whose extended half is in `dead`
+/// (see [`crate::x14`]). `Some(None)`: nothing is left.
 pub(crate) fn remap_cond_formats(
     xml: &[u8],
     m: &dyn AxisRemap,
     map: Mapper<'_>,
+    dead: &FxHashSet<String>,
 ) -> Option<Option<Vec<u8>>> {
     let mut r = Reader::from_reader(xml);
     let mut w = Writer::new(Vec::with_capacity(xml.len()));
@@ -452,7 +533,8 @@ pub(crate) fn remap_cond_formats(
                 Event::End(e) if e.local_name().as_ref() == b"cfRule" => {
                     rule.events.push(ev);
                     let done = b.rule.take()?;
-                    if !done.bad {
+                    let orphan = !dead.is_empty() && done.link().is_some_and(|l| dead.contains(&l));
+                    if !done.bad && !orphan {
                         b.rules += 1;
                         b.body.extend(done.events);
                     }

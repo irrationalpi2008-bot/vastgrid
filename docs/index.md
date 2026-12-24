@@ -81,7 +81,11 @@ Done: find and replace, fill, insert/delete rows and columns with reference upda
 arrays and `LET`/`LAMBDA`, formula pivots with `GROUPBY` and `PIVOTBY` (totals, subtotals, sorting,
 filtering, `PERCENTOF`), defined names, Excel tables and structured references, a warning before
 an XLSX save drops unsupported content (comments, threaded comments, conditional formatting,
-data validation and hyperlinks are kept and follow inserted or deleted rows and columns), charts
+data validation and hyperlinks are kept and follow inserted or deleted rows and columns; so are the
+extended rules of newer Excel versions (data bars with borders and axes, custom icon sets, rules and
+lists that read another sheet), and formulas of formats and validations follow edits on every sheet
+they name; a rule whose cells are deleted is removed and counted in the save warning; exporting a
+sorted or filtered view keeps each comment on its row), charts
 (column and bar, clustered and stacked, line, area, pie and scatter charts of an XLSX are kept
 unchanged on save, drawn over the grid from the cells' live values, and follow inserted or deleted
 rows and columns; a chart whose cells or data are all deleted is removed and named in the save
@@ -100,9 +104,6 @@ and column and row headers, the name box, formula bar, sheet tabs and dialogs ar
 the visible cells publish nodes, so a sheet of millions of rows costs no more than a small one.
 
 Still open:
-- Keeping more of an XLSX on save: extended (x14) conditional-format and validation rules,
-  conditional-format and validation formulas that refer to other sheets across row or column
-  edits, comments after a sort or filter export.
 - Rejoining the worksheets of a split save when the file is reopened (each part opens as its own
   sheet); keeping formula references, defined names, comments and conditional formats correct
   across the parts of a split sheet (they are reported and left out today).

@@ -14,6 +14,7 @@ M = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PR = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
+X14 = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
 
 WORKSHEET_ORDER = """sheetPr dimension sheetViews sheetFormatPr cols sheetData sheetCalcPr sheetProtection
 protectedRanges scenarios autoFilter sortState dataConsolidate customSheetViews mergeCells phoneticPr
@@ -100,6 +101,38 @@ def rels_of(z, names, part, problems):
             problems.append(f"{rp}: {rid} targets missing part {tgt}")
         out[rid] = (rel.get("Type"), tgt)
     return out
+
+
+def worksheets(z):
+    """(sheet name, root element) of every worksheet of an open package, in tab order."""
+    nameset = set(z.namelist())
+    wb_part = next(t for (ty, t) in rels_of(z, nameset, "", []).values() if ty and ty.endswith("/officeDocument"))
+    rels = rels_of(z, nameset, wb_part, [])
+    for sh in ET.fromstring(z.read(wb_part)).iter(f"{{{M}}}sheet"):
+        tgt = rels.get(sh.get(f"{{{R}}}id"), (None, None))[1]
+        if tgt in nameset:
+            yield sh.get("name"), ET.fromstring(z.read(tgt))
+
+
+def check_extensions(ws, part, problems):
+    """Worksheet extensions: children in schema order, areas present, and the two halves of an
+    extended data bar name each other."""
+    links = {e.text for e in ws.iter(f"{{{X14}}}id")}
+    halves = set()
+    for cf in ws.iter(f"{{{X14}}}conditionalFormatting"):
+        kids = [local(k.tag) for k in cf]
+        if kids[-1:] != ["sqref"] or not (cf[-1].text or "").strip() or set(kids[:-1]) != {"cfRule"}:
+            problems.append(f"{part}: x14:conditionalFormatting holds {kids}")
+        halves |= {r.get("id") for r in cf if local(r.tag) == "cfRule" and r.get("priority") is None}
+    if links != halves:
+        problems.append(f"{part}: x14:id links {sorted(links)} != extended data bars {sorted(map(str, halves))}")
+    for dvs in ws.iter(f"{{{X14}}}dataValidations"):
+        if dvs.get("count") and int(dvs.get("count")) != len(dvs):
+            problems.append(f"{part}: x14:dataValidations count mismatch")
+        for dv in dvs:
+            kids = [local(k.tag) for k in dv]
+            if kids not in (["sqref"], ["formula1", "sqref"], ["formula1", "formula2", "sqref"]):
+                problems.append(f"{part}: x14:dataValidation holds {kids}")
 
 
 def check(path):
@@ -260,6 +293,7 @@ def check(path):
         for tag in set(singles):
             if singles.count(tag) > 1:
                 problems.append(f"{part}: <{tag}> appears {singles.count(tag)} times")
+        check_extensions(ws, part, problems)
         srels = rels_of(z, nameset, part, problems)
         for el in ws.iter():
             rid = el.get(f"{{{R}}}id")

@@ -118,6 +118,12 @@ fn unique_name(base: &str, taken: &mut FxHashSet<String>) -> String {
     unreachable!("u32 range of suffixes exhausted")
 }
 
+/// The names the writer gives sheets called `names`: valid for Excel and unique.
+pub fn written_sheet_names(names: &[String]) -> Vec<String> {
+    let mut taken = FxHashSet::default();
+    names.iter().map(|n| unique_name(n, &mut taken)).collect()
+}
+
 /// Name for the k-th (k >= 2) continuation sheet of `base`: "Base (k)", cut so that it fits the
 /// 31 characters of a sheet name, and recorded in `taken`. A number whose name another sheet
 /// (or an earlier part) already has is skipped: parts of "Big" next to a sheet "Big (2)" are
@@ -1104,6 +1110,17 @@ impl Writer<'_> {
             }
             self.buf.extend_from_slice(b"</tableParts>");
         }
+        if let Some(k) = kept.as_ref() {
+            let vals: Vec<_> = k
+                .ext_validations
+                .iter()
+                .filter_map(|v| {
+                    let r = self.ranges_in_sheet(v);
+                    (!r.is_empty()).then_some((v, r))
+                })
+                .collect();
+            crate::x14::write_ext_lst(&mut self.buf, &k.ext_formats, &vals);
+        }
         // Pivot tables are only relationships of the sheet; like charts, written for the first
         // part of a sheet (the caller placed them).
         let has_pivots = self.part_no == 1
@@ -1119,18 +1136,25 @@ impl Writer<'_> {
         self.flush()
     }
 
+    /// The cells of a validation that lie inside the sheet being written.
+    fn ranges_in_sheet(&self, v: &crate::KeptValidation) -> Vec<crate::Rect> {
+        let cap = self.cap().min(MAX_ROWS_XLSX) as u32;
+        v.ranges
+            .iter()
+            .filter_map(|r| r.clamp(cap, MAX_COLS_XLSX))
+            .collect()
+    }
+
     /// Writes the kept `<dataValidations>` (ranges cut to the sheet; a validation without a
     /// range left is skipped).
     fn write_validations(&mut self, vals: &[crate::KeptValidation]) {
-        let cap = self.cap().min(MAX_ROWS_XLSX) as u32;
         let items: Vec<(&crate::KeptValidation, String)> = vals
             .iter()
             .filter_map(|v| {
-                let ranges: Vec<String> = v
-                    .ranges
-                    .iter()
-                    .filter_map(|r| r.clamp(cap, MAX_COLS_XLSX))
-                    .map(|r| r.to_a1())
+                let ranges: Vec<String> = self
+                    .ranges_in_sheet(v)
+                    .into_iter()
+                    .map(crate::Rect::to_a1)
                     .collect();
                 (!ranges.is_empty()).then(|| (v, ranges.join(" ")))
             })

@@ -214,20 +214,20 @@ fn deleting_the_commented_row_drops_the_comment_and_says_so() {
 }
 
 #[test]
-fn exporting_a_view_does_not_carry_addresses_over() {
+fn exporting_a_sheet_that_is_not_sorted_or_filtered_keeps_its_addresses() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.xlsx");
     write_source(&src);
     let mut doc = Document::open(&src, noop()).unwrap();
     wait_loaded(&doc, 0);
     wait_loaded(&doc, 1);
-    // An untouched file is copied as it is; an edited one is rewritten, in view order.
+    // An untouched file is copied as it is; an edited one is rewritten.
     doc.set_cell(SheetId(0), 1, 1, "x").unwrap();
     let out = dir.path().join("view.xlsx");
     let id = doc.save(&out, SaveFormat::Xlsx, SaveScope::CurrentView);
     assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
     let k = kept(&out);
-    assert!(!k.has_comments(0) && !k.has_cond_formats(0));
+    assert!(k.has_comments(0) && k.has_cond_formats(0));
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn undoing_a_structural_edit_gives_the_comments_and_formats_back() {
 }
 
 #[test]
-fn a_format_that_mentions_another_sheet_is_dropped_when_that_sheet_moves() {
+fn a_format_that_mentions_another_sheet_follows_it() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.xlsx");
     let cross = CF.replace("<formula>1</formula>", "<formula>A!$B$5&gt;0</formula>");
@@ -303,15 +303,12 @@ fn a_format_that_mentions_another_sheet_is_dropped_when_that_sheet_moves() {
     assert!(doc.dropped_on_save().is_empty());
     doc.insert_rows(SheetId(0), 0, 1).unwrap();
     let d = doc.dropped_on_save();
-    assert!(
-        d.iter()
-            .any(|f| f.starts_with("conditional formatting on B (it refers to another sheet")),
-        "{d:?}"
-    );
+    assert!(d.is_empty(), "{d:?}");
     let out = dir.path().join("out.xlsx");
     save(&mut doc, &out);
     let k = kept(&out);
-    assert!(!k.has_cond_formats(1), "B's format mentions A");
+    let cf = String::from_utf8_lossy(k.sheets[1].cond_formats.as_ref().unwrap()).into_owned();
+    assert!(cf.contains("<formula>A!$B$6&gt;0</formula>"), "{cf}");
     assert!(k.has_comments(1), "B's comments are untouched");
 }
 
