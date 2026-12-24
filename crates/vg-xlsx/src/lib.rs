@@ -33,7 +33,7 @@
 //! part) travel with the legacy comments they shadow.
 //! Charts of the worksheets' drawings are read when the file opens ([`XlsxBook::sheet_charts`])
 //! and written back through [`KeptSheet::charts`]: the file's parts are kept byte for byte and only
-//! the anchors and series formulas of moved charts are rewritten; new charts are generated from
+//! what was moved or edited is rewritten in them; new charts are generated from
 //! their model.
 //! [`XlsxBook::dropped_on_save`] assumes they are carried over and lists only what is lost anyway
 //! (sparklines, rules it cannot read, ...). Extended (x14) conditional formats and validations are
@@ -61,6 +61,8 @@ mod anchored;
 mod book;
 mod budget;
 mod chart;
+mod chart_model;
+mod chart_patch;
 mod datefmt;
 mod external;
 mod keep;
@@ -81,6 +83,7 @@ mod util;
 mod writer;
 mod x14;
 mod xlpm;
+mod xmltree;
 mod zipout;
 
 pub use budget::BudgetStop;

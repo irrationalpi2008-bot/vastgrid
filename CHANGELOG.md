@@ -15,6 +15,19 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   requests and are skipped when their secrets are absent. New guide: `docs/signing.md`.
 
 ### Added
+- Chart editing. Drag a chart to move it, or a handle of the selected one to resize it (Esc
+  cancels); double-click it, or use Insert > Edit Chart… or its context menu, to change its type and
+  stacking, title, axis titles, legend, and the names, categories and values of its series, or to add
+  and remove series. Every change is one undo step. An edited chart of an XLSX is patched in its own
+  XML: only what was changed is rewritten, and what vastgrid does not know (formatting, data labels,
+  extensions) stays; an unedited chart is still written back byte for byte. Changing the type
+  drops what the new type cannot have (label positions, error bars, trend lines of stacked charts).
+- Charts are drawn with the file's series and point colours (theme colours included; the theme part is
+  now kept on save when a sheet has charts), axis titles, the legend on its side, and all plot
+  groups of combination charts (bars and lines, a secondary axis).
+- Charts stay visible while the sheet is sorted or filtered. Rows a filter hides are not plotted
+  unless the chart says so (`plotVisOnly` is 0), and a chart shrinks by the rows hidden under it when it
+  sizes with its cells, as in Excel; under a sort, a chart plots its cells in the order shown.
 - More of an XLSX is kept on save. The extended (x14) conditional formats and data validations of a
   worksheet (data bars with a border, axis or solid fill, custom icon sets, rules and lists that read
   another sheet) are written back, and their areas and formulas follow inserted and deleted rows
@@ -166,6 +179,10 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Charts on a CSV plot its numbers: cells that read as numbers (as the grid shows them) were
+  plotted as zero.
+- A press on a chart, a window or a menu no longer reaches the cells under it (it changed the
+  selection, and could fill or edit cells).
 - Formula bugs found by fuzzing. Some formulas were written back as text with another meaning or
   that no longer parsed: ranges with spaces around the `:` (`A : B` is now the columns `A:B`, as in
   Excel), a name or sheet that ran together with the operand after the `:` (`Foo: Bar!A1`), `(@A1):B2`

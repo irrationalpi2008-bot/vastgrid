@@ -49,8 +49,12 @@ Windows SmartScreen and macOS Gatekeeper prompts, and how to build from source.
   memory until you save, and `Ctrl+Z` undoes them.
 - **Charts:** select the cells to plot with their headings and pick a chart type from the
   Insert menu (column, bar, line, area, pie, scatter). Charts float over the sheet, anchored to
-  its cells, and show the cells' current values; click one to select it and press `Delete` to
-  remove it (`Ctrl+Z` brings it back). Charts of an opened XLSX are shown and saved back.
+  its cells, and show the cells' current values. Drag a chart to move it, or a handle of the
+  selected one to resize it (`Esc` cancels); press `Delete` to remove the selected one. Double-click a
+  chart, or choose Insert > Edit Chart…, to change its type, titles, legend and the ranges of its
+  series (`=Sheet1!$B$2:$B$9`; anything not starting with `=` in a title or name is text). `Ctrl+Z`
+  undoes each of these. While the sheet is filtered, charts plot only the rows shown, unless the file
+  asks for hidden ones too. Charts of an opened XLSX are shown and saved back.
 - **PivotTables:** select the data with its heading row (or one cell of an Excel table, or one cell
   to use the whole sheet) and choose Insert > PivotTable…. In the field list, put fields on rows,
   columns or report filters and tick the ones to summarise, then Create: the summary is computed in the background, even over a multi-gigabyte CSV, and written on
@@ -94,7 +98,10 @@ sorted or filtered view keeps each comment on its row), charts
 (column and bar, clustered and stacked, line, area, pie and scatter charts of an XLSX are kept
 unchanged on save, drawn over the grid from the cells' live values, and follow inserted or deleted
 rows and columns; a chart whose cells or data are all deleted is removed and named in the save
-warning; new charts are inserted from a selection; series of millions of points are folded so a
+warning; new charts are inserted from a selection; charts are moved, resized and edited (type, series
+ranges, titles, legend) with undo, patching only what changed in a file's chart; the file's series
+colours, axis titles, combination charts and secondary axes are drawn, also on sorted and filtered
+sheets; series of millions of points are folded so a
 frame stays within budget), pivot tables (those of an XLSX are kept on save with their caches and
 records, follow inserted or deleted rows and columns, and are removed and named in the save
 warning when an edit cuts through one or through its source's columns; new ones are inserted from
@@ -123,11 +130,12 @@ Still open:
   grouping in the field list, slicers, refresh when the file opens; date labels of ungrouped date
   fields (they show as serial numbers); pivots on a sorted or filtered sheet and on a sheet split
   into several worksheets (they are not saved).
-- Chart editing: moving and resizing with the mouse, changing the type, series, titles and
-  formatting; drawing the file's colours and styles, combination charts (only the first chart
-  type is drawn), axis titles and the remaining chart types (radar, stock, surface and others are
-  kept but shown as a placeholder); charts while the sheet is sorted or filtered (they are hidden);
-  charts on a sheet split into several worksheets (they are not saved).
+- Charts, phase 3: editing formatting (colours, fonts, axis scales, data labels) and building a
+  combination chart from an ordinary one; drawing chart styles, data labels, trend lines, the lines of
+  scatter charts and axis scales set in the file; the remaining chart types (radar, stock, surface and
+  others are kept but shown as a placeholder); inserting a chart on a sorted sheet; rows and columns
+  hidden in the file (vastgrid shows, and plots, them); charts on a sheet split into several
+  worksheets (they are not saved).
 - Code-signed and notarized builds: the release workflow supports them, but they stay off until
   the maintainer adds certificates (see [Code signing](signing.md)).
 
