@@ -10,6 +10,7 @@
 use crate::addr::{CellRange, Col, MAX_COLS_XLSX, MAX_ROWS_XLSX};
 use crate::error::Result;
 use crate::job::Cancel;
+use crate::rowmap::RowMap;
 use crate::value::{Raw, Value};
 use std::sync::Arc;
 
@@ -292,9 +293,31 @@ impl ChartSource {
     }
 }
 
+/// The colour a series is drawn with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SeriesFill {
+    /// Colour [`ChartSeries::color_no`] of the default palette.
+    #[default]
+    Auto,
+    Rgb([u8; 3]),
+    /// Not painted (the invisible base of a waterfall chart); it still takes part in stacking.
+    None,
+}
+
 /// One data series: values, categories (X values for a scatter chart) and a name.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChartSeries {
+    /// The plot group it belongs to: 0 is the chart's own type, `n` is [`Chart::more`]`[n - 1]`.
+    pub group: u16,
+    /// Which series of the opened file's chart this is; `None` for one added since. Editing
+    /// keeps it, so a save knows which part of the file to rewrite.
+    pub file_id: Option<u32>,
+    pub fill: SeriesFill,
+    /// Its number in the palette: kept when a series before it is removed, so that it keeps
+    /// its colour.
+    pub color_no: u16,
+    /// Colours of single points (pie slices, highlighted bars), by point index.
+    pub point_fills: Vec<(u32, [u8; 3])>,
     pub name: Option<ChartSource>,
     /// Category labels, or X values of a scatter chart.
     pub cat: Option<ChartSource>,
@@ -373,16 +396,48 @@ fn span(from: u32, to: Option<(u32, i64)>) -> (u32, u32) {
     }
 }
 
+/// One chart type of a combination chart, with the axes its series are plotted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChartGroup {
+    pub kind: ChartKind,
+    pub grouping: ChartGrouping,
+    /// Plotted against the secondary value axis (on the right).
+    pub secondary: bool,
+}
+
+/// Where the legend sits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LegendPos {
+    #[default]
+    Right,
+    Left,
+    Top,
+    Bottom,
+}
+
 /// A chart on a sheet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chart {
+    /// Type of the first (often the only) plot group.
     pub kind: ChartKind,
+    /// Grouping of the first plot group.
     pub grouping: ChartGrouping,
+    /// The further plot groups of a combination chart (bars and a line, a secondary axis).
+    pub more: Vec<ChartGroup>,
     /// The title (literal text in `cache`, or a cell reference); `None` when it has none.
     pub title: Option<ChartSource>,
+    /// Title of the category axis (the X axis of a scatter chart).
+    pub cat_title: Option<ChartSource>,
+    /// Title of the value axis.
+    pub val_title: Option<ChartSource>,
+    /// Title of the secondary value axis.
+    pub val2_title: Option<ChartSource>,
     pub series: Vec<ChartSeries>,
     pub anchor: ChartAnchor,
     pub legend: bool,
+    pub legend_pos: LegendPos,
+    /// Whether cells in hidden (filtered out) rows are plotted too (`plotVisOnly` is 0).
+    pub plot_hidden: bool,
 }
 
 /// Where rows and columns went after an insert or delete, as spans: the rows `lo..=hi` are now
@@ -403,6 +458,81 @@ pub trait ChartValues: Send + Sync {
     /// one-column range, along the row for a one-row range, row by row otherwise, with their
     /// index in that order. Checks `cancel` regularly.
     fn read(&self, r: &ChartRef, cancel: &Cancel, f: &mut dyn FnMut(u64, &Raw<'_>)) -> Result<()>;
+
+    /// Number of cells of `r` a chart plots while its sheet is sorted or filtered: like
+    /// [`ChartValues::len`], without the rows a filter hides unless `hidden`.
+    fn plotted_len(&self, r: &ChartRef, hidden: bool) -> Option<u64> {
+        let _ = hidden;
+        self.len(r)
+    }
+
+    /// Visits the cells of `r` as a chart plots them: in the order the sheet shows their rows
+    /// (a sort), without the rows a filter hides unless `hidden`. The index counts the plotted
+    /// cells; they may come in any order.
+    fn read_plotted(
+        &self,
+        r: &ChartRef,
+        hidden: bool,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(u64, &Raw<'_>),
+    ) -> Result<()> {
+        let _ = hidden;
+        self.read(r, cancel, f)
+    }
+}
+
+/// Which rows of a sheet a filter leaves on screen. Charts sit on the sheet's own rows: a
+/// hidden row has no height, and a sort moves the cells but not the charts.
+#[derive(Clone, Debug)]
+pub struct ShownRows {
+    /// The rows shown, ascending; `None` when nothing is filtered.
+    shown: Option<RowMap>,
+    /// Rows of the sheet; those past them (blank ones below the data) are always shown.
+    rows: u64,
+}
+
+impl ShownRows {
+    /// `shown` must hold its rows in ascending order (the result of a filter).
+    pub fn new(shown: Option<RowMap>, rows: u64) -> ShownRows {
+        ShownRows { shown, rows }
+    }
+
+    /// Whether every row is shown.
+    pub fn all(&self) -> bool {
+        self.shown.is_none()
+    }
+
+    /// Number of rows shown above `row`: where it is on screen (the next one shown, when it
+    /// is hidden itself).
+    pub fn above(&self, row: u64) -> u64 {
+        let Some(m) = &self.shown else { return row };
+        if row >= self.rows {
+            return m.len() + (row - self.rows);
+        }
+        let (mut lo, mut hi) = (0, m.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if m.get(mid) < row {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The `k`th row shown.
+    pub fn nth(&self, k: u64) -> u64 {
+        match &self.shown {
+            None => k,
+            Some(m) if k < m.len() => m.get(k),
+            Some(m) => self.rows + (k - m.len()),
+        }
+    }
+
+    pub fn is_shown(&self, row: u64) -> bool {
+        self.nth(self.above(row)) == row
+    }
 }
 
 /// Why a chart cannot follow a row or column edit.
@@ -420,29 +550,151 @@ pub enum ChartLoss {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChartMove {
     Same,
-    Moved(Chart),
+    Moved(Box<Chart>),
     Gone(ChartLoss),
 }
 
 impl Chart {
-    /// Every source of the chart (title, then each series' name, categories and values).
+    /// Every source of the chart (its title and axis titles, then each series' name,
+    /// categories and values).
     pub fn sources(&self) -> impl Iterator<Item = &ChartSource> {
-        self.title.iter().chain(
-            self.series
-                .iter()
-                .flat_map(|s| s.name.iter().chain(s.cat.iter()).chain(s.val.iter())),
-        )
+        self.title
+            .iter()
+            .chain(&self.cat_title)
+            .chain(&self.val_title)
+            .chain(&self.val2_title)
+            .chain(
+                self.series
+                    .iter()
+                    .flat_map(|s| s.name.iter().chain(s.cat.iter()).chain(s.val.iter())),
+            )
+    }
+
+    /// The sources that are one text: the titles and the names of the series.
+    pub fn texts_mut(&mut self) -> impl Iterator<Item = &mut ChartSource> {
+        self.title
+            .iter_mut()
+            .chain(&mut self.cat_title)
+            .chain(&mut self.val_title)
+            .chain(&mut self.val2_title)
+            .chain(self.series.iter_mut().filter_map(|s| s.name.as_mut()))
     }
 
     fn sources_mut(&mut self) -> impl Iterator<Item = &mut ChartSource> {
         self.title
             .iter_mut()
+            .chain(&mut self.cat_title)
+            .chain(&mut self.val_title)
+            .chain(&mut self.val2_title)
             .chain(self.series.iter_mut().flat_map(|s| {
                 s.name
                     .iter_mut()
                     .chain(s.cat.iter_mut())
                     .chain(s.val.iter_mut())
             }))
+    }
+
+    /// Plot group `i` (0 is the chart's own type). A series never names a group that does not
+    /// exist; one that did would be read as the first.
+    pub fn group(&self, i: u16) -> ChartGroup {
+        let first = ChartGroup {
+            kind: self.kind,
+            grouping: self.grouping,
+            secondary: false,
+        };
+        match usize::from(i).checked_sub(1) {
+            Some(k) => self.more.get(k).copied().unwrap_or(first),
+            None => first,
+        }
+    }
+
+    /// Every plot group, the first one first.
+    pub fn groups(&self) -> impl Iterator<Item = ChartGroup> + '_ {
+        std::iter::once(self.group(0)).chain(self.more.iter().copied())
+    }
+
+    /// Whether any group is plotted against the secondary value axis.
+    pub fn has_secondary(&self) -> bool {
+        self.more.iter().any(|g| g.secondary)
+    }
+
+    /// Whether the chart plots X/Y points (all of its groups do).
+    pub fn is_xy(&self) -> bool {
+        self.groups().all(|g| g.kind == ChartKind::Scatter)
+    }
+
+    /// Makes the whole chart one of `kind` with `grouping`, as Excel's Change Chart Type does:
+    /// the groups of a combination chart become one, on the primary axes. A pie chart has no
+    /// axes, so their titles go.
+    pub fn set_type(&mut self, kind: ChartKind, grouping: ChartGrouping) {
+        self.kind = kind;
+        self.grouping = match kind {
+            ChartKind::Pie | ChartKind::Scatter => ChartGrouping::Standard,
+            _ => grouping,
+        };
+        self.more.clear();
+        self.val2_title = None;
+        for s in &mut self.series {
+            s.group = 0;
+        }
+        if kind == ChartKind::Pie {
+            self.cat_title = None;
+            self.val_title = None;
+        }
+    }
+
+    /// Adds `s` to the first plot group, after the series it has. Returns its position.
+    pub fn add_series(&mut self, s: ChartSeries) -> usize {
+        let at = self
+            .series
+            .iter()
+            .rposition(|x| x.group == 0)
+            .map_or(0, |i| i + 1);
+        let color_no = self.series.iter().map(|s| s.color_no + 1).max();
+        self.series.insert(
+            at,
+            ChartSeries {
+                color_no: color_no.unwrap_or(0),
+                group: 0,
+                file_id: None,
+                ..s
+            },
+        );
+        at
+    }
+
+    /// Removes series `i`. A plot group left without series goes with it; when the first one
+    /// goes, the next takes its place (and its axes become the primary ones).
+    pub fn remove_series(&mut self, i: usize) {
+        if i >= self.series.len() {
+            return;
+        }
+        self.series.remove(i);
+        let used = |g: u16, s: &[ChartSeries]| s.iter().any(|x| x.group == g);
+        for g in (0..=self.more.len() as u16).rev() {
+            if self.more.is_empty() || used(g, &self.series) {
+                continue;
+            }
+            if g == 0 {
+                let next = self.more.remove(0);
+                self.kind = next.kind;
+                self.grouping = next.grouping;
+                if next.secondary {
+                    for m in &mut self.more {
+                        m.secondary = !m.secondary;
+                    }
+                    std::mem::swap(&mut self.val_title, &mut self.val2_title);
+                }
+            } else {
+                self.more.remove(usize::from(g) - 1);
+            }
+            for s in self.series.iter_mut().filter(|s| s.group > g) {
+                s.group -= 1;
+            }
+        }
+        if !self.has_secondary() {
+            self.val2_title = None;
+        }
     }
 
     /// Points the references to sheet `old` at sheet `new` instead.
@@ -508,7 +760,7 @@ impl Chart {
         if c == *self {
             ChartMove::Same
         } else {
-            ChartMove::Moved(c)
+            ChartMove::Moved(Box::new(c))
         }
     }
 
@@ -540,6 +792,7 @@ impl Chart {
                     cat: (c0 > range.c0)
                         .then(|| ChartSource::of(at(r0, range.c0, range.r1, range.c0))),
                     val: Some(ChartSource::of(at(r0, c, range.r1, c))),
+                    ..ChartSeries::default()
                 });
             }
         } else {
@@ -551,17 +804,27 @@ impl Chart {
                     cat: (r0 > range.r0)
                         .then(|| ChartSource::of(at(range.r0, c0, range.r0, range.c1))),
                     val: Some(ChartSource::of(at(r, c0, r, range.c1))),
+                    ..ChartSeries::default()
                 });
             }
         }
         if kind == ChartKind::Pie {
             series.truncate(1);
         }
+        for (k, s) in series.iter_mut().enumerate() {
+            s.color_no = k as u16;
+        }
         Chart {
             kind,
             grouping: ChartGrouping::Standard,
+            more: Vec::new(),
             title: None,
+            cat_title: None,
+            val_title: None,
+            val2_title: None,
             legend: kind == ChartKind::Pie || series.len() > 1,
+            legend_pos: LegendPos::Right,
+            plot_hidden: false,
             series,
             anchor,
         }
@@ -746,6 +1009,99 @@ mod tests {
             true,
             ChartAnchor::cells(2, 5, 10, 6),
         )
+    }
+
+    /// Bars, and a line on the secondary axis.
+    fn combo() -> Chart {
+        let mut c = sample();
+        c.more = vec![ChartGroup {
+            kind: ChartKind::Line,
+            grouping: ChartGrouping::Standard,
+            secondary: true,
+        }];
+        c.series[1].group = 1;
+        c.val_title = Some(ChartSource::text("left"));
+        c.val2_title = Some(ChartSource::text("right"));
+        c
+    }
+
+    #[test]
+    fn removing_the_last_series_of_a_group_removes_the_group() {
+        let mut c = combo();
+        c.remove_series(1);
+        assert_eq!((c.kind, c.more.len()), (ChartKind::Column, 0));
+        assert_eq!(c.val_title, Some(ChartSource::text("left")));
+        assert!(c.val2_title.is_none());
+        // The first group goes: the line takes over, on what is now the primary axis.
+        let mut c = combo();
+        c.remove_series(0);
+        assert_eq!((c.kind, c.more.len()), (ChartKind::Line, 0));
+        assert_eq!(c.series[0].group, 0);
+        assert_eq!(c.val_title, Some(ChartSource::text("right")));
+        assert!(c.val2_title.is_none());
+        c.remove_series(7);
+        assert_eq!(c.series.len(), 1);
+    }
+
+    #[test]
+    fn shown_rows_count_what_a_filter_left() {
+        struct Rows(Vec<u64>);
+        impl crate::RowIndex for Rows {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn get(&self, k: u64) -> u64 {
+                self.0[k as usize]
+            }
+            fn position(&self, r: u64) -> Option<u64> {
+                self.0.iter().position(|x| *x == r).map(|p| p as u64)
+            }
+        }
+        let m = RowMap::Mapped(std::sync::Arc::new(Rows(vec![0, 3, 4, 9])));
+        let s = ShownRows::new(Some(m), 10);
+        let above: Vec<u64> = (0..12).map(|r| s.above(r)).collect();
+        assert_eq!(above, [0, 1, 1, 1, 2, 3, 3, 3, 3, 3, 4, 5]);
+        assert_eq!((s.nth(1), s.nth(3), s.nth(4), s.nth(6)), (3, 9, 10, 12));
+        assert!(s.is_shown(3) && !s.is_shown(5) && s.is_shown(11) && !s.all());
+        let all = ShownRows::new(None, 10);
+        assert!(all.all() && all.is_shown(5) && all.above(7) == 7 && all.nth(20) == 20);
+    }
+
+    #[test]
+    fn a_type_change_joins_the_groups() {
+        let mut c = combo();
+        c.set_type(ChartKind::Area, ChartGrouping::Stacked);
+        assert!(c.more.is_empty() && c.series.iter().all(|s| s.group == 0));
+        assert_eq!(c.grouping, ChartGrouping::Stacked);
+        assert!(c.val_title.is_some() && c.val2_title.is_none());
+        c.set_type(ChartKind::Pie, ChartGrouping::Stacked);
+        assert_eq!(c.grouping, ChartGrouping::Standard);
+        assert!(c.val_title.is_none());
+    }
+
+    #[test]
+    fn a_new_series_joins_the_first_group() {
+        let mut c = combo();
+        let at = c.add_series(ChartSeries {
+            group: 1,
+            file_id: Some(9),
+            ..ChartSeries::default()
+        });
+        assert_eq!(at, 1);
+        assert_eq!((c.series[1].group, c.series[1].file_id), (0, None));
+        assert_eq!(c.series[2].group, 1);
+    }
+
+    #[test]
+    fn axis_titles_follow_row_edits() {
+        let mut c = combo();
+        c.val2_title = Some(ChartSource::of(ChartRef {
+            sheet: "Data".into(),
+            range: r(5, 0, 5, 0),
+        }));
+        c.rename_sheet("Data", "New");
+        let f = c.val2_title.and_then(|t| t.formula);
+        assert_eq!(f.as_deref(), Some("New!$A$6"));
     }
 
     #[test]

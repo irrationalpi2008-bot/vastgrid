@@ -452,8 +452,26 @@ pub trait DocumentHost {
     fn chart_values(&self) -> Option<Arc<dyn vg_core::ChartValues>> {
         None
     }
+    /// Changes whenever a sort or filter takes effect or is cleared (asked every frame while
+    /// the active sheet has charts).
+    fn views_generation(&self) -> u64 {
+        0
+    }
+    /// The rows of the active sheet its filter leaves on screen.
+    fn shown_rows(&self) -> vg_core::ShownRows {
+        vg_core::ShownRows::new(None, 0)
+    }
+    /// Replaces chart `index` with an edited copy of it (`vg_doc::Document::set_chart`). One
+    /// undo step.
+    fn set_chart(&mut self, _index: usize, _chart: vg_core::Chart) -> Result<(), String> {
+        Err(unsupported(EditOp::Charts))
+    }
+    /// Moves or resizes chart `index`. One undo step.
+    fn set_chart_anchor(&mut self, _index: usize, _to: vg_core::ChartAnchor) -> Result<(), String> {
+        Err(unsupported(EditOp::Charts))
+    }
     /// Inserts a chart of `kind` over `range` (view coordinates of the active sheet; the
-    /// sheet must not be sorted or filtered). One undo step.
+    /// sheet must not be sorted). One undo step.
     fn insert_chart(&mut self, _kind: vg_core::ChartKind, _range: CellRange) -> Result<(), String> {
         Err(unsupported(EditOp::Charts))
     }
@@ -2202,9 +2220,10 @@ pub mod doc {
         }
         fn data_generation(&self) -> u64 {
             self.doc
-                .edit_generation()
+                .values_generation()
                 .wrapping_mul(1_000_003)
                 .wrapping_add(self.doc.recalc_generation().wrapping_mul(131))
+                .wrapping_add(self.doc.views_generation().wrapping_mul(8_191))
                 .wrapping_add(self.indexing.len() as u64)
         }
         fn chart_values(&self) -> Option<Arc<dyn vg_core::ChartValues>> {
@@ -2215,16 +2234,34 @@ pub mod doc {
             kind: vg_core::ChartKind,
             range: CellRange,
         ) -> Result<(), String> {
-            if self.view_active {
+            let Some(range) = self.doc.charted_range(self.sheet, range) else {
                 return Err(
-                    "Charts plot cells by their place in the sheet: clear the sort or filter \
+                    "The cells selected are not next to each other in the sheet: clear the sort \
                      first"
                         .into(),
                 );
-            }
+            };
             self.doc
                 .insert_chart(self.sheet, kind, range)
                 .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        fn views_generation(&self) -> u64 {
+            self.doc.views_generation()
+        }
+        fn shown_rows(&self) -> vg_core::ShownRows {
+            self.doc.shown_rows(self.sheet)
+        }
+        fn set_chart(&mut self, index: usize, chart: vg_core::Chart) -> Result<(), String> {
+            self.doc.set_chart(index, chart).map_err(|e| e.to_string())
+        }
+        fn set_chart_anchor(
+            &mut self,
+            index: usize,
+            to: vg_core::ChartAnchor,
+        ) -> Result<(), String> {
+            self.doc
+                .set_chart_anchor(index, to)
                 .map_err(|e| e.to_string())
         }
         fn delete_chart(&mut self, index: usize) -> Result<(), String> {

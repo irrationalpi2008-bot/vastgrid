@@ -282,6 +282,9 @@ pub struct VastgridApp {
     actions: Vec<GridAction>,
     /// Charts of the active sheet, floating over the grid.
     pub charts: crate::chart_view::ChartLayer,
+    /// The Edit Chart window, with the chart generation it last followed.
+    pub chart_panel: Option<crate::chart_panel::ChartPanel>,
+    chart_panel_gen: u64,
     /// Formula-bar text: (cell, ticket it answered, text). Kept while a refresh for the same
     /// cell is pending, cleared when the app itself changes data.
     formula: Option<(Cursor, u64, String)>,
@@ -369,6 +372,8 @@ impl VastgridApp {
             toasts: Vec::new(),
             actions: Vec::new(),
             charts: Default::default(),
+            chart_panel: None,
+            chart_panel_gen: 0,
             formula: None,
             formula_req: None,
             name_box: String::new(),
@@ -404,6 +409,11 @@ impl VastgridApp {
     /// The open document, if any.
     pub fn host(&self) -> Option<&dyn DocumentHost> {
         self.host.as_deref()
+    }
+
+    /// The open document, to change it without the UI (tests).
+    pub fn host_mut(&mut self) -> Option<&mut (dyn DocumentHost + 'static)> {
+        self.host.as_deref_mut()
     }
 
     /// The viewport service of the open document, if any.
@@ -548,6 +558,7 @@ impl VastgridApp {
         self.jump_since = None;
         self.host = Some(host);
         self.charts.reset();
+        self.chart_panel = None;
         self.grid.reset();
         self.find.reset_hits();
         self.find.note = None;
@@ -698,10 +709,8 @@ impl VastgridApp {
             .unwrap_or_default()
     }
 
-    /// A dialog that owns the keyboard is open (Go To, Filter, Sort, Insert/Delete, a
-    /// confirmation): global shortcuts and grid keys wait until it closes.
-    /// Keeps the chart layer in step with the document; Delete removes the selected chart and
-    /// Esc deselects it (before the grid sees those keys).
+    /// Keeps the chart layer in step with the document; Delete removes the selected chart, Esc
+    /// stops moving it or deselects it (before the grid sees those keys).
     fn chart_keys(&mut self, ctx: &Context) {
         let notify: Arc<dyn Notifier> = self.notifier(ctx);
         let Some(host) = self.host.as_deref() else {
@@ -723,15 +732,98 @@ impl VastgridApp {
             )
         });
         if esc {
-            self.charts.deselect();
+            if self.charts.dragging() {
+                self.charts.cancel_drag();
+            } else {
+                self.charts.deselect();
+            }
         }
         if del {
-            self.charts.deselect();
-            if let Some(h) = self.host.as_mut() {
-                if let Err(e) = h.delete_chart(index) {
-                    self.toast(e, true);
+            self.chart_action(crate::chart_view::ChartAction::Delete(index));
+        }
+    }
+
+    /// Carries out what the user did to a chart.
+    fn chart_action(&mut self, a: crate::chart_view::ChartAction) {
+        use crate::chart_view::ChartAction as A;
+        let Some(h) = self.host.as_mut() else {
+            return;
+        };
+        let done = match a {
+            A::Anchor(index, to) => h.set_chart_anchor(index, to),
+            A::Delete(index) => {
+                self.charts.deselect();
+                // The charts after it are renumbered; its own Edit Chart window closes.
+                match &mut self.chart_panel {
+                    Some(p) if p.index == index => self.chart_panel = None,
+                    Some(p) if p.index > index => p.index -= 1,
+                    _ => {}
+                }
+                h.delete_chart(index)
+            }
+            A::Edit(index) => {
+                self.edit_chart(index);
+                Ok(())
+            }
+        };
+        if let Err(e) = done {
+            self.toast(e, true);
+        }
+    }
+
+    /// Opens the Edit Chart window on chart `index` of the document.
+    fn edit_chart(&mut self, index: usize) {
+        let Some(h) = self.host.as_ref() else {
+            return;
+        };
+        let Some((_, chart)) = h.charts().into_iter().find(|c| c.0 == index) else {
+            return;
+        };
+        let active = h.active_sheet();
+        let sheet = h.sheets().into_iter().find(|t| t.id == active);
+        let name = sheet.map(|t| t.name).unwrap_or_default();
+        self.chart_panel_gen = h.charts_generation();
+        self.chart_panel = Some(crate::chart_panel::ChartPanel::new(index, chart, name));
+    }
+
+    /// The Edit Chart window, kept in step with the document.
+    fn chart_ui(&mut self, ctx: &Context) {
+        let Some(panel) = &mut self.chart_panel else {
+            return;
+        };
+        let Some(h) = self.host.as_mut() else {
+            return;
+        };
+        let g = h.charts_generation();
+        if self.chart_panel_gen != g {
+            self.chart_panel_gen = g;
+            match h.charts().into_iter().find(|c| c.0 == panel.index) {
+                Some((_, now)) => panel.follow(&now),
+                // Deleted, or on another sheet.
+                None => {
+                    self.chart_panel = None;
+                    return;
                 }
             }
+        }
+        let mut open = true;
+        let mut outcome = crate::chart_panel::ChartOutcome::None;
+        egui::Window::new("Edit Chart")
+            .collapsible(true)
+            .resizable(true)
+            .default_pos(ctx.screen_rect().right_top() + vec2(-520.0, 120.0))
+            .open(&mut open)
+            .show(ctx, |ui| outcome = panel.ui(ui));
+        use crate::chart_panel::ChartOutcome as O;
+        match outcome {
+            O::Apply(c) => {
+                if let Err(e) = h.set_chart(panel.index, *c) {
+                    panel.error = Some(e);
+                }
+            }
+            O::Close => self.chart_panel = None,
+            O::None if !open => self.chart_panel = None,
+            O::None => {}
         }
     }
 
@@ -755,6 +847,8 @@ impl VastgridApp {
         }
     }
 
+    /// A dialog that owns the keyboard is open (Go To, Filter, Sort, Insert/Delete, a
+    /// confirmation): global shortcuts and grid keys wait until it closes.
     fn modal_open(&self) -> bool {
         self.goto.is_some()
             || self.filter.is_some()
@@ -832,12 +926,9 @@ impl VastgridApp {
             self.stats_panel(ctx, &pal);
         }
         self.chart_keys(ctx);
-        let view_active = self.host.as_ref().is_some_and(|h| h.view_active());
-        self.grid.extent = if view_active {
-            (0, 0)
-        } else {
-            self.charts.extent()
-        };
+        self.grid.extent = self.charts.extent();
+        let can_chart = self.can_edit(EditOp::Charts);
+        let mut chart_action = None;
         let dark = ctx.style().visuals.dark_mode;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(pal.bg))
@@ -848,11 +939,14 @@ impl VastgridApp {
                         self.grid.set_active_formula(*c, text);
                     }
                     self.grid.show(ui, rect, svc, &pal, &mut self.actions);
-                    self.charts.show(ui, &self.grid, view_active, dark);
+                    chart_action = self.charts.show(ui, &self.grid, can_chart, dark);
                 } else {
                     self.empty_state(ui);
                 }
             });
+        if let Some(a) = chart_action {
+            self.chart_action(a);
+        }
         if self.grid.take_cancel_jump() {
             self.cancel_jump();
         }
@@ -1262,6 +1356,11 @@ impl VastgridApp {
             }
             MenuAction::ClearSortFilter => self.actions.push(GridAction::ClearFilter),
             MenuAction::InsertChart(kind) => self.insert_chart(kind),
+            MenuAction::EditChart => {
+                if let Some(i) = self.charts.selected_index() {
+                    self.edit_chart(i);
+                }
+            }
             MenuAction::InsertPivot => self.open_pivot(),
             MenuAction::RefreshPivot => self.refresh_pivot(),
             MenuAction::EditLinks => self.open_links_dialog(),
@@ -1320,6 +1419,7 @@ impl VastgridApp {
             can_insert_delete: supports(EditOp::InsertDelete),
             can_format: self.can_format(),
             can_chart: supports(EditOp::Charts),
+            can_edit_chart: supports(EditOp::Charts) && self.charts.selected_index().is_some(),
             can_pivot: supports(EditOp::Pivots),
             can_refresh_pivot: self.can_refresh_pivot(),
             view_active: self.host.as_ref().is_some_and(|h| h.view_active()),
@@ -2037,6 +2137,11 @@ impl VastgridApp {
                     if let Some(kind) = run {
                         ui.close_menu();
                         self.run_menu_action(MenuAction::InsertChart(kind), ctx);
+                    }
+                    let selected = self.charts.selected_index().is_some();
+                    if item(ui, can && selected, "Edit Chart…", "") {
+                        ui.close_menu();
+                        self.run_menu_action(MenuAction::EditChart, ctx);
                     }
                     ui.separator();
                     if item(ui, self.can_edit(EditOp::Pivots), "PivotTable…", "") {
@@ -3266,6 +3371,7 @@ impl VastgridApp {
 
     fn dialogs(&mut self, ctx: &Context) {
         self.pivot_ui(ctx);
+        self.chart_ui(ctx);
         if let Some((text, focus)) = &mut self.goto {
             let mut open = true;
             let mut go = false;

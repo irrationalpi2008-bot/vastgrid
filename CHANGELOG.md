@@ -15,6 +15,19 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   requests and are skipped when their secrets are absent. New guide: `docs/signing.md`.
 
 ### Added
+- Chart editing. Drag a chart to move it, or a handle of the selected one to resize it (Esc
+  cancels); double-click it, or use Insert > Edit Chart… or its context menu, to change its type and
+  stacking, title, axis titles, legend, and the names, categories and values of its series, or to add
+  and remove series. Every change is one undo step. An edited chart of an XLSX is patched in its own
+  XML: only what was changed is rewritten, and what vastgrid does not know (formatting, data labels,
+  extensions) stays; an unedited chart is still written back byte for byte. Changing the type
+  drops what the new type cannot have (label positions, error bars, trend lines of stacked charts).
+- Charts are drawn with the file's series and point colours (theme colours included; the theme part is
+  now kept on save when a sheet has charts), axis titles, the legend on its side, and all plot
+  groups of combination charts (bars and lines, a secondary axis).
+- Charts stay visible while the sheet is sorted or filtered. Rows a filter hides are not plotted
+  unless the chart says so (`plotVisOnly` is 0), and a chart shrinks by the rows hidden under it when it
+  sizes with its cells, as in Excel; under a sort, a chart plots its cells in the order shown.
 - Pivot tables. Insert > PivotTable… opens a field list over the selection (the Excel table it is
   in, or the whole sheet for a single cell; a CSV's own header row names the fields): fields go to
   rows, columns or report filters and are summarised as Sum, Count, Average, Min or Max values.

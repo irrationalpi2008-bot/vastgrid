@@ -378,6 +378,10 @@ pub struct Document {
     charts: charts::ChartSet,
     /// Bumped whenever `charts` changes.
     charts_gen: u64,
+    /// How many of the edits counted by `edit_gen` only changed charts.
+    chart_edits: u64,
+    /// Bumped whenever a sheet's sort or filter takes effect or is cleared.
+    views_gen: std::sync::atomic::AtomicU64,
     /// Pivot tables (see `pivots.rs`).
     pivots: pivots::PivotSet,
     /// Bumped whenever `pivots` changes.
@@ -523,6 +527,8 @@ impl Document {
             find_jobs: Vec::new(),
             charts: chart_set,
             charts_gen: 0,
+            chart_edits: 0,
+            views_gen: Default::default(),
             pivots: pivot_set,
             pivots_gen: 0,
         }
@@ -1693,8 +1699,14 @@ impl Document {
     fn publish_view(&self, sheet: SheetId, view: Option<RowMap>) {
         if let Some(sh) = self.shared.sheet(sheet) {
             if let Ok(mut st) = sh.state.write() {
+                st.shown = self
+                    .views
+                    .get(sheet.0 as usize)
+                    .filter(|_| view.is_some())
+                    .and_then(|v| v.filter_map.clone());
                 st.view = view;
             }
+            self.views_gen.fetch_add(1, Ordering::Relaxed);
             sh.bump();
             if let Ok(mut q) = self.shared.events.lock() {
                 q.push(DocEvent::Invalidated(sheet));
@@ -2760,7 +2772,7 @@ fn charts_for_save(set: &charts::ChartSet, names: &[String], headers: &[bool]) -
             if let vg_core::ChartMove::Moved(m) =
                 c.chart.moved(c.sheet.0 as usize == i, name, &down)
             {
-                c.chart = m;
+                c.chart = *m;
             }
         }
     }

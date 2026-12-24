@@ -59,3 +59,10 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
   group with values but no numbers shows 0, Average #DIV/0!, Min and Max 0, and an error in the
   values shows that error except for Count.
 - unverified: report filters show `(All)`, the single item shown, or `(Multiple Items)`.
+- unverified: edited charts (`src/chart_patch.rs`) open in Excel without a repair prompt after a
+  type change (label positions, error bars and `extLst` of the series are dropped, axes converted);
+  checked with LibreOffice and openpyxl only.
+- unverified: a chart part without `<c:plotVisOnly>` does not plot hidden rows (the schema's default),
+  and with `plotVisOnly` 0 under a filter and a sort the hidden rows keep their places among the
+  plotted points while the shown ones are reordered.
+- unverified: a series whose cells are all in hidden rows is left out of the legend as well.

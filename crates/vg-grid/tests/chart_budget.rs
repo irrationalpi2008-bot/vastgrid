@@ -75,6 +75,15 @@ fn millions_of_points_load_folded_and_lay_out_within_budget() {
     ] {
         let mut c = chart(kind, rows);
         c.grouping = grouping;
+        // The second series as a line on the secondary axis of the column chart.
+        if kind == ChartKind::Column {
+            c.more = vec![vg_core::ChartGroup {
+                kind: ChartKind::Line,
+                grouping: ChartGrouping::Standard,
+                secondary: true,
+            }];
+            c.series[1].group = 1;
+        }
         let t = Instant::now();
         let d = load_chart(&c, &src, &Cancel::new()).unwrap();
         let load = t.elapsed();

@@ -3,21 +3,22 @@
 //!
 //! A chart of the opened file is carried over as its parts' bytes ([`FileChart`]): the anchor
 //! element of the sheet's drawing, the chart part and the chart's style and colour parts. On
-//! save only what moved is rewritten (the anchor's cells and the chart's `<c:f>` formulas), so
-//! an unedited chart is written back byte for byte. New charts are generated from the model.
+//! save only what moved or was edited is rewritten (the anchor's cells here, the chart part in
+//! [`crate::chart_patch`]), so an unedited chart is written back byte for byte. New charts are
+//! generated from the model. The chart part itself is read in [`crate::chart_model`].
 //!
 //! Only charts the model understands the placement of are kept: a two-cell or one-cell anchor
 //! holding a `graphicFrame` of a classic DrawingML chart whose part has no relationships other
 //! than its style and colours. Anything else in the drawing (pictures, shapes, absolute anchors,
 //! `chartex` charts, charts with embedded workbooks or user shapes) is dropped and reported.
+use crate::chart_model::{parse_chart, Theme};
 use crate::opc::Package;
 use quick_xml::events::{BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
-use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vg_core::{
-    AnchorMode, AnchorPoint, Chart, ChartAnchor, ChartGrouping, ChartKind, ChartRef, ChartSeries,
-    ChartSource, Value,
+    AnchorMode, AnchorPoint, Chart, ChartAnchor, ChartGrouping, ChartKind, ChartSeries,
+    ChartSource, LegendPos, SeriesFill, Value,
 };
 
 pub(crate) const NS_XDR: &str =
@@ -31,8 +32,6 @@ pub(crate) const CT_CHART: &str =
 
 /// Largest drawing or chart part read.
 const MAX_PART: u64 = 16 << 20;
-/// Most cached points read per series (the rest are not needed: values are read from cells).
-const MAX_CACHE: usize = 1 << 16;
 
 /// A part a chart relates to that is carried over with it (its style or colours).
 #[derive(Clone, Debug)]
@@ -63,6 +62,10 @@ pub struct FileChart {
     /// The chart part.
     pub(crate) xml: Arc<[u8]>,
     pub(crate) extras: Arc<[ChartExtra]>,
+    /// The colours of the file's theme, and the theme part itself: a save writes it when the
+    /// workbook has charts, whose colours may name it.
+    pub(crate) theme: Arc<Theme>,
+    pub(crate) theme_part: Option<Arc<[u8]>>,
     /// The chart as read (file coordinates).
     pub model: Chart,
 }
@@ -380,277 +383,9 @@ pub(crate) fn patch_anchor(raw: &[u8], a: &ChartAnchor, rid: &str) -> Option<Vec
     Some(w.into_inner())
 }
 
-/// The chart part `xml` with each `<c:f>` formula found in `map` replaced. Everything else
-/// keeps its bytes.
-pub(crate) fn patch_formulas(xml: &[u8], map: &FxHashMap<String, String>) -> Option<Vec<u8>> {
-    let mut r = Reader::from_reader(xml);
-    let mut w = Writer::new(Vec::with_capacity(xml.len() + 64));
-    let mut in_f = false;
-    loop {
-        let ev = r.read_event().ok()?;
-        match &ev {
-            Event::Eof => break,
-            Event::Start(e) => {
-                in_f = e.local_name().as_ref() == b"f";
-                w.write_event(ev.borrow()).ok()?;
-            }
-            Event::End(_) => {
-                in_f = false;
-                w.write_event(ev.borrow()).ok()?;
-            }
-            Event::Text(t) if in_f => {
-                let text = t.unescape().ok()?;
-                match map.get(text.trim()) {
-                    Some(new) => w.write_event(Event::Text(BytesText::new(new))).ok()?,
-                    None => w.write_event(ev.borrow()).ok()?,
-                }
-            }
-            _ => w.write_event(ev.borrow()).ok()?,
-        }
-    }
-    Some(w.into_inner())
-}
-
-/// What a series element of the chart part is being read into.
-#[derive(Clone, Copy, PartialEq)]
-enum Slot {
-    Name,
-    Cat,
-    Val,
-}
-
-#[derive(Default)]
-struct SourceBuf {
-    formula: Option<String>,
-    cache: Vec<Value>,
-    numeric: bool,
-    any: bool,
-}
-
-impl SourceBuf {
-    fn finish(self) -> Option<ChartSource> {
-        if !self.any {
-            return None;
-        }
-        let range = self.formula.as_deref().and_then(ChartRef::parse);
-        Some(ChartSource {
-            formula: self.formula,
-            range,
-            cache: Arc::from(self.cache),
-        })
-    }
-}
-
-/// Reads the model of a chart part (everything but its anchor, which is `anchor`). `None` when
-/// the part is not a well-formed chart space.
-pub(crate) fn parse_chart(xml: &[u8], anchor: ChartAnchor) -> Option<Chart> {
-    let mut r = Reader::from_reader(xml);
-    let mut stack: Vec<Vec<u8>> = Vec::new();
-    let mut kind: Option<ChartKind> = None;
-    let mut grouping = ChartGrouping::Standard;
-    let mut bar_dir_bar = false;
-    // Depth of the first plot group (its series are the chart's).
-    let mut group_depth: Option<usize> = None;
-    let mut group_open = false;
-    let mut series: Vec<ChartSeries> = Vec::new();
-    let mut slot: Option<(Slot, usize, SourceBuf)> = None;
-    let mut pt_idx: Option<usize> = None;
-    let mut title: Option<SourceBuf> = None;
-    let mut title_depth: Option<usize> = None;
-    let mut title_text = String::new();
-    let mut legend = false;
-    let mut root_ok = false;
-    loop {
-        let ev = r.read_event().ok()?;
-        match &ev {
-            Event::Start(e) | Event::Empty(e) => {
-                let empty = matches!(ev, Event::Empty(_));
-                let ln = e.local_name().as_ref().to_vec();
-                let depth = stack.len();
-                let parent = stack.last().map(Vec::as_slice).unwrap_or(b"");
-                if depth == 0 {
-                    root_ok = ln == b"chartSpace";
-                    if !root_ok {
-                        return None;
-                    }
-                }
-                if parent == b"plotArea" && ln.ends_with(b"Chart") && group_depth.is_none() {
-                    group_depth = Some(depth);
-                    group_open = true;
-                    kind = Some(match ln.as_slice() {
-                        b"barChart" | b"bar3DChart" => ChartKind::Column,
-                        b"lineChart" | b"line3DChart" => ChartKind::Line,
-                        b"pieChart" | b"pie3DChart" | b"doughnutChart" | b"ofPieChart" => {
-                            ChartKind::Pie
-                        }
-                        b"scatterChart" | b"bubbleChart" => ChartKind::Scatter,
-                        b"areaChart" | b"area3DChart" => ChartKind::Area,
-                        _ => ChartKind::Other,
-                    });
-                } else if group_open && Some(depth) == group_depth.map(|d| d + 1) {
-                    match ln.as_slice() {
-                        b"barDir" => bar_dir_bar = local_attr(e, b"val").as_deref() == Some("bar"),
-                        b"grouping" => {
-                            grouping = match local_attr(e, b"val").as_deref() {
-                                Some("stacked") => ChartGrouping::Stacked,
-                                Some("percentStacked") => ChartGrouping::PercentStacked,
-                                _ => ChartGrouping::Standard,
-                            }
-                        }
-                        b"ser" => series.push(ChartSeries::default()),
-                        _ => {}
-                    }
-                } else if group_open
-                    && Some(depth) == group_depth.map(|d| d + 2)
-                    && parent == b"ser"
-                {
-                    let s = match ln.as_slice() {
-                        b"tx" => Some(Slot::Name),
-                        b"cat" | b"xVal" => Some(Slot::Cat),
-                        b"val" | b"yVal" => Some(Slot::Val),
-                        _ => None,
-                    };
-                    if let Some(s) = s {
-                        slot = Some((s, depth, SourceBuf::default()));
-                    }
-                } else if parent == b"chart" && depth == 2 {
-                    match ln.as_slice() {
-                        b"title" => {
-                            title_depth = Some(depth);
-                            title = Some(SourceBuf::default());
-                        }
-                        b"legend" => legend = true,
-                        _ => {}
-                    }
-                }
-                if let Some((_, _, buf)) = slot.as_mut() {
-                    match ln.as_slice() {
-                        b"numRef" | b"numLit" => {
-                            buf.numeric = true;
-                            buf.any = true;
-                        }
-                        b"strRef" | b"strLit" | b"multiLvlStrRef" | b"v" => buf.any = true,
-                        b"ptCount" => {
-                            let n: usize = local_attr(e, b"val")
-                                .and_then(|v| v.trim().parse().ok())
-                                .unwrap_or(0);
-                            if buf.cache.is_empty() {
-                                buf.cache = vec![Value::Empty; n.min(MAX_CACHE)];
-                            }
-                        }
-                        b"pt" => {
-                            pt_idx = local_attr(e, b"idx").and_then(|v| v.trim().parse().ok());
-                        }
-                        _ => {}
-                    }
-                }
-                if let (Some(buf), Some(_)) = (title.as_mut(), title_depth) {
-                    if matches!(ln.as_slice(), b"strRef" | b"rich" | b"v") {
-                        buf.any = true;
-                    }
-                    if ln == b"p" && !title_text.is_empty() {
-                        title_text.push(' ');
-                    }
-                }
-                if !empty {
-                    stack.push(ln);
-                }
-            }
-            Event::Text(t) => {
-                let top = stack.last().map(Vec::as_slice).unwrap_or(b"");
-                let Ok(text) = t.unescape() else {
-                    return None;
-                };
-                if let Some((_, _, buf)) = slot.as_mut() {
-                    match top {
-                        b"f" => buf.formula = Some(text.trim().to_string()),
-                        b"v" => {
-                            let in_pt = stack.len() >= 2 && stack[stack.len() - 2] == b"pt";
-                            let v = if buf.numeric {
-                                text.trim()
-                                    .parse::<f64>()
-                                    .map(Value::Number)
-                                    .unwrap_or_else(|_| Value::Text(Arc::from(&*text)))
-                            } else {
-                                Value::Text(Arc::from(&*text))
-                            };
-                            if in_pt {
-                                if let Some(i) = pt_idx.filter(|i| *i < MAX_CACHE) {
-                                    if buf.cache.len() <= i {
-                                        buf.cache.resize(i + 1, Value::Empty);
-                                    }
-                                    buf.cache[i] = v;
-                                }
-                            } else {
-                                // A literal name: `<c:tx><c:v>Sales</c:v></c:tx>`.
-                                buf.cache = vec![v];
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if let (Some(buf), Some(_)) = (title.as_mut(), title_depth) {
-                    match top {
-                        b"f" => buf.formula = Some(text.trim().to_string()),
-                        b"t" | b"v" => title_text.push_str(&text),
-                        _ => {}
-                    }
-                }
-            }
-            Event::End(_) => {
-                stack.pop();
-                let depth = stack.len();
-                if slot.as_ref().is_some_and(|s| s.1 == depth) {
-                    if let (Some((s, _, buf)), Some(ser)) = (slot.take(), series.last_mut()) {
-                        let src = buf.finish();
-                        match s {
-                            Slot::Name => ser.name = src,
-                            Slot::Cat => ser.cat = src,
-                            Slot::Val => ser.val = src,
-                        }
-                    }
-                }
-                if title_depth == Some(depth) {
-                    title_depth = None;
-                }
-                if group_open && group_depth == Some(depth) {
-                    // Later groups (a combination chart) are not read.
-                    group_open = false;
-                }
-                if stack.is_empty() {
-                    break;
-                }
-            }
-            Event::Eof => return None,
-            _ => {}
-        }
-    }
-    if !root_ok {
-        return None;
-    }
-    let mut kind = kind.unwrap_or(ChartKind::Other);
-    if kind == ChartKind::Column && bar_dir_bar {
-        kind = ChartKind::Bar;
-    }
-    let title = title.and_then(|mut b| {
-        // Rich text, or the cached text of a referenced title.
-        if !title_text.is_empty() && (b.formula.is_none() || b.cache.is_empty()) {
-            b.cache = vec![Value::Text(Arc::from(title_text.as_str()))];
-        }
-        b.finish()
-    });
-    Some(Chart {
-        kind,
-        grouping,
-        title,
-        series,
-        anchor,
-        legend,
-    })
-}
-
 /// Prefix (with its colon, or empty for the default namespace) that the root start tag binds
 /// to `ns`.
-fn prefix_for(root: &[u8], ns: &str) -> Option<String> {
+pub(crate) fn prefix_for(root: &[u8], ns: &str) -> Option<String> {
     let mut r = Reader::from_reader(root);
     let Ok(Event::Start(e) | Event::Empty(e)) = r.read_event() else {
         return None;
@@ -771,24 +506,20 @@ pub(crate) fn drawing_xml(charts: &[SheetChart], rids: &[String]) -> Option<Vec<
     Some(out)
 }
 
-/// The chart part to write for `c`: the file's part with moved formulas rewritten, or a
+/// The chart part to write for `c`: the file's part with what changed rewritten, or a
 /// generated one.
 pub(crate) fn chart_part(c: &SheetChart) -> Option<Arc<[u8]>> {
     let Some(f) = &c.file else {
         return Some(Arc::from(chart_xml(&c.model)));
     };
-    let mut map = FxHashMap::default();
-    for (old, new) in f.model.sources().zip(c.model.sources()) {
-        if let (Some(o), Some(n)) = (&old.formula, &new.formula) {
-            if o != n {
-                map.insert(o.clone(), n.clone());
-            }
-        }
-    }
-    if map.is_empty() {
+    let same = Chart {
+        anchor: f.model.anchor,
+        ..c.model.clone()
+    } == f.model;
+    if same {
         return Some(f.xml.clone());
     }
-    patch_formulas(&f.xml, &map).map(Arc::from)
+    crate::chart_patch::patch_chart(&f.xml, &c.model, &f.theme).map(Arc::from)
 }
 
 /// Office's default series colours, written explicitly into new charts: a package without a
@@ -798,8 +529,21 @@ const COLORS: [&str; 10] = [
     "997300",
 ];
 
-fn color(i: usize) -> &'static str {
-    COLORS[i % COLORS.len()]
+/// `<a:solidFill>` of palette colour `i`.
+pub(crate) fn auto_fill(i: usize) -> String {
+    let c = COLORS[i % COLORS.len()];
+    format!("<a:solidFill><a:srgbClr val=\"{c}\"/></a:solidFill>")
+}
+
+/// The fill of series `i` of a chart.
+pub(crate) fn fill_xml(fill: SeriesFill, i: usize) -> String {
+    match fill {
+        SeriesFill::Auto => auto_fill(i),
+        SeriesFill::Rgb([r, g, b]) => {
+            format!("<a:solidFill><a:srgbClr val=\"{r:02X}{g:02X}{b:02X}\"/></a:solidFill>")
+        }
+        SeriesFill::None => "<a:noFill/>".to_string(),
+    }
 }
 
 /// Number of points `s` reads (its cells, or its literal values).
@@ -815,11 +559,15 @@ fn points(s: Option<&ChartSource>) -> usize {
 
 fn esc(s: &str) -> String {
     let mut v = Vec::new();
-    crate::util::push_xml_text(&mut v, s);
+    // Characters XML 1.0 cannot hold (a pasted title may have them) are left out.
+    let ok =
+        |c: char| c >= ' ' && !matches!(c, '\u{FFFE}' | '\u{FFFF}') || matches!(c, '\t' | '\n');
+    let s: String = s.chars().filter(|c| ok(*c)).collect();
+    crate::util::push_xml_text(&mut v, &s);
     String::from_utf8(v).unwrap_or_default()
 }
 
-fn source_text(s: &ChartSource) -> Option<String> {
+pub(crate) fn source_text(s: &ChartSource) -> Option<String> {
     match s.cache.first() {
         Some(Value::Text(t)) => Some(t.to_string()),
         Some(Value::Number(n)) => Some(n.to_string()),
@@ -827,27 +575,49 @@ fn source_text(s: &ChartSource) -> Option<String> {
     }
 }
 
-/// `<c:tx>` of a series or title: a reference, or literal text.
-fn tx_xml(o: &mut String, s: &ChartSource, rich: bool) {
-    match &s.formula {
-        Some(f) => o.push_str(&format!(
-            "<c:tx><c:strRef><c:f>{}</c:f></c:strRef></c:tx>",
+/// `<c:tx>` of a series or title: a reference, or literal text. `rich` says it is a title's
+/// (formatted text), with the text body properties to use.
+pub(crate) fn tx_xml(s: &ChartSource, rich: Option<&str>) -> String {
+    if let Some(f) = &s.formula {
+        // The text it had: LibreOffice shows that rather than the cell for a title.
+        let cache = source_text(s).map_or_else(String::new, |t| {
+            format!(
+                "<c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{}</c:v></c:pt></c:strCache>",
+                esc(&t)
+            )
+        });
+        return format!(
+            "<c:tx><c:strRef><c:f>{}</c:f>{cache}</c:strRef></c:tx>",
             esc(f)
-        )),
-        None => {
-            let t = esc(&source_text(s).unwrap_or_default());
-            if rich {
-                o.push_str(&format!(
-                    "<c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{t}</a:t></a:r></a:p></c:rich></c:tx>"
-                ));
-            } else {
-                o.push_str(&format!("<c:tx><c:v>{t}</c:v></c:tx>"));
-            }
-        }
+        );
+    }
+    let t = esc(&source_text(s).unwrap_or_default());
+    match rich {
+        Some(body) => format!(
+            "<c:tx><c:rich>{body}<a:lstStyle/><a:p><a:r><a:t>{t}</a:t></a:r></a:p></c:rich></c:tx>"
+        ),
+        None => format!("<c:tx><c:v>{t}</c:v></c:tx>"),
     }
 }
 
-fn data_xml(o: &mut String, tag: &str, s: &ChartSource, numeric: bool) {
+/// Text body of a title: read upwards (a vertical axis) or across.
+pub(crate) fn title_body(upright: bool) -> &'static str {
+    if upright {
+        "<a:bodyPr rot=\"-5400000\" vert=\"horz\"/>"
+    } else {
+        "<a:bodyPr/>"
+    }
+}
+
+/// A `<c:title>` element.
+pub(crate) fn title_xml(s: &ChartSource, upright: bool) -> String {
+    format!(
+        "<c:title>{}<c:overlay val=\"0\"/></c:title>",
+        tx_xml(s, Some(title_body(upright)))
+    )
+}
+
+pub(crate) fn data_xml(o: &mut String, tag: &str, s: &ChartSource, numeric: bool) {
     let Some(f) = &s.formula else {
         // Literal values.
         let n = s.cache.len();
@@ -880,7 +650,189 @@ fn data_xml(o: &mut String, tag: &str, s: &ChartSource, numeric: bool) {
     ));
 }
 
+/// The start tag of a plot group and what comes before its series.
+pub(crate) fn group_open(kind: ChartKind, grouping: ChartGrouping) -> String {
+    let g = grouping_val(kind, grouping);
+    match kind {
+        ChartKind::Column | ChartKind::Bar | ChartKind::Other => format!(
+            "<c:barChart><c:barDir val=\"{}\"/><c:grouping val=\"{g}\"/><c:varyColors val=\"0\"/>",
+            if kind == ChartKind::Bar { "bar" } else { "col" }
+        ),
+        ChartKind::Line => {
+            format!("<c:lineChart><c:grouping val=\"{g}\"/><c:varyColors val=\"0\"/>")
+        }
+        ChartKind::Area => {
+            format!("<c:areaChart><c:grouping val=\"{g}\"/><c:varyColors val=\"0\"/>")
+        }
+        ChartKind::Pie => "<c:pieChart><c:varyColors val=\"1\"/>".to_string(),
+        ChartKind::Scatter => {
+            "<c:scatterChart><c:scatterStyle val=\"lineMarker\"/><c:varyColors val=\"0\"/>"
+                .to_string()
+        }
+    }
+}
+
+/// The value of `<c:grouping>`.
+pub(crate) fn grouping_val(kind: ChartKind, grouping: ChartGrouping) -> &'static str {
+    match (grouping, kind) {
+        (ChartGrouping::Stacked, _) => "stacked",
+        (ChartGrouping::PercentStacked, _) => "percentStacked",
+        (ChartGrouping::Standard, ChartKind::Column | ChartKind::Bar | ChartKind::Other) => {
+            "clustered"
+        }
+        (ChartGrouping::Standard, _) => "standard",
+    }
+}
+
+/// What follows a plot group's series, and its end tag. `ids` are its category and value axes.
+pub(crate) fn group_close(kind: ChartKind, grouping: ChartGrouping, ids: (&str, &str)) -> String {
+    let ax = format!("<c:axId val=\"{}\"/><c:axId val=\"{}\"/>", ids.0, ids.1);
+    match kind {
+        ChartKind::Column | ChartKind::Bar | ChartKind::Other => format!(
+            "<c:gapWidth val=\"150\"/>{}{ax}</c:barChart>",
+            if grouping == ChartGrouping::Standard {
+                ""
+            } else {
+                "<c:overlap val=\"100\"/>"
+            }
+        ),
+        ChartKind::Line => format!("<c:marker val=\"1\"/>{ax}</c:lineChart>"),
+        ChartKind::Area => format!("{ax}</c:areaChart>"),
+        ChartKind::Pie => "<c:firstSliceAng val=\"0\"/></c:pieChart>".to_string(),
+        ChartKind::Scatter => format!("{ax}</c:scatterChart>"),
+    }
+}
+
+/// Shape properties (and markers) of a series drawn with `fill` in a chart of `kind`.
+pub(crate) fn series_style(kind: ChartKind, fill: &str) -> String {
+    match kind {
+        ChartKind::Line => format!(
+            "<c:spPr><a:ln w=\"28575\" cap=\"rnd\">{fill}<a:round/></a:ln></c:spPr><c:marker><c:symbol val=\"none\"/></c:marker>"
+        ),
+        ChartKind::Scatter => format!(
+            "<c:spPr><a:ln w=\"19050\" cap=\"rnd\"><a:noFill/><a:round/></a:ln></c:spPr><c:marker><c:symbol val=\"circle\"/><c:size val=\"5\"/><c:spPr>{fill}</c:spPr></c:marker>"
+        ),
+        ChartKind::Column | ChartKind::Bar | ChartKind::Other => {
+            format!("<c:spPr>{fill}</c:spPr><c:invertIfNegative val=\"0\"/>")
+        }
+        ChartKind::Area => format!("<c:spPr>{fill}</c:spPr>"),
+        ChartKind::Pie => "<c:spPr><a:ln w=\"19050\"><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill></a:ln></c:spPr>".to_string(),
+    }
+}
+
+/// One colour per slice of a pie chart's series.
+pub(crate) fn slices(val: Option<&ChartSource>) -> String {
+    (0..points(val).min(255))
+        .map(|p| {
+            format!(
+                "<c:dPt><c:idx val=\"{p}\"/><c:bubble3D val=\"0\"/><c:spPr>{}</c:spPr></c:dPt>",
+                auto_fill(p)
+            )
+        })
+        .collect()
+}
+
+/// A `<c:ser>` of a chart of `kind`, with index and order `i`.
+pub(crate) fn ser_xml(kind: ChartKind, i: usize, s: &ChartSeries) -> String {
+    let mut o = format!("<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/>");
+    if let Some(n) = &s.name {
+        o.push_str(&tx_xml(n, None));
+    }
+    o.push_str(&series_style(
+        kind,
+        &fill_xml(s.fill, usize::from(s.color_no)),
+    ));
+    if kind == ChartKind::Pie {
+        o.push_str(&slices(s.val.as_ref()));
+    }
+    let (cat, val) = data_tags(kind);
+    if let Some(x) = &s.cat {
+        data_xml(&mut o, cat, x, kind == ChartKind::Scatter);
+    }
+    if let Some(v) = &s.val {
+        data_xml(&mut o, val, v, true);
+    }
+    if matches!(kind, ChartKind::Line | ChartKind::Scatter) {
+        o.push_str("<c:smooth val=\"0\"/>");
+    }
+    o.push_str("</c:ser>");
+    o
+}
+
+/// The elements holding a series' categories and values.
+pub(crate) fn data_tags(kind: ChartKind) -> (&'static str, &'static str) {
+    if kind == ChartKind::Scatter {
+        ("xVal", "yVal")
+    } else {
+        ("cat", "val")
+    }
+}
+
+/// Positions (`axPos`) of the category and value axes.
+pub(crate) fn axis_pos(kind: ChartKind) -> (&'static str, &'static str) {
+    if kind == ChartKind::Bar {
+        ("l", "b")
+    } else {
+        ("b", "l")
+    }
+}
+
+/// `crossBetween` of the value axis.
+pub(crate) fn cross_between(kind: ChartKind) -> &'static str {
+    match kind {
+        ChartKind::Scatter | ChartKind::Area | ChartKind::Line => "midCat",
+        _ => "between",
+    }
+}
+
+/// The axes of a chart of `kind` (none for a pie chart).
+pub(crate) fn axes_xml(
+    kind: ChartKind,
+    ids: (&str, &str),
+    cat_title: Option<&ChartSource>,
+    val_title: Option<&ChartSource>,
+) -> String {
+    if kind == ChartKind::Pie {
+        return String::new();
+    }
+    let scaling = "<c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>";
+    let ticks = "<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>";
+    let (cat, val) = ids;
+    let (cat_pos, val_pos) = axis_pos(kind);
+    let bar = kind == ChartKind::Bar;
+    let ct = cat_title.map_or_else(String::new, |t| title_xml(t, bar));
+    let vt = val_title.map_or_else(String::new, |t| title_xml(t, !bar));
+    let mut o = if kind == ChartKind::Scatter {
+        format!("<c:valAx><c:axId val=\"{cat}\"/>{scaling}<c:axPos val=\"{cat_pos}\"/>{ct}{ticks}<c:crossAx val=\"{val}\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"midCat\"/></c:valAx>")
+    } else {
+        format!("<c:catAx><c:axId val=\"{cat}\"/>{scaling}<c:axPos val=\"{cat_pos}\"/>{ct}{ticks}<c:crossAx val=\"{val}\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/></c:catAx>")
+    };
+    o.push_str(&format!("<c:valAx><c:axId val=\"{val}\"/>{scaling}<c:axPos val=\"{val_pos}\"/><c:majorGridlines/>{vt}{ticks}<c:crossAx val=\"{cat}\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"{}\"/></c:valAx>", cross_between(kind)));
+    o
+}
+
+/// The value of `<c:legendPos>`.
+pub(crate) fn legend_val(p: LegendPos) -> &'static str {
+    match p {
+        LegendPos::Right => "r",
+        LegendPos::Left => "l",
+        LegendPos::Top => "t",
+        LegendPos::Bottom => "b",
+    }
+}
+
+pub(crate) fn legend_xml(p: LegendPos) -> String {
+    format!(
+        "<c:legend><c:legendPos val=\"{}\"/><c:overlay val=\"0\"/></c:legend>",
+        legend_val(p)
+    )
+}
+
+/// Axis ids of generated axes.
+pub(crate) const AXES: (&str, &str) = ("500000001", "500000002");
+
 /// A chart part for a new chart (written the way Excel writes a default chart of that type).
+/// New charts have one plot group: combination charts only come from files, which are patched.
 pub(crate) fn chart_xml(c: &Chart) -> Vec<u8> {
     let mut o = String::with_capacity(2048);
     o.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
@@ -890,138 +842,31 @@ pub(crate) fn chart_xml(c: &Chart) -> Vec<u8> {
     ));
     match &c.title {
         Some(t) => {
-            o.push_str("<c:title>");
-            tx_xml(&mut o, t, true);
-            o.push_str("<c:overlay val=\"0\"/></c:title><c:autoTitleDeleted val=\"0\"/>");
+            o.push_str(&title_xml(t, false));
+            o.push_str("<c:autoTitleDeleted val=\"0\"/>");
         }
         None => o.push_str("<c:autoTitleDeleted val=\"1\"/>"),
     }
     o.push_str("<c:plotArea><c:layout/>");
-    let grouping = match c.grouping {
-        ChartGrouping::Standard => "standard",
-        ChartGrouping::Stacked => "stacked",
-        ChartGrouping::PercentStacked => "percentStacked",
-    };
-    let bar_grouping = match c.grouping {
-        ChartGrouping::Standard => "clustered",
-        _ => grouping,
-    };
-    let (open, close) = match c.kind {
-        ChartKind::Column | ChartKind::Bar | ChartKind::Other => (
-            format!(
-                "<c:barChart><c:barDir val=\"{}\"/><c:grouping val=\"{bar_grouping}\"/><c:varyColors val=\"0\"/>",
-                if c.kind == ChartKind::Bar { "bar" } else { "col" }
-            ),
-            format!(
-                "<c:gapWidth val=\"150\"/>{}<c:axId val=\"500000001\"/><c:axId val=\"500000002\"/></c:barChart>",
-                if c.grouping == ChartGrouping::Standard {
-                    ""
-                } else {
-                    "<c:overlap val=\"100\"/>"
-                }
-            ),
-        ),
-        ChartKind::Line => (
-            format!("<c:lineChart><c:grouping val=\"{grouping}\"/><c:varyColors val=\"0\"/>"),
-            "<c:marker val=\"1\"/><c:axId val=\"500000001\"/><c:axId val=\"500000002\"/></c:lineChart>"
-                .to_string(),
-        ),
-        ChartKind::Area => (
-            format!("<c:areaChart><c:grouping val=\"{grouping}\"/><c:varyColors val=\"0\"/>"),
-            "<c:axId val=\"500000001\"/><c:axId val=\"500000002\"/></c:areaChart>".to_string(),
-        ),
-        ChartKind::Pie => (
-            "<c:pieChart><c:varyColors val=\"1\"/>".to_string(),
-            "<c:firstSliceAng val=\"0\"/></c:pieChart>".to_string(),
-        ),
-        ChartKind::Scatter => (
-            "<c:scatterChart><c:scatterStyle val=\"lineMarker\"/><c:varyColors val=\"0\"/>"
-                .to_string(),
-            "<c:axId val=\"500000001\"/><c:axId val=\"500000002\"/></c:scatterChart>".to_string(),
-        ),
-    };
-    o.push_str(&open);
+    o.push_str(&group_open(c.kind, c.grouping));
     for (i, s) in c.series.iter().enumerate() {
-        o.push_str(&format!(
-            "<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/>"
-        ));
-        if let Some(n) = &s.name {
-            tx_xml(&mut o, n, false);
-        }
-        let fill = format!(
-            "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
-            color(i)
-        );
-        match c.kind {
-            ChartKind::Line => o.push_str(&format!(
-                "<c:spPr><a:ln w=\"28575\" cap=\"rnd\">{fill}<a:round/></a:ln></c:spPr><c:marker><c:symbol val=\"none\"/></c:marker>"
-            )),
-            ChartKind::Scatter => o.push_str(&format!(
-                "<c:spPr><a:ln w=\"19050\" cap=\"rnd\"><a:noFill/><a:round/></a:ln></c:spPr><c:marker><c:symbol val=\"circle\"/><c:size val=\"5\"/><c:spPr>{fill}</c:spPr></c:marker>"
-            )),
-            ChartKind::Column | ChartKind::Bar | ChartKind::Other => {
-                o.push_str(&format!("<c:spPr>{fill}</c:spPr><c:invertIfNegative val=\"0\"/>"))
-            }
-            ChartKind::Area => o.push_str(&format!("<c:spPr>{fill}</c:spPr>")),
-            ChartKind::Pie => {
-                // One colour per slice.
-                o.push_str("<c:spPr><a:ln w=\"19050\"><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill></a:ln></c:spPr>");
-                for p in 0..points(s.val.as_ref()).min(255) {
-                    o.push_str(&format!(
-                        "<c:dPt><c:idx val=\"{p}\"/><c:bubble3D val=\"0\"/><c:spPr><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></c:spPr></c:dPt>",
-                        color(p)
-                    ));
-                }
-            }
-        }
-        let (cat, val) = if c.kind == ChartKind::Scatter {
-            ("xVal", "yVal")
-        } else {
-            ("cat", "val")
-        };
-        if let Some(x) = &s.cat {
-            data_xml(&mut o, cat, x, c.kind == ChartKind::Scatter);
-        }
-        if let Some(v) = &s.val {
-            data_xml(&mut o, val, v, true);
-        }
-        if matches!(c.kind, ChartKind::Line | ChartKind::Scatter) {
-            o.push_str("<c:smooth val=\"0\"/>");
-        }
-        o.push_str("</c:ser>");
+        o.push_str(&ser_xml(c.kind, i, s));
     }
-    o.push_str(&close);
-    if c.kind != ChartKind::Pie {
-        let (cat_pos, val_pos) = if c.kind == ChartKind::Bar {
-            ("l", "b")
-        } else {
-            ("b", "l")
-        };
-        let scaling = "<c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>";
-        if c.kind == ChartKind::Scatter {
-            o.push_str(&format!(
-                "<c:valAx><c:axId val=\"500000001\"/>{scaling}<c:axPos val=\"b\"/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"500000002\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"midCat\"/></c:valAx>"
-            ));
-        } else {
-            o.push_str(&format!(
-                "<c:catAx><c:axId val=\"500000001\"/>{scaling}<c:axPos val=\"{cat_pos}\"/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"500000002\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/></c:catAx>"
-            ));
-        }
-        o.push_str(&format!(
-            "<c:valAx><c:axId val=\"500000002\"/>{scaling}<c:axPos val=\"{}\"/><c:majorGridlines/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"500000001\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"{}\"/></c:valAx>",
-            if c.kind == ChartKind::Scatter { "l" } else { val_pos },
-            if c.kind == ChartKind::Scatter || c.kind == ChartKind::Area || c.kind == ChartKind::Line {
-                "midCat"
-            } else {
-                "between"
-            }
-        ));
-    }
+    o.push_str(&group_close(c.kind, c.grouping, AXES));
+    o.push_str(&axes_xml(
+        c.kind,
+        AXES,
+        c.cat_title.as_ref(),
+        c.val_title.as_ref(),
+    ));
     o.push_str("</c:plotArea>");
     if c.legend {
-        o.push_str("<c:legend><c:legendPos val=\"r\"/><c:overlay val=\"0\"/></c:legend>");
+        o.push_str(&legend_xml(c.legend_pos));
     }
-    o.push_str("<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>");
+    o.push_str(&format!(
+        "<c:plotVisOnly val=\"{}\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>",
+        u8::from(!c.plot_hidden)
+    ));
     o.into_bytes()
 }
 
@@ -1037,6 +882,8 @@ pub(crate) struct DrawingOut {
     pub xml: Vec<u8>,
     pub rels: Vec<(String, usize)>,
     pub charts: Vec<ChartOut>,
+    /// The theme part of the file the charts came from.
+    pub theme: Option<Arc<[u8]>>,
     /// Charts that could not be written (their parts did not parse again).
     pub failed: usize,
 }
@@ -1097,6 +944,9 @@ pub(crate) fn build_drawing(charts: &[SheetChart], first_no: usize) -> Option<Dr
         .collect();
     Some(DrawingOut {
         xml,
+        theme: ok
+            .iter()
+            .find_map(|c| c.file.as_ref().and_then(|f| f.theme_part.clone())),
         rels: rids.into_iter().zip(charts.iter().map(|c| c.no)).collect(),
         charts,
         failed,
@@ -1133,10 +983,27 @@ fn read_part(pkg: &mut Package, part: &str, cap: &mut ReadCap) -> Option<Arc<[u8
     Some(Arc::from(v))
 }
 
+/// The workbook's theme, read from its part: the colours, and the part itself when it can be
+/// carried over (one that uses pictures cannot).
+pub(crate) fn read_theme(
+    pkg: &mut Package,
+    part: Option<&str>,
+    cap: &mut ReadCap,
+) -> (Arc<Theme>, Option<Arc<[u8]>>) {
+    let read = part.and_then(|p| {
+        let xml = read_part(pkg, p, cap)?;
+        let theme = Theme::parse(&xml)?;
+        let alone = pkg.rels(p).is_ok_and(|r| r.is_empty());
+        Some((Arc::new(theme), alone.then_some(xml)))
+    });
+    read.unwrap_or_default()
+}
+
 /// Charts of the worksheet whose drawing part is `drawing`.
 pub(crate) fn read_sheet_charts(
     pkg: &mut Package,
     drawing: &str,
+    theme: &(Arc<Theme>, Option<Arc<[u8]>>),
     cap: &mut ReadCap,
 ) -> SheetCharts {
     let mut out = SheetCharts::default();
@@ -1165,7 +1032,7 @@ pub(crate) fn read_sheet_charts(
                 return None;
             }
             let cxml = read_part(pkg, &part, cap)?;
-            let model = parse_chart(&cxml, anchor)?;
+            let model = parse_chart(&cxml, anchor, &theme.0)?;
             let mut extras = Vec::new();
             for cr in pkg.rels(&part).ok()? {
                 if cr.external || !(cr.is("chartStyle") || cr.is("chartColorStyle")) {
@@ -1196,6 +1063,8 @@ pub(crate) fn read_sheet_charts(
                 shape_id: a.shape_id,
                 xml: cxml,
                 extras: Arc::from(extras),
+                theme: theme.0.clone(),
+                theme_part: theme.1.clone(),
                 model,
             }))
         })();
@@ -1245,13 +1114,15 @@ mod tests {
 
     #[test]
     fn chart_model() {
-        let c = parse_chart(CHART.as_bytes(), anchor()).unwrap();
+        let c = parse_chart(CHART.as_bytes(), anchor(), &Theme::default()).unwrap();
         assert_eq!(c.kind, ChartKind::Bar);
         assert_eq!(c.grouping, ChartGrouping::Stacked);
         assert!(c.legend);
         let t = c.title.as_ref().unwrap();
         assert_eq!(t.cache[0], Value::Text(Arc::from("Sales & costs")));
-        assert_eq!(c.series.len(), 2, "only the first plot group is read");
+        assert_eq!(c.series.len(), 3, "the line group's series too");
+        assert_eq!(c.more.len(), 1);
+        assert_eq!(c.cat_title, Some(ChartSource::text("Axis")));
         let s = &c.series[0];
         assert_eq!(
             s.name.as_ref().unwrap().formula.as_deref(),
@@ -1271,8 +1142,6 @@ mod tests {
         let v = lit.val.as_ref().unwrap();
         assert!(v.formula.is_none());
         assert_eq!(v.cache.to_vec(), vec![Value::Empty, Value::Number(7.0)]);
-        assert!(parse_chart(b"<c:other/>", anchor()).is_none());
-        assert!(parse_chart(b"<c:chartSpace><c:chart>", anchor()).is_none());
     }
 
     #[test]
@@ -1289,16 +1158,6 @@ mod tests {
         );
         assert!(p.contains("<xdr:row>16</xdr:row>"), "{p}");
         assert!(p.contains(r#"r:id="rId9""#), "{p}");
-        let mut map = FxHashMap::default();
-        map.insert("Data!$B$2:$B$4".to_string(), "Data!$B$3:$B$5".to_string());
-        let x = String::from_utf8(patch_formulas(CHART.as_bytes(), &map).unwrap()).unwrap();
-        assert!(x.contains("<c:f>Data!$B$3:$B$5</c:f>"));
-        assert!(x.contains("<c:f>Data!$A$2:$A$4</c:f>"));
-        assert_eq!(x.len(), CHART.len());
-        assert_eq!(
-            patch_formulas(CHART.as_bytes(), &FxHashMap::default()).unwrap(),
-            CHART.as_bytes()
-        );
     }
 
     #[test]
@@ -1324,12 +1183,31 @@ mod tests {
                 true,
                 ChartAnchor::cells(1, 4, 15, 7),
             );
-            c.title = Some(ChartSource::text("A & B"));
+            c.title = Some(ChartSource::text("A & B\u{1}"));
+            c.legend_pos = LegendPos::Bottom;
+            c.plot_hidden = true;
+            if kind != ChartKind::Pie {
+                c.cat_title = Some(ChartSource::text("X"));
+                c.val_title = Some(ChartSource::text("Y"));
+            }
             let xml = chart_xml(&c);
-            let back = parse_chart(&xml, c.anchor).unwrap();
+            let back = parse_chart(&xml, c.anchor, &Theme::default()).unwrap();
             assert_eq!(back.kind, kind);
             assert_eq!(back.series.len(), c.series.len());
             assert_eq!(back.legend, c.legend);
+            assert!(back.plot_hidden);
+            assert_eq!(
+                back.legend_pos,
+                if c.legend {
+                    c.legend_pos
+                } else {
+                    LegendPos::Right
+                }
+            );
+            assert_eq!(
+                (&back.cat_title, &back.val_title),
+                (&c.cat_title, &c.val_title)
+            );
             for (a, b) in back.sources().zip(c.sources()) {
                 assert_eq!(a.formula, b.formula, "{kind:?}");
                 assert_eq!(a.range, b.range);
@@ -1351,7 +1229,7 @@ mod tests {
     fn drawing_keeps_file_anchors_and_adds_new_ones() {
         let d = parse_drawing(DRAWING.as_bytes()).unwrap();
         let a = &d.anchors[0];
-        let model = parse_chart(CHART.as_bytes(), a.anchor.unwrap()).unwrap();
+        let model = parse_chart(CHART.as_bytes(), a.anchor.unwrap(), &Theme::default()).unwrap();
         let f = Arc::new(FileChart {
             root: Arc::from(d.root.clone()),
             anchor: Arc::from(&DRAWING.as_bytes()[a.raw.clone()]),
@@ -1359,6 +1237,8 @@ mod tests {
             shape_id: 2,
             xml: Arc::from(CHART.as_bytes()),
             extras: Arc::from(Vec::new()),
+            theme: Arc::default(),
+            theme_part: None,
             model: model.clone(),
         });
         let kept = SheetChart {

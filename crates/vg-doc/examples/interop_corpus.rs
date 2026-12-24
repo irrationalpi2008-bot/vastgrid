@@ -1190,6 +1190,83 @@ fn charts(dir: &Path) -> Case {
     c
 }
 
+/// Edited charts: the combination chart fixture (bars and a line on a secondary axis, theme
+/// colours) with a chart edited in every way at once in the first file, and its charts changed
+/// to other types in the others.
+fn charts_edited(dir: &Path, types: Option<[ChartKind; 3]>, file: &str) -> Case {
+    use vg_core::{ChartGrouping, ChartRef, ChartSeries, ChartSource, LegendPos};
+    let src = dir.join(format!("_src_{file}"));
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/charts_combo.xlsx");
+    std::fs::copy(&fixture, &src).expect("copy the chart fixture");
+    let mut doc = open_ready(&src);
+    let range = |f: &str| Some(ChartSource::of(ChartRef::parse(f).expect("a range")));
+    let text = |t: &str| Some(ChartSource::text(t));
+    let mut c = case(file, &["Data", "My Summary"]);
+    let mut charts: Vec<vg_core::Chart> = doc.charts().iter().map(|c| c.chart.clone()).collect();
+    match types {
+        None => {
+            // Still a combination chart: ranges, titles, legend, a series added.
+            let a = &mut charts[0];
+            a.series[1].val = range("Data!$C$2:$C$9");
+            a.title = text("Edited & <kept>");
+            a.val2_title = range("Data!$C$1");
+            a.legend_pos = LegendPos::Top;
+            a.add_series(ChartSeries {
+                name: text("Half"),
+                cat: range("Data!$A$2:$A$11"),
+                val: range("Data!$C$2:$C$11"),
+                ..ChartSeries::default()
+            });
+            // A line chart as a stacked bar chart with titled axes.
+            let b = &mut charts[1];
+            b.set_type(ChartKind::Bar, ChartGrouping::Stacked);
+            b.cat_title = text("Month");
+            b.val_title = text("Sales");
+            b.legend = false;
+            charts[2].title = None;
+            let mut to = charts[0].anchor;
+            to.from.row = 13;
+            to.to = Some(vg_core::AnchorPoint {
+                row: 40,
+                col: 12,
+                ..Default::default()
+            });
+            doc.set_chart_anchor(0, to).expect("move the chart");
+            charts[0].anchor = to;
+        }
+        Some(kinds) => {
+            for (c, k) in charts.iter_mut().zip(kinds) {
+                c.set_type(k, ChartGrouping::Standard);
+            }
+        }
+    }
+    for (i, chart) in charts.iter().enumerate() {
+        doc.set_chart(i, chart.clone()).expect("edit the chart");
+    }
+    save_doc(&mut doc, &dir.join(&c.file));
+    for (d, chart) in doc.charts().iter().zip(&charts) {
+        let tag = match chart.kind {
+            ChartKind::Column | ChartKind::Bar | ChartKind::Other => "barChart",
+            ChartKind::Line => "lineChart",
+            ChartKind::Area => "areaChart",
+            ChartKind::Pie => "pieChart",
+            ChartKind::Scatter => "scatterChart",
+        };
+        let vals = chart
+            .series
+            .iter()
+            .filter_map(|s| s.val.as_ref()?.formula.clone());
+        c.charts.push((
+            ["Data", "My Summary"][d.sheet.0 as usize].into(),
+            tag.into(),
+            vals.collect(),
+        ));
+    }
+    c.cells.push(n("Data", "B11", 210.0));
+    c
+}
+
 /// The repository's pivot fixture after rows were added to its source and one of its pivots
 /// was refreshed, plus a new pivot on a new sheet (rows, columns, two value fields) and one
 /// with a report filter on an existing sheet. Expected cells written from Excel's semantics.
@@ -1461,6 +1538,22 @@ fn main() {
         tables(&dir),
         comments_cf(&dir),
         charts(&dir),
+        charts_edited(&dir, None, "charts_edited.xlsx"),
+        charts_edited(
+            &dir,
+            Some([ChartKind::Area, ChartKind::Scatter, ChartKind::Column]),
+            "charts_types_a.xlsx",
+        ),
+        charts_edited(
+            &dir,
+            Some([ChartKind::Scatter, ChartKind::Pie, ChartKind::Line]),
+            "charts_types_b.xlsx",
+        ),
+        charts_edited(
+            &dir,
+            Some([ChartKind::Pie, ChartKind::Area, ChartKind::Bar]),
+            "charts_types_c.xlsx",
+        ),
         pivots(&dir),
         sheets(&dir),
     ];
