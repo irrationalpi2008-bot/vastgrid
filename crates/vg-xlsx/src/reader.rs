@@ -734,6 +734,24 @@ impl XlsxBook {
                         link_lost = true;
                     }
                 }
+                let ext_size = info.ext_formats.iter().map(|f| f.size()).sum::<usize>()
+                    + info.ext_validations.iter().map(|v| v.size()).sum::<usize>();
+                if ext_size > 0 {
+                    if cx.admit(ext_size as u64) {
+                        k.ext_formats = info.ext_formats;
+                        k.ext_validations = info.ext_validations;
+                    } else {
+                        if !info.ext_formats.is_empty() {
+                            extra_lost[i].push("conditional formatting (extended rules)");
+                        }
+                        if !info.ext_validations.is_empty() {
+                            extra_lost[i].push("data validation (extended rules)");
+                        }
+                    }
+                }
+                if k.pair_ext_rules() {
+                    extra_lost[i].push("conditional formatting (extended rules)");
+                }
                 if dv_lost {
                     extra_lost[i].push("data validation");
                 }
@@ -998,7 +1016,11 @@ impl WorkbookSource for XlsxBook {
             if state.cf_capped[i] {
                 feats.push("conditional formatting");
             }
-            feats.extend(state.extra_lost[i].iter().copied());
+            for f in &state.extra_lost[i] {
+                if !feats.contains(f) {
+                    feats.push(f);
+                }
+            }
             // Carried over by the writer (see `kept_parts`).
             feats.retain(|f| *f != "comments" || !kept.has_comments(i));
             let threaded = kept.sheets[i]

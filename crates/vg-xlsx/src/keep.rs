@@ -2,7 +2,8 @@
 //! comments part plus the VML drawing that makes them show), conditional formatting (the
 //! `<conditionalFormatting>` blocks of a sheet plus the `<dxf>` styles they reference), data
 //! validation (`<dataValidations>`) and hyperlinks (`<hyperlinks>` plus their external
-//! relationships).
+//! relationships). The extended (x14) conditional formats and validations of a sheet's `<extLst>`
+//! are kept next to the plain ones (see `x14.rs`).
 //!
 //! The reader collects them ([`crate::XlsxBook::kept_parts`]); a caller hands them back through
 //! [`crate::WriteBook::keep`]. All of them are tied to cell addresses, so a caller that inserts
@@ -11,7 +12,9 @@
 //! and conditional formats). Comments (legacy and threaded) and conditional formats are carried
 //! as the file's XML and rewritten in place when they move; validations and hyperlinks are kept
 //! structured.
+use crate::x14::{links_of, strip_links, KeptExtFormat};
 use quick_xml::events::{BytesStart, Event};
+use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
 /// Cell comments of one sheet, as stored in the file.
@@ -69,8 +72,13 @@ pub struct KeptSheet {
     /// The sheet's `<conditionalFormatting>` elements, serialised without namespace prefixes
     /// (ready to be placed after `</sheetData>` of a default-namespace worksheet).
     pub cond_formats: Option<Arc<[u8]>>,
+    /// The sheet's extended (x14) conditional formats, in file order. One that is the other half
+    /// of a plain data bar has the id that rule names.
+    pub ext_formats: Vec<KeptExtFormat>,
     /// The sheet's data validations, in file order.
     pub validations: Vec<KeptValidation>,
+    /// The sheet's extended (x14) data validations, in file order, in the form of the plain ones.
+    pub ext_validations: Vec<KeptValidation>,
     /// The sheet's hyperlinks, in file order.
     pub hyperlinks: Vec<KeptHyperlink>,
     /// The sheet's charts, in drawing order: those of the opened file
@@ -84,6 +92,143 @@ pub struct KeptSheet {
     /// their models say where they are now) and new ones. Kept by
     /// [`KeptParts::retain_sheets`] and not moved by [`KeptParts::remap_sheet`], like charts.
     pub pivots: Vec<crate::SheetPivot>,
+}
+
+impl KeptSheet {
+    /// Makes the two halves of extended data bars agree: an extended rule that only completes a
+    /// plain one goes when no plain rule names it (true is returned then), and a plain rule that
+    /// names a missing one becomes an ordinary data bar.
+    pub(crate) fn pair_ext_rules(&mut self) -> bool {
+        let base: FxHashSet<String> = self
+            .cond_formats
+            .as_ref()
+            .map_or_else(Vec::new, |c| links_of(c))
+            .into_iter()
+            .collect();
+        let mut lost = false;
+        for f in &mut self.ext_formats {
+            f.rules.retain(|r| {
+                let ok = !r.needs_base() || r.id().is_some_and(|i| base.contains(i));
+                lost |= !ok;
+                ok
+            });
+        }
+        self.ext_formats.retain(|f| !f.rules.is_empty());
+        let ext = self.ext_ids();
+        if base.iter().any(|b| !ext.contains(b)) {
+            if let Some(c) = &self.cond_formats {
+                self.cond_formats = Some(Arc::from(strip_links(c, &ext)));
+            }
+        }
+        lost
+    }
+
+    fn ext_ids(&self) -> FxHashSet<String> {
+        self.ext_formats
+            .iter()
+            .flat_map(|f| f.rules.iter().filter_map(|r| r.id()))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Moves the plain and the extended conditional formats together: a rule of which one half
+    /// cannot be kept goes with the other.
+    fn remap_formats(&mut self, m: &dyn AxisRemap, rows: u32, cols: u32) {
+        let map = crate::anchored::mapper(m, rows, cols);
+        let before = self.ext_ids();
+        self.ext_formats = self
+            .ext_formats
+            .iter()
+            .filter_map(|f| f.remap(m, &map))
+            .collect();
+        let after = self.ext_ids();
+        let dead: FxHashSet<String> = before.difference(&after).cloned().collect();
+        let Some(cf) = &self.cond_formats else {
+            return;
+        };
+        let linked: FxHashSet<String> = links_of(cf).into_iter().collect();
+        self.cond_formats = crate::anchored::remap_cond_formats(cf, m, &map, &dead)
+            .flatten()
+            .map(Arc::from);
+        let left: FxHashSet<String> = self
+            .cond_formats
+            .as_ref()
+            .map_or_else(Vec::new, |c| links_of(c))
+            .into_iter()
+            .collect();
+        for f in &mut self.ext_formats {
+            f.rules.retain(|r| {
+                r.id()
+                    .is_none_or(|i| !linked.contains(i) || left.contains(i))
+            });
+        }
+        self.ext_formats.retain(|f| !f.rules.is_empty());
+    }
+
+    fn remap_validations(&mut self, m: &dyn AxisRemap, rows: u32, cols: u32) {
+        let map = crate::anchored::mapper(m, rows, cols);
+        for list in [&mut self.validations, &mut self.ext_validations] {
+            *list = std::mem::take(list)
+                .into_iter()
+                .filter_map(|v| {
+                    let shift = crate::anchored::reanchor(&v.ranges, m, &map)?;
+                    let body = crate::anchored::remap_validation_body(&v.body, shift, m)?;
+                    let ranges: Vec<Rect> = v.ranges.iter().filter_map(|r| map(*r)).collect();
+                    (!ranges.is_empty()).then(|| KeptValidation {
+                        ranges,
+                        body: Arc::from(body),
+                        ..v
+                    })
+                })
+                .collect();
+        }
+    }
+
+    /// Moves what is on the sheet: [`KeptParts::remap_sheet`] in place, for a caller that moves
+    /// many sheets.
+    pub fn remap(&mut self, m: &dyn AxisRemap, rows: u32, cols: u32) {
+        self.comments = self.comments.as_ref().and_then(|c| c.remap(m, rows, cols));
+        self.remap_rules(m, rows, cols);
+        self.hyperlinks.retain_mut(|h| {
+            let new = h.range.remap(m).and_then(|r| r.clamp(rows, cols));
+            h.range = new.unwrap_or(h.range);
+            new.is_some()
+        });
+    }
+
+    /// [`KeptParts::remap_rules`] in place.
+    pub fn remap_rules(&mut self, m: &dyn AxisRemap, rows: u32, cols: u32) {
+        self.remap_formats(m, rows, cols);
+        self.remap_validations(m, rows, cols);
+    }
+
+    /// Leaves only the comments (and the charts and pivots, which the caller places) on the
+    /// sheet: its rows are written in another order, which ranges cannot follow.
+    pub fn keep_only_comments(&mut self) {
+        *self = KeptSheet {
+            comments: self.comments.take(),
+            charts: std::mem::take(&mut self.charts),
+            pivots: std::mem::take(&mut self.pivots),
+            ..KeptSheet::default()
+        };
+    }
+
+    /// Whether a formula of a conditional format or validation may name a sheet, so that edits
+    /// elsewhere concern it ([`KeptSheet::remap_rules`]).
+    pub fn mentions_sheets(&self) -> bool {
+        // `!`, or a character reference that could stand for one.
+        let raw = |b: &[u8]| b.contains(&b'!') || memchr::memmem::find(b, b"&#").is_some();
+        self.cond_formats.as_ref().is_some_and(|c| raw(c))
+            || self
+                .validations
+                .iter()
+                .chain(&self.ext_validations)
+                .any(|v| raw(&v.body))
+            || self
+                .ext_formats
+                .iter()
+                .any(|f| f.formulas().iter().any(|t| t.contains('!')))
+    }
 }
 
 /// A rectangle of cells, 0-based and inclusive.
@@ -136,8 +281,8 @@ pub enum FormulaEdit {
     Same,
     /// The text after the references moved.
     Changed(String),
-    /// Not understood, it points at another sheet (which may have moved too), or it refers to
-    /// a cell that was deleted: the rule goes.
+    /// Not understood, it points at a sheet that cannot be followed, or it refers to a cell that
+    /// was deleted: the rule goes.
     Unsupported,
 }
 
@@ -175,12 +320,6 @@ pub struct KeptValidation {
 }
 
 impl KeptValidation {
-    /// Whether a formula of the rule mentions a cell, a sheet or a whole row/column: such a
-    /// rule goes stale when rows or columns move (the formulas are not rewritten).
-    pub fn has_references(&self) -> bool {
-        has_references(&self.body)
-    }
-
     /// Approximate bytes held.
     pub(crate) fn size(&self) -> usize {
         self.body.len()
@@ -309,14 +448,23 @@ impl KeptParts {
 
     /// Whether sheet `i` has conditional formats to carry over.
     pub fn has_cond_formats(&self, i: usize) -> bool {
-        self.sheets.get(i).is_some_and(|s| s.cond_formats.is_some())
+        self.sheets
+            .get(i)
+            .is_some_and(|s| s.cond_formats.is_some() || !s.ext_formats.is_empty())
     }
 
     /// Whether sheet `i` has data validations to carry over.
     pub fn has_validations(&self, i: usize) -> bool {
         self.sheets
             .get(i)
-            .is_some_and(|s| !s.validations.is_empty())
+            .is_some_and(|s| !s.validations.is_empty() || !s.ext_validations.is_empty())
+    }
+
+    /// Number of data validations on sheet `i`, extended ones included.
+    pub fn validation_count(&self, i: usize) -> usize {
+        self.sheets
+            .get(i)
+            .map_or(0, |s| s.validations.len() + s.ext_validations.len())
     }
 
     /// Number of comments on sheet `i`.
@@ -327,12 +475,21 @@ impl KeptParts {
             .map_or(0, KeptComments::count)
     }
 
-    /// Number of conditional-format rules on sheet `i`.
+    /// Number of conditional-format rules on sheet `i`, extended ones included (a data bar and
+    /// its extended half are one rule).
     pub fn cond_format_rule_count(&self, i: usize) -> usize {
-        self.sheets
-            .get(i)
-            .and_then(|s| s.cond_formats.as_ref())
-            .map_or(0, |c| crate::anchored::count_elements(c, b"cfRule"))
+        let Some(s) = self.sheets.get(i) else {
+            return 0;
+        };
+        let cf = s.cond_formats.as_deref().unwrap_or_default();
+        let halves: FxHashSet<String> = links_of(cf).into_iter().collect();
+        let own = s
+            .ext_formats
+            .iter()
+            .flat_map(|f| &f.rules)
+            .filter(|r| r.id().is_none_or(|i| !halves.contains(i)))
+            .count();
+        crate::anchored::count_elements(cf, b"cfRule") + own
     }
 
     /// A copy with nothing carried over for the sheets for which `drop(index)` is true: no
@@ -370,6 +527,7 @@ impl KeptParts {
                     } else {
                         KeptSheet {
                             validations: s.validations.clone(),
+                            ext_validations: s.ext_validations.clone(),
                             hyperlinks: s.hyperlinks.clone(),
                             charts: s.charts.clone(),
                             pivots: s.pivots.clone(),
@@ -392,70 +550,26 @@ impl KeptParts {
     /// edge (`rows` x `cols`).
     ///
     /// Comments move with their cells (a deleted cell's comment goes, its VML shape and threaded
-    /// comment with it). Conditional-format areas follow like validation ranges and the
-    /// formulas of their rules are rewritten through [`AxisRemap::formula`] (re-anchored when the
-    /// top-left cell of the area was deleted); a rule whose formulas refer to cells and cannot
-    /// be rewritten, or refer to deleted cells, is dropped. If a part is not understood
-    /// the sheet's comments or conditional formats are dropped whole.
+    /// comment with it). The formulas of conditional formats and validations, extended ones too,
+    /// are rewritten through [`AxisRemap::formula`] (re-anchored when the top-left cell of the area
+    /// was deleted); a rule or validation whose formulas refer to cells and cannot be rewritten, or
+    /// refer to deleted cells, is dropped. If a part is not understood the sheet's comments or
+    /// conditional formats are dropped whole.
     pub fn remap_sheet(&self, i: usize, m: &dyn AxisRemap, rows: u32, cols: u32) -> KeptParts {
         let mut k = self.clone();
-        let Some(s) = k.sheets.get_mut(i) else {
-            return k;
-        };
-        let go = |r: Rect| r.remap(m).and_then(|r| r.clamp(rows, cols));
-        s.comments = s.comments.as_ref().and_then(|c| c.remap(m, rows, cols));
-        s.cond_formats = remap_cf(s.cond_formats.as_ref(), m, rows, cols);
-        s.validations = std::mem::take(&mut s.validations)
-            .into_iter()
-            .filter_map(|mut v| {
-                v.ranges = v.ranges.iter().filter_map(|r| go(*r)).collect();
-                (!v.ranges.is_empty()).then_some(v)
-            })
-            .collect();
-        s.hyperlinks = std::mem::take(&mut s.hyperlinks)
-            .into_iter()
-            .filter_map(|mut h| {
-                h.range = go(h.range)?;
-                Some(h)
-            })
-            .collect();
-        k
-    }
-
-    /// A copy where only the conditional formats of sheet `i` are moved, like
-    /// [`KeptParts::remap_sheet`] does (comments, validations and hyperlinks stay as they are).
-    /// With a remap that moves nothing this drops the rules that `m.formula` cannot keep, e.g.
-    /// those that name another sheet while rows or columns moved elsewhere.
-    pub fn remap_cond_formats(
-        &self,
-        i: usize,
-        m: &dyn AxisRemap,
-        rows: u32,
-        cols: u32,
-    ) -> KeptParts {
-        let mut k = self.clone();
         if let Some(s) = k.sheets.get_mut(i) {
-            s.cond_formats = remap_cf(s.cond_formats.as_ref(), m, rows, cols);
+            s.remap(m, rows, cols);
         }
         k
     }
 
-    /// A copy without the validations whose formulas refer to cells (`=$A$1:$A$5`,
-    /// `=Other!B2`): when rows or columns move those formulas would point at the wrong cells,
-    /// and they are not rewritten. `stale(i)` says whether sheet `i`'s validations may be stale:
-    /// the sheet itself was edited, or a validation on it refers to another sheet while any sheet
-    /// was edited.
-    pub fn without_reference_validations(&self, any_edited: bool, edited: &[bool]) -> KeptParts {
+    /// A copy where only the conditional formats and validations of sheet `i` go through `m`, like
+    /// in [`KeptParts::remap_sheet`] (comments and hyperlinks stay as they are): for a sheet that
+    /// stayed while others, which its formulas name, moved.
+    pub fn remap_rules(&self, i: usize, m: &dyn AxisRemap, rows: u32, cols: u32) -> KeptParts {
         let mut k = self.clone();
-        for (i, s) in k.sheets.iter_mut().enumerate() {
-            let own = edited.get(i).copied().unwrap_or(false);
-            s.validations.retain(|v| {
-                if !v.has_references() {
-                    return true;
-                }
-                let cross = v.body.contains(&b'!') || v.body.contains(&b'[');
-                !(own || (cross && any_edited))
-            });
+        if let Some(s) = k.sheets.get_mut(i) {
+            s.remap_rules(m, rows, cols);
         }
         k
     }
@@ -465,18 +579,22 @@ impl KeptParts {
         let mut k = self.clone();
         for s in &mut k.sheets {
             s.cond_formats = None;
+            s.ext_formats = Vec::new();
         }
         k
     }
 
     /// A copy without the conditional formats whose rules mention another sheet (a `!` in a
-    /// rule): they go stale when rows or columns of that sheet move.
+    /// rule), for a caller that cannot move them ([`KeptParts::remap_rules`]).
     pub fn without_cross_sheet_cond_formats(&self) -> KeptParts {
         let mut k = self.clone();
         for s in &mut k.sheets {
             if s.cond_formats.as_ref().is_some_and(|c| c.contains(&b'!')) {
                 s.cond_formats = None;
             }
+            s.ext_formats
+                .retain(|f| !f.formulas().iter().any(|t| t.contains('!')));
+            s.pair_ext_rules();
         }
         k
     }
@@ -484,11 +602,6 @@ impl KeptParts {
     pub(crate) fn any_cond_formats(&self) -> bool {
         self.sheets.iter().any(|s| s.cond_formats.is_some())
     }
-}
-
-fn remap_cf(cf: Option<&Arc<[u8]>>, m: &dyn AxisRemap, rows: u32, cols: u32) -> Option<Arc<[u8]>> {
-    let map = crate::anchored::mapper(m, rows, cols);
-    crate::anchored::remap_cond_formats(cf?, m, &map)?.map(Arc::from)
 }
 
 /// Most bytes of conditional formatting kept per sheet; more is dropped (and reported).
@@ -500,6 +613,19 @@ pub(crate) const MAX_KEPT_TOTAL: u64 = 64 << 20;
 
 /// Deepest element nesting a capture follows before it gives up.
 const MAX_CAPTURE_DEPTH: usize = 64;
+
+/// Most attributes of one element that is carried over (the schema's elements have under 30).
+/// It also bounds the search for duplicates.
+pub(crate) const MAX_ATTRS: usize = 128;
+
+/// Whether `n` is a name without a prefix that XML allows, of ASCII characters: every name of
+/// the schemas is.
+pub(crate) fn is_name(n: &[u8]) -> bool {
+    let start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    n.first().is_some_and(|c| start(*c))
+        && n.iter()
+            .all(|c| start(*c) || c.is_ascii_digit() || matches!(c, b'-' | b'.'))
+}
 
 /// Elements that can only be worksheet-level siblings, never part of a conditional format:
 /// meeting one means the capture ran past its element's end.
@@ -616,7 +742,7 @@ pub(crate) fn parse_validation(raw: &[u8]) -> Option<KeptValidation> {
         let val = a.unescape_value().ok()?.into_owned();
         if key == "sqref" {
             ranges = crate::util::parse_sqref(val.as_bytes());
-        } else {
+        } else if !attrs.iter().any(|(k, _)| *k == key) {
             attrs.push((key, val));
         }
     }
@@ -667,9 +793,19 @@ pub(crate) enum Capture {
     Abort,
 }
 
+/// Whether the `<ext>` is the one that names a rule's extended half.
+fn has_link_uri(e: &BytesStart<'_>) -> bool {
+    e.attributes().with_checks(false).flatten().any(|a| {
+        a.key.as_ref() == b"uri"
+            && a.value
+                .eq_ignore_ascii_case(crate::x14::LINK_URI.as_bytes())
+    })
+}
+
 /// Re-serialises one XML element subtree from a pull parser without namespace prefixes
 /// (element and attribute prefixes and `xmlns` declarations are dropped) and without any
-/// `extLst` (extension content is not understood, so it is not carried over).
+/// `extLst` (extension content is not carried over), but for the id a `<cfRule>` names its
+/// extended half by (see [`crate::x14`]), which is written in one fixed form.
 ///
 /// The reader does not check end-tag names, so this does: the output is well-formed or the
 /// capture is abandoned.
@@ -680,8 +816,16 @@ pub(crate) struct RawCapture {
     skip: usize,
     limit: usize,
     stop: &'static [&'static [u8]],
-    /// Over the limit: nothing is buffered any more, only the nesting is followed.
+    /// Over the limit, or it ended with something no XML may hold: nothing is buffered any more,
+    /// only the nesting is followed.
     pub overflow: bool,
+    /// It holds something that cannot be written back.
+    bad: bool,
+    /// Inside the extension that names a rule's extended half.
+    in_link: bool,
+    /// Text of its `<id>` while that is open, then the id.
+    link_text: Option<String>,
+    link: Option<String>,
 }
 
 impl RawCapture {
@@ -693,6 +837,10 @@ impl RawCapture {
             limit,
             stop,
             overflow: false,
+            bad: false,
+            in_link: false,
+            link_text: None,
+            link: None,
         }
     }
 
@@ -702,26 +850,63 @@ impl RawCapture {
         }
         self.out.push(b'<');
         self.out.extend_from_slice(e.local_name().as_ref());
+        self.bad |= !is_name(e.local_name().as_ref());
+        let mut seen: Vec<&[u8]> = Vec::new();
         for a in e.attributes().with_checks(false).flatten() {
-            let k = a.key.as_ref();
+            let k = a.key.0;
+            if seen.len() >= MAX_ATTRS {
+                self.bad = true;
+                break;
+            }
+            // Twice the same attribute is not well-formed: the first counts.
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
             // `xml:space` matters (it keeps leading and trailing blanks of `<t>`); every other
             // prefixed attribute and namespace declaration is dropped with its prefix.
             if (k.contains(&b':') && k != b"xml:space") || k.starts_with(b"xmlns") {
                 continue;
             }
+            self.bad |= k != b"xml:space" && !is_name(k);
             self.out.push(b' ');
             self.out.extend_from_slice(k);
             self.out.extend_from_slice(b"=\"");
             for &b in a.value.iter() {
-                if b == b'"' {
-                    self.out.extend_from_slice(b"&quot;");
-                } else {
-                    self.out.push(b);
+                match b {
+                    b'"' => self.out.extend_from_slice(b"&quot;"),
+                    b'<' => self.out.extend_from_slice(b"&lt;"),
+                    _ => self.out.push(b),
                 }
             }
             self.out.push(b'"');
         }
         self.out.extend_from_slice(if empty { b"/>" } else { b">" });
+    }
+
+    /// An element inside an `extLst`, or that itself, ended.
+    fn close_skipped(&mut self, name: &[u8]) {
+        match name {
+            b"id" => {
+                if let Some(t) = self.link_text.take() {
+                    let t = t.trim();
+                    if crate::x14::is_guid(t) {
+                        self.link = Some(t.to_string());
+                    }
+                }
+            }
+            b"ext" => self.in_link = false,
+            _ => {}
+        }
+        if self.skip == 0 {
+            self.in_link = false;
+            self.link_text = None;
+            let of_rule = self.stack.last().is_some_and(|p| p == b"cfRule");
+            if let (Some(id), true, false) = (self.link.take(), of_rule, self.overflow) {
+                self.out
+                    .extend_from_slice(crate::x14::link_xml(&id).as_bytes());
+            }
+        }
     }
 
     fn forbidden(&self, name: &[u8]) -> bool {
@@ -732,7 +917,8 @@ impl RawCapture {
     /// Feeds the next event (the first must be the root's start or empty tag).
     pub fn feed(&mut self, ev: &Event<'_>) -> Capture {
         let r = self.feed_inner(ev);
-        if self.out.len() > self.limit && !self.overflow {
+        let bad = self.bad || (r == Capture::Done && !crate::x14::valid_refs(&self.out));
+        if (self.out.len() > self.limit || bad) && !self.overflow {
             self.overflow = true;
             self.out = Vec::new();
         }
@@ -755,6 +941,11 @@ impl RawCapture {
                 }
                 if self.skip > 0 || (name == b"extLst" && !self.stack.is_empty()) {
                     self.skip += 1;
+                    match name {
+                        b"ext" => self.in_link = has_link_uri(e),
+                        b"id" if self.in_link => self.link_text = Some(String::new()),
+                        _ => {}
+                    }
                 } else {
                     self.open(e, false);
                 }
@@ -785,6 +976,7 @@ impl RawCapture {
                 self.stack.pop();
                 if self.skip > 0 {
                     self.skip -= 1;
+                    self.close_skipped(ln.as_ref());
                     return Capture::More;
                 }
                 if !self.overflow {
@@ -798,8 +990,23 @@ impl RawCapture {
                     Capture::More
                 }
             }
+            Event::Text(t) if self.link_text.is_some() => {
+                if let Some(id) = self.link_text.as_mut() {
+                    // An id is short; more is not one.
+                    if id.len() < 100 {
+                        id.push_str(&String::from_utf8_lossy(t));
+                    }
+                }
+                Capture::More
+            }
             Event::Text(t) if self.skip == 0 && !self.overflow => {
-                self.out.extend_from_slice(t.as_ref());
+                // `>` may stand for itself in text, but not after `]]`.
+                for (i, part) in t.split(|b| *b == b'>').enumerate() {
+                    if i > 0 {
+                        self.out.extend_from_slice(b"&gt;");
+                    }
+                    self.out.extend_from_slice(part);
+                }
                 Capture::More
             }
             Event::CData(t) if self.skip == 0 && !self.overflow => {
