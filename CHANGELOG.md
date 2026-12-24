@@ -24,7 +24,7 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   grand totals, and written into cells on a new sheet or at the active cell as one undo step
   (with the new sheet). Apply changes the layout of an existing pivot; Data > Refresh PivotTable
   recomputes it after the data changed. The pivot tables of an XLSX are kept on save: table
-  definitions, cache definitions and records byte for byte (records over 16 MB are left out and
+  definitions, cache definitions and records (cache definitions and records byte for byte; the tables' `cacheId`s are renumbered on save and the pivot parts' relationships regenerated, so those are not byte-identical) (records over 16 MB are left out and
   the cache is refreshed by the application that opens the file), the workbook's `pivotCaches`,
   relationships and content types; when rows or columns are inserted or deleted only the pivot's
   `location` and its cache's `worksheetSource` are rewritten (and the cache marked

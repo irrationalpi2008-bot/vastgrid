@@ -4,10 +4,13 @@
 //! A pivot table of a file is three parts: the table definition (`xl/pivotTables/`), the cache
 //! definition it points at (`xl/pivotCache/pivotCacheDefinitionN.xml`, which names the source
 //! and the fields) and, optionally, the cache records (a copy of the source). The workbook lists
-//! the caches (`<pivotCaches>`), the worksheet points at its tables. All of them are kept byte
-//! for byte; only the attributes that say where the table is (`<location ref>`) or what it
-//! reads (`<worksheetSource ref sheet>`) are rewritten when rows or columns moved, and the
-//! table's `cacheId` follows the caches' new numbering. A cache whose source moved is marked
+//! the caches (`<pivotCaches>`), the worksheet points at its tables. Cache definitions and
+//! records are kept byte for byte, except that the attributes saying what a cache reads
+//! (`<worksheetSource ref sheet>`) are rewritten when rows or columns moved. Table definitions
+//! are not byte-identical after a save: their `cacheId` is renumbered on every save (caches are
+//! numbered 1.. in the order they are written), and `<location ref>` is rewritten when the table
+//! moved. The relationships of the pivot parts, their part names and the workbook's
+//! `<pivotCaches>` are regenerated. A cache whose source moved is marked
 //! `refreshOnLoad` so its records are rebuilt by the application opening the file.
 //!
 //! New pivots are written from their model and layout ([`vg_core::PivotLayout`]): a cache
@@ -948,8 +951,7 @@ fn new_table(model: &Pivot, layout: &PivotLayout, cache_id: usize) -> Option<Str
         s.push_str("</colFields>");
     }
     let mut cols = String::new();
-    let n;
-    if nv > 1 {
+    let n = if nv > 1 {
         let all: Vec<Vec<u32>> = layout
             .col_tuples
             .iter()
@@ -973,7 +975,7 @@ fn new_table(model: &Pivot, layout: &PivotLayout, cache_id: usize) -> Option<Str
                 }
             }
         }
-        n = m;
+        m
     } else if nc > 0 {
         item_lines(&layout.col_tuples, &|_| 0, &mut cols);
         let mut m = layout.col_tuples.len();
@@ -981,11 +983,11 @@ fn new_table(model: &Pivot, layout: &PivotLayout, cache_id: usize) -> Option<Str
             cols.push_str("<i t=\"grand\"><x/></i>");
             m += 1;
         }
-        n = m;
+        m
     } else {
         cols.push_str("<i/>");
-        n = 1;
-    }
+        1
+    };
     s.push_str(&format!("<colItems count=\"{n}\">{cols}</colItems>"));
     // Filters.
     if !spec.filters.is_empty() {
