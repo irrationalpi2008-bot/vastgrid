@@ -150,11 +150,13 @@ refreshed only on request (Data > Edit Links); `GETPIVOTDATA`, `WEBSERVICE`,
 cell comments (legacy notes with their VML drawing, and threaded comments with their persons
 part), conditional formatting (with the `dxf` styles it uses), data validation, hyperlinks, defined
 names and Excel tables. On a sheet where rows or columns were inserted or deleted, comments (and
-the threads and their fallback notes) move with their cells, conditional-format areas follow like
-Excel's and the formulas of their rules are rewritten (and re-anchored when the area's top-left cell was deleted); what cannot follow is dropped and listed in
-the save warning: comments of deleted cells, conditional-format rules whose areas were deleted,
-that refer to another sheet or read a deleted cell, and data validations whose formulas refer to cells. Extended conditional-format rules
-(x14 data-bar/icon-set extras) and notes that hold form controls are not kept. A table keeps its
+the threads and their fallback notes) move with their cells, the areas of conditional formats and
+validations follow like Excel's and their formulas are rewritten (and re-anchored when the area's
+top-left cell was deleted), also when they read a sheet that was edited; what cannot follow is
+dropped and listed in the save warning: comments of deleted cells, and rules and validations whose
+areas, or cells they read, were deleted. Extended (x14) conditional formats and validations are kept
+the same way; other worksheet extensions (sparklines, for example) and notes that hold form controls
+are not. A table keeps its
 name, range, columns, formulas, totals row, filter buttons, filter and sort state, style and column
 formatting (filter settings of a deleted column are dropped, and the save warning says so). Charts
 and pivot tables are kept and follow inserted or deleted rows and columns. Other
@@ -231,7 +233,7 @@ or Mesa's software renderer, works.
 
 ### From source
 
-You need [Rust](https://rustup.rs) (the stable toolchain; `rust-toolchain.toml` selects it).
+You need [Rust](https://rustup.rs) (rustup installs the version pinned in `rust-toolchain.toml`).
 
 ```sh
 git clone https://github.com/irrationalpi2008-bot/vastgrid
@@ -263,23 +265,23 @@ handy for trying the grid. Numbers accept `_`, `,` and `k`/`M` suffixes.
 
 ## Keyboard shortcuts
 
-`Ctrl` is `Cmd` on macOS.
+`Ctrl` is `Cmd` on macOS, except where the table says otherwise.
 
 | Action | Shortcut |
 |---|---|
 | Open file | `Ctrl+O` |
 | Save as CSV | `Ctrl+S` |
-| Find / Replace | `Ctrl+F` / `Ctrl+H`, then `Enter` for the next hit |
+| Find / Replace | `Ctrl+F` / `Ctrl+H` (macOS: `Cmd+Shift+H` or `Ctrl+H`), then `Enter` for the next hit |
 | Fill down / right | `Ctrl+D` / `Ctrl+R` |
 | Insert / delete cells, rows or columns | `Ctrl+Shift+=` / `Ctrl+-` |
-| Go to cell | `Ctrl+G` |
+| Go to cell | `Ctrl+G` or `F5` (also `Ctrl` on macOS) |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` |
 | Cut / Copy / Paste | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
 | Paste Special | `Ctrl+Alt+V` (macOS: `Ctrl+Cmd+V`) |
 | Select all | `Ctrl+A` |
-| Bold / Italic / Underline / Strikethrough | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+5` |
+| Bold / Italic / Underline / Strikethrough | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+5` (macOS: `Cmd+Shift+X`) |
 | Format Cells dialog | `Ctrl+1` |
-| Number formats | `Ctrl+Shift+~` General, `!` Number, `$` Currency, `%` Percentage, `^` Scientific, `#` Date, `@` Time |
+| Number formats (also `Ctrl` on macOS) | `Ctrl+Shift+~` General, `!` Number, `$` Currency, `%` Percentage, `^` Scientific, `#` Date, `@` Time |
 | Move | Arrow keys, `Page Up` / `Page Down`, `Home` / `End` |
 | Jump to the edge of the data | `Ctrl+Arrow`, `Ctrl+Home`, `Ctrl+End` |
 | Extend the selection | `Shift` + any move |

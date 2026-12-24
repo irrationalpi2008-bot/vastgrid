@@ -7,7 +7,7 @@ mod keys;
 mod wait;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use keys::chord;
+use keys::{chord, STRIKE_KEY};
 use std::path::Path;
 use vg_app::args::Args;
 use vg_app::host::SaveKind;
@@ -95,7 +95,7 @@ fn ctrl_b_i_u_5_format_the_selection_and_undo() {
     assert!(!ui.fmt(3, 0).xf.bold);
     ui.press(Command::Format(FormatCmd::Italic), Key::I);
     ui.press(Command::Format(FormatCmd::Underline), Key::U);
-    ui.press(Command::Format(FormatCmd::Strikethrough), Key::Num5);
+    ui.press(Command::Format(FormatCmd::Strikethrough), STRIKE_KEY);
     let x = ui.fmt(2, 1).xf;
     assert!(x.bold && x.italic && x.strike);
     assert_eq!(x.underline, Underline::Single);
@@ -106,6 +106,21 @@ fn ctrl_b_i_u_5_format_the_selection_and_undo() {
     ui.h.press_key_modifiers(Modifiers::COMMAND, Key::Z);
     ui.h.run_steps(4);
     assert!(ui.fmt(1, 0).xf.bold);
+}
+
+/// egui-winit reports Cmd+Shift+X as a Cut event without a key press. On macOS that chord is
+/// Strikethrough; elsewhere Ctrl+Shift+X stays a cut.
+#[test]
+fn a_cut_event_with_shift_is_strikethrough_on_macos_only() {
+    let (_d, p) = csv();
+    let mut ui = open(&p);
+    ui.cell(2, 1);
+    ui.h.input_mut().modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+    ui.h.input_mut().events.push(egui::Event::Cut);
+    ui.h.step();
+    ui.h.input_mut().modifiers = Modifiers::NONE;
+    ui.h.run_steps(4);
+    assert_eq!(ui.fmt(2, 1).xf.strike, vg_app::grid_view::MAC);
 }
 
 #[test]

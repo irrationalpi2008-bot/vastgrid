@@ -34,7 +34,11 @@ trailing / only whitespace, CRLF, tabs, XML specials, control characters, `_x004
 returning dates), `formulas` (36 functions, error results), `shared_arrays` (shared formula groups,
 legacy single- and multi-cell array formulas, dynamic arrays `SEQUENCE`/`SORT`), `implicit_intersection` (formulas that need array evaluation, stored as single-cell dynamic arrays; plain legacy formulas of a loaded file, evaluated with implicit intersection and written back unchanged), `names` (workbook /
 sheet scoped names, constants, formula names), `tables` (Excel table + structured references),
-`comments_cf` (comments and conditional formats kept from a loaded file), `charts` (the
+`comments_cf` (comments and conditional formats kept from a loaded file), `comments_sorted` (that
+file exported while sorted: each comment on the row it was written for), `x14_rules` (extended data
+bar, icon set and list validation, and plain rules reading another sheet, after rows and columns were
+inserted on both sheets: checked from the package itself, as openpyxl does not read worksheet
+extensions, and kept by LibreOffice's re-save and vastgrid's re-save of that), `charts` (the
 repository's chart fixture after rows were inserted into its data, plus a new chart of every kind
 inserted from a selection: openpyxl must read every chart with its type and series formulas, and
 LibreOffice's re-save, and vastgrid's re-save of that, must keep all of them), `pivots` (the repository's pivot fixture after rows were added to its source
@@ -72,7 +76,8 @@ tests in `vg-xlsx` (`zipout.rs`).
   in ECMA-376 order; sheet names are valid and unique, `sheetId` / relationship ids / table ids / table names /
   defined names are unique; rows and cells are sorted and inside the grid; shared string and style
   indices are in range; table ref width matches its columns and its header cells hold the column names;
-  `count` attributes match. It is not a full XSD validation: for that see
+  `count` attributes match; extended rules have an area and the two halves of an extended data bar name each
+  other. It is not a full XSD validation: for that see
   `crates/vg-xlsx/tests/conformance/validate_xsd.sh`.
 
 ## CI

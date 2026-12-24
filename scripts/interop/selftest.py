@@ -103,6 +103,33 @@ class Selftest(unittest.TestCase):
             return d
         self.assertTrue(any("shared string" in p for p in self.problems(f)))
 
+    # ---- worksheet extensions
+
+    def test_extended_rules(self):
+        src = CORPUS / "x14_rules.xlsx"
+        self.assertEqual(structure.check(str(src)), [])
+        case = {
+            "ext_formats": [{"sheet": "Rules", "sqref": "A1:A7", "type": "dataBar", "formulas": []}],
+            "validations": [],
+        }
+
+        def broken(old, new):
+            dst = self.tmp / "x.xlsx"
+            mutate(src, dst, lambda n, d: d.replace(old, new, 1) if n == "xl/worksheets/sheet1.xml" else d)
+            return dst
+
+        def says(old, new, what):
+            ps = structure.check(str(broken(old, new)))
+            self.assertTrue(any(what in p for p in ps), ps)
+
+        says(b"000000000001}</x14:id>", b"000000000009}</x14:id>", "x14:id links")
+        says(b"<xm:sqref>B1:B7</xm:sqref>", b"", "x14:conditionalFormatting holds")
+        says(b"<xm:sqref>E1:E7</xm:sqref>", b"", "x14:dataValidation holds")
+        # A rule left at its old place is not the expected one.
+        run.findings.clear()
+        run.check_rules("x", broken(b"<xm:sqref>A1:A7<", b"<xm:sqref>A1:A5<"), case)
+        self.assertTrue(run.findings)
+
     def test_strip_cached_removes_formula_values(self):
         dst = self.tmp / "s.xlsx"
         run.strip_cached(self.src, dst)

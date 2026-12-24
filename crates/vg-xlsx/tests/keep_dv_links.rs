@@ -110,9 +110,6 @@ fn round_trip_keeps_validations_and_hyperlinks_in_schema_order() {
     assert!(s.validations[0]
         .attrs
         .contains(&("error".to_string(), "Pick \"one\"".to_string())));
-    assert!(!s.validations[0].has_references());
-    assert!(!s.validations[1].has_references());
-    assert!(s.validations[2].has_references());
     assert_eq!(s.hyperlinks.len(), 3);
     assert_eq!(
         s.hyperlinks[0].target.as_deref(),
@@ -322,23 +319,32 @@ fn remap_shifts_grows_shrinks_and_drops() {
 }
 
 #[test]
-fn reference_validations_go_when_things_move() {
-    let b = open_all(source(DV, ""));
-    let kept = b.kept_parts();
-    // Nothing edited: everything stays.
-    assert_eq!(
-        kept.without_reference_validations(false, &[false, false])
-            .sheets[0]
-            .validations
-            .len(),
-        3
-    );
-    // This sheet edited: the validation on `$A$1:$A$5` goes, the literal ones stay.
-    let k = kept.without_reference_validations(true, &[true, false]);
-    assert_eq!(k.sheets[0].validations.len(), 2);
-    // Another sheet edited: a same-sheet reference without `!` on an untouched sheet stays.
-    let k = kept.without_reference_validations(true, &[false, true]);
-    assert_eq!(k.sheets[0].validations.len(), 3);
+fn validation_formulas_go_through_the_remap() {
+    use vg_xlsx::FormulaEdit;
+    /// Two rows inserted on top; formulas become `to` (or cannot be followed).
+    struct F(Option<&'static str>);
+    impl AxisRemap for F {
+        fn rows(&self, lo: u32, hi: u32) -> Option<(u32, u32)> {
+            Some((lo + 2, hi + 2))
+        }
+        fn cols(&self, lo: u32, hi: u32) -> Option<(u32, u32)> {
+            Some((lo, hi))
+        }
+        fn formula(&self, text: &str, _: i64, _: i64) -> FormulaEdit {
+            assert_eq!(text, "$A$1:$A$5", "constants are not asked about");
+            self.0
+                .map_or(FormulaEdit::Unsupported, |t| FormulaEdit::Changed(t.into()))
+        }
+    }
+    let kept = open_all(source(DV, "")).kept_parts();
+    let k = kept.remap_sheet(0, &F(Some("X<Y&Z")), 1_048_576, 16_384);
+    let v = &k.sheets[0].validations;
+    assert_eq!(v.len(), 3);
+    assert_eq!(&*v[0].body, br#"<formula1>"a,b,c"</formula1>"#);
+    assert_eq!(&*v[2].body, b"<formula1>X&lt;Y&amp;Z</formula1>");
+    assert_eq!(v[2].ranges, vec![rect("E3:E6")]);
+    let k = kept.remap_rules(0, &F(None), 1_048_576, 16_384);
+    assert_eq!(k.validation_count(0), 2);
 }
 
 #[test]

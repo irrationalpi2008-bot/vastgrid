@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vg_core::{Cancel, NoopNotifier, Notifier, SheetId};
+use vg_core::{NoopNotifier, Notifier, SheetId};
 use vg_doc::{DocEvent, Document, JobId, JobResult, SaveFormat, SaveScope};
 
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -386,29 +386,24 @@ fn a_rule_that_reads_a_deleted_cell_is_dropped_and_reported() {
 }
 
 #[test]
-fn rules_that_mention_another_sheet_are_dropped_the_others_kept() {
+fn rules_that_mention_another_sheet_follow_it() {
     let cf = r#"<conditionalFormatting sqref="B2:B4"><cfRule type="expression" dxfId="0" priority="1"><formula>B!$A$1&gt;B2</formula></cfRule><cfRule type="expression" dxfId="0" priority="2"><formula>$A2=1</formula></cfRule></conditionalFormatting>"#;
     let (dir, _src, mut doc) = setup_with(cf, CROSS);
     doc.insert_rows(SheetId(0), 0, 1).unwrap();
     let d = doc.dropped_on_save();
-    assert!(
-        d.iter().any(|f| f
-            .starts_with("1 of 2 conditional formatting rules on B (it refers to another sheet")),
-        "{d:?}"
-    );
-    assert!(
-        d.iter()
-            .any(|f| f.starts_with("1 of 2 conditional formatting rules on A (")),
-        "{d:?}"
-    );
+    assert!(d.is_empty(), "{d:?}");
     let out = dir.path().join("out.xlsx");
     save(&mut doc, &out);
     let a = cf_of(&out, 1);
     assert!(a.contains("<formula>$A3=1</formula>"), "{a}");
-    assert!(!a.contains("B!"), "{a}");
-    // Sheet B did not move, but its first rule mentions A, which did: only that rule goes.
+    // Sheet B did not move, the rule's own sheet did.
+    assert!(a.contains("<formula>B!$A$1&gt;B3</formula>"), "{a}");
+    // Sheet B did not move, but its first rule mentions A, which did.
     let b = cf_of(&out, 2);
-    assert!(b.contains("MOD(ROW(),2)=0") && !b.contains("A!"), "{b}");
+    assert!(
+        b.contains("MOD(ROW(),2)=0") && b.contains("A!$A$2&gt;0"),
+        "{b}"
+    );
 }
 
 #[test]
@@ -443,14 +438,14 @@ fn undo_brings_the_comments_back_where_they_were() {
 }
 
 #[test]
-fn a_view_export_carries_none_of_it() {
+fn an_export_without_a_sort_or_filter_carries_everything() {
     let (dir, _src, mut doc) = setup(CF_REL);
     doc.set_cell(SheetId(0), 3, 0, "5").unwrap();
     let out = dir.path().join("view.xlsx");
     let id = doc.save(&out, SaveFormat::Xlsx, SaveScope::CurrentView);
     assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
-    assert!(!has_part(&out, "xl/comments1.xml"));
-    assert!(!has_part(&out, "xl/threadedComments/threadedComment1.xml"));
-    assert!(!has_part(&out, "xl/persons/person.xml"));
-    let _ = Cancel::new();
+    assert_eq!(comments_a(&out), ["A1", "B2", "A3"]);
+    assert_eq!(threads_a(&out), ["B2", "B2", "A3"]);
+    assert!(has_part(&out, "xl/persons/person.xml"));
+    assert!(cf_of(&out, 1).contains(r#"sqref="B2:B4""#));
 }

@@ -89,3 +89,17 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
   ignores it and shows the summary) and sorting by value as an `autoSortScope` with one reference.
 - unverified: `<x v>` in the references of pivot `<formats>` and `<chartFormats>` counts the pivot field's
   items; after a refresh they are renumbered by item text, and formats tied to a changed layout are dropped.
+- unverified: after rows or columns move on a sheet that a conditional format or validation reads, a
+  relative reference in its formula follows the cell it means for the top-left cell of the area (one
+  formula serves the whole area, so rows inserted in the middle of the other sheet's range are not
+  told apart per cell).
+- unverified: a conditional format or validation whose formula refers to a deleted cell is removed
+  and reported; Excel keeps it with `#REF!`.
+- unverified: a 3D reference in such a formula stays as it is when one of its sheets is edited, as in
+  a cell formula.
+- unverified: an extended (x14) conditional format is written with the prefixes `x14` and `xm`, without
+  its revision ids (`xr:uid`) and, reported, settings this version does not know and nested `extLst`s, in the `<extLst>` of the worksheet; an extended rule
+  without a priority is taken for the other half of the plain data bar that names its `id`, and the
+  two are kept or dropped together.
+- not Excel behaviour (vastgrid policy): in an export of a sorted or filtered view, comments below the
+  data stay the same distance below it.

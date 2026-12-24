@@ -1,6 +1,7 @@
-//! Moves the comments (legacy and threaded), conditional formats, data validations and hyperlinks
-//! an opened XLSX carries over (`vg_xlsx::KeptParts`) to follow rows and columns that were
-//! inserted or deleted.
+//! Moves the comments (legacy and threaded), conditional formats, data validations (the extended,
+//! x14, ones too) and hyperlinks an opened XLSX carries over (`vg_xlsx::KeptParts`) to follow rows
+//! and columns that were inserted or deleted, and comments to follow the rows of a sorted or
+//! filtered view that is exported.
 //!
 //! Their addresses are file coordinates; the overlay's axis maps say where each file row and
 //! column is now ([`crate::overlay::AxisMap::inverse`]). A range grows when rows are inserted
@@ -8,32 +9,234 @@
 //! Excel. Rows use `Overlay::file_rows`, an open-ended map that records every row edit, also those
 //! past the file's last row, so a validation over `A2:A1000` of a 20-row sheet follows an insert at
 //! row 5 or at row 500.
-use crate::overlay::{AxisMap, Inverse};
-use vg_formula::{Axis, Expr, ParseCtx, RefKind};
+//!
+//! Formulas may name other sheets, so a [`SheetRemap`] works against the maps of the whole
+//! workbook ([`BookRemap`]): each reference moves with the sheet it points at, and is printed with
+//! the name that sheet has in the saved file.
+use crate::overlay::Inverse;
+use crate::SaveScope;
+use rustc_hash::FxHashMap;
+use vg_core::{RowMap, SheetId, MAX_COLS_XLSX, MAX_ROWS_XLSX};
+use vg_formula::{Axis, Expr, ParseCtx, RefExpr, RefKind};
 use vg_xlsx::{AxisRemap, FormulaEdit, KeptParts};
 
 /// Where the rows and columns of one sheet's file went (both axes open-ended, so edits past the
 /// file's last row count too).
-pub(crate) struct SheetRemap {
+#[derive(Default)]
+pub(crate) struct SheetMoves {
     rows: Option<Inverse>,
     cols: Option<Inverse>,
-    /// Parses the sheet's conditional-format formulas; without it they cannot be rewritten.
-    ctx: Option<ParseCtx>,
+    /// The sheet is written in the order of this view, taken over that many rows.
+    view: Option<(RowMap, u64)>,
 }
 
-impl SheetRemap {
-    pub(crate) fn new(rows: Option<&AxisMap>, cols: Option<&AxisMap>) -> SheetRemap {
-        SheetRemap {
-            rows: rows.map(|m| m.inverse()),
-            cols: cols.map(|m| m.inverse()),
-            ctx: None,
+impl SheetMoves {
+    /// The moves of a sheet in state `st`, saved with `scope`.
+    pub(crate) fn of(st: &crate::shared::SheetState, scope: SaveScope) -> SheetMoves {
+        let o = &st.data.overlay;
+        let edited = o.structurally_edited();
+        SheetMoves {
+            rows: o.file_rows.as_ref().filter(|_| edited).map(|m| m.inverse()),
+            cols: o.cols_map.as_ref().filter(|_| edited).map(|m| m.inverse()),
+            view: match (scope, &st.view) {
+                (SaveScope::CurrentView, Some(v)) => Some((v.clone(), st.data.rows())),
+                _ => None,
+            },
         }
     }
 
-    /// Lets the remap rewrite formulas of the sheet `ctx.sheet`.
-    pub(crate) fn with_formulas(mut self, ctx: ParseCtx) -> SheetRemap {
-        self.ctx = Some(ctx);
-        self
+    fn moved(&self) -> bool {
+        self.rows.is_some() || self.cols.is_some() || self.view.is_some()
+    }
+}
+
+/// Where the cells of every sheet of the workbook went.
+pub(crate) struct BookRemap {
+    /// Indexed by `SheetId`, like `names`.
+    sheets: Vec<SheetMoves>,
+    /// The names formulas of the file use, and where each (in lower case) is.
+    names: Vec<String>,
+    index: FxHashMap<String, usize>,
+    /// Parses the formulas of every sheet (a parsed reference keeps its sheet's name as written).
+    ctx: ParseCtx,
+    /// The sheets' names in the saved file, `None` for one that is not in it.
+    written: Vec<Option<String>>,
+}
+
+impl BookRemap {
+    /// For a save that writes every sheet, under the names the writer gives them.
+    pub(crate) fn new(sheets: Vec<SheetMoves>, names: &[String]) -> BookRemap {
+        let written = vg_xlsx::written_sheet_names(names);
+        BookRemap {
+            sheets,
+            index: names
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, n)| (n.to_lowercase(), i))
+                .collect(),
+            names: names.to_vec(),
+            ctx: ParseCtx {
+                sheet: SheetId(0),
+                sheet_names: names.to_vec(),
+            },
+            written: written.into_iter().map(Some).collect(),
+        }
+    }
+
+    fn sheet(&self, i: usize) -> SheetRemap<'_> {
+        SheetRemap { book: self, i }
+    }
+
+    /// The sheet a formula calls `name` (sheet names ignore case).
+    fn find(&self, name: &str) -> Option<usize> {
+        self.index.get(&name.to_lowercase()).copied()
+    }
+
+    /// `kept` with everything where the saved file has it. What cannot follow is left out:
+    /// [`BookRemap::losses`] lists it.
+    pub(crate) fn adjust(&self, kept: &KeptParts) -> KeptParts {
+        let mut k = kept.clone();
+        let renamed = self
+            .names
+            .iter()
+            .zip(&self.written)
+            .any(|(n, w)| w.as_ref() != Some(n));
+        // Nothing moved: what the file has is right as it is, also what is not understood.
+        if !renamed && !self.sheets.iter().any(SheetMoves::moved) {
+            return k;
+        }
+        let (rows, cols) = (MAX_ROWS_XLSX as u32, MAX_COLS_XLSX);
+        // In place: a copy of all the parts per sheet would make this quadratic.
+        for (i, (s, k)) in self.sheets.iter().zip(&mut k.sheets).enumerate() {
+            if s.view.is_some() {
+                k.keep_only_comments();
+            }
+            if s.moved() {
+                k.remap(&self.sheet(i), rows, cols);
+            } else if k.mentions_sheets() {
+                k.remap_rules(&self.sheet(i), rows, cols);
+            }
+        }
+        k
+    }
+
+    /// What of `kept` is not in `left` ([`BookRemap::adjust`] of it), as lines for the user.
+    pub(crate) fn losses(&self, kept: &KeptParts, left: &KeptParts) -> Vec<String> {
+        let mut v = Vec::new();
+        for (i, name) in self.names.iter().enumerate().take(kept.sheets.len()) {
+            let Some(s) = self.sheets.get(i) else {
+                continue;
+            };
+            // `what` for all of a kind lost, `K of N what` for some.
+            let mut lost = |all: usize, now: usize, all_of: &str, some_of: &str, why: &str| {
+                if now < all {
+                    v.push(if now == 0 {
+                        format!("{all_of} on {name} ({why})")
+                    } else {
+                        format!("{} of {all} {some_of} on {name} ({why})", all - now)
+                    });
+                }
+            };
+            let view = s.view.is_some();
+            let (all, now) = (kept.comment_count(i), left.comment_count(i));
+            let why = if view {
+                "their rows are not in the exported view, or were deleted"
+            } else {
+                "their cells were deleted, or rows or columns moved where they could not be \
+                 followed"
+            };
+            lost(all, now, "comments", "comments", why);
+            let threaded = |k: &KeptParts| {
+                k.sheets[i]
+                    .comments
+                    .as_ref()
+                    .is_some_and(|c| c.threaded.is_some())
+            };
+            if now > 0 && threaded(kept) && !threaded(left) {
+                let why = if view {
+                    "none of its threads is in the exported view"
+                } else {
+                    "all of its threads were deleted"
+                };
+                lost(1, 0, "threaded comments", "", why);
+            }
+            let why = if view {
+                "it cannot follow the rows of a sorted or filtered view"
+            } else if s.moved() {
+                "the cells it applies to or refers to were deleted, or a formula could not be \
+                 followed"
+            } else {
+                "it refers to cells of another sheet that were deleted or could not be followed"
+            };
+            lost(
+                kept.validation_count(i),
+                left.validation_count(i),
+                "data validation",
+                "data validations",
+                why,
+            );
+            lost(
+                kept.cond_format_rule_count(i),
+                left.cond_format_rule_count(i),
+                "conditional formatting",
+                "conditional formatting rules",
+                why,
+            );
+            if view {
+                let links = kept.sheets[i].hyperlinks.len();
+                lost(links, 0, "hyperlinks", "", why);
+            }
+        }
+        v
+    }
+}
+
+/// The part of a [`BookRemap`] that concerns what is on one sheet.
+pub(crate) struct SheetRemap<'a> {
+    book: &'a BookRemap,
+    i: usize,
+}
+
+impl SheetRemap<'_> {
+    fn moves(&self) -> Option<&SheetMoves> {
+        self.book.sheets.get(self.i)
+    }
+
+    /// Where a reference to `kind` points now and what its sheet is called; `None` when it cannot
+    /// be followed.
+    fn reference(&self, r: &RefExpr) -> Option<RefExpr> {
+        let b = self.book;
+        let named = |n: &String| {
+            let i = b.find(n)?;
+            Some((i, b.written.get(i)?.clone()?))
+        };
+        let first = r.sheet.as_ref().map(named);
+        let last = r.sheet_end.as_ref().map(named);
+        // Named, but not a sheet of the saved workbook.
+        if matches!(first, Some(None)) || matches!(last, Some(None)) {
+            return None;
+        }
+        let (first, last) = (first.flatten(), last.flatten());
+        let at = first.as_ref().map_or(self.i, |f| f.0);
+        let end = last.as_ref().map_or(at, |l| l.0);
+        let span = at.min(end)..=at.max(end);
+        // The rows of an exported view are in another order: no reference to them stays right.
+        if b.sheets.get(span)?.iter().any(|s| s.view.is_some()) {
+            return None;
+        }
+        // A 3D reference names the same cells on every sheet of its span: like in Excel, an edit
+        // of one of them leaves it unchanged (see `vg_formula::adjust_refs`).
+        let kind = if at == end {
+            b.sheet(at).kind(&r.kind)?
+        } else {
+            r.kind.clone()
+        };
+        Some(RefExpr {
+            sheet: first.map(|f| f.1),
+            sheet_end: last.map(|l| l.1),
+            kind,
+        })
     }
 
     /// One reference axis pair (`a`..`b`, either order) moved; `None` when all of it is gone.
@@ -67,12 +270,12 @@ impl SheetRemap {
         ))
     }
 
-    /// The kind after the move: `Ok(None)` unchanged, `Err` when it points at deleted cells.
-    fn kind(&self, k: &RefKind) -> Result<Option<RefKind>, ()> {
-        let (mr, mc) = (vg_core::MAX_ROWS_XLSX as u32, vg_core::MAX_COLS_XLSX);
-        let rows = |a, b| Self::axis(a, b, mr, |l, h| self.rows(l, h)).ok_or(());
-        let cols = |a, b| Self::axis(a, b, mc, |l, h| self.cols(l, h)).ok_or(());
-        let new = match k {
+    /// The kind after the move; `None` when it points at deleted cells.
+    fn kind(&self, k: &RefKind) -> Option<RefKind> {
+        let (mr, mc) = (MAX_ROWS_XLSX as u32, MAX_COLS_XLSX);
+        let rows = |a, b| Self::axis(a, b, mr, |l, h| self.rows(l, h));
+        let cols = |a, b| Self::axis(a, b, mc, |l, h| self.cols(l, h));
+        Some(match k {
             RefKind::Cell { row, col } => RefKind::Cell {
                 row: rows(*row, *row)?.0,
                 col: cols(*col, *col)?.0,
@@ -90,29 +293,19 @@ impl SheetRemap {
                 let (c0, c1) = cols(*c0, *c1)?;
                 RefKind::Cols { c0, c1 }
             }
-        };
-        Ok((&new != k).then_some(new))
+        })
     }
 
-    /// Moves the references of `e`; `None` when it has one that cannot be followed: it names a
-    /// sheet (that sheet may have moved, and nothing here knows how) or its cells are deleted.
+    /// Moves the references of `e`; `None` when it has one that cannot be followed.
     fn walk(&self, e: &Expr, changed: &mut bool) -> Option<Expr> {
         let all = |xs: &[Expr], changed: &mut bool| -> Option<Vec<Expr>> {
             xs.iter().map(|x| self.walk(x, changed)).collect()
         };
         Some(match e {
             Expr::Ref(r) => {
-                if r.sheet.is_some() {
-                    return None;
-                }
-                match self.kind(&r.kind) {
-                    Ok(None) => e.clone(),
-                    Ok(Some(k)) => {
-                        *changed = true;
-                        Expr::Ref(r.with_kind(k))
-                    }
-                    Err(()) => return None,
-                }
+                let n = self.reference(r)?;
+                *changed |= n != *r;
+                Expr::Ref(n)
             }
             Expr::Unary(op, x) => Expr::Unary(*op, Box::new(self.walk(x, changed)?)),
             Expr::Percent(x) => Expr::Percent(Box::new(self.walk(x, changed)?)),
@@ -143,16 +336,34 @@ fn narrow(span: Option<(u64, u64)>) -> Option<(u32, u32)> {
     Some((u32::try_from(a).ok()?, u32::try_from(b).unwrap_or(u32::MAX)))
 }
 
-impl AxisRemap for SheetRemap {
+impl AxisRemap for SheetRemap<'_> {
     fn rows(&self, lo: u32, hi: u32) -> Option<(u32, u32)> {
-        match &self.rows {
-            None => Some((lo, hi)),
-            Some(inv) => narrow(inv.span(u64::from(lo), u64::from(hi))),
+        let Some(s) = self.moves() else {
+            return Some((lo, hi));
+        };
+        let (lo, hi) = match &s.rows {
+            None => (lo, hi),
+            Some(inv) => narrow(inv.span(u64::from(lo), u64::from(hi)))?,
+        };
+        let Some((view, all)) = &s.view else {
+            return Some((lo, hi));
+        };
+        // Rows of a span end up anywhere: only a single row has a place in a view. Rows below the
+        // data are in no view; they stay below it.
+        if lo != hi {
+            return None;
         }
+        let row = u64::from(lo);
+        let at = match row.checked_sub(*all) {
+            Some(below) => view.len() + below,
+            None => view.position(row)?,
+        };
+        let at = u32::try_from(at).ok()?;
+        Some((at, at))
     }
 
     fn cols(&self, lo: u32, hi: u32) -> Option<(u32, u32)> {
-        match &self.cols {
+        match self.moves().and_then(|s| s.cols.as_ref()) {
             None => Some((lo, hi)),
             Some(inv) => narrow(inv.span(u64::from(lo), u64::from(hi))),
         }
@@ -163,10 +374,13 @@ impl AxisRemap for SheetRemap {
     /// write `#REF!`, which no rule is worth). The formula is first shifted to the cell
     /// `(d_row, d_col)` away from the one it is written for.
     fn formula(&self, text: &str, d_row: i64, d_col: i64) -> FormulaEdit {
-        let Some(ctx) = &self.ctx else {
-            return FormulaEdit::Unsupported;
-        };
-        let Ok(e) = vg_formula::parse(text, ctx) else {
+        // The sheet stayed and the formula names no other: right as written, even when it is one
+        // this version cannot read.
+        let still = !self.moves().is_some_and(SheetMoves::moved);
+        if still && (d_row, d_col) == (0, 0) && !text.contains('!') {
+            return FormulaEdit::Same;
+        }
+        let Ok(e) = vg_formula::parse(text, &self.book.ctx) else {
             return FormulaEdit::Unsupported;
         };
         let mut changed = false;
@@ -184,95 +398,53 @@ impl AxisRemap for SheetRemap {
         match self.walk(&e, &mut changed) {
             None => FormulaEdit::Unsupported,
             Some(_) if !changed => FormulaEdit::Same,
-            Some(n) => FormulaEdit::Changed(vg_formula::print(&n)),
+            // Printing leaves out the prefixes files put on newer functions.
+            Some(n) => FormulaEdit::Changed(vg_xlsx::file_formula(&vg_formula::print(&n))),
         }
     }
-}
-
-/// Where the rows and columns of the sheet `id` (state `st`) went, `None` when its rows and
-/// columns did not move. `names` are the sheet names (conditional-format formulas are parsed
-/// against them).
-pub(crate) fn remap_of(
-    st: &crate::shared::SheetState,
-    id: vg_core::SheetId,
-    names: &[String],
-) -> Option<SheetRemap> {
-    st.data.overlay.structurally_edited().then(|| {
-        SheetRemap::new(
-            st.data.overlay.file_rows.as_deref(),
-            st.data.overlay.cols_map.as_deref(),
-        )
-        .with_formulas(ParseCtx {
-            sheet: id,
-            sheet_names: names.to_vec(),
-        })
-    })
-}
-
-/// A remap that moves nothing, for a sheet whose rows and columns stayed: it only tells which
-/// formulas of the sheet cannot be kept (those naming another sheet).
-pub(crate) fn unmoved(id: vg_core::SheetId, names: &[String]) -> SheetRemap {
-    SheetRemap::new(None, None).with_formulas(ParseCtx {
-        sheet: id,
-        sheet_names: names.to_vec(),
-    })
-}
-
-/// `kept` with the comments, conditional formats, validations and hyperlinks of every edited
-/// sheet moved (`names`: the sheets' names). Validations whose formulas refer to cells are
-/// dropped when rows or columns moved: those formulas are not rewritten.
-pub(crate) fn adjust_kept(
-    kept: KeptParts,
-    edited: &[bool],
-    remaps: &[Option<SheetRemap>],
-    names: &[String],
-) -> KeptParts {
-    let is_edited = |i: usize| edited.get(i).copied().unwrap_or(false);
-    // An edited sheet without a remap cannot say where its cells went: its comments and
-    // conditional formats go.
-    let mut k = kept.retain_sheets(|i| !is_edited(i) || remaps.get(i).is_some_and(|r| r.is_some()));
-    for (i, r) in remaps.iter().enumerate() {
-        if let (Some(r), true) = (r, is_edited(i)) {
-            k = k.remap_sheet(i, r, vg_core::MAX_ROWS_XLSX as u32, vg_core::MAX_COLS_XLSX);
-        }
-    }
-    // A rule that mentions another sheet (`=A!$B$5>0`) goes stale once any sheet moved: the
-    // sheets that stayed lose those rules (on edited sheets they are already gone).
-    let any = edited.iter().any(|e| *e);
-    if any {
-        for i in 0..k.sheets.len() {
-            let mentions = k.sheets[i]
-                .cond_formats
-                .as_ref()
-                .is_some_and(|c| c.contains(&b'!'));
-            if mentions && !is_edited(i) {
-                let r = unmoved(vg_core::SheetId(i as u32), names);
-                k = k.remap_cond_formats(
-                    i,
-                    &r,
-                    vg_core::MAX_ROWS_XLSX as u32,
-                    vg_core::MAX_COLS_XLSX,
-                );
-            }
-        }
-    }
-    k.without_reference_validations(any, edited)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::AxisMap;
 
-    fn rows_of(m: &AxisMap) -> SheetRemap {
-        SheetRemap::new(Some(m), None)
+    fn moves(rows: Option<&AxisMap>, cols: Option<&AxisMap>) -> SheetMoves {
+        SheetMoves {
+            rows: rows.map(AxisMap::inverse),
+            cols: cols.map(AxisMap::inverse),
+            view: None,
+        }
+    }
+
+    /// Sheets "A" and "My B" with the given moves, and "C", which stays.
+    fn book(a: SheetMoves, b: SheetMoves) -> BookRemap {
+        let names = ["A", "My B", "C"].map(String::from);
+        BookRemap::new(vec![a, b, SheetMoves::default()], &names)
+    }
+
+    fn rows_book(m: &AxisMap) -> BookRemap {
+        book(moves(Some(m), None), SheetMoves::default())
+    }
+
+    fn cols_book(m: &AxisMap) -> BookRemap {
+        book(moves(None, Some(m)), SheetMoves::default())
+    }
+
+    fn map(f: impl FnOnce(&mut AxisMap)) -> AxisMap {
+        let mut m = AxisMap::open_identity();
+        f(&mut m);
+        m
     }
 
     #[test]
     fn rows_shift_grow_shrink_and_vanish() {
-        let mut m = AxisMap::open_identity();
-        m.insert(3, 2); // file rows 0 1 2, two new rows, then 3..
-        m.delete(7, 2); // deletes logical 7..=8 = file rows 5..=6
-        let r = rows_of(&m);
+        // File rows 0 1 2, two new rows, then 3..; then logical 7..=8 (file rows 5..=6) deleted.
+        let b = rows_book(&map(|m| {
+            m.insert(3, 2);
+            m.delete(7, 2);
+        }));
+        let r = b.sheet(0);
         assert_eq!(r.rows(0, 1), Some((0, 1)));
         assert_eq!(r.rows(1, 4), Some((1, 6)));
         assert_eq!(r.rows(3, 3), Some((5, 5)));
@@ -285,26 +457,23 @@ mod tests {
     #[test]
     fn edits_past_the_end_of_the_file() {
         // Delete rows 1..=9 (index): rows below shift up by 9, rows inside go.
-        let mut m = AxisMap::open_identity();
-        m.delete(1, 9);
-        let r = rows_of(&m);
+        let b = rows_book(&map(|m| m.delete(1, 9)));
+        let r = b.sheet(0);
         assert_eq!(r.rows(1, 9), None);
         assert_eq!(r.rows(1, 999), Some((1, 990)));
         assert_eq!(r.rows(99, 99), Some((90, 90)));
         assert_eq!(r.rows(4, 8), None);
         // Insert far below the data.
-        let mut m = AxisMap::open_identity();
-        m.insert(49, 1);
-        let r = rows_of(&m);
+        let b = rows_book(&map(|m| m.insert(49, 1)));
+        let r = b.sheet(0);
         assert_eq!(r.rows(99, 99), Some((100, 100)));
         assert_eq!(r.rows(1, 999), Some((1, 1000)));
     }
 
     #[test]
     fn open_ended_columns() {
-        let mut m = AxisMap::open_identity();
-        m.delete(1, 2);
-        let r = SheetRemap::new(None, Some(&m));
+        let b = cols_book(&map(|m| m.delete(1, 2)));
+        let r = b.sheet(0);
         assert_eq!(r.cols(0, 0), Some((0, 0)));
         assert_eq!(r.cols(1, 2), None);
         assert_eq!(r.cols(0, 5), Some((0, 3)));
@@ -312,87 +481,148 @@ mod tests {
         assert_eq!(r.rows(3, 9), Some((3, 9)));
     }
 
-    fn formulas(m: &AxisMap, rows: bool) -> SheetRemap {
-        let ctx = ParseCtx {
-            sheet: vg_core::SheetId(0),
-            sheet_names: vec!["A".into(), "B".into()],
-        };
-        let r = if rows {
-            SheetRemap::new(Some(m), None)
-        } else {
-            SheetRemap::new(None, Some(m))
-        };
-        r.with_formulas(ctx)
-    }
-
-    fn changed(r: &SheetRemap, f: &str) -> String {
-        match r.formula(f, 0, 0) {
+    fn changed(b: &BookRemap, sheet: usize, f: &str) -> String {
+        match b.sheet(sheet).formula(f, 0, 0) {
             FormulaEdit::Changed(t) => t,
             other => panic!("{f}: {other:?}"),
         }
     }
 
+    fn edit(b: &BookRemap, sheet: usize, f: &str) -> FormulaEdit {
+        b.sheet(sheet).formula(f, 0, 0)
+    }
+
     #[test]
     fn formulas_follow_their_cells() {
-        let mut m = AxisMap::open_identity();
-        m.insert(2, 3); // three rows before row 3
-        let r = formulas(&m, true);
-        assert_eq!(changed(&r, "A3>$B$4"), "A6>$B$7");
-        assert_eq!(changed(&r, "SUM(A1:A5)>0"), "SUM(A1:A8)>0");
-
+        let b = rows_book(&map(|m| m.insert(2, 3))); // three rows before row 3
+        assert_eq!(changed(&b, 0, "A3>$B$4"), "A6>$B$7");
+        assert_eq!(changed(&b, 0, "SUM(A1:A5)>0"), "SUM(A1:A8)>0");
         // Before the insert: unchanged text is reported as such.
-        assert_eq!(r.formula("A1+B2", 0, 0), FormulaEdit::Same);
-        assert_eq!(r.formula("MOD(ROW(),2)=0", 0, 0), FormulaEdit::Same);
+        assert_eq!(edit(&b, 0, "A1+B2"), FormulaEdit::Same);
+        assert_eq!(edit(&b, 0, "MOD(ROW(),2)=0"), FormulaEdit::Same);
         // Whole columns do not move with rows, whole rows do.
-        assert_eq!(r.formula("A:A", 0, 0), FormulaEdit::Same);
-        assert_eq!(changed(&r, "3:4"), "6:7");
+        assert_eq!(edit(&b, 0, "A:A"), FormulaEdit::Same);
+        assert_eq!(changed(&b, 0, "3:4"), "6:7");
     }
 
     #[test]
     fn formulas_that_refer_to_deleted_cells_are_not_kept() {
-        let mut m = AxisMap::open_identity();
-        m.delete(1, 2); // rows 2 and 3
-        let r = formulas(&m, true);
-        assert_eq!(r.formula("A2>B5", 0, 0), FormulaEdit::Unsupported);
-        assert_eq!(r.formula("SUM(A2:A3)", 0, 0), FormulaEdit::Unsupported);
-        assert_eq!(changed(&r, "A5>B5"), "A3>B3");
-        assert_eq!(changed(&r, "SUM(A1:A5)"), "SUM(A1:A3)");
-        let mut c = AxisMap::open_identity();
-        c.delete(0, 1);
-        let r = formulas(&c, false);
-        assert_eq!(r.formula("A1>B1", 0, 0), FormulaEdit::Unsupported);
-        assert_eq!(changed(&r, "SUM(A:C)"), "SUM(A:B)");
+        let b = rows_book(&map(|m| m.delete(1, 2))); // rows 2 and 3
+        for (sheet, own) in [(0, ""), (2, "A!")] {
+            for f in ["A2>1", "SUM(A2:A3)"] {
+                let f = f.replace("A2", &format!("{own}A2"));
+                assert_eq!(edit(&b, sheet, &f), FormulaEdit::Unsupported, "{f}");
+            }
+            let sum = format!("SUM({own}A1:A5)");
+            assert_eq!(changed(&b, sheet, &sum), format!("SUM({own}A1:A3)"));
+        }
+        assert_eq!(changed(&b, 0, "A5>B5"), "A3>B3");
+        let b = cols_book(&map(|m| m.delete(0, 1)));
+        assert_eq!(edit(&b, 0, "A1>B1"), FormulaEdit::Unsupported);
+        assert_eq!(changed(&b, 0, "SUM(A:C)"), "SUM(A:B)");
     }
 
     #[test]
     fn formulas_are_rebased_to_the_new_anchor_first() {
         // Row 2 deleted from an area anchored at B2: the area now starts at what was B3.
-        let mut m = AxisMap::open_identity();
-        m.delete(1, 1);
-        let r = formulas(&m, true);
+        let b = rows_book(&map(|m| m.delete(1, 1)));
+        let r = b.sheet(0);
         assert_eq!(r.formula("B2>$A$1", 0, 0), FormulaEdit::Unsupported);
         // Written for B3 (one row down), then moved up with the delete: the same text again.
         assert_eq!(
             r.formula("B2>$A$1", 1, 0),
             FormulaEdit::Changed("B2>$A$1".into())
         );
+        // A relative reference to a sheet that stayed keeps the shift.
+        assert_eq!(
+            r.formula("B2>'My B'!B2", 1, 0),
+            FormulaEdit::Changed("B2>'My B'!B3".into())
+        );
         // Columns: A deleted, anchor A2 re-anchored two columns right (to C2), then C -> B.
-        let mut c = AxisMap::open_identity();
-        c.delete(0, 1);
-        let r = formulas(&c, false);
+        let b = cols_book(&map(|m| m.delete(0, 1)));
+        let r = b.sheet(0);
         assert_eq!(r.formula("A2>0", 2, 0), FormulaEdit::Unsupported);
         assert_eq!(r.formula("A2>0", 0, 2), FormulaEdit::Changed("B2>0".into()));
     }
 
     #[test]
-    fn formulas_naming_a_sheet_or_not_parsing_are_not_followed() {
-        let mut m = AxisMap::open_identity();
-        m.insert(0, 1);
-        let r = formulas(&m, true);
-        assert_eq!(r.formula("B!A1>0", 0, 0), FormulaEdit::Unsupported);
-        assert_eq!(r.formula("A!A1>0", 0, 0), FormulaEdit::Unsupported);
-        assert_eq!(r.formula("1+", 0, 0), FormulaEdit::Unsupported);
-        // Without a parse context nothing can be rewritten.
-        assert_eq!(rows_of(&m).formula("A1", 0, 0), FormulaEdit::Unsupported);
+    fn each_reference_moves_with_the_sheet_it_names() {
+        let (a, b) = (map(|m| m.insert(0, 1)), map(|m| m.insert(0, 10)));
+        let b = book(moves(Some(&a), None), moves(Some(&b), None));
+        assert_eq!(
+            changed(&b, 0, "A1+A!A1+'My B'!A1+C!A1"),
+            "A2+A!A2+'My B'!A11+'C'!A1"
+        );
+        // From a sheet that stayed; names ignore case and are written as the sheet spells them.
+        assert_eq!(changed(&b, 2, "A1>'my b'!$A$1"), "A1>'My B'!$A$11");
+        assert_eq!(edit(&b, 2, "A1>C!$A$1"), FormulaEdit::Same);
+        // References into another workbook, and text, do not move.
+        assert_eq!(edit(&b, 2, "[1]A!$A$1>0"), FormulaEdit::Same);
+        assert_eq!(edit(&b, 2, "\"A!A1\"=A1"), FormulaEdit::Same);
+        // 3D references stay, as Excel's do.
+        assert_eq!(edit(&b, 2, "SUM('A:C'!A5)"), FormulaEdit::Same);
+    }
+
+    #[test]
+    fn rewritten_formulas_keep_the_prefixes_files_use() {
+        let b = rows_book(&map(|m| m.insert(0, 1)));
+        for (f, want) in [
+            ("_xlfn.IFS(A!$A$5>1,TRUE)", "_xlfn.IFS(A!$A$6>1,TRUE)"),
+            (
+                "SUM(_xlfn._xlws.FILTER(A!A1:A3,A!A1:A3>1))",
+                "SUM(_xlfn._xlws.FILTER(A!A2:A4,A!A2:A4>1))",
+            ),
+            (
+                "_xlfn.LET(_xlpm.x,A!A1,_xlpm.x>1)",
+                "_xlfn.LET(_xlpm.x,A!A2,_xlpm.x>1)",
+            ),
+            // A function this version does not know.
+            ("_xlfn.NEWER(A!A1)", "_xlfn.NEWER(A!A2)"),
+            ("\"IFS(\"&A!A1", "\"IFS(\"&A!A2"),
+        ] {
+            assert_eq!(changed(&b, 2, f), want);
+        }
+        assert_eq!(changed(&b, 0, "_xlfn.XOR(A1,B1)"), "_xlfn.XOR(A2,B2)");
+    }
+
+    #[test]
+    fn what_cannot_be_followed_is_unsupported() {
+        let b = rows_book(&map(|m| m.insert(0, 1)));
+        assert_eq!(edit(&b, 0, "Gone!A1>0"), FormulaEdit::Unsupported);
+        assert_eq!(edit(&b, 2, "SUM('A:Gone'!A1)"), FormulaEdit::Unsupported);
+        assert_eq!(edit(&b, 0, "A1+"), FormulaEdit::Unsupported);
+        assert_eq!(edit(&b, 2, "A!A1+"), FormulaEdit::Unsupported);
+        // Its own sheet stayed and it names no other: not even read.
+        assert_eq!(edit(&b, 2, "A1+"), FormulaEdit::Same);
+    }
+
+    #[test]
+    fn renamed_and_deleted_sheets() {
+        let mut b = book(SheetMoves::default(), SheetMoves::default());
+        b.written = vec![None, Some("It's new".into()), Some("C".into())];
+        assert_eq!(changed(&b, 2, "'My B'!A1>0"), "'It''s new'!A1>0");
+        assert_eq!(
+            changed(&b, 1, "SUM('My B:C'!A1)"),
+            changed(&b, 2, "SUM('My B:C'!A1)")
+        );
+        assert_eq!(edit(&b, 2, "C!A1>0"), FormulaEdit::Same);
+        assert_eq!(edit(&b, 2, "A!A1>0"), FormulaEdit::Unsupported);
+        assert_eq!(edit(&b, 2, "SUM('A:C'!A1)"), FormulaEdit::Unsupported);
+    }
+
+    #[test]
+    fn a_view_places_single_rows() {
+        let mut a = moves(Some(&map(|m| m.insert(0, 1))), None);
+        // Of 5 rows, a view of the first 3.
+        a.view = Some((RowMap::Identity(3), 5));
+        let b = book(a, SheetMoves::default());
+        let r = b.sheet(0);
+        assert_eq!(r.rows(0, 0), Some((1, 1)));
+        assert_eq!(r.rows(2, 2), None, "not in the view");
+        assert_eq!(r.rows(0, 1), None, "a span has no place");
+        // The first row below the data stays right below it.
+        assert_eq!(r.rows(4, 4), Some((3, 3)));
+        assert_eq!(edit(&b, 2, "A!A1>0"), FormulaEdit::Unsupported);
+        assert_eq!(edit(&b, 2, "SUM('A:C'!A1)"), FormulaEdit::Unsupported);
     }
 }

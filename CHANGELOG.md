@@ -15,6 +15,18 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   requests and are skipped when their secrets are absent. New guide: `docs/signing.md`.
 
 ### Added
+- More of an XLSX is kept on save. The extended (x14) conditional formats and data validations of a
+  worksheet (data bars with a border, axis or solid fill, custom icon sets, rules and lists that read
+  another sheet) are written back, and their areas and formulas follow inserted and deleted rows
+  and columns. The formulas of all conditional formats and validations now follow edits on the
+  sheets they name, and the name a sheet is saved under when Excel would not accept its own;
+  validations that read cells of their own sheet, dropped after an edit until now, follow it too. An
+  export of a sorted or filtered view (`SaveScope::CurrentView`) keeps the comments, threads
+  included, on the rows they were written for; sheets without a sort or filter keep everything in
+  such an export. A rule or validation whose cells were deleted, or whose formula cannot be followed,
+  is removed whole (never written with a stale reference) and counted in the save warning; other
+  worksheet extensions are left out and reported. The interop harness checks the extended rules
+  through a LibreOffice round trip.
 - Pivot tables. Insert > PivotTable… opens a field list over the selection (the Excel table it is
   in, or the whole sheet for a single cell; a CSV's own header row names the fields): fields go to
   rows, columns or report filters and are summarised as Sum, Count, Average, Min or Max values.
@@ -154,6 +166,16 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Formula bugs found by fuzzing. Some formulas were written back as text with another meaning or
+  that no longer parsed: ranges with spaces around the `:` (`A : B` is now the columns `A:B`, as in
+  Excel), a name or sheet that ran together with the operand after the `:` (`Foo: Bar!A1`), `(@A1):B2`
+  in the formula bar, intersections with something that is not a reference (`A1 (21)`), and an unquoted
+  sheet prefix with a backslash (now a syntax error). A chain of `@` counts towards the nesting limit,
+  and a table name starting with 14 or more letters no longer overflows the reference check.
+- Paste Special's shortcut (`Ctrl+Alt+V`, `Ctrl+Cmd+V` on macOS) opened a plain paste, because the
+  window layer reports it as a paste without a key press; it now opens the dialog. The same applies to
+  Strikethrough's `Cmd+Shift+X` on macOS, which could cut instead. Toolbar tooltips and the README show
+  the macOS shortcuts where they differ.
 - Ordinary formulas of an XLSX file (a plain `<f>`, no dynamic-array flag) are evaluated with
   legacy implicit intersection, as Excel 365 does: `=SUM(H1:H3*2)` in row 7 is `#VALUE!`, not 12.
   The formula bar shows the intersection with `@` (`=SUM(@H1:H3*2)`), copy and fill keep it, and

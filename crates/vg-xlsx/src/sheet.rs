@@ -85,6 +85,8 @@ struct Layout {
 
 /// Most merged ranges kept per sheet (the rest is dropped with a warning).
 const MAX_MERGES: usize = 1_000_000;
+/// Most bytes of extended (x14) rules held per sheet; more is dropped (and reported).
+const MAX_EXT_HELD: usize = 32 << 20;
 
 /// Drops single-cell and overlapping ranges (the earlier one in `(r0, c0)` order wins) and
 /// returns the rest sorted by `(r0, c0)`. Sweeps the rows with the ranges that still reach the
@@ -315,6 +317,8 @@ impl XlsxSheet {
             legacy_rid: k.legacy_rid.clone(),
             validations: std::mem::take(&mut k.validations),
             dv_lost: k.dv_lost,
+            ext_formats: std::mem::take(&mut k.ext_formats),
+            ext_validations: std::mem::take(&mut k.ext_validations),
             links: std::mem::take(&mut k.links),
             link_rids: std::mem::take(&mut k.link_rids),
             link_lost: k.link_lost,
@@ -809,6 +813,17 @@ struct Parser<'a> {
     cf_cap: Option<RawCapture>,
     /// Capture of the `<dataValidation>` element being read.
     dv_cap: Option<RawCapture>,
+    /// Capture of the extended (x14) conditional formats or validations being read.
+    ext_cap: Option<crate::x14::ExtCapture>,
+    /// Namespaces in scope in the worksheet, its extension list and the extension being read.
+    root_ns: crate::x14::Scope,
+    ext_list_ns: crate::x14::Scope,
+    ext_ns: crate::x14::Scope,
+    /// The next element is the content of a worksheet extension.
+    ext_content: bool,
+    /// What `ext_cap` reads, as `features` words, and the bytes of extended rules kept so far.
+    ext_kind: &'static str,
+    ext_bytes: usize,
     /// Bytes held by `keep.validations` / `keep.links` so far.
     dv_bytes: usize,
     link_bytes: usize,
@@ -841,6 +856,10 @@ pub(crate) struct SheetKeep {
     pub validations: Vec<KeptValidation>,
     /// Some validations were too large to keep or could not be read.
     pub dv_lost: bool,
+    /// The sheet's extended (x14) conditional formats and validations; what of them cannot be
+    /// kept is among the sheet's features.
+    pub ext_formats: Vec<crate::KeptExtFormat>,
+    pub ext_validations: Vec<KeptValidation>,
     /// The sheet's `<hyperlink>` elements; an external one still carries its `r:id` in
     /// `link_rids` (same index) until the sheet's relationships resolve it.
     pub links: Vec<KeptHyperlink>,
@@ -956,6 +975,13 @@ impl<'a> Parser<'a> {
             ext_depth: 0,
             cf_cap: None,
             dv_cap: None,
+            ext_cap: None,
+            root_ns: Vec::new(),
+            ext_list_ns: Vec::new(),
+            ext_ns: Vec::new(),
+            ext_content: false,
+            ext_kind: "",
+            ext_bytes: 0,
             dv_bytes: 0,
             link_bytes: 0,
             keep: SheetKeep::default(),
@@ -1062,7 +1088,7 @@ impl<'a> Parser<'a> {
                         let t = BytesText::from_escaped(String::from_utf8_lossy(bytes));
                         self.runs.feed(&Event::Text(t));
                     }
-                    if self.cf_cap.is_some() || self.dv_cap.is_some() {
+                    if self.capturing() {
                         let t = BytesText::from_escaped(String::from_utf8_lossy(bytes));
                         self.event(Event::Text(t))?;
                     } else if self.cap != Cap::None {
@@ -1074,7 +1100,7 @@ impl<'a> Parser<'a> {
                         let t = BytesCData::new(String::from_utf8_lossy(bytes));
                         self.runs.feed(&Event::CData(t));
                     }
-                    if self.cf_cap.is_some() || self.dv_cap.is_some() {
+                    if self.capturing() {
                         let t = BytesCData::new(String::from_utf8_lossy(bytes));
                         self.event(Event::CData(t))?;
                     } else if self.cap != Cap::None {
@@ -1110,6 +1136,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether an element is being captured whole, its text included.
+    fn capturing(&self) -> bool {
+        self.cf_cap.is_some() || self.dv_cap.is_some() || self.ext_cap.is_some()
+    }
+
     /// Appends CDATA content to the captured text, escaped like the rest of the raw text.
     fn cdata_text(&mut self, content: &[u8]) {
         let esc = quick_xml::escape::escape(String::from_utf8_lossy(content)).into_owned();
@@ -1131,7 +1162,15 @@ impl<'a> Parser<'a> {
         if self.dv_cap.is_some() && self.dv_event(&ev) != Capture::Abort {
             return Ok(());
         }
+        if self.ext_cap.is_some() && self.ext_event(&ev) != Capture::Abort {
+            return Ok(());
+        }
         if let Event::Start(ref e) | Event::Empty(ref e) = ev {
+            if self.ext_start(e) {
+                self.ext_cap = Some(crate::x14::ExtCapture::new(&self.ext_ns));
+                self.ext_event(&ev);
+                return Ok(());
+            }
             if self.ext_depth == 0 && e.local_name().as_ref() == b"dataValidation" {
                 let mut c = RawCapture::new(MAX_DV_BYTES, DV_STOP);
                 if c.feed(&ev) == Capture::Done {
@@ -1309,6 +1348,10 @@ impl<'a> Parser<'a> {
             ));
             self.feature("unreadable cells (skipped while loading)");
         }
+        // The part ended inside them.
+        if self.ext_cap.take().is_some() {
+            self.feature(self.ext_kind);
+        }
         let (merges, bad_merges) = clean_merges(std::mem::take(&mut self.merges));
         if bad_merges + self.bad_merge_refs > 0 || self.merges_over {
             w.push(format!(
@@ -1476,7 +1519,8 @@ impl<'a> Parser<'a> {
                     self.ext_depth += 1;
                 }
             }
-            // An empty block has no rules; inside `extLst` (x14) the rules are not carried over.
+            // An empty block has no rules. Extended (x14) rules are captured before this; those
+            // that get here are not where they belong, or their capture was given up.
             b"conditionalFormatting" if self.ext_depth == 0 => {}
             b"conditionalFormatting" | b"conditionalFormattings" => {
                 self.feature("conditional formatting (extended rules)")
@@ -1489,8 +1533,7 @@ impl<'a> Parser<'a> {
                     .find(|a| a.key.local_name().as_ref() == b"id")
                     .map(|a| String::from_utf8_lossy(&a.value).into_owned());
             }
-            // Plain validations and hyperlinks are carried over; extended (x14) validations,
-            // which can refer to other sheets, are not.
+            // Like the extended conditional formats above.
             b"dataValidations" | b"dataValidation" if self.ext_depth > 0 => {
                 self.feature("data validation (extended rules)")
             }
@@ -1502,6 +1545,90 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Follows the namespaces and the nesting of the worksheet's extensions; whether `e` starts
+    /// the extended conditional formats or validations. Other extensions are reported here.
+    fn ext_start(&mut self, e: &BytesStart<'_>) -> bool {
+        let ln = e.local_name();
+        let name = ln.as_ref();
+        let content = std::mem::take(&mut self.ext_content);
+        match name {
+            b"worksheet" if self.ext_depth == 0 => {
+                crate::x14::declare(&mut self.root_ns, e);
+                return false;
+            }
+            b"extLst" if self.ext_depth == 0 && !self.in_cell => {
+                self.ext_ns.clone_from(&self.root_ns);
+                crate::x14::declare(&mut self.ext_ns, e);
+                self.ext_list_ns.clone_from(&self.ext_ns);
+                return false;
+            }
+            b"ext" if self.ext_depth == 1 => {
+                self.ext_ns.clone_from(&self.ext_list_ns);
+                crate::x14::declare(&mut self.ext_ns, e);
+                self.ext_content = true;
+                return false;
+            }
+            _ => {}
+        }
+        if self.ext_depth != 1 || !content {
+            return false;
+        }
+        match name {
+            b"conditionalFormattings" => {
+                self.ext_kind = "conditional formatting (extended rules)";
+                true
+            }
+            b"dataValidations" => {
+                self.ext_kind = "data validation (extended rules)";
+                true
+            }
+            // Reported where they are met, or with the parts they need.
+            b"sparklineGroups" | b"slicerList" | b"timelineRefs" => false,
+            _ => {
+                self.feature("worksheet extensions this version does not know");
+                false
+            }
+        }
+    }
+
+    /// Feeds one event to the running capture of extended rules; reads them when it is done.
+    fn ext_event(&mut self, ev: &Event<'_>) -> Capture {
+        let Some(cap) = self.ext_cap.as_mut() else {
+            return Capture::Abort;
+        };
+        let res = cap.feed(ev);
+        if res == Capture::More {
+            return res;
+        }
+        let raw = self.ext_cap.take().filter(|_| res == Capture::Done);
+        let rules = raw
+            .and_then(|c| c.finish())
+            .map(|raw| crate::x14::parse(&raw));
+        let formats = rules
+            .as_ref()
+            .map_or(0, |r| r.formats.iter().map(|f| f.size()).sum::<usize>());
+        let vals = rules
+            .as_ref()
+            .map_or(0, |r| r.validations.iter().map(|v| v.size()).sum::<usize>());
+        self.ext_bytes += formats + vals;
+        match rules {
+            Some(r) if self.ext_bytes <= MAX_EXT_HELD => {
+                self.keep.ext_formats.extend(r.formats);
+                self.keep.ext_validations.extend(r.validations);
+                if r.lost {
+                    self.feature(self.ext_kind);
+                }
+                if r.cut {
+                    self.feature(
+                        "some settings of extended rules (this version does not know them)",
+                    );
+                }
+            }
+            _ => self.feature(self.ext_kind),
+        }
+        res
     }
 
     /// Feeds one event to the running `<dataValidation>` capture; stores it when done.

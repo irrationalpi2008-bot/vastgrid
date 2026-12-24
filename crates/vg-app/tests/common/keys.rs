@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 use egui::{Key, Modifiers};
 use vg_app::grid_view::MAC;
-use vg_app::keymap::{grid_command, Command};
+use vg_app::keymap::{grid_command, Command, FormatCmd};
 
 /// The physical Control key alone (on macOS; elsewhere `ctrl` also means `command`).
 fn control() -> Modifiers {
@@ -13,6 +13,9 @@ fn control() -> Modifiers {
         ..Modifiers::NONE
     }
 }
+
+/// The key of the Strikethrough shortcut: Ctrl+5, but Cmd+Shift+X on macOS (as in Excel).
+pub const STRIKE_KEY: Key = if MAC { Key::X } else { Key::Num5 };
 
 /// The modifiers that make `key` run `want` on this platform, found with the app's own keymap
 /// (Cmd / Ctrl first, then with Shift, then the macOS Control key).
@@ -49,6 +52,9 @@ fn chords_follow_the_platform_keymap() {
             .find(|m| grid_command(key, *m, mac) == Some(want))
         };
         assert!(pick(Key::H, Command::Replace).is_some(), "mac={mac}");
+        let strike = if mac { Key::X } else { Key::Num5 };
+        let want = Command::Format(FormatCmd::Strikethrough);
+        assert!(pick(strike, want).is_some(), "mac={mac}");
         assert!(pick(Key::G, Command::GoTo).is_some(), "mac={mac}");
         assert!(
             pick(Key::Semicolon, Command::InsertDate).is_some(),
