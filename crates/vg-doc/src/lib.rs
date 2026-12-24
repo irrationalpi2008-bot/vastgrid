@@ -31,6 +31,8 @@ mod arrays;
 mod autoexpand;
 mod backend;
 mod calc;
+mod charts;
+pub use charts::{ChartReader, DocChart};
 mod links;
 pub use links::{
     is_network_path, is_network_target, resolve_link_path, LinkCounter, LinkInfo, LinkRefresh,
@@ -370,6 +372,10 @@ pub struct Document {
     active: SheetId,
     /// State of recent find/replace jobs (see `find.rs`).
     find_jobs: find::FindJobs,
+    /// Charts (see `charts.rs`).
+    charts: charts::ChartSet,
+    /// Bumped whenever `charts` changes.
+    charts_gen: u64,
 }
 
 fn empty_source() -> Arc<dyn TableSource> {
@@ -478,6 +484,7 @@ impl Document {
             }
         });
         let n = opened.sheets.len();
+        let chart_set = charts::ChartSet::of_book(opened.xlsx.as_deref(), n);
         Document {
             recalc: RecalcWorker::start(Arc::downgrade(&shared)),
             ticker: Ticker::start(Arc::downgrade(&shared)),
@@ -507,6 +514,8 @@ impl Document {
             xlsx_row_limit: vg_core::MAX_ROWS_XLSX,
             active: SheetId(0),
             find_jobs: Vec::new(),
+            charts: chart_set,
+            charts_gen: 0,
         }
     }
 
@@ -575,10 +584,12 @@ impl Document {
     }
 
     /// Features the file has that this version will drop when saving as XLSX (show before save).
-    /// Cell comments, conditional formatting, data validation and hyperlinks are carried over.
-    /// Comments and conditional formats are listed for sheets whose rows or columns were
-    /// inserted or deleted; so are validations that refer to cells (their formulas are not
-    /// rewritten). Validations and hyperlinks otherwise follow the edit. See also [`Self::dropped_by_last_save`].
+    /// Cell comments, conditional formatting, data validation, hyperlinks and charts are
+    /// carried over. Comments and conditional formats are listed for sheets whose rows or
+    /// columns were inserted or deleted; so are validations that refer to cells (their formulas
+    /// are not rewritten). Validations, hyperlinks and charts otherwise follow the edit; charts
+    /// of the file that an edit removed (all the cells under them or all the cells they plot
+    /// were deleted) are listed with the reason. See also [`Self::dropped_by_last_save`].
     ///
     /// For an XLSX source this waits until every sheet has finished loading (sheet-level
     /// features are only known then), so call it when the user saves, not while opening.
@@ -595,6 +606,8 @@ impl Document {
         if let Some(book) = &self.keep {
             v.extend(book.dropped_on_save());
         }
+        // Charts of the file that row or column edits removed.
+        v.extend(self.lost_charts());
         for t in &self.tables {
             for l in &t.filter.lost {
                 let name = self
@@ -787,6 +800,14 @@ impl Document {
                         lost.join(", ")
                     ));
                 }
+            }
+        }
+        for s in &plan.sheets {
+            if self.charts.list.iter().any(|c| c.sheet == s.id) {
+                out.push(format!(
+                    "{}: its charts are not saved (their cells move to other worksheets)",
+                    s.name
+                ));
             }
         }
         if !plan.dropped_names.is_empty() {
@@ -1976,6 +1997,8 @@ impl Document {
             l.clear();
         }
         let pre_dropped = self.dropped.clone();
+        let chart_set = self.charts.clone();
+        let lost_charts = self.lost_charts();
         let links_ready = self.source_formulas_ready();
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
@@ -1998,9 +2021,11 @@ impl Document {
                 allow_row_loss,
                 xlsx.as_deref(),
                 links_ready,
+                &chart_set,
             )?;
             if is_xlsx {
                 let mut lost = pre_dropped;
+                lost.extend(lost_charts);
                 if let Some(b) = &xlsx {
                     lost.extend(WorkbookSource::dropped_on_save(&**b));
                 }
@@ -2307,6 +2332,9 @@ impl Document {
         self.keep = opened.keep;
         warm_kept(&opened.xlsx);
         self.xlsx = opened.xlsx;
+        // The saved file's charts (the ones saved, with their new parts).
+        self.charts = charts::ChartSet::of_book(self.xlsx.as_deref(), n);
+        self.charts_gen += 1;
         self.undo.clear();
         self.redo.clear();
         self.clean = Some(0);
@@ -2684,6 +2712,39 @@ pub(crate) fn parse_tsv(s: &str) -> Vec<Vec<String>> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The charts as an XLSX save writes them: a sheet saved with a header row (a CSV opened with
+/// headers) has its data one row lower, so charts on it and references into it move down one
+/// row; references name the sheets as the writer names them.
+fn charts_for_save(set: &charts::ChartSet, names: &[String], headers: &[bool]) -> charts::ChartSet {
+    let mut out = set.clone();
+    for (i, name) in names.iter().enumerate() {
+        if !headers.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let down = charts::EditSpans(structure::AxisEdit {
+            rows: true,
+            insert: true,
+            at: 0,
+            n: 1,
+        });
+        for c in &mut out.list {
+            if let vg_core::ChartMove::Moved(m) = c.chart.moved(c.sheet.0 as usize == i, name, &down) {
+                c.chart = m;
+            }
+        }
+    }
+    for name in names {
+        let written = vg_xlsx::sanitize_sheet_name(name);
+        if written == *name {
+            continue;
+        }
+        for c in &mut out.list {
+            c.chart.rename_sheet(name, &written);
+        }
+    }
+    out
+}
+
 fn save_job(
     shared: &Arc<DocShared>,
     ctl: &vg_core::JobCtl,
@@ -2703,6 +2764,7 @@ fn save_job(
     allow_row_loss: bool,
     xlsx: Option<&vg_xlsx::XlsxBook>,
     links_ready: bool,
+    charts: &charts::ChartSet,
 ) -> vg_core::Result<()> {
     // A whole-sheet save of a file that is still indexing waits for the rest of its rows
     // (the feeds read the row count once; writing early would truncate the file).
@@ -2805,6 +2867,25 @@ fn save_job(
             names,
         )),
         _ => None,
+    };
+    // Charts: the document's list, at the places they are now (a whole-workbook XLSX save).
+    let kept = match (format, scope) {
+        (SaveFormat::Xlsx, SaveScope::WholeSheet) if !charts.list.is_empty() => {
+            let mut k = kept.unwrap_or_default();
+            if k.sheets.len() < names.len() {
+                k.sheets.resize(names.len(), vg_xlsx::KeptSheet::default());
+            }
+            let headers: Vec<bool> = sheets
+                .iter()
+                .map(|s| s.data().src.info().has_header)
+                .collect();
+            let placed = charts_for_save(charts, names, &headers);
+            for (i, s) in k.sheets.iter_mut().enumerate() {
+                s.charts = placed.sheet_charts(i);
+            }
+            Some(k)
+        }
+        _ => kept,
     };
     // What is tied to the addresses of a sheet split into worksheets cannot follow its rows.
     let kept = kept.map(|k| k.without_sheets(|i| split_sheets.contains(&SheetId(i as u32))));

@@ -442,6 +442,16 @@ impl Chart {
         }))
     }
 
+    /// Points the references to sheet `old` at sheet `new` instead.
+    pub fn rename_sheet(&mut self, old: &str, new: &str) {
+        for s in self.sources_mut() {
+            if let Some(r) = s.range.as_mut().filter(|r| r.is_on(old)) {
+                r.sheet = new.to_string();
+                s.formula = Some(r.to_formula());
+            }
+        }
+    }
+
     /// The chart after rows or columns of sheet `sheet` moved (`m`). `home` says whether the
     /// chart itself is on that sheet (then its anchor moves too); references into that sheet
     /// follow their cells wherever the chart is. Ranges grow and shrink like Excel's; a chart

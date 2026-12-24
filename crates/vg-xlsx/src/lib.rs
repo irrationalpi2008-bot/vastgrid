@@ -199,7 +199,9 @@ pub struct WriteBook<'a> {
     /// Comments and conditional formats of the opened file to carry over
     /// ([`XlsxBook::kept_parts`], filtered by the caller for sheets it changed structurally);
     /// indexed like `sheets`. `None` writes none. A sheet whose feed has a header row, and the
-    /// continuation sheets of a split sheet, never get any.
+    /// continuation sheets of a split sheet, never get any, except charts
+    /// ([`KeptSheet::charts`]): those are written on the first worksheet of every sheet, at
+    /// the cells their models name (a caller writing a header row places them accordingly).
     pub keep: Option<&'a KeptParts>,
 }
 

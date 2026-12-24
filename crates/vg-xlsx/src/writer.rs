@@ -1042,9 +1042,17 @@ impl Writer<'_> {
             b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>",
         );
         // Charts: the drawing is built now, so a sheet only points at one that will exist.
-        if let Some(k) = kept.as_ref().filter(|k| !k.charts.is_empty()) {
+        // Written for the first part of a sheet, header row or not: the caller placed them.
+        let charts = match (self.part_no, self.keep) {
+            (1, Some(k)) => k
+                .sheets
+                .get(self.feed_idx)
+                .map_or(&[][..], |s| s.charts.as_slice()),
+            _ => &[],
+        };
+        if !charts.is_empty() {
             let name = self.sheets.last().map(|s| s.name.clone()).unwrap_or_default();
-            match crate::chart::build_drawing(&k.charts, self.chart_count + 1) {
+            match crate::chart::build_drawing(charts, self.chart_count + 1) {
                 Some(d) => {
                     if d.failed > 0 {
                         self.warn(format!(
