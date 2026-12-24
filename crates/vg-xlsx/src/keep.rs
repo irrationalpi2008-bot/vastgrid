@@ -73,6 +73,13 @@ pub struct KeptSheet {
     pub validations: Vec<KeptValidation>,
     /// The sheet's hyperlinks, in file order.
     pub hyperlinks: Vec<KeptHyperlink>,
+    /// The sheet's charts, in drawing order: those of the opened file
+    /// ([`crate::XlsxBook::sheet_charts`]; their models say where they are now, so a caller
+    /// that moved rows or columns replaces them with moved copies) and new ones. Like
+    /// validations and hyperlinks, they are kept by [`KeptParts::retain_sheets`]; they are not
+    /// moved by [`KeptParts::remap_sheet`] (their references name sheets: see
+    /// [`vg_core::Chart::moved`]).
+    pub charts: Vec<crate::SheetChart>,
 }
 
 /// A rectangle of cells, 0-based and inclusive.
@@ -345,7 +352,8 @@ impl KeptParts {
     /// A copy that keeps the comments and conditional formats of the sheets for which
     /// `keep(index)` is true and none of the others (use [`KeptParts::remap_sheet`] to move
     /// them instead). Validations and hyperlinks are kept for
-    /// every sheet: they are structured, so [`KeptParts::remap_sheet`] can move them instead.
+    /// every sheet: they are structured, so [`KeptParts::remap_sheet`] can move them instead;
+    /// so are charts.
     pub fn retain_sheets(&self, keep: impl Fn(usize) -> bool) -> KeptParts {
         KeptParts {
             sheets: self
@@ -359,6 +367,7 @@ impl KeptParts {
                         KeptSheet {
                             validations: s.validations.clone(),
                             hyperlinks: s.hyperlinks.clone(),
+                            charts: s.charts.clone(),
                             ..KeptSheet::default()
                         }
                     }
