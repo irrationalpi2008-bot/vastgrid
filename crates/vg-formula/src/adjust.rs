@@ -814,8 +814,8 @@ mod tests {
             assert_eq!(f(t), None, "{t}");
         }
         assert_eq!(
-            rename_sheet_text("'a''b'!X", "a'b", "c").as_deref(),
-            Some("c!X")
+            rename_sheet_text("'a''b'!X", "a'b", "New").as_deref(),
+            Some("New!X")
         );
     }
 
