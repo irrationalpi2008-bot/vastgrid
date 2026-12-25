@@ -20,7 +20,7 @@
 //! back byte for byte.
 use crate::backend::Backend;
 use crate::overlay::CellEdit;
-use crate::shared::DocShared;
+use crate::shared::{DocShared, Sheet};
 use crate::undo::{Change, Command, WHOLE_SHEET};
 use crate::{DocError, Document, MAX_CELL_OP};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -310,11 +310,11 @@ struct ExtFormula {
 type FormulaText = (SheetId, CellRef, String, Option<CellRange>);
 
 /// The texts of the workbook's formulas that hold a `[`. Takes the engine lock only to copy
-/// them out.
-fn bracket_formulas(shared: &DocShared) -> Vec<FormulaText> {
+/// them out. `sheets`: those looked at.
+fn bracket_formulas(shared: &DocShared, sheets: &[Arc<Sheet>]) -> Vec<FormulaText> {
     let mut texts = Vec::new();
     if let Ok(calc) = shared.calc.lock() {
-        for sh in shared.sheet_list() {
+        for sh in sheets {
             for at in calc.f.formulas_in(sh.id, WHOLE_SHEET) {
                 let Some(text) = calc.f.formula_text(sh.id, at) else {
                     continue;
@@ -342,7 +342,7 @@ fn bracket_formulas(shared: &DocShared) -> Vec<FormulaText> {
 fn collect_external_formulas(shared: &DocShared) -> Vec<ExtFormula> {
     let names = shared.names.read().map(|n| n.clone()).unwrap_or_default();
     let mut out = Vec::new();
-    for (sheet, at, text, extent) in bracket_formulas(shared) {
+    for (sheet, at, text, extent) in bracket_formulas(shared, &shared.live_sheets()) {
         let ctx = vg_formula::ParseCtx {
             sheet,
             sheet_names: names.clone(),
@@ -409,9 +409,11 @@ impl LinkUse {
 }
 
 /// What reads the links: the formulas, the defined names, and the parts kept from the file.
-/// The formulas must have been read from the source (`Document::source_formulas_ready`).
+/// The formulas must have been read from the source (`Document::source_formulas_ready`); those
+/// of the sheets `from` count.
 fn link_use(
     shared: &DocShared,
+    from: &[Arc<Sheet>],
     defined: &[vg_core::DefinedName],
     kept: Option<&vg_xlsx::KeptParts>,
 ) -> LinkUse {
@@ -437,11 +439,11 @@ fn link_use(
             Err(_) => u.pin_text(text),
         }
     };
-    for (sheet, _, text, _) in bracket_formulas(shared) {
+    for (sheet, _, text, _) in bracket_formulas(shared, from) {
         scan(&mut u, sheet, &text);
     }
     // Filled-down columns keep one formula per block, not one per cell.
-    for sh in shared.sheet_list() {
+    for sh in from {
         let anchors: Vec<String> = sh
             .state
             .read()
@@ -454,7 +456,7 @@ fn link_use(
     // Formulas the engine does not take (text it cannot read) stay in the source as written:
     // they cannot be renumbered, so the links they name are pinned.
     let cancel = Cancel::new();
-    for sh in shared.sheet_list() {
+    for sh in from {
         let ctx = vg_formula::ParseCtx {
             sheet: sh.id,
             sheet_names: sheets.clone(),
@@ -545,7 +547,7 @@ pub(crate) fn plan_prune(
     if books.is_empty() {
         return None;
     }
-    let u = formulas_ready.then(|| link_use(shared, defined, kept));
+    let u = formulas_ready.then(|| link_use(shared, &shared.live_sheets(), defined, kept));
     let mut next = 0u32;
     let mut any = false;
     let new_index: Vec<u32> = books
@@ -774,7 +776,9 @@ impl Document {
             ));
         }
         let kept = self.xlsx.as_ref().map(|b| b.kept_parts());
-        let u = link_use(&self.shared, &self.names, kept.as_deref());
+        // Deleted sheets too: undo may bring them back, but not a link.
+        let all = self.shared.sheet_list();
+        let u = link_use(&self.shared, &all, &self.names, kept.as_deref());
         Ok(self
             .shared
             .externals()

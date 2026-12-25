@@ -206,6 +206,9 @@ pub struct DocShared {
     pub array_scans: Mutex<crate::arrays::ScanCache>,
     pub sheets: RwLock<Vec<Arc<Sheet>>>,
     pub names: RwLock<Vec<String>>,
+    /// The sheets in tab order. A sheet of `sheets` that is not in it was deleted (see
+    /// `crate::sheets`).
+    pub order: RwLock<Arc<Vec<SheetId>>>,
     /// Which workbook defined names stand for ranges (`@` in the formula bar).
     pub range_names: RwLock<Arc<crate::source::RangeNames>>,
     pub calc: Mutex<Calc>,
@@ -335,6 +338,22 @@ impl DocShared {
     pub fn sheet_list(&self) -> Vec<Arc<Sheet>> {
         self.sheets.read().map(|s| s.clone()).unwrap_or_default()
     }
+    /// The sheets in tab order (see [`Self::order`]).
+    pub fn order(&self) -> Arc<Vec<SheetId>> {
+        self.order
+            .read()
+            .map(|o| o.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+    /// The sheets the workbook has, in tab order: without the deleted ones
+    /// [`Self::sheet_list`], which is indexed by `SheetId`, still holds.
+    pub fn live_sheets(&self) -> Vec<Arc<Sheet>> {
+        let all = self.sheet_list();
+        self.order()
+            .iter()
+            .filter_map(|s| all.get(s.0 as usize).cloned())
+            .collect()
+    }
     pub fn sheet(&self, id: SheetId) -> Option<Arc<Sheet>> {
         self.sheets
             .read()
@@ -355,6 +374,7 @@ impl DocShared {
                 .map(|s| s.data().hiding_spill())
                 .collect(),
             names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
+            order: self.order(),
             sys: self.date_system(),
         }
     }
@@ -364,6 +384,7 @@ impl DocShared {
         Provider {
             sheets: Vec::new(),
             names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
+            order: self.order(),
             sys: self.date_system(),
         }
     }

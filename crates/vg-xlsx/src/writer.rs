@@ -43,6 +43,7 @@ impl Default for WriteOptions {
             date_system: DateSystem::Y1900,
             split_over_limit: false,
             max_rows: MAX_ROWS_XLSX,
+            active: None,
         }
     }
 }
@@ -116,6 +117,15 @@ fn unique_name(base: &str, taken: &mut FxHashSet<String>) -> String {
         }
     }
     unreachable!("u32 range of suffixes exhausted")
+}
+
+/// The feed the workbook opens on: the one asked for, or else the first, that is visible.
+fn active_feed(book: &WriteBook<'_>, opts: &WriteOptions) -> usize {
+    let shown = |f: &&dyn SheetFeed| f.state() == SheetState::Visible;
+    opts.active
+        .filter(|&i| book.sheets.get(i).is_some_and(shown))
+        .or_else(|| book.sheets.iter().position(|f| shown(&f)))
+        .unwrap_or(0)
 }
 
 /// The names the writer gives sheets called `names`: valid for Excel and unique.
@@ -698,6 +708,8 @@ struct Writer<'a> {
     taken: FxHashSet<String>,
     col_names: Vec<Vec<u8>>,
     opts: &'a WriteOptions,
+    /// The feed the workbook opens on: visible, unless none is.
+    active_feed: usize,
     // current part
     part_rows: u64,
     header: Option<Vec<String>>,
@@ -826,7 +838,8 @@ impl Writer<'_> {
         b.extend_from_slice(b"\"/>");
         // sheetViews
         b.extend_from_slice(b"<sheetViews><sheetView");
-        if n == 1 {
+        // The tab the workbook opens on, and only that one: Excel edits selected sheets together.
+        if self.part_no == 1 && self.feed_idx == self.active_feed {
             b.extend_from_slice(b" tabSelected=\"1\"");
         }
         b.extend_from_slice(b" workbookViewId=\"0\"");
@@ -1719,6 +1732,7 @@ fn write_inner(
         taken,
         col_names: Vec::new(),
         opts,
+        active_feed: active_feed(book, opts),
         part_rows: 0,
         header: None,
         base_name: String::new(),
@@ -2003,7 +2017,11 @@ fn write_inner(
         .position(|s| state_of(s) == SheetState::Visible);
     // Excel needs one visible sheet (it repairs the file otherwise): when every sheet is
     // hidden, the first is written visible.
-    let active = first_visible.unwrap_or(0);
+    let active = w
+        .sheets
+        .iter()
+        .position(|s| s.feed == w.active_feed)
+        .unwrap_or(0);
     let force_visible = first_visible.is_none() && !w.sheets.is_empty();
     if force_visible {
         let name = w.sheets[0].name.clone();

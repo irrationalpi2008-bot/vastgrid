@@ -50,6 +50,8 @@ mod keep_remap;
 mod overlay;
 mod refs;
 mod shared;
+mod sheets;
+pub use sheets::MAX_SHEET_NAME;
 mod source;
 mod split;
 mod structure;
@@ -243,6 +245,20 @@ struct SaveDone {
     reopen: bool,
     /// `Document::edit_gen` when the save took its snapshot.
     gen: u64,
+    /// The sheets of the saved file, in its order.
+    slots: Vec<SheetId>,
+}
+
+/// Which sheets an XLSX save writes, and what they are called.
+struct SheetLayout {
+    /// In the order of the file.
+    order: Vec<SheetId>,
+    /// What the opened file calls its sheets.
+    file_names: Vec<String>,
+    /// What the saved file calls the sheets, by `SheetId`; `None` for a deleted one.
+    written: Vec<Option<String>>,
+    /// The sheet the file opens on.
+    active: SheetId,
 }
 
 enum Work {
@@ -388,6 +404,13 @@ pub struct Document {
     pivots: pivots::PivotSet,
     /// Bumped whenever `pivots` changes.
     pivots_gen: u64,
+    /// The names of the opened file's sheets, which are the first ones (see `sheets.rs`): what
+    /// the parts carried over from it call them.
+    file_names: Vec<String>,
+    /// See [`Document::take_sheet_map`].
+    sheet_map: Option<Vec<SheetId>>,
+    /// Bumped whenever a sheet is added, renamed, moved, hidden, shown or deleted.
+    sheets_gen: u64,
 }
 
 fn empty_source() -> Arc<dyn TableSource> {
@@ -479,6 +502,9 @@ impl Document {
                 array_scans: Mutex::new(Default::default()),
                 sheets: RwLock::new(sheets),
                 names: RwLock::new(opened.sheets.iter().map(|(m, _)| m.name.clone()).collect()),
+                order: RwLock::new(Arc::new(
+                    (0..opened.sheets.len() as u32).map(SheetId).collect(),
+                )),
                 calc: Mutex::new(calc),
                 backend,
                 styles: RwLock::new(opened.styles.clone()),
@@ -498,7 +524,11 @@ impl Document {
         let n = opened.sheets.len();
         let chart_set = charts::ChartSet::of_book(opened.xlsx.as_deref(), n);
         let pivot_set = pivots::PivotSet::of_book(opened.xlsx.as_deref(), n);
+        let active = opened.active();
         Document {
+            file_names: opened.sheets.iter().map(|(m, _)| m.name.clone()).collect(),
+            sheet_map: None,
+            sheets_gen: 0,
             recalc: RecalcWorker::start(Arc::downgrade(&shared)),
             ticker: Ticker::start(Arc::downgrade(&shared)),
             shared,
@@ -525,7 +555,7 @@ impl Document {
             seen_rows: vec![(u64::MAX, false, -1.0); n],
             xlsx_split: true,
             xlsx_row_limit: vg_core::MAX_ROWS_XLSX,
-            active: SheetId(0),
+            active,
             find_jobs: Vec::new(),
             next_chart_id: chart_set.list.len(),
             charts: chart_set,
@@ -541,6 +571,8 @@ impl Document {
         self.path.as_deref()
     }
 
+    /// The sheets, indexed by [`SheetId`]. The tabs are in [`Self::tab_order`]; an entry that is
+    /// not in it is of a deleted sheet, and hidden.
     pub fn sheets(&self) -> Vec<SheetMeta> {
         self.meta.clone()
     }
@@ -621,7 +653,7 @@ impl Document {
     pub fn dropped_on_save_as(&self, scope: SaveScope) -> Vec<String> {
         let mut v = self.dropped.clone();
         // Data a source changed while reading it (CSV text cut to a cell's capacity).
-        for sh in self.shared.sheet_list() {
+        for sh in self.shared.live_sheets() {
             for note in sh.data().src.read_notes() {
                 if !v.contains(&note) {
                     v.push(note);
@@ -648,7 +680,6 @@ impl Document {
         // carried over. They are tied to cell addresses, so what `save_job` drops is listed here.
         if let Some(book) = &self.xlsx {
             let kept = book.kept_parts();
-            let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
             let moves = self
                 .shared
                 .sheet_list()
@@ -660,13 +691,13 @@ impl Document {
                         .unwrap_or_default()
                 })
                 .collect();
-            let remap = keep_remap::BookRemap::new(moves, &names);
+            let remap = keep_remap::BookRemap::new(moves, &self.file_names, self.written_names());
             v.extend(remap.losses(&kept, &remap.adjust(&kept)));
         }
         // Sheets that stopped loading short of their file lose the missing rows on save,
         // whether or not the source's own warnings say so.
         let names: Vec<String> = self.meta.iter().map(|m| m.name.clone()).collect();
-        for sh in self.shared.sheet_list() {
+        for sh in self.shared.live_sheets() {
             let info = sh.data().src.info();
             if info.done && !info.rows_exact {
                 let name = names.get(sh.id.0 as usize).map_or("", |n| n.as_str());
@@ -731,7 +762,7 @@ impl Document {
                 s.parts
             ));
         }
-        let sheets = self.shared.sheet_list();
+        let sheets = self.shared.live_sheets();
         for s in &plan.sheets {
             let Some(sh) = sheets.iter().find(|x| x.id == s.id) else {
                 continue;
@@ -834,7 +865,7 @@ impl Document {
     fn split_plan(&self, whole: bool) -> split::Plan {
         let sheets: Vec<(SheetId, String, u64, bool)> = self
             .shared
-            .sheet_list()
+            .live_sheets()
             .iter()
             .map(|s| {
                 let data = s.data();
@@ -861,7 +892,7 @@ impl Document {
 
     /// Sheet written by CSV saves (defaults to the last sheet that was edited, sorted or filtered).
     pub fn set_active_sheet(&mut self, sheet: SheetId) {
-        if (sheet.0 as usize) < self.meta.len() {
+        if self.has_sheet(sheet) {
             self.active = sheet;
         }
     }
@@ -870,6 +901,7 @@ impl Document {
         let s = self
             .shared
             .sheet(id)
+            .filter(|_| self.has_sheet(id))
             .ok_or_else(|| DocError::Unsupported(format!("no sheet {}", id.0)))?;
         self.active = id;
         Ok(s)
@@ -1825,7 +1857,7 @@ impl Document {
         scope: SaveScope,
         allow_row_loss: bool,
     ) -> Result<Work, String> {
-        let sheets = self.shared.sheet_list();
+        let sheets = self.shared.live_sheets();
         let same_path = self.path.as_deref().is_some_and(|p| same_file(p, path));
         if scope == SaveScope::CurrentView {
             if same_path {
@@ -1842,6 +1874,11 @@ impl Document {
             }
         }
         let gen = self.edit_gen;
+        // The sheets of the file written, in its order.
+        let slots = match &format {
+            SaveFormat::Csv { .. } => vec![self.active],
+            SaveFormat::Xlsx => self.tab_order(),
+        };
         let views_identity = sheets
             .iter()
             .all(|s| s.state.read().map(|st| st.view.is_none()).unwrap_or(true));
@@ -1878,6 +1915,7 @@ impl Document {
                         staged: None,
                         reopen: scope == SaveScope::WholeSheet,
                         gen,
+                        slots,
                     })
                 });
                 return Ok(Work::Save(h));
@@ -1994,6 +2032,12 @@ impl Document {
         let mut lost_charts = self.lost_charts();
         lost_charts.extend(self.lost_pivots());
         let links_ready = self.source_formulas_ready();
+        let layout = SheetLayout {
+            order: slots.clone(),
+            file_names: self.file_names.clone(),
+            written: self.written_names(),
+            active: self.active,
+        };
         let h = JobHandle::spawn("vg-save", self.shared.notify.clone(), move |ctl| {
             let out = staged.clone().unwrap_or_else(|| target.clone());
             let moved_lost = save_job(
@@ -2017,6 +2061,7 @@ impl Document {
                 links_ready,
                 &chart_set,
                 &pivot_set,
+                &layout,
             )?;
             if is_xlsx {
                 let mut lost = pre_dropped;
@@ -2034,6 +2079,7 @@ impl Document {
                 staged,
                 reopen,
                 gen,
+                slots,
             })
         });
         Ok(Work::Save(h))
@@ -2074,8 +2120,8 @@ impl Document {
                 if let Some(p) = parked {
                     // Put the edits back on the original file; failing that, on the staged
                     // copy (it holds the same content), which is then kept.
-                    if let Err((_, p)) = self.unpark(p, &done.target) {
-                        if let Err((msg, _)) = self.unpark(*p, staged) {
+                    if let Err((_, p)) = self.unpark(p, &done.target, None) {
+                        if let Err((msg, _)) = self.unpark(*p, staged, Some(&done.slots)) {
                             return JobResult::Failed(msg);
                         }
                         return JobResult::Failed(format!(
@@ -2094,7 +2140,7 @@ impl Document {
                 ));
             }
             if let Some(p) = parked {
-                return self.reopen_after_save(&done.target, Some(p));
+                return self.reopen_after_save(&done.target, Some(p), &done.slots);
             }
         }
         if changed {
@@ -2111,15 +2157,20 @@ impl Document {
             // large workbook are never in memory together (the edits are parked, and put back
             // over the saved file if re-opening fails).
             let parked = self.park();
-            return self.reopen_after_save(&done.target, Some(parked));
+            return self.reopen_after_save(&done.target, Some(parked), &done.slots);
         }
         JobResult::Saved(done.target)
     }
 
-    fn reopen_after_save(&mut self, target: &Path, parked: Option<Parked>) -> JobResult {
+    fn reopen_after_save(
+        &mut self,
+        target: &Path,
+        parked: Option<Parked>,
+        slots: &[SheetId],
+    ) -> JobResult {
         match self.shared.backend.open(target, self.shared.notify.clone()) {
             Ok(opened) => {
-                self.replace_source(opened, parked);
+                self.replace_source(opened, parked, slots);
                 self.path = Some(target.to_path_buf());
                 JobResult::Saved(target.to_path_buf())
             }
@@ -2127,7 +2178,7 @@ impl Document {
                 // The sources were released: put the parked edits back (the saved file holds
                 // the same content, so re-applying them over it changes nothing).
                 if let Some(p) = parked {
-                    let _ = self.unpark(p, target);
+                    let _ = self.unpark(p, target, Some(slots));
                 }
                 JobResult::Failed(format!("saved, but re-opening failed: {e}"))
             }
@@ -2191,8 +2242,14 @@ impl Document {
         }
     }
 
-    /// Puts parked state back on the original file after a failed replace.
-    fn unpark(&mut self, p: Parked, path: &Path) -> Result<(), (String, Box<Parked>)> {
+    /// Puts parked state back on the original file after a failed replace, or on the file saved
+    /// (which holds the sheets `slots`).
+    fn unpark(
+        &mut self,
+        p: Parked,
+        path: &Path,
+        slots: Option<&[SheetId]>,
+    ) -> Result<(), (String, Box<Parked>)> {
         let opened = match self.shared.backend.open(path, self.shared.notify.clone()) {
             Ok(o) => o,
             Err(e) => {
@@ -2200,14 +2257,24 @@ impl Document {
                 return Err((msg, Box::new(p)));
             }
         };
+        // The sheets are not where they were: that file is the document now, as after a save
+        // that went well, except that it is not saved.
+        let all = self.shared.sheet_list().len() as u32;
+        if slots.is_some_and(|v| !v.iter().copied().eq((0..all).map(SheetId))) {
+            self.replace_source(opened, Some(p), slots.unwrap_or_default());
+            self.clean = None;
+            return Ok(());
+        }
         for (i, (s, (overlay, base, blocks))) in
             self.shared.sheet_list().iter().zip(p.sheets).enumerate()
         {
-            let Some((_, src)) = opened.sheets.get(i) else {
-                continue;
+            // A sheet added since has nothing but its edits.
+            let src = match opened.sheets.get(i) {
+                Some((_, src)) => src.clone(),
+                None => empty_source(),
             };
             if let Ok(mut st) = s.state.write() {
-                st.data = Arc::new(overlay::LogicalTable::new(src.clone(), overlay, base));
+                st.data = Arc::new(overlay::LogicalTable::new(src, overlay, base));
                 st.blocks = blocks;
                 st.view = p.views.get(i).cloned().flatten();
             }
@@ -2228,7 +2295,8 @@ impl Document {
     /// Re-targets the document at a freshly opened file (after save): clean, no overlay.
     /// Views carry over when the new source has exactly the rows the document had (a
     /// whole-document save keeps every row in place); otherwise they are recomputed.
-    fn replace_source(&mut self, opened: Opened, parked: Option<Parked>) {
+    /// `slots`: which sheet of the document each sheet of the file was.
+    fn replace_source(&mut self, opened: Opened, parked: Option<Parked>, slots: &[SheetId]) {
         let mut interrupted = self.interrupt_jobs();
         let (parked_views, parked_rows) = match parked {
             Some(p) => {
@@ -2262,21 +2330,50 @@ impl Document {
         let weak = Arc::downgrade(&self.shared);
         let old = self.shared.sheet_list();
         let n = opened.sheets.len();
-        self.views.resize(n, ViewSpec::default());
+        // Sheets get the ids of their places in the file.
+        let was = |i: usize| match slots.get(i) {
+            Some(s) => s.0 as usize,
+            // The further worksheets a split sheet was saved as.
+            None => old.len().max(i),
+        };
+        let now = |s: SheetId| slots.iter().position(|x| *x == s);
+        self.views = (0..n)
+            .map(|i| self.views.get(was(i)).cloned().unwrap_or_default())
+            .collect();
+        for (_, s) in &mut interrupted {
+            *s = SheetId(now(*s).unwrap_or(n) as u32);
+        }
+        for c in &mut self.charts.list {
+            c.sheet = SheetId(now(c.sheet).unwrap_or(n) as u32);
+        }
+        self.active = SheetId(now(self.active).unwrap_or(0) as u32);
+        self.sheet_map =
+            (!slots.iter().copied().eq((0..old.len() as u32).map(SheetId))).then(|| slots.to_vec());
         let mut rerun = Vec::new();
         let mut sheets = Vec::new();
         for (i, (_, src)) in opened.sheets.iter().enumerate() {
-            match old.get(i) {
+            let at = was(i);
+            match old.get(at) {
                 Some(s) => {
+                    let (mut rows, mut view, mut shown) = (0, None, None);
                     if let Ok(mut st) = s.state.write() {
-                        let rows = match &parked_rows {
-                            Some(r) => r.get(i).copied().unwrap_or(0),
+                        rows = match &parked_rows {
+                            Some(r) => r.get(at).copied().unwrap_or(0),
                             None => st.data.rows(),
                         };
-                        let view = match &parked_views {
-                            Some(v) => v.get(i).cloned().flatten(),
+                        view = match &parked_views {
+                            Some(v) => v.get(at).cloned().flatten(),
                             None => st.view.take(),
                         };
+                        shown = st.shown.clone();
+                    }
+                    let s = if at == i {
+                        s.clone()
+                    } else {
+                        let id = SheetId(i as u32);
+                        Arc::new(Sheet::new(id, src.clone(), weak.clone(), s.pad))
+                    };
+                    if let Ok(mut st) = s.state.write() {
                         let info = src.info();
                         let same_rows = info.rows_exact && info.rows == rows;
                         st.data = Arc::new(overlay::LogicalTable::new(
@@ -2286,12 +2383,13 @@ impl Document {
                         ));
                         st.blocks.clear();
                         st.view = if same_rows { view } else { None };
+                        st.shown = shown;
                         if !same_rows && !self.views[i].is_empty() {
                             rerun.push(SheetId(i as u32));
                         }
                     }
                     s.bump();
-                    sheets.push(s.clone());
+                    sheets.push(s);
                 }
                 None => sheets.push(Arc::new(Sheet::new(
                     SheetId(i as u32),
@@ -2307,6 +2405,11 @@ impl Document {
         if let Ok(mut n) = self.shared.names.write() {
             *n = opened.sheets.iter().map(|(m, _)| m.name.clone()).collect();
         }
+        if let Ok(mut o) = self.shared.order.write() {
+            *o = Arc::new((0..n as u32).map(SheetId).collect());
+        }
+        self.file_names = opened.sheets.iter().map(|(m, _)| m.name.clone()).collect();
+        self.sheets_gen += 1;
         if let Ok(mut s) = self.shared.styles.write() {
             *s = opened.styles.clone();
         }
@@ -2766,6 +2869,7 @@ fn save_job(
     links_ready: bool,
     charts: &charts::ChartSet,
     pivots: &pivots::PivotSet,
+    layout: &SheetLayout,
 ) -> vg_core::Result<Vec<String>> {
     // A whole-sheet save of a file that is still indexing waits for the rest of its rows
     // (the feeds read the row count once; writing early would truncate the file).
@@ -2773,7 +2877,7 @@ fn save_job(
         loop {
             ctl.check()?;
             let loading = shared
-                .sheet_list()
+                .live_sheets()
                 .iter()
                 .filter(|s| csv_sheet.is_none_or(|c| c == s.id))
                 .any(|s| !s.data().src.info().done);
@@ -2786,7 +2890,7 @@ fn save_job(
     // The source stopped growing but is missing rows of the file: refuse rather than
     // write a file that silently lacks them.
     if !allow_row_loss {
-        if let Some(msg) = incomplete_save(&shared.sheet_list(), names, csv_sheet) {
+        if let Some(msg) = incomplete_save(&shared.live_sheets(), names, csv_sheet) {
             return Err(CoreError::Unsupported(msg));
         }
     }
@@ -2817,16 +2921,27 @@ fn save_job(
     let sheets = shared.sheet_list();
     let mut parts = Vec::new();
     // Per sheet: where the file's rows and columns went, to move what is tied to them.
-    let mut moves = Vec::new();
-    for s in &sheets {
-        if csv_sheet.is_some_and(|c| c != s.id) {
+    let moves = match (format, xlsx) {
+        (SaveFormat::Xlsx, Some(_)) => sheets
+            .iter()
+            .map(|s| {
+                let st = s.state.read();
+                st.map_or_else(
+                    |_| keep_remap::SheetMoves::default(),
+                    |st| keep_remap::SheetMoves::of(&st, scope),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    for id in &layout.order {
+        let Some(s) = sheets.get(id.0 as usize) else {
             continue;
-        }
+        };
         let st = s
             .state
             .read()
             .map_err(|_| CoreError::Unsupported("poisoned".into()))?;
-        moves.push(keep_remap::SheetMoves::of(&st, scope));
         let order = match (scope, &st.view) {
             (SaveScope::CurrentView, Some(m)) => feed::Order::View(m.clone()),
             _ => feed::Order::All,
@@ -2857,7 +2972,8 @@ fn save_job(
     let (kept, lost) = match (format, xlsx) {
         (SaveFormat::Xlsx, Some(book)) => {
             let file = book.kept_parts();
-            let remap = keep_remap::BookRemap::new(moves, names);
+            let remap =
+                keep_remap::BookRemap::new(moves, &layout.file_names, layout.written.clone());
             let mut kept = remap.adjust(&file);
             let lost = remap.losses(&file, &kept);
             // Charts and pivot tables are not part of a view's export.
@@ -2896,6 +3012,21 @@ fn save_job(
     };
     // What is tied to the addresses of a sheet split into worksheets cannot follow its rows.
     let kept = kept.map(|k| k.without_sheets(|i| split_sheets.contains(&SheetId(i as u32))));
+    // From here on it is in the order of the file written, without the deleted sheets.
+    let kept = kept.map(|mut k| {
+        let mut by_id: Vec<_> = std::mem::take(&mut k.sheets);
+        k.sheets = layout
+            .order
+            .iter()
+            .map(|s| {
+                by_id
+                    .get_mut(s.0 as usize)
+                    .map(std::mem::take)
+                    .unwrap_or_default()
+            })
+            .collect();
+        k
+    });
     // Links nothing reads any more are left out of an XLSX; the others move up to fill the gaps.
     let prune = match format {
         SaveFormat::Xlsx => links::plan_prune(shared, links_ready, defined, kept.as_ref()),
@@ -2946,6 +3077,7 @@ fn save_job(
                 provider: provider.as_ref().map(|p| calc::Provider {
                     sheets: p.sheets.clone(),
                     names: p.names.clone(),
+                    order: p.order.clone(),
                     sys: p.sys,
                 }),
                 styles: Some(&out_styles),
@@ -2987,15 +3119,35 @@ fn save_job(
         SaveFormat::Xlsx => {
             let refs: Vec<&dyn vg_core::SheetFeed> =
                 feeds.iter().map(|f| f as &dyn vg_core::SheetFeed).collect();
+            // The writer counts sheets by their places in the file.
+            let place = |s: SheetId| layout.order.iter().position(|x| *x == s);
+            let defined: Vec<DefinedName> = defined
+                .iter()
+                .filter_map(|d| {
+                    let scope = match d.scope {
+                        Some(s) => Some(SheetId(place(s)? as u32)),
+                        None => None,
+                    };
+                    Some(DefinedName { scope, ..d.clone() })
+                })
+                .collect();
+            let tables: Vec<ListObject> = tables
+                .iter()
+                .filter_map(|t| {
+                    let sheet = SheetId(place(t.sheet)? as u32);
+                    Some(ListObject { sheet, ..t.clone() })
+                })
+                .collect();
             let book = backend::XlsxWrite {
                 sheets: &refs,
                 styles: &out_styles.styles,
-                names: defined,
-                tables,
+                names: &defined,
+                tables: &tables,
                 date_system: shared.date_system(),
                 split,
                 max_rows: row_limit,
                 keep: kept.as_ref(),
+                active: place(layout.active),
             };
             backend.write_xlsx(out, &book, ctl.cancel_token(), &progress)
         }

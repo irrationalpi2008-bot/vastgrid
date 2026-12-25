@@ -209,6 +209,9 @@ pub struct WriteOptions {
     /// Rows per sheet, header row included ([`vg_core::MAX_ROWS_XLSX`], Excel's limit, for a
     /// real save). Smaller only in tests, so a split needs no million-row fixture.
     pub max_rows: u64,
+    /// The sheet the file opens on (index into [`WriteBook::sheets`]); the first visible one
+    /// when it is `None` or hidden.
+    pub active: Option<usize>,
 }
 
 pub struct WriteBook<'a> {

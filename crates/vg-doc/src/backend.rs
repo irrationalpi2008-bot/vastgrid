@@ -40,6 +40,21 @@ pub struct Opened {
     pub xlsx: Option<Arc<vg_xlsx::XlsxBook>>,
 }
 
+impl Opened {
+    /// The sheet the file opens on: a visible one, unless none is.
+    pub fn active(&self) -> SheetId {
+        let shown = |i: &usize| self.sheets.get(*i).is_some_and(|(m, _)| !m.hidden);
+        let i = self
+            .xlsx
+            .as_ref()
+            .map(|b| b.active_sheet())
+            .filter(shown)
+            .or_else(|| (0..self.sheets.len()).find(shown))
+            .unwrap_or(0);
+        SheetId(i as u32)
+    }
+}
+
 /// Formula layer as used by the document (wraps `vg_formula::Engine`).
 pub trait Formulas: Send {
     fn set_formula(
@@ -138,6 +153,9 @@ pub trait Formulas: Send {
     /// Replaces the linked workbooks' cached cells external references read (see
     /// `vg_formula::Engine::set_externals`).
     fn set_externals(&mut self, _books: &[vg_core::ExternalBook]) {}
+    /// Sheets were added, renamed, moved, deleted or brought back (see
+    /// `vg_formula::Engine::sheets_changed`).
+    fn sheets_changed(&mut self, _names: &[String]) {}
     /// Array semantics of the formula stored at `at` (None: no stored formula there).
     fn array_mode(&self, _s: SheetId, _at: CellRef) -> Option<vg_formula::ArrayMode> {
         None
@@ -176,6 +194,8 @@ pub struct XlsxWrite<'a> {
     pub split: bool,
     /// Rows per sheet, header row included (see `vg_xlsx::WriteOptions::max_rows`).
     pub max_rows: u64,
+    /// The sheet the file opens on (index into `sheets`).
+    pub active: Option<usize>,
     /// Comments and conditional formats of the opened file to carry over, already limited to
     /// the sheets whose cell addresses did not move.
     pub keep: Option<&'a vg_xlsx::KeptParts>,
@@ -467,6 +487,7 @@ impl Backend for RealBackend {
             date_system: book.date_system,
             split_over_limit: book.split,
             max_rows: book.max_rows,
+            active: book.active,
         };
         let report = vg_xlsx::write_workbook_report(out, &wb, &opts, cancel, progress)?;
         if let Ok(mut w) = self.write_warnings.lock() {
@@ -639,6 +660,11 @@ impl Formulas for EngineFormulas {
         self.externals = books.to_vec();
         if let Some(e) = &mut self.engine {
             e.set_externals(books);
+        }
+    }
+    fn sheets_changed(&mut self, names: &[String]) {
+        if let Some(e) = &mut self.engine {
+            e.sheets_changed(names);
         }
     }
     fn array_mode(&self, s: SheetId, at: CellRef) -> Option<vg_formula::ArrayMode> {

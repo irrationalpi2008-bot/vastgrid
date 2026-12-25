@@ -112,7 +112,7 @@ const MAX_ROW: u64 = vg_formula::MAX_ROW;
 const MAX_COL: u64 = vg_formula::MAX_COL;
 
 /// Jobs whose results are in document coordinates (cancelled by a structural edit).
-const COORD_JOBS: [Kind; 5] = [
+pub(crate) const COORD_JOBS: [Kind; 5] = [
     Kind::Search,
     Kind::Stats,
     Kind::Summary,
@@ -213,7 +213,7 @@ impl Document {
             }
             new.map(|new| (self.tables.clone(), new))
         };
-        let src_formulas = self.source_formulas(&sheets, &snaps)?;
+        let src_formulas = self.source_formulas(&sheets, &snaps, false)?;
         let mut budget = MAX_CELL_OP;
         let mut deltas = Vec::new();
         let range_names = self.shared.range_names();
@@ -226,6 +226,7 @@ impl Document {
                 src_formulas: srcf,
                 edit: &edit,
                 ax,
+                sheet_op: false,
                 names: &names,
                 range_names: &range_names,
             };
@@ -266,6 +267,47 @@ impl Document {
         };
         self.record(cmd);
         Ok(())
+    }
+
+    /// The formulas rewritten for an edit of sheet `target` itself; `edit_for` says what the edit
+    /// is for the formulas of a sheet.
+    pub(crate) fn sheet_op_deltas<'e>(
+        &self,
+        target: SheetId,
+        names: &[String],
+        edit_for: impl Fn(SheetId) -> &'e RefEdit,
+    ) -> Result<Vec<SheetDelta>, DocError> {
+        let sheets = self.shared.sheet_list();
+        let mut snaps: Vec<(Arc<LogicalTable>, Vec<Block>)> = Vec::with_capacity(sheets.len());
+        for s in &sheets {
+            let st = s.state.read().map_err(|_| poisoned())?;
+            snaps.push((st.data.clone(), st.blocks.clone()));
+        }
+        let src_formulas = self.source_formulas(&sheets, &snaps, true)?;
+        let mut budget = MAX_CELL_OP;
+        let mut deltas = Vec::new();
+        let range_names = self.shared.range_names();
+        for ((s, (data, blocks)), srcf) in sheets.iter().zip(&snaps).zip(&src_formulas) {
+            let job = SheetJob {
+                id: s.id,
+                target,
+                data,
+                blocks,
+                src_formulas: srcf,
+                edit: edit_for(s.id),
+                ax: AxisEdit {
+                    rows: true,
+                    insert: true,
+                    at: 0,
+                    n: 0,
+                },
+                sheet_op: true,
+                names,
+                range_names: &range_names,
+            };
+            deltas.extend(job.run(&mut budget)?);
+        }
+        Ok(deltas)
     }
 
     /// Follows an edit of table header cells (`cmd`, just applied): when the header row of a
@@ -465,7 +507,7 @@ impl Document {
                 let set = if forward { &ch.1 } else { &ch.0 };
                 self.set_pivots(set);
             }
-            Command::AddSheet(a) => self.sheet_added(a, forward),
+            Command::Sheets(ch) => self.after_sheets(ch, forward),
             Command::Structure(ch) => {
                 if let Some((before, after)) = &ch.names {
                     let names = if forward { after } else { before };
@@ -588,7 +630,8 @@ impl Document {
     /// before).
     pub fn formulas_not_recalculated(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for (i, sh) in self.shared.sheet_list().iter().enumerate() {
+        for sh in self.shared.live_sheets() {
+            let i = sh.id.0 as usize;
             let src = sh.data().src.clone();
             let Ok(st) = sh.src_formulas.lock() else {
                 continue;
@@ -623,12 +666,19 @@ impl Document {
     }
 
     /// Source cells holding formulas (SOURCE coordinates) of every sheet, from the background
-    /// scans (waiting up to [`SCAN_WAIT`] for running ones).
+    /// scans (waiting up to [`SCAN_WAIT`] for running ones). `sheet_op`: for an edit of sheets,
+    /// which moves no cell and so does with the formulas of a sheet of any size.
     fn source_formulas(
         &self,
         sheets: &[Arc<Sheet>],
         snaps: &[(Arc<LogicalTable>, Vec<Block>)],
+        sheet_op: bool,
     ) -> Result<Vec<SourceCells>, DocError> {
+        let what = if sheet_op {
+            "sheets can be renamed, moved or deleted"
+        } else {
+            "rows and columns can be inserted or deleted"
+        };
         if matches!(self.kind, SourceKind::Csv { .. }) {
             return Ok(vec![Arc::default(); sheets.len()]);
         }
@@ -639,21 +689,23 @@ impl Document {
             for (sh, (data, _)) in sheets.iter().zip(snaps) {
                 let src = &data.src;
                 if !src.info().done {
-                    return Err(DocError::Unsupported(
-                        "rows and columns can be inserted or deleted once the workbook has \
-                         finished loading"
-                            .into(),
-                    ));
+                    return Err(DocError::Unsupported(format!(
+                        "{what} once the workbook has finished loading"
+                    )));
                 }
                 let state = sh.src_formulas.lock().map_err(|_| poisoned())?;
                 match state.as_ref() {
                     Some(FormulaScan::Done { src: w, cells, .. }) if same_src(w, src) => {
                         out.push(cells.clone())
                     }
+                    Some(FormulaScan::TooLarge {
+                        src: w,
+                        registered: Some(cells),
+                        ..
+                    }) if sheet_op && same_src(w, src) => out.push(cells.clone()),
                     Some(FormulaScan::TooLarge { src: w, cells, .. }) if same_src(w, src) => {
                         return Err(DocError::Unsupported(format!(
-                            "a sheet of this workbook has {cells} cells; rows and columns can \
-                             be inserted or deleted in workbooks whose sheets have up to \
+                            "a sheet of this workbook has {cells} cells; {what} in workbooks whose sheets have up to \
                              {MAX_FORMULA_SCAN} cells (save as CSV to lift the limit)"
                         )));
                     }
@@ -863,6 +915,17 @@ fn mentions_sheet(text: &str, name: &str) -> bool {
     t.contains(&format!("{n}!")) || t.contains(&format!("{q}'!"))
 }
 
+/// True when `name` might be the first sheet of a 3D prefix in formula text (`name:Last!`,
+/// `'name:Last'!`), as [`mentions_sheet`].
+fn starts_span(text: &str, name: &str) -> bool {
+    if !text.contains('!') || !text.contains(':') {
+        return false;
+    }
+    let t = text.to_lowercase();
+    let n = name.to_lowercase();
+    t.contains(&format!("{n}:")) || t.contains(&format!("{}:", n.replace('\'', "''")))
+}
+
 // ------------------------------------------------------------------ the edit and its delta
 
 /// A row or column edit along one axis.
@@ -900,7 +963,7 @@ impl AxisEdit {
             RefEdit::DeleteRows { at, n } => (true, false, at, n),
             RefEdit::InsertCols { at, n } => (false, true, at as u64, n as u64),
             RefEdit::DeleteCols { at, n } => (false, false, at as u64, n as u64),
-            RefEdit::Move { .. } => return None,
+            _ => return None,
         };
         Some(AxisEdit {
             rows,
@@ -1326,7 +1389,8 @@ fn a1(k: Key) -> String {
     format!("{}{}", vg_core::col_name(k.1), k.0 + 1)
 }
 
-/// The delta of one sheet for a structural edit (on it or on a sheet it may refer to).
+/// The delta of one sheet for a structural edit (on it or on a sheet it may refer to), or for
+/// an edit of the target sheet itself (rename, move, delete).
 struct SheetJob<'a> {
     id: SheetId,
     /// The edited sheet.
@@ -1336,6 +1400,8 @@ struct SheetJob<'a> {
     src_formulas: &'a [(Row, Col)],
     edit: &'a RefEdit,
     ax: AxisEdit,
+    /// The edit is one of sheets, not of rows or columns: no cell moves (`ax` means nothing).
+    sheet_op: bool,
     names: &'a [String],
     /// Which defined names stand for ranges (`@` of a rewritten legacy formula).
     range_names: &'a crate::source::RangeNames,
@@ -1351,11 +1417,20 @@ impl SheetJob<'_> {
     }
 
     fn edited(&self) -> bool {
-        self.id == self.target
+        self.id == self.target && !self.sheet_op
     }
 
     /// Whether a formula of this sheet can be affected (textual filter).
     fn relevant(&self, text: &str) -> bool {
+        if self.sheet_op {
+            let own = self.names.get(self.target.0 as usize);
+            return own.is_some_and(|n| mentions_sheet(text, n) || starts_span(text, n))
+                || matches!(self.edit, RefEdit::DeleteSheet { tables, .. }
+                if !tables.is_empty() && {
+                    let t = text.to_lowercase();
+                    tables.iter().any(|n| t.contains(&n.to_lowercase()))
+                });
+        }
         self.edited()
             || self
                 .names
@@ -1368,10 +1443,14 @@ impl SheetJob<'_> {
             .names
             .get(self.id.0 as usize)
             .map_or("?", String::as_str);
+        let what = match (self.sheet_op, self.edit) {
+            (false, _) => format!("inserting or deleting {}", self.ax.what()),
+            (true, RefEdit::RenameSheet { .. }) => "renaming the sheet it names".into(),
+            (true, RefEdit::DeleteSheet { .. }) => "deleting the sheet it names".into(),
+            (true, _) => "moving the sheet it names".into(),
+        };
         DocError::Unsupported(format!(
-            "the formula in {sheet}!{at} cannot be read ({msg}); fix or clear it before \
-             inserting or deleting {}",
-            self.ax.what()
+            "the formula in {sheet}!{at} cannot be read ({msg}); fix or clear it before {what}"
         ))
     }
 
@@ -1381,7 +1460,12 @@ impl SheetJob<'_> {
         if !self.relevant(text) {
             return Ok(None);
         }
-        adjust_formula(text, &self.ctx(), self.edit).map_err(|e| self.unreadable(&a1(at), &e))
+        adjust_formula(text, &self.ctx(), self.edit).or_else(|e| {
+            match rename_in_text(text, self.names, self.target, self.edit) {
+                Some(t) => Ok(Some(t)),
+                None => Err(self.unreadable(&a1(at), &e)),
+            }
+        })
     }
 
     /// Rewrites block template text that is known to parse.
@@ -1604,7 +1688,7 @@ impl SheetJob<'_> {
         };
         // Pieces of the block along the edited axis, with their displacement.
         let mut pieces: Vec<(u64, u64, i128)> = Vec::new();
-        if self.id != self.target {
+        if !self.edited() {
             pieces.push((lo, hi, 0));
         } else if ax.insert {
             if hi < ax.at {
@@ -1712,6 +1796,9 @@ impl SheetJob<'_> {
     /// position `origin`) where some relative reference of the template crosses a boundary of
     /// the edit: within a run between two cuts every reference moves the same way.
     fn breakpoints(&self, e: &Expr, origin: u64) -> Vec<u64> {
+        if self.sheet_op {
+            return Vec::new();
+        }
         let ax = self.ax;
         let mut refs = Vec::new();
         collect_refs(e, &mut refs);
@@ -1780,8 +1867,21 @@ fn collect_refs<'e>(e: &'e Expr, out: &mut Vec<&'e vg_formula::RefExpr>) {
     }
 }
 
+/// A formula that cannot be parsed, after the rename `edit` of sheet `target`.
+fn rename_in_text(
+    text: &str,
+    sheet_names: &[String],
+    target: SheetId,
+    edit: &RefEdit,
+) -> Option<String> {
+    let RefEdit::RenameSheet { to } = edit else {
+        return None;
+    };
+    vg_formula::rename_sheet_text(text, sheet_names.get(target.0 as usize)?, to)
+}
+
 /// Defined names after the edit, or None when none of them changes.
-fn rewrite_names(
+pub(crate) fn rewrite_names(
     defined: &[DefinedName],
     sheet_names: &[String],
     target: SheetId,
@@ -1809,7 +1909,18 @@ fn rewrite_names(
                         ..d.clone()
                     }
                 }
-                _ => d.clone(),
+                // Not a formula this version reads (a union of areas, `Sheet1!Name`).
+                Err(_) => match rename_in_text(body, sheet_names, target, edit) {
+                    Some(t) => {
+                        changed = true;
+                        DefinedName {
+                            refers_to: format!("{eq}{t}"),
+                            ..d.clone()
+                        }
+                    }
+                    None => d.clone(),
+                },
+                Ok(None) => d.clone(),
             }
         })
         .collect();
@@ -1957,7 +2068,7 @@ fn touched_ranges(cmd: &Command, out: &mut Vec<(SheetId, CellRange)>) {
         | Command::Structure(_)
         | Command::Charts(_)
         | Command::Pivots(_)
-        | Command::AddSheet(_) => {}
+        | Command::Sheets(_) => {}
     }
 }
 

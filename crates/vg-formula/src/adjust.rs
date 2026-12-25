@@ -18,6 +18,21 @@ pub enum RefEdit {
     DeleteCols { at: Col, n: u32 },
     /// Cut-paste of `from` so that its top-left lands on `to` (same sheet).
     Move { from: CellRange, to: CellRef },
+    /// The sheet is now called `to`.
+    RenameSheet { to: String },
+    /// The sheet was deleted, with the Excel tables called `tables` on it. `order` is the tab
+    /// order before that. A 3D reference that ends at the sheet shrinks to its next sheet.
+    DeleteSheet {
+        order: Vec<SheetId>,
+        tables: Vec<String>,
+    },
+    /// The sheet moved in the tab order. A 3D reference keeps its endpoints, and so covers what
+    /// is between them now, unless the sheet was one of them and moved past the other: then the
+    /// sheet that was next to it takes its place.
+    MoveSheet {
+        before: Vec<SheetId>,
+        after: Vec<SheetId>,
+    },
 }
 
 /// Rewrites `src` (formula text WITHOUT the leading '=') for `edit`, a structural change on the
@@ -65,6 +80,56 @@ fn adjust(
     Ok(changed.then(|| print(&out)))
 }
 
+/// `text` with the sheet prefixes `old!` and `'old'!` renamed to `new`, for formula text
+/// [`parse`] does not read (`Sheet1!Name`, a union of areas): outside of strings, and not in
+/// another workbook. `None` when it has none.
+pub fn rename_sheet_text(text: &str, old: &str, new: &str) -> Option<String> {
+    let quoted = |n: &str| format!("'{}'", n.replace('\'', "''"));
+    let new = if crate::parse::needs_quote(new) {
+        quoted(new)
+    } else {
+        new.to_string()
+    };
+    let old_quoted = quoted(old);
+    let starts = |rest: &str, what: &str| {
+        rest.get(..what.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(what))
+            && rest[what.len()..].starts_with('!')
+    };
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut changed, mut prev) = (0, false, None);
+    while let Some(c) = text[i..].chars().next() {
+        let rest = &text[i..];
+        let len = if c == '"' {
+            // A string, to its closing quote (a doubled one starts another right away).
+            rest[1..].find('"').map_or(rest.len(), |n| n + 2)
+        } else {
+            let free =
+                !prev.is_some_and(|p| crate::lexer::is_word_char(p) || matches!(p, ']' | '\''));
+            let hit = [old_quoted.as_str(), old]
+                .into_iter()
+                .find(|o| free && starts(rest, o));
+            if let Some(o) = hit {
+                out.push_str(&new);
+                changed = true;
+                prev = Some('!');
+                i += o.len();
+                continue;
+            }
+            if c == '\'' {
+                // Another quoted sheet name.
+                rest[1..].find('\'').map_or(rest.len(), |n| n + 2)
+            } else {
+                c.len_utf8()
+            }
+        };
+        out.push_str(&rest[..len]);
+        prev = rest[..len].chars().last();
+        i += len;
+    }
+    changed.then_some(out)
+}
+
 /// Which references point at the edited sheet.
 struct Target<'a> {
     ctx: &'a ParseCtx,
@@ -93,8 +158,107 @@ impl Target<'_> {
     }
 }
 
+/// What an edit of the sheets themselves (not of their cells) does to the reference `r`: `None`
+/// when nothing, else the reference after it (`#REF!` when all it covers is gone).
+fn adjust_sheets(r: &RefExpr, ctx: &ParseCtx, target: SheetId, edit: &RefEdit) -> Option<Expr> {
+    let name_of = |s: SheetId| ctx.sheet_names.get(s.0 as usize);
+    let own = name_of(target)?;
+    let is_own = |n: &String| n.eq_ignore_ascii_case(own);
+    // The reference with the endpoint(s) that are the target sheet replaced by `to`.
+    let replaced = |to: &str| {
+        let put = |n: &String| if is_own(n) { to.to_string() } else { n.clone() };
+        let sheet = r.sheet.as_ref().map(put);
+        let sheet_end = r.sheet_end.as_ref().map(put).filter(|e| {
+            sheet
+                .as_ref()
+                .is_none_or(|s| r.sheet == r.sheet_end || !s.eq_ignore_ascii_case(e))
+        });
+        Expr::Ref(RefExpr {
+            sheet,
+            sheet_end,
+            kind: r.kind.clone(),
+        })
+    };
+    let first = r.sheet.as_ref()?;
+    if !is_own(first) && !r.sheet_end.as_ref().is_some_and(is_own) {
+        return None;
+    }
+    // The sheet next to the target towards the other end of the span, in tab order `order`.
+    let inward = |order: &[SheetId]| -> Option<SheetId> {
+        let end = r.sheet_end.as_ref()?;
+        let other = if is_own(first) { end } else { first };
+        let at = |n: &String| {
+            order
+                .iter()
+                .position(|s| name_of(*s).is_some_and(|x| x.eq_ignore_ascii_case(n)))
+        };
+        let (own, other) = (at(own)?, at(other)?);
+        match own.cmp(&other) {
+            std::cmp::Ordering::Less => order.get(own + 1).copied(),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => order.get(own.checked_sub(1)?).copied(),
+        }
+    };
+    match edit {
+        RefEdit::RenameSheet { to } => Some(replaced(to)),
+        RefEdit::DeleteSheet { order, .. } => Some(match inward(order).and_then(name_of) {
+            Some(n) => replaced(n),
+            None => Expr::Err(ErrorKind::Ref),
+        }),
+        RefEdit::MoveSheet { before, after } => {
+            let (was, is) = (inward(before)?, inward(after)?);
+            let place = |order: &[SheetId], s: SheetId| order.iter().position(|x| *x == s);
+            // On the same side of the other endpoint as before: nothing to do.
+            let side = |order: &[SheetId], next: SheetId| {
+                Some(place(order, target)? < place(order, next)?)
+            };
+            if side(before, was)? == side(after, is)? {
+                return None;
+            }
+            name_of(was).map(|n| replaced(n))
+        }
+        _ => None,
+    }
+}
+
 fn walk(e: &Expr, ctx: &Target<'_>, edit: &RefEdit, changed: &mut bool) -> Expr {
     match e {
+        Expr::Ref(r)
+            if matches!(
+                edit,
+                RefEdit::RenameSheet { .. }
+                    | RefEdit::DeleteSheet { .. }
+                    | RefEdit::MoveSheet { .. }
+            ) =>
+        {
+            match adjust_sheets(r, ctx.ctx, ctx.target, edit) {
+                Some(x) => {
+                    *changed = true;
+                    x
+                }
+                None => e.clone(),
+            }
+        }
+        // The tables of a deleted sheet are gone too.
+        Expr::Table(_) | Expr::Name(_) => {
+            let table = match e {
+                Expr::Table(t) => t.table.as_deref(),
+                Expr::Name(n) => Some(n.as_str()),
+                _ => None,
+            };
+            let gone = match (edit, table) {
+                (RefEdit::DeleteSheet { tables, .. }, Some(n)) => {
+                    tables.iter().any(|t| t.eq_ignore_ascii_case(n))
+                }
+                _ => false,
+            };
+            if gone {
+                *changed = true;
+                Expr::Err(ErrorKind::Ref)
+            } else {
+                e.clone()
+            }
+        }
         Expr::Ref(r) if ctx.targets(r) => match adjust_kind(&r.kind, edit, ctx.abs_only) {
             Adjusted::Same => e.clone(),
             Adjusted::To(kind) => {
@@ -242,6 +406,10 @@ fn adjust_kind(k: &RefKind, edit: &RefEdit, abs_only: bool) -> Adjusted {
         RefEdit::InsertCols { at, n } => (false, AxisEdit::Insert(at as u64, n as u64)),
         RefEdit::DeleteCols { at, n } => (false, AxisEdit::Delete(at as u64, n as u64)),
         RefEdit::Move { from, to } => return adjust_move(k, from, to),
+        // These change which sheet a reference names, not its cells (see `adjust_sheets`).
+        RefEdit::RenameSheet { .. } | RefEdit::DeleteSheet { .. } | RefEdit::MoveSheet { .. } => {
+            return Adjusted::Same
+        }
     };
     if matches!(ax, AxisEdit::Insert(_, 0) | AxisEdit::Delete(_, 0)) {
         return Adjusted::Same;
@@ -609,6 +777,121 @@ mod tests {
         assert_eq!(adj("SUM(A1:A3)", mv.clone()), "SUM(A1:A3)");
         assert_eq!(adj("C2", mv.clone()), "#REF!");
         assert_eq!(adj("D2", mv), "D2");
+    }
+
+    /// Rewrites `f`, on sheet 0 of `One Two Three Four My Sheet`, for an edit of sheet `target`.
+    fn sheets(f: &str, target: u32, edit: &RefEdit) -> String {
+        let ctx = ParseCtx {
+            sheet: SheetId(0),
+            sheet_names: ["One", "Two", "Three", "Four", "My Sheet"]
+                .map(String::from)
+                .to_vec(),
+        };
+        adjust_refs(f, &ctx, SheetId(target), edit)
+            .unwrap()
+            .unwrap_or_else(|| f.to_string())
+    }
+
+    fn ids(v: &[u32]) -> Vec<SheetId> {
+        v.iter().copied().map(SheetId).collect()
+    }
+
+    #[test]
+    fn text_that_does_not_parse_is_renamed_too() {
+        let f = |t: &str| rename_sheet_text(t, "Old", "New 1");
+        assert_eq!(f("Old!Rate*2").as_deref(), Some("'New 1'!Rate*2"));
+        assert_eq!(
+            f("old!$A$1,'Old'!$B$2,My.Old!A1").as_deref(),
+            Some("'New 1'!$A$1,'New 1'!$B$2,My.Old!A1")
+        );
+        for t in [
+            "[1]Old!Rate",
+            "\"Old!A\"&x!Rate",
+            "'It''s Old'!Rate",
+            "Older!Rate",
+            "Old",
+        ] {
+            assert_eq!(f(t), None, "{t}");
+        }
+        assert_eq!(
+            rename_sheet_text("'a''b'!X", "a'b", "c").as_deref(),
+            Some("c!X")
+        );
+    }
+
+    #[test]
+    fn a_renamed_sheet_is_followed() {
+        let to = |n: &str| RefEdit::RenameSheet { to: n.into() };
+        assert_eq!(
+            sheets("two!A1+B1+Three!A1", 1, &to("Data")),
+            "Data!A1+B1+Three!A1"
+        );
+        assert_eq!(sheets("Two!A1", 1, &to("It's 1")), "'It''s 1'!A1");
+        assert_eq!(sheets("SUM('My Sheet'!A:A)", 4, &to("X")), "SUM(X!A:A)");
+        assert_eq!(
+            sheets("SUM(Two:Four!A1)", 3, &to("End 1")),
+            "SUM('Two:End 1'!A1)"
+        );
+        // Another workbook's sheet, a text, and a sheet of a similar name stay.
+        for f in ["[1]Two!A1", "INDIRECT(\"Two!A1\")", "One!A1", "A1"] {
+            assert_eq!(sheets(f, 1, &to("Data")), f);
+        }
+    }
+
+    #[test]
+    fn a_deleted_sheet_leaves_ref_errors_and_shrinks_spans() {
+        let del = |order: &[u32]| RefEdit::DeleteSheet {
+            order: ids(order),
+            tables: vec!["Sales".into()],
+        };
+        let e = del(&[0, 1, 2, 3, 4]);
+        assert_eq!(sheets("Two!A1+B1", 1, &e), "#REF!+B1");
+        assert_eq!(
+            sheets("SUM(Sales[Qty])+SUM(Sales)", 1, &e),
+            "SUM(#REF!)+SUM(#REF!)"
+        );
+        assert_eq!(sheets("SUM(Two:Four!A1)", 1, &e), "SUM(Three:Four!A1)");
+        assert_eq!(sheets("SUM(Two:Four!A1)", 3, &e), "SUM(Two:Three!A1)");
+        assert_eq!(sheets("SUM(Four:Two!A1)", 1, &e), "SUM(Four:Three!A1)");
+        assert_eq!(sheets("SUM(Two:Four!A1)", 2, &e), "SUM(Two:Four!A1)");
+        assert_eq!(sheets("SUM(Two:Three!A1)", 1, &e), "SUM(Three!A1)");
+        assert_eq!(sheets("SUM(Two:Two!A1)", 1, &e), "SUM(#REF!)");
+        // The next sheet is the next tab, not the next id.
+        assert_eq!(
+            sheets("SUM(Two:Four!A1)", 1, &del(&[1, 0, 2, 3, 4])),
+            "SUM(One:Four!A1)"
+        );
+    }
+
+    #[test]
+    fn a_moved_endpoint_past_the_other_gives_way_to_its_neighbour() {
+        let mv = |after: &[u32]| RefEdit::MoveSheet {
+            before: ids(&[0, 1, 2, 3, 4]),
+            after: ids(after),
+        };
+        // Microsoft's example: the first sheet after the last, the last before the first.
+        assert_eq!(
+            sheets("SUM(Two:Four!A1)", 1, &mv(&[0, 2, 3, 1, 4])),
+            "SUM(Three:Four!A1)"
+        );
+        assert_eq!(
+            sheets("SUM(Two:Four!A1)", 3, &mv(&[3, 0, 1, 2, 4])),
+            "SUM(Two:Three!A1)"
+        );
+        assert_eq!(
+            sheets("SUM(Four:Two!A1)", 3, &mv(&[3, 0, 1, 2, 4])),
+            "SUM(Three:Two!A1)"
+        );
+        // Still on its side, or not an endpoint: as written.
+        assert_eq!(
+            sheets("SUM(Two:Four!A1)", 1, &mv(&[1, 0, 2, 3, 4])),
+            "SUM(Two:Four!A1)"
+        );
+        assert_eq!(
+            sheets("SUM(Two:Four!A1)", 2, &mv(&[0, 1, 3, 4, 2])),
+            "SUM(Two:Four!A1)"
+        );
+        assert_eq!(sheets("Two!A1", 1, &mv(&[0, 2, 3, 4, 1])), "Two!A1");
     }
 
     proptest! {

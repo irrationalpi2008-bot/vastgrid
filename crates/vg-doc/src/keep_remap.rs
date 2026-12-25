@@ -64,9 +64,14 @@ pub(crate) struct BookRemap {
 }
 
 impl BookRemap {
-    /// For a save that writes every sheet, under the names the writer gives them.
-    pub(crate) fn new(sheets: Vec<SheetMoves>, names: &[String]) -> BookRemap {
-        let written = vg_xlsx::written_sheet_names(names);
+    /// `names`: what the sheets are called in the opened file; `written`: what the sheets
+    /// `sheets` (those added since included) are called in the file saved, `None` for a deleted
+    /// one.
+    pub(crate) fn new(
+        sheets: Vec<SheetMoves>,
+        names: &[String],
+        written: Vec<Option<String>>,
+    ) -> BookRemap {
         BookRemap {
             sheets,
             index: names
@@ -80,7 +85,7 @@ impl BookRemap {
                 sheet: SheetId(0),
                 sheet_names: names.to_vec(),
             },
-            written: written.into_iter().map(Some).collect(),
+            written,
         }
     }
 
@@ -112,6 +117,9 @@ impl BookRemap {
             if s.view.is_some() {
                 k.keep_only_comments();
             }
+            if renamed {
+                self.follow_links(k);
+            }
             if s.moved() {
                 k.remap(&self.sheet(i), rows, cols);
             } else if k.mentions_sheets() {
@@ -121,10 +129,35 @@ impl BookRemap {
         k
     }
 
+    /// Points the hyperlinks of a sheet at the sheets renamed since (`Sheet2!A1`), and those at
+    /// deleted ones at `#REF!`. The cells they name stay, as in Excel.
+    fn follow_links(&self, k: &mut vg_xlsx::KeptSheet) {
+        for h in k.hyperlinks.iter_mut().filter(|h| h.target.is_none()) {
+            let Some(loc) = &h.location else { continue };
+            let Some((sheet, cells)) = loc.rsplit_once('!') else {
+                continue;
+            };
+            let name = match sheet.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                Some(q) => q.replace("''", "'"),
+                None => sheet.to_string(),
+            };
+            let Some(i) = self.find(&name) else { continue };
+            match self.written.get(i) {
+                Some(Some(w)) if *w == name => {}
+                Some(Some(w)) => {
+                    h.location = Some(format!("'{}'!{cells}", w.replace('\'', "''")));
+                }
+                _ => h.location = Some("#REF!".into()),
+            }
+        }
+    }
+
     /// What of `kept` is not in `left` ([`BookRemap::adjust`] of it), as lines for the user.
     pub(crate) fn losses(&self, kept: &KeptParts, left: &KeptParts) -> Vec<String> {
         let mut v = Vec::new();
-        for (i, name) in self.names.iter().enumerate().take(kept.sheets.len()) {
+        for (i, name) in self.written.iter().enumerate().take(kept.sheets.len()) {
+            // What was on a deleted sheet went with it.
+            let Some(name) = name else { continue };
             let Some(s) = self.sheets.get(i) else {
                 continue;
             };
@@ -167,7 +200,7 @@ impl BookRemap {
                 "the cells it applies to or refers to were deleted, or a formula could not be \
                  followed"
             } else {
-                "it refers to cells of another sheet that were deleted or could not be followed"
+                "it refers to a sheet or cells that were deleted, or could not be followed"
             };
             lost(
                 kept.validation_count(i),
@@ -420,7 +453,8 @@ mod tests {
     /// Sheets "A" and "My B" with the given moves, and "C", which stays.
     fn book(a: SheetMoves, b: SheetMoves) -> BookRemap {
         let names = ["A", "My B", "C"].map(String::from);
-        BookRemap::new(vec![a, b, SheetMoves::default()], &names)
+        let written = names.iter().cloned().map(Some).collect();
+        BookRemap::new(vec![a, b, SheetMoves::default()], &names, written)
     }
 
     fn rows_book(m: &AxisMap) -> BookRemap {
