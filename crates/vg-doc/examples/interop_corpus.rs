@@ -1921,8 +1921,12 @@ fn sheets_edited(dir: &Path) -> Case {
         .push(n("Main", "D2", 3.0).formula("SUM('It''s new'!B2)"));
     c.cells
         .push(n("Main", "D3", 7.0).formula("SUM(Sales[Qty])"));
-    c.cells
-        .push(Ex::new("Main", "D4", V::E("#REF!")).formula("#REF!+1"));
+    // Not compared in LibreOffice: 26.2 reads `#REF!` as `#NAME?` (see `scalars`).
+    c.cells.push(
+        Ex::new("Main", "D4", V::E("#REF!"))
+            .formula("#REF!+1")
+            .no_lo(),
+    );
     c.cells
         .push(n("Sheet4", "A1", 3.0).formula("'It''s new'!B2"));
     c.cells.push(n("Tail", "D1", 10.0).formula("Local*2"));
