@@ -47,6 +47,9 @@ Windows SmartScreen and macOS Gatekeeper prompts, and how to build from source.
 - **Find** with `Ctrl+F`; `Enter` jumps to the next hit.
 - **Edit** by typing into a cell or the formula bar; start with `=` for a formula. Edits stay in
   memory until you save, and `Ctrl+Z` undoes them.
+- **Sheets:** `+` next to the sheet tabs adds one, double-click a tab to rename it, drag it to
+  move it, right-click it to hide or delete it (also in the Insert, Format and Edit menus). What
+  refers to the sheet follows, and `Ctrl+Z` undoes each of these, a deleted sheet included.
 - **Charts:** select the cells to plot with their headings and pick a chart type from the
   Insert menu (column, bar, line, area, pie, scatter). Charts float over the sheet, anchored to
   its cells, and show the cells' current values. Drag a chart to move it, or a handle of the
@@ -86,7 +89,8 @@ more (Edit Links > Remove Unused does it at once). Not supported: `GETPIVOTDATA`
 
 ## Roadmap
 
-Done: find and replace, fill, insert/delete rows and columns with reference updates, dynamic
+Done: find and replace, fill, insert/delete rows and columns with reference updates, adding,
+renaming, moving, hiding and deleting sheets with everything that refers to them, dynamic
 arrays and `LET`/`LAMBDA`, formula pivots with `GROUPBY` and `PIVOTBY` (totals, subtotals, sorting,
 filtering, `PERCENTOF`), defined names, Excel tables and structured references, a warning before
 an XLSX save drops unsupported content (comments, threaded comments, conditional formatting,
@@ -117,6 +121,7 @@ and column and row headers, the name box, formula bar, sheet tabs and dialogs ar
 the visible cells publish nodes, so a sheet of millions of rows costs no more than a small one.
 
 Still open:
+- Duplicating a sheet, and moving or copying one to another workbook.
 - Rejoining the worksheets of a split save when the file is reopened (each part opens as its own
   sheet); keeping formula references, defined names, comments and conditional formats correct
   across the parts of a split sheet (they are reported and left out today).

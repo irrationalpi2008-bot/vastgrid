@@ -1840,6 +1840,107 @@ fn sheets(dir: &Path) -> Case {
     c
 }
 
+/// Sheets renamed, moved, deleted and added, with what refers to them: formulas, a span of
+/// sheets, defined names of the workbook and of a sheet, a table, a chart.
+fn sheets_edited(dir: &Path) -> Case {
+    let src = dir.join("_src_sheets_edited.xlsx");
+    let dn = |name: &str, refers: &str, scope: Option<u32>| DefinedName {
+        name: name.into(),
+        refers_to: refers.into(),
+        scope: scope.map(SheetId),
+        hidden: false,
+    };
+    let names = [
+        dn("Rate", "'Old Name'!$B$2", None),
+        dn("Local", "Tail!$B$2", Some(3)),
+        dn("Own", "Gone!$B$2", Some(1)),
+    ];
+    let col = |n: &str| ListColumn {
+        name: n.into(),
+        ..Default::default()
+    };
+    let area = CellRange {
+        r0: 0,
+        c0: 0,
+        r1: 2,
+        c1: 1,
+    };
+    let sales = ListObject {
+        name: "Sales".into(),
+        sheet: SheetId(2),
+        range: area,
+        header_rows: 1,
+        totals_rows: 0,
+        columns: vec![col("Item"), col("Qty")],
+        auto_filter: true,
+        filter: Default::default(),
+        removed_columns: Vec::new(),
+        dxfs: Default::default(),
+        style: None,
+    };
+    let one = |x: f64| vec![vec![], vec![Value::Empty, Value::Number(x)]];
+    let data = vec![
+        vec![text("Item"), text("Qty")],
+        vec![text("a"), Value::Number(3.0)],
+        vec![text("b"), Value::Number(4.0)],
+    ];
+    write_source(
+        &src,
+        vec![
+            ("Main", one(1.0)),
+            ("Gone", one(100.0)),
+            ("Old Name", data),
+            ("Tail", one(5.0)),
+        ],
+        &names,
+        std::slice::from_ref(&sales),
+    );
+    let mut doc = open_ready(&src);
+    set(&mut doc, 0, "D1", "='Old Name'!B3*Rate");
+    set(&mut doc, 0, "D2", "=SUM(Gone:Tail!B2)");
+    set(&mut doc, 0, "D3", "=SUM(Sales[Qty])");
+    set(&mut doc, 0, "D4", "=Gone!B2+1");
+    set(&mut doc, 3, "D1", "=Local*2");
+    doc.insert_chart(SheetId(2), ChartKind::Column, area)
+        .expect("chart");
+    doc.rename_sheet(SheetId(2), "It's new").expect("rename");
+    doc.delete_sheet(SheetId(1)).expect("delete");
+    doc.move_sheet(SheetId(3), 1).expect("move");
+    let new = doc.add_sheet(Some(SheetId(0))).expect("add");
+    set(&mut doc, new.0, "A1", "='It''s new'!B2");
+    let mut c = case(
+        "sheets_edited.xlsx",
+        &["Main", "Sheet4", "Tail", "It's new"],
+    );
+    save_doc(&mut doc, &dir.join(&c.file));
+    c.cells
+        .push(n("Main", "D1", 12.0).formula("'It''s new'!B3*Rate"));
+    // The span began at `Gone`, so now at the sheet next to it. `Tail`, its end, moved before
+    // that one: the sheet before `Tail` took its place, which leaves a span of one sheet.
+    c.cells
+        .push(n("Main", "D2", 3.0).formula("SUM('It''s new'!B2)"));
+    c.cells
+        .push(n("Main", "D3", 7.0).formula("SUM(Sales[Qty])"));
+    c.cells
+        .push(Ex::new("Main", "D4", V::E("#REF!")).formula("#REF!+1"));
+    c.cells
+        .push(n("Sheet4", "A1", 3.0).formula("'It''s new'!B2"));
+    c.cells.push(n("Tail", "D1", 10.0).formula("Local*2"));
+    c.cells.push(n("It's new", "B3", 4.0));
+    c.tables
+        .push(("Sales".into(), "It's new".into(), "A1:B3".into()));
+    c.names
+        .push(("Rate".into(), None, "'It''s new'!$B$2".into()));
+    c.names
+        .push(("Local".into(), Some("Tail".into()), "Tail!$B$2".into()));
+    c.charts.push((
+        "It's new".into(),
+        "barChart".into(),
+        vec!["'It''s new'!$B$2:$B$3".into()],
+    ));
+    c
+}
+
 /// Cells at the sheet's far corners.
 fn wide_tall(dir: &Path, big: bool) -> Vec<Case> {
     let mut out = Vec::new();
@@ -1964,6 +2065,7 @@ fn main() {
         pivot_layouts(&dir, "months"),
         pivot_layouts(&dir, "bins"),
         sheets(&dir),
+        sheets_edited(&dir),
     ];
     cases.extend(wide_tall(&dir, big));
     cases.extend(zip64_resave(&dir));
