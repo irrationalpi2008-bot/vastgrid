@@ -202,9 +202,9 @@ pub struct ChartReader {
     /// Per sheet, its sort or filter when it has one.
     views: Vec<Option<ReaderView>>,
     provider: Option<Provider>,
-    /// The sheets are a CSV's: their text cells that read as numbers are numbers to charts and
+    /// Set when the sheets are a CSV's: their text cells that read as numbers are numbers to charts and
     /// pivots (see `crate::numbers`).
-    pub(crate) coerce_text: bool,
+    pub(crate) csv: Option<crate::numbers::CsvRule>,
 }
 
 impl ChartReader {
@@ -366,10 +366,8 @@ impl ChartValues for ChartReader {
                         }
                         _ => {
                             // As in the XLSX the CSV is saved as.
-                            let number = match raw {
-                                Raw::Text(t) if self.coerce_text => {
-                                    crate::numbers::cell_number(data, row, col, t)
-                                }
+                            let number = match (raw, self.csv) {
+                                (Raw::Text(t), Some(rule)) => rule.cell(data, row, col, t),
                                 _ => None,
                             };
                             match number {
@@ -573,7 +571,7 @@ impl Document {
         ChartReader {
             shared: self.shared.clone(),
             provider: any_blocks.then(|| self.shared.provider()),
-            coerce_text: matches!(self.kind, crate::SourceKind::Csv { .. }),
+            csv: self.shared.csv_rule(),
             sheets,
             views,
         }
@@ -662,10 +660,12 @@ impl Document {
             &mut |_, cells| first_col.push(cells[0].to_value()),
         )
         .map_err(DocError::Core)?;
-        let csv = matches!(self.kind, crate::SourceKind::Csv { .. });
+        let csv = self.shared.csv_rule();
         let raw = |v: &Value| -> Raw<'static> {
             match v {
-                Value::Text(t) if csv && crate::numbers::number(t).is_some() => Raw::Number(0.0),
+                Value::Text(t) if csv.is_some_and(|rule| rule.number(t).is_some()) => {
+                    Raw::Number(0.0)
+                }
                 Value::Number(x) => Raw::Number(*x),
                 Value::Text(t) => Raw::Text(t.to_string().into()),
                 _ => Raw::Empty,

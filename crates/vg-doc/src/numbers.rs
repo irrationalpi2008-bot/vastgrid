@@ -8,10 +8,13 @@
 //! would be lost or changed: leading zeros (`00123`), more than 15 significant digits (card
 //! numbers, long ids), an exponent the format cannot repeat (`12E3`, `1E400`). Only spaces
 //! around the number and the case of an `e` are not kept.
+use crate::backend::SourceKind;
+use crate::grid::style_code;
 use crate::overlay::LogicalTable;
+use crate::shared::DocShared;
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex};
-use vg_core::{CellXf, Col, Row, StyleId, StyleLookup, StyleSheet};
+use vg_core::{CellXf, Col, DateSystem, Raw, Row, StyleId, StyleLookup, StyleSheet, Value};
 
 /// Whether `code` is the format of text cells.
 pub fn is_text_format(code: Option<&Arc<str>>) -> bool {
@@ -293,12 +296,108 @@ fn scan(t: &str) -> Option<(Shape, bool, bool)> {
     Some((Shape::plain(pre, percent, flags, d), zero, minus))
 }
 
-/// [`number`] for the text `s` that logical cell (`r`, `c`) of a CSV's sheet holds: None for
-/// what the user entered as text and for cells the user formatted as Text.
-pub fn cell_number(data: &LogicalTable, r: Row, c: Col, s: &str) -> Option<(f64, Shape)> {
-    let n = number(s)?;
-    let text = data.is_overlaid(r, c) || is_text_format(data.fmt_override(r, c));
-    (!text).then_some(n)
+/// Which texts of a CSV are numbers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CsvRule {
+    /// [`number`].
+    Commas,
+    /// The fields are separated by `;`, as programs write them where the comma is the decimal
+    /// sign: `1,234` may be 1.234 there, so what has a comma stays text.
+    NoCommas,
+}
+
+impl CsvRule {
+    /// The rule of an open document, None when it is not a CSV.
+    pub fn of(kind: &SourceKind) -> Option<CsvRule> {
+        match kind {
+            SourceKind::Csv {
+                delimiter: b';', ..
+            } => Some(CsvRule::NoCommas),
+            SourceKind::Csv { .. } => Some(CsvRule::Commas),
+            _ => None,
+        }
+    }
+
+    /// [`number`] by this rule.
+    pub fn number(self, s: &str) -> Option<(f64, Shape)> {
+        number(s).filter(|_| self == CsvRule::Commas || !s.contains(','))
+    }
+
+    /// [`Self::number`] for the text `s` that logical cell (`r`, `c`) of a CSV's sheet holds:
+    /// None for what the user entered as text and for cells the user formatted as Text.
+    pub fn cell(self, data: &LogicalTable, r: Row, c: Col, s: &str) -> Option<(f64, Shape)> {
+        let n = self.number(s)?;
+        let text = data.is_overlaid(r, c) || is_text_format(data.fmt_override(r, c));
+        (!text).then_some(n)
+    }
+}
+
+/// How the jobs of a document read its cells: statistics count what `COUNT` and `SUM` do, and
+/// text filters and the search match what the grid shows.
+pub struct DocCells {
+    data: Arc<LogicalTable>,
+    csv: Option<CsvRule>,
+    shared: Arc<DocShared>,
+    sys: DateSystem,
+    src_rows: u64,
+    /// Number format code of each style, None for General.
+    codes: Vec<Option<Arc<str>>>,
+}
+
+impl DocCells {
+    pub fn new(shared: &Arc<DocShared>, data: Arc<LogicalTable>) -> Arc<DocCells> {
+        let styles = shared.style_sheet();
+        let code = |id| style_code(&styles, &*shared.backend, id);
+        Arc::new(DocCells {
+            csv: shared.csv_rule(),
+            sys: shared.date_system(),
+            src_rows: data.src_rows(),
+            codes: (0..styles.xfs.len() as StyleId).map(code).collect(),
+            shared: shared.clone(),
+            data,
+        })
+    }
+
+    fn code(&self, row: Row, col: Col) -> Option<Arc<str>> {
+        if let Some(c) = self.data.fmt_override(row, col) {
+            return Some(c.clone());
+        }
+        let style = self.data.style_with(self.src_rows, row, col, None);
+        match self.codes.get(style as usize) {
+            Some(c) => c.clone(),
+            // A format made since the job started.
+            None => style_code(&self.shared.style_sheet(), &*self.shared.backend, style),
+        }
+    }
+}
+
+impl vg_query::CellRules for DocCells {
+    fn number(&self, row: Row, col: Col, raw: &Raw<'_>) -> Option<f64> {
+        match raw {
+            Raw::Number(n) => Some(*n),
+            Raw::Text(s) => Some(self.csv?.cell(&self.data, row, col, s)?.0),
+            _ => None,
+        }
+    }
+
+    fn shown(&self, row: Row, col: Col, raw: &Raw<'_>) -> Option<String> {
+        let number = match raw {
+            Raw::Number(n) => *n,
+            Raw::Text(s) => {
+                // The text itself unless the user gave a number of a CSV a format.
+                self.data.fmt_override(row, col)?;
+                self.csv?.cell(&self.data, row, col, s)?.0
+            }
+            _ => return None,
+        };
+        // General may round to fit a cell: all digits are matched.
+        let code = self.code(row, col).filter(|c| &**c != "General")?;
+        let f = self
+            .shared
+            .backend
+            .format(&Value::Number(number), &code, self.sys);
+        Some(f.text)
+    }
 }
 
 /// Style ids of [`NumberStyles`] start here: far from those of the document.
@@ -392,7 +491,7 @@ impl StyleLookup for NumberStyles {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use vg_core::{DateSystem, Locale};
+    use vg_core::Locale;
 
     fn shown(n: f64, shape: Shape) -> String {
         let code = shape.code().unwrap_or_else(|| "General".into());

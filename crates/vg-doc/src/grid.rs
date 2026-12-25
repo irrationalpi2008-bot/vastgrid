@@ -164,6 +164,7 @@ impl Sheet {
         let backend = doc.backend.clone();
         let styles = doc.style_sheet();
         let sys = doc.date_system();
+        let csv = doc.csv_rule();
         let (data, logical, blocks, has_view) = {
             let Ok(st) = self.state.read() else { return };
             let logical: Vec<Row> = rows.clone().map(|r| st.logical_row(r)).collect();
@@ -250,10 +251,9 @@ impl Sheet {
                                     continue;
                                 }
                                 // A number of a CSV takes the format the user gave its cell.
-                                Raw::Text(s) if doc.is_csv() => {
-                                    crate::numbers::cell_number(&data, r, c, s)
-                                        .map_or_else(|| raw.to_value(), |n| Value::Number(n.0))
-                                }
+                                Raw::Text(s) => csv
+                                    .and_then(|rule| rule.cell(&data, r, c, s))
+                                    .map_or_else(|| raw.to_value(), |n| Value::Number(n.0)),
                                 other => other.to_value(),
                             };
                             let (text, mut f, color) = display(&v, code.as_deref(), &*backend, sys);

@@ -4,6 +4,7 @@
 //! `RowSet` (or, over an ordered base, a `Perm` that keeps the base's order).
 use crate::cell::{self, Wildcard};
 use crate::index::{self, Base, PermWriter, QIndex, RowSet};
+use crate::CellRules;
 use aho_corasick::AhoCorasick;
 use memchr::memmem;
 use rayon::prelude::*;
@@ -45,6 +46,16 @@ enum Test {
         largest: bool,
         threshold: Option<f64>,
     },
+}
+
+impl Test {
+    /// Whether the condition is about the cell's text, whatever its type.
+    fn reads_text(&self) -> bool {
+        matches!(
+            self,
+            Test::Contains { .. } | Test::StartsWith(_) | Test::Wildcard(_) | Test::InList(_)
+        )
+    }
 }
 
 struct Leaf {
@@ -462,6 +473,7 @@ pub(crate) fn filter_blocking(
     src: Arc<dyn TableSource>,
     base: RowMap,
     pred: Pred,
+    rules: &dyn CellRules,
     ctl: &JobCtl,
 ) -> Result<RowMap> {
     let src_rows = src.info().rows;
@@ -522,10 +534,17 @@ pub(crate) fn filter_blocking(
                 .collect();
             for &c in &cols {
                 let mine: Vec<usize> = (0..leaves.len()).filter(|&i| leaves[i].col == c).collect();
+                let texts = mine.iter().any(|&l| leaves[l].test.reads_text());
                 src.scan_col(c, range.clone(), ctl.cancel_token(), &mut |r, raw| {
                     let i = (r - range.start) as usize;
+                    let shown = texts.then(|| rules.shown(r, c, raw)).flatten();
+                    let shown = shown.map(|t| Raw::Text(t.into()));
                     for &l in &mine {
                         let w = &mut bits[l][i / 64];
+                        let raw = match &shown {
+                            Some(t) if leaves[l].test.reads_text() => t,
+                            _ => raw,
+                        };
                         if test_cell(&leaves[l].test, raw, &mut buf, &mut lbuf) {
                             *w |= 1 << (i % 64);
                         } else {

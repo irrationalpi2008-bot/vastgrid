@@ -54,17 +54,17 @@ pub struct Provider {
     pub sheets: Vec<Arc<LogicalTable>>,
     pub names: Vec<String>,
     pub sys: DateSystem,
-    /// The sheets are a CSV's: its numbers are numbers to formulas (see `crate::numbers`), as
+    /// Set when the sheets are a CSV's: its numbers are numbers to formulas (see `crate::numbers`), as
     /// they are once it is saved as XLSX.
-    pub csv: bool,
+    pub csv: Option<crate::numbers::CsvRule>,
 }
 
 impl Provider {
     /// The value formulas see for cell (`row`, `col`) of `t` holding `v`.
     fn typed(&self, t: &LogicalTable, row: u64, col: u32, v: Value) -> Value {
-        match &v {
-            Value::Text(s) if self.csv => {
-                crate::numbers::cell_number(t, row, col, s).map_or(v, |n| Value::Number(n.0))
+        match (&v, self.csv) {
+            (Value::Text(s), Some(rule)) => {
+                rule.cell(t, row, col, s).map_or(v, |n| Value::Number(n.0))
             }
             _ => v,
         }
@@ -112,10 +112,8 @@ impl CellProvider for Provider {
                             continue;
                         }
                         let col = range.c0 + i as u32;
-                        let number = match c {
-                            vg_core::Raw::Text(s) if self.csv => {
-                                crate::numbers::cell_number(t, r, col, s)
-                            }
+                        let number = match (c, self.csv) {
+                            (vg_core::Raw::Text(s), Some(rule)) => rule.cell(t, r, col, s),
                             _ => None,
                         };
                         let v = number.map_or_else(|| c.to_value(), |n| Value::Number(n.0));

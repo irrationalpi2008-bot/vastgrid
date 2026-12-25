@@ -7,8 +7,8 @@
 //! a previous result as `base` chains operations (filter then sort).
 use std::sync::{Arc, Mutex};
 use vg_core::{
-    CellRange, CellRef, Col, ColumnStats, JobHandle, Notifier, Pred, RangeSummary, RowMap,
-    SearchQuery, SortKey, TableSource,
+    CellRange, CellRef, Col, ColumnStats, JobHandle, Notifier, Pred, RangeSummary, Raw, Row,
+    RowMap, SearchQuery, SortKey, TableSource,
 };
 
 mod cell;
@@ -61,6 +61,27 @@ pub fn sort_with_budget(
     })
 }
 
+/// How a document reads its cells, for the jobs that need more than the raw values.
+pub trait CellRules: Send + Sync {
+    /// The number statistics count for the cell, if it is one.
+    fn number(&self, row: Row, col: Col, raw: &Raw<'_>) -> Option<f64>;
+    /// The text the cell shows when that is not its raw text: what text filters and the search
+    /// match (a number format can show 1000 as `1,000`).
+    fn shown(&self, row: Row, col: Col, raw: &Raw<'_>) -> Option<String>;
+}
+
+/// Raw values: text that reads as a number is one, and numbers show their plain digits.
+struct RawCells;
+
+impl CellRules for RawCells {
+    fn number(&self, _: Row, _: Col, raw: &Raw<'_>) -> Option<f64> {
+        cell::raw_num(raw)
+    }
+    fn shown(&self, _: Row, _: Col, _: &Raw<'_>) -> Option<String> {
+        None
+    }
+}
+
 /// Evaluates `pred` with column scans (parallel over `src.partition`) into a roaring bitmap
 /// exposed as RowMap::Mapped (select/rank give view<->source mapping), restricted to `base`.
 pub fn filter(
@@ -69,8 +90,19 @@ pub fn filter(
     pred: Pred,
     notify: Arc<dyn Notifier>,
 ) -> JobHandle<RowMap> {
+    filter_with(src, base, pred, Arc::new(RawCells), notify)
+}
+
+/// [`filter`] whose text conditions match what the cells show (`rules`).
+pub fn filter_with(
+    src: Arc<dyn TableSource>,
+    base: RowMap,
+    pred: Pred,
+    rules: Arc<dyn CellRules>,
+    notify: Arc<dyn Notifier>,
+) -> JobHandle<RowMap> {
     JobHandle::spawn("vg-filter", notify, move |ctl| {
-        filter::filter_blocking(src, base, pred, ctl)
+        filter::filter_blocking(src, base, pred, &*rules, ctl)
     })
 }
 
@@ -107,13 +139,24 @@ pub struct SearchJob {
 
 /// Uses `TableSource::byte_search` when available (memmem/aho-corasick on the mmap), else scans cells.
 pub fn search(src: Arc<dyn TableSource>, q: SearchQuery, notify: Arc<dyn Notifier>) -> SearchJob {
+    search_with(src, q, Arc::new(RawCells), notify)
+}
+
+/// [`search`] matching what the cells show (`rules`). A source's own `byte_search` still wins:
+/// it only answers for cells shown as they are stored.
+pub fn search_with(
+    src: Arc<dyn TableSource>,
+    q: SearchQuery,
+    rules: Arc<dyn CellRules>,
+    notify: Arc<dyn Notifier>,
+) -> SearchJob {
     let hits = SearchHits::default();
     let h = hits.clone();
     let n = notify.clone();
     let job = JobHandle::spawn("vg-search", notify, move |ctl| {
         let push = |x: &[CellRef]| h.extend(x);
         let mut sink = search::Sink::new(&push, &*n);
-        search::search_blocking(src, q, &mut sink, ctl)
+        search::search_blocking(src, q, &*rules, &mut sink, ctl)
     });
     SearchJob { job, hits }
 }
@@ -126,8 +169,19 @@ pub fn column_stats(
     col: Col,
     notify: Arc<dyn Notifier>,
 ) -> JobHandle<ColumnStats> {
+    column_stats_with(src, view, col, Arc::new(RawCells), notify)
+}
+
+/// [`column_stats`] with the numbers `rules` says.
+pub fn column_stats_with(
+    src: Arc<dyn TableSource>,
+    view: RowMap,
+    col: Col,
+    rules: Arc<dyn CellRules>,
+    notify: Arc<dyn Notifier>,
+) -> JobHandle<ColumnStats> {
     JobHandle::spawn("vg-stats", notify, move |ctl| {
-        stats::column_stats_blocking(src, view, col, ctl)
+        stats::column_stats_blocking(src, view, col, &*rules, ctl)
     })
 }
 
@@ -139,7 +193,18 @@ pub fn range_summary(
     range: CellRange,
     notify: Arc<dyn Notifier>,
 ) -> JobHandle<RangeSummary> {
+    range_summary_with(src, view, range, Arc::new(RawCells), notify)
+}
+
+/// [`range_summary`] with the numbers `rules` says.
+pub fn range_summary_with(
+    src: Arc<dyn TableSource>,
+    view: RowMap,
+    range: CellRange,
+    rules: Arc<dyn CellRules>,
+    notify: Arc<dyn Notifier>,
+) -> JobHandle<RangeSummary> {
     JobHandle::spawn("vg-summary", notify, move |ctl| {
-        stats::range_summary_blocking(src, view, range, ctl)
+        stats::range_summary_blocking(src, view, range, &*rules, ctl)
     })
 }

@@ -1,6 +1,6 @@
 //! Cell search: delegates to `TableSource::byte_search` when the source offers it, else scans
 //! cells in parallel chunks. Hits are appended in row-major discovery order.
-use crate::cell;
+use crate::{cell, CellRules};
 use aho_corasick::AhoCorasick;
 use memchr::memmem;
 use rayon::prelude::*;
@@ -98,6 +98,7 @@ impl<'a> Sink<'a> {
 pub(crate) fn search_blocking(
     src: Arc<dyn TableSource>,
     q: SearchQuery,
+    rules: &dyn CellRules,
     sink: &mut Sink<'_>,
     ctl: &JobCtl,
 ) -> Result<()> {
@@ -140,11 +141,13 @@ pub(crate) fn search_blocking(
                 let mut hits = Vec::new();
                 src.read(range.clone(), cols.clone(), &mut |row, cells| {
                     for (i, raw) in cells.iter().enumerate() {
-                        if m.matches(raw, &mut buf, &mut lbuf) {
-                            hits.push(CellRef {
-                                row,
-                                col: cols.start + i as Col,
-                            });
+                        let col = cols.start + i as Col;
+                        let hit = match rules.shown(row, col, raw) {
+                            Some(t) => m.matches_text(&t, &mut lbuf),
+                            None => m.matches(raw, &mut buf, &mut lbuf),
+                        };
+                        if hit {
+                            hits.push(CellRef { row, col });
                         }
                     }
                 })?;

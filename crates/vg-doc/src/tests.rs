@@ -1492,7 +1492,7 @@ fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
             sheet_names: vec!["s".into()],
         },
         numbers: None,
-        header_shift: None,
+        file_refs: None,
     };
     let mut seen: Vec<(u64, u32, bool, Option<vg_core::ArrayFormula>)> = Vec::new();
     feed.for_each_row(&Cancel::new(), &mut |r, cells: &[OutCell<'_>]| {

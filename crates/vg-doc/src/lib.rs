@@ -484,7 +484,7 @@ impl Document {
                 backend,
                 styles: RwLock::new(opened.styles.clone()),
                 sys: RwLock::new(opened.props.date_system),
-                csv: matches!(opened.kind, SourceKind::Csv { .. }).into(),
+                csv: RwLock::new(numbers::CsvRule::of(&opened.kind)),
                 events: Mutex::new(Vec::new()),
                 notify,
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
@@ -1630,10 +1630,11 @@ impl Document {
         let spec = self.views[sheet.0 as usize].clone();
         let notify = self.shared.notify.clone();
         let identity = RowMap::Identity(data.rows());
+        let rules = numbers::DocCells::new(&self.shared, data.clone());
         let work = match (&spec.filter, &spec.filter_map) {
             (Some(p), None) => Work::Filter {
                 sheet,
-                handle: vg_query::filter(src, identity, p.clone(), notify),
+                handle: vg_query::filter_with(src, identity, p.clone(), rules, notify),
             },
             _ if !spec.sort.is_empty() => Work::Sort {
                 sheet,
@@ -1719,8 +1720,9 @@ impl Document {
             );
         };
         let (data, view) = self.view_of(&sh);
+        let rules = numbers::DocCells::new(&self.shared, data.clone());
         let src: Arc<dyn TableSource> = data;
-        let job = vg_query::search(src, q, self.shared.notify.clone());
+        let job = vg_query::search_with(src, q, rules, self.shared.notify.clone());
         // Mapping a hit to a sorted view needs the permutation's inverse: build it on a
         // worker, never inside poll() on the UI thread.
         let warm = match &view {
@@ -1760,7 +1762,8 @@ impl Document {
             );
         };
         let (data, view) = self.view_of(&sh);
-        let h = vg_query::column_stats(data, view, col, self.shared.notify.clone());
+        let rules = numbers::DocCells::new(&self.shared, data.clone());
+        let h = vg_query::column_stats_with(data, view, col, rules, self.shared.notify.clone());
         self.push_job(id, Kind::Stats, Work::Stats(h))
     }
 
@@ -1775,7 +1778,8 @@ impl Document {
             );
         };
         let (data, view) = self.view_of(&sh);
-        let h = vg_query::range_summary(data, view, range, self.shared.notify.clone());
+        let rules = numbers::DocCells::new(&self.shared, data.clone());
+        let h = vg_query::range_summary_with(data, view, range, rules, self.shared.notify.clone());
         self.push_job(id, Kind::Summary, Work::Summary(h))
     }
 
@@ -2321,10 +2325,9 @@ impl Document {
         }
         self.meta = opened.sheets.into_iter().map(|(m, _)| m).collect();
         self.kind = opened.kind;
-        self.shared.csv.store(
-            matches!(self.kind, SourceKind::Csv { .. }),
-            std::sync::atomic::Ordering::Release,
-        );
+        if let Ok(mut c) = self.shared.csv.write() {
+            *c = numbers::CsvRule::of(&self.kind);
+        }
         self.props = opened.props;
         self.names = opened.names;
         self.shared.set_range_names(&self.names);
@@ -2923,25 +2926,25 @@ fn save_job(
         _ => defined,
     };
     // A CSV holds text only: what it reads as numbers is written as numbers.
-    let numbers = (matches!(format, SaveFormat::Xlsx) && shared.is_csv()).then(|| {
+    let is_xlsx = matches!(format, SaveFormat::Xlsx);
+    let numbers = shared.csv_rule().filter(|_| is_xlsx).map(|rule| {
         let builtin = |code: &str| (0..164).find(|&id| backend.builtin_code(id) == Some(code));
-        numbers::NumberStyles::install(&mut out_styles.styles, &builtin)
+        let styles = numbers::NumberStyles::install(&mut out_styles.styles, &builtin);
+        (rule, styles)
     });
     // A header row moves the cells of its sheet down: references follow them.
-    let with_headers: Vec<SheetId> = parts
-        .iter()
-        .filter(|p| p.1.src.info().has_header)
-        .map(|p| p.0)
-        .collect();
-    let header_shift =
-        (matches!(format, SaveFormat::Xlsx) && !with_headers.is_empty()).then(|| {
-            Arc::new(feed::HeaderShift {
-                sheets: with_headers,
-                names: names.to_vec(),
-            })
-        });
+    let file_refs = is_xlsx.then(|| {
+        Arc::new(feed::FileRefs {
+            sheets: parts
+                .iter()
+                .filter(|p| p.1.src.info().has_header)
+                .map(|p| p.0)
+                .collect(),
+            names: names.to_vec(),
+        })
+    });
     let shifted_names: Vec<DefinedName>;
-    let defined = match &header_shift {
+    let defined = match &file_refs {
         Some(s) if !defined.is_empty() => {
             shifted_names = s.defined_names(defined);
             &shifted_names[..]
@@ -2992,7 +2995,8 @@ fn save_job(
                     sheet: id,
                     sheet_names: names.to_vec(),
                 },
-                numbers: numbers.clone().map(|styles| feed::CsvNumbers {
+                numbers: numbers.clone().map(|(rule, styles)| feed::CsvNumbers {
+                    rule,
                     styles,
                     keep_text: tables
                         .iter()
@@ -3003,7 +3007,7 @@ fn save_job(
                         })
                         .collect(),
                 }),
-                header_shift: header_shift.clone(),
+                file_refs: file_refs.clone(),
             }
         })
         .collect();

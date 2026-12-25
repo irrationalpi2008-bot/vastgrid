@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{
     Cancel, CellRange, CellWindow, ChartKind, ChartRef, ChartValues, CmpOp, NoopNotifier, PivotAgg,
-    PivotSource, PivotSpec, PivotValue, Pred, Raw, SheetId, SortKey, SortKind, Value,
+    PivotSource, PivotSpec, PivotValue, Pred, Raw, SearchQuery, SheetId, SortKey, SortKind, Value,
 };
 use vg_doc::{DocEvent, Document, JobId, JobResult, PivotTarget, SaveFormat, SaveScope};
 
@@ -455,4 +455,219 @@ fn saving_as_csv_writes_the_text_as_it_was() {
     wait_job(&mut doc, id);
     let text = std::fs::read_to_string(&out).unwrap().replace('\r', "");
     assert_eq!(text, "z,\"1,234.50\"\ny,5.10\n");
+}
+
+fn summary(doc: &mut Document, g: CellRange) -> (u64, u64, f64) {
+    let id = doc.selection_summary(S0, g);
+    let mut out = None;
+    wait(doc, "summary", |d| {
+        for e in d.poll() {
+            match e {
+                DocEvent::JobDone {
+                    id: i,
+                    result: JobResult::Summary(s),
+                } if i == id => out = Some((s.count, s.numeric, s.sum)),
+                _ => {}
+            }
+        }
+        out.is_some()
+    });
+    out.unwrap()
+}
+
+fn sum_pivot(doc: &Document, rows: u64) -> Value {
+    let src = PivotSource::Range(ChartRef {
+        sheet: doc.sheets()[0].name.clone(),
+        range: range(0, 0, rows, 1),
+    });
+    let spec = PivotSpec {
+        rows: vec![0],
+        values: vec![PivotValue::new(1, PivotAgg::Sum)],
+        ..Default::default()
+    };
+    let out = doc.start_pivot(&src, &spec).unwrap().wait().unwrap();
+    out.cells.last().unwrap().last().unwrap().clone()
+}
+
+#[test]
+fn numbers_with_a_comma_stay_text_between_semicolons() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(
+        dir.path(),
+        "Artikel;Gewicht\nA;1,234\nB;2,5\nC;0,750\nD;12,125\nE;7\n",
+    );
+    doc.set_cell(S0, 0, 3, "=SUM(B1:B5)").unwrap();
+    doc.set_cell(S0, 1, 3, "=COUNT(B1:B5)").unwrap();
+    settle(&mut doc);
+    assert_eq!(col(&doc, 3, 0, 1), ["7", "1"]);
+    let bars = [None, None, None, None, Some(7.0)];
+    assert_eq!(plotted(&doc, 1, 0, 4), bars);
+    assert_eq!(sum_pivot(&doc, 5), Value::Number(7.0));
+    assert_eq!(summary(&mut doc, range(0, 1, 4, 1)), (5, 1, 7.0));
+    let shown = col(&doc, 1, 0, 4);
+    let out = save(&mut doc, dir.path());
+    let xml = part(&out, "xl/worksheets/sheet1.xml");
+    for r in 2..=5 {
+        assert!(cell_xml(&xml, &format!("B{r}")).starts_with(" t=\"s\""));
+    }
+    assert_eq!(cell_xml(&xml, "B6"), "><v>7</v>");
+    assert_eq!(col(&doc, 1, 1, 5), shown);
+    assert_eq!(plotted(&doc, 1, 1, 5), bars);
+    assert_eq!(summary(&mut doc, range(1, 1, 5, 1)), (5, 1, 7.0));
+}
+
+#[test]
+fn references_stay_on_the_worksheet() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(dir.path(), "k,v\na,5\nb,7\nc,9\nd,1\ne,2\n");
+    let formulas = [
+        ("=SUM(B1:B1048576)", "SUM(B2:B1048576)", "24"),
+        ("=B1048576", "#REF!", "0"),
+        ("=SUM(B1048576:B1048580)", "SUM(#REF!)", "0"),
+        ("=SUM($B$1:B1048575)", "SUM($B$2:B1048576)", "24"),
+    ];
+    for (r, (f, _, _)) in formulas.iter().enumerate() {
+        doc.set_cell(S0, r as u64, 3, f).unwrap();
+    }
+    settle(&mut doc);
+    for (r, (_, _, v)) in formulas.iter().enumerate() {
+        assert_eq!(col(&doc, 3, r as u64, r as u64), [*v]);
+    }
+    // Two data rows per worksheet: what is on the first one is written the same way.
+    for limit in [1_048_576, 3] {
+        let mut doc = open(&dir.path().join("data.csv"));
+        for (r, (f, _, _)) in formulas.iter().enumerate() {
+            doc.set_cell(S0, r as u64, 3, f).unwrap();
+        }
+        settle(&mut doc);
+        doc.set_xlsx_row_limit(limit);
+        let out = save(&mut doc, dir.path());
+        for (r, (_, want, _)) in formulas.iter().enumerate() {
+            let (part_no, row) = match limit {
+                3 => (r / 2 + 1, r % 2 + 2),
+                _ => (1, r + 2),
+            };
+            let xml = part(&out, &format!("xl/worksheets/sheet{part_no}.xml"));
+            let c = cell_xml(&xml, &format!("D{row}"));
+            assert!(c.contains(&format!("<f>{want}</f>")), "{limit}: {c}");
+        }
+    }
+}
+
+#[test]
+fn text_filters_and_the_search_match_what_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(
+        dir.path(),
+        "k,v\na,\"1,000\"\nb,1000\nc,5.10\nd,\"2,500\"\ne,12%\n",
+    );
+    let found = |doc: &mut Document, needle: &str| {
+        let id = doc.search(
+            S0,
+            SearchQuery {
+                needle: needle.into(),
+                case_sensitive: false,
+                whole_cell: false,
+                col: None,
+            },
+        );
+        let mut n = 0;
+        let mut done = false;
+        wait(doc, "search", |d| {
+            for e in d.poll() {
+                match e {
+                    DocEvent::SearchHits { id: i, hits, .. } if i == id => n += hits.len(),
+                    DocEvent::JobDone { id: i, .. } if i == id => done = true,
+                    _ => {}
+                }
+            }
+            done
+        });
+        n
+    };
+    let contains = |s: &str| Pred::Contains {
+        col: 1,
+        needle: s.into(),
+        case_sensitive: false,
+    };
+    let list = Pred::InList(1, vec!["1,000".into(), "5.10".into()]);
+    let cases = [
+        (contains(","), vec!["a", "d"]),
+        (list, vec!["a", "c"]),
+        (Pred::StartsWith(1, "1,".into()), vec!["a"]),
+        (Pred::Wildcard(1, "*%".into()), vec!["e"]),
+        (
+            Pred::Cmp(1, CmpOp::Eq, Value::Number(1000.0)),
+            vec!["a", "b"],
+        ),
+    ];
+    let check = |doc: &mut Document| {
+        for (p, want) in &cases {
+            let id = doc.filter(S0, p.clone());
+            wait_job(doc, id);
+            let rows = doc.grid(S0).shape().rows;
+            assert_eq!(rows, want.len() as u64, "{p:?}");
+            assert_eq!(col(doc, 0, 0, rows - 1), *want, "{p:?}");
+        }
+        doc.clear_view(S0);
+        for (needle, n) in [("1,000", 1), ("5.10", 1), ("1000", 1), ("12%", 1)] {
+            assert_eq!(found(doc, needle), n, "{needle}");
+        }
+    };
+    check(&mut doc);
+    // A filter that is on stays on, with its rows.
+    let id = doc.filter(S0, contains(","));
+    wait_job(&mut doc, id);
+    let out = save(&mut doc, dir.path());
+    wait(&mut doc, "the filter runs again", |d| {
+        d.poll();
+        d.grid(S0).shape().rows == 2
+    });
+    assert_eq!(col(&doc, 1, 0, 1), ["1,000", "2,500"]);
+    check(&mut doc);
+    check(&mut open(&out));
+}
+
+#[test]
+fn pivots_and_the_status_bar_count_what_formulas_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(
+        dir.path(),
+        "k,v\na,5\na,7\na,9\na,00123\na,12E3\na,4111111111111111\n",
+    );
+    doc.set_cell(S0, 0, 3, "=SUM(B1:B6)").unwrap();
+    settle(&mut doc);
+    assert_eq!(col(&doc, 3, 0, 0), ["21"]);
+    assert_eq!(sum_pivot(&doc, 6), Value::Number(21.0));
+    assert_eq!(summary(&mut doc, range(0, 1, 5, 1)), (6, 3, 21.0));
+    doc.set_numfmt(S0, range(0, 1, 0, 1), "@").unwrap();
+    settle(&mut doc);
+    assert_eq!(col(&doc, 3, 0, 0), ["16"]);
+    assert_eq!(sum_pivot(&doc, 6), Value::Number(16.0));
+    assert_eq!(summary(&mut doc, range(0, 1, 5, 1)), (6, 2, 16.0));
+    let stats = |doc: &mut Document| {
+        let id = doc.column_stats(S0, 1);
+        let mut out = None;
+        wait(doc, "stats", |d| {
+            for e in d.poll() {
+                if let DocEvent::JobDone {
+                    id: i,
+                    result: JobResult::Stats(s),
+                } = e
+                {
+                    if i == id {
+                        out = Some((s.numeric, s.sum));
+                    }
+                }
+            }
+            out.is_some()
+        });
+        out.unwrap()
+    };
+    assert_eq!(stats(&mut doc), (2, 16.0));
+    save(&mut doc, dir.path());
+    assert_eq!(col(&doc, 3, 1, 1), ["16"]);
+    assert_eq!(sum_pivot(&doc, 6), Value::Number(16.0));
+    assert_eq!(summary(&mut doc, range(1, 1, 6, 1)), (6, 2, 16.0));
+    assert_eq!(stats(&mut doc), (2, 16.0));
 }

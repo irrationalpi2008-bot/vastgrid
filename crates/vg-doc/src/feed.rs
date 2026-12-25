@@ -149,12 +149,13 @@ pub struct SaveFeed<'a> {
     pub ctx: vg_formula::ParseCtx,
     /// An XLSX save of a CSV writes the numbers of the CSV as numbers (see [`crate::numbers`]).
     pub numbers: Option<CsvNumbers>,
-    /// Which sheets an XLSX save writes one row lower than they are (see [`HeaderShift`]).
-    pub header_shift: Option<Arc<HeaderShift>>,
+    /// How an XLSX save writes references (see [`FileRefs`]).
+    pub file_refs: Option<Arc<FileRefs>>,
 }
 
 /// What a [`SaveFeed`] needs to write the numbers of a CSV's sheet.
 pub struct CsvNumbers {
+    pub rule: crate::numbers::CsvRule,
     pub styles: Arc<crate::numbers::NumberStyles>,
     /// Header cells of Excel tables: Excel requires them to be text.
     pub keep_text: Vec<vg_core::CellRange>,
@@ -170,7 +171,7 @@ impl CsvNumbers {
         s: &str,
         own: StyleId,
     ) -> Option<(f64, StyleId)> {
-        let (n, shape) = crate::numbers::cell_number(data, r, c, s)?;
+        let (n, shape) = self.rule.cell(data, r, c, s)?;
         let at = CellRef { row: r, col: c };
         if self.keep_text.iter().any(|h| h.contains(at)) {
             return None;
@@ -184,20 +185,22 @@ impl CsvNumbers {
     }
 }
 
-/// The sheets an XLSX save writes with a header row (a CSV opened with headers): their cells
-/// are one row lower in the file than in the document, and so are the references of formulas
-/// and defined names to them.
-pub struct HeaderShift {
+/// The references of formulas and defined names in an XLSX. A sheet written with a header row
+/// (a CSV opened with headers) has its cells one row lower in the file than in the document, and
+/// so are the references to them. No reference may point past the last row of a worksheet: a
+/// range ends there, and one that starts later is `#REF!`.
+pub struct FileRefs {
+    /// The sheets written with a header row.
     pub sheets: Vec<SheetId>,
     pub names: Vec<String>,
 }
 
-impl HeaderShift {
+impl FileRefs {
     const EDIT: vg_formula::RefEdit = vg_formula::RefEdit::InsertRows { at: 0, n: 1 };
 
     /// Formula `text` of sheet `own` as the file needs it, None when it stays as it is.
     fn formula(&self, text: &str, own: SheetId) -> Option<String> {
-        self.apply(text, |t, target| {
+        self.apply(text, own, |t, target| {
             let ctx = self.ctx(own, target);
             crate::refs::adjust_formula(t, &ctx, &Self::EDIT)
                 .ok()
@@ -212,9 +215,10 @@ impl HeaderShift {
                 Some(b) => ("=", b),
                 None => ("", d.refers_to.as_str()),
             };
-            let text = self.apply(body, |t, target| {
-                // Unqualified references in a workbook-scoped name match no sheet.
-                let ctx = self.ctx(d.scope.unwrap_or(SheetId(u32::MAX)), target);
+            // Unqualified references in a workbook-scoped name match no sheet.
+            let own = d.scope.unwrap_or(SheetId(u32::MAX));
+            let text = self.apply(body, own, |t, target| {
+                let ctx = self.ctx(own, target);
                 crate::refs::adjust_name_formula(t, &ctx, &Self::EDIT)
                     .ok()
                     .flatten()
@@ -238,10 +242,31 @@ impl HeaderShift {
         }
     }
 
-    fn apply(&self, text: &str, f: impl Fn(&str, SheetId) -> Option<String>) -> Option<String> {
+    fn apply(
+        &self,
+        text: &str,
+        own: SheetId,
+        f: impl Fn(&str, SheetId) -> Option<String>,
+    ) -> Option<String> {
         let mut out: Option<String> = None;
         for &s in &self.sheets {
             if let Some(t) = f(out.as_deref().unwrap_or(text), s) {
+                out = Some(t);
+            }
+        }
+        let cur = out.as_deref().unwrap_or(text);
+        // Rows past the last one have seven digits or more.
+        if cur
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.iter().all(u8::is_ascii_digit))
+        {
+            let ctx = vg_formula::ParseCtx {
+                sheet: own,
+                sheet_names: self.names.clone(),
+            };
+            let max = vg_core::MAX_ROWS_XLSX - 1;
+            if let Ok(Some(t)) = vg_formula::clamp_rows(cur, &ctx, max) {
                 out = Some(t);
             }
         }
@@ -552,7 +577,7 @@ impl SaveFeed<'_> {
                 array,
             };
         }
-        if let Some(shift) = &self.header_shift {
+        if let Some(shift) = &self.file_refs {
             for cell in &mut row {
                 if let Some(t) = cell
                     .formula

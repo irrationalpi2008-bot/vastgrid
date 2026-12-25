@@ -212,8 +212,8 @@ pub struct DocShared {
     pub backend: Arc<dyn Backend>,
     pub styles: RwLock<Arc<StyleSheet>>,
     pub sys: RwLock<DateSystem>,
-    /// The sheets are a CSV's (see [`crate::numbers`]).
-    pub csv: std::sync::atomic::AtomicBool,
+    /// Which texts are numbers when the sheets are a CSV's (see [`crate::numbers`]).
+    pub csv: RwLock<Option<crate::numbers::CsvRule>>,
     pub events: Mutex<Vec<DocEvent>>,
     pub notify: Arc<dyn Notifier>,
     /// Set by background work (source formula registration) that needs a recalculation;
@@ -343,8 +343,11 @@ impl DocShared {
             .ok()
             .and_then(|s| s.get(id.0 as usize).cloned())
     }
+    pub fn csv_rule(&self) -> Option<crate::numbers::CsvRule> {
+        self.csv.read().map(|r| *r).unwrap_or_default()
+    }
     pub fn is_csv(&self) -> bool {
-        self.csv.load(Ordering::Acquire)
+        self.csv_rule().is_some()
     }
     pub fn date_system(&self) -> DateSystem {
         self.sys.read().map(|s| *s).unwrap_or_default()
@@ -361,7 +364,7 @@ impl DocShared {
                 .collect(),
             names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
             sys: self.date_system(),
-            csv: self.is_csv(),
+            csv: self.csv_rule(),
         }
     }
     /// A provider that only resolves sheet names (no cell data): enough to check and to
@@ -371,7 +374,7 @@ impl DocShared {
             sheets: Vec::new(),
             names: self.names.read().map(|n| n.clone()).unwrap_or_default(),
             sys: self.date_system(),
-            csv: self.is_csv(),
+            csv: self.csv_rule(),
         }
     }
     /// Bumps the sheet's epoch and queues an `Invalidated` event.
