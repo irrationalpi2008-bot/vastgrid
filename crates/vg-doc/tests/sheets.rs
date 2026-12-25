@@ -371,7 +371,7 @@ fn charts_and_pivots_follow_and_come_back() {
     // The same chart on the first sheet, plotting the other one.
     let mut other = doc.charts()[0].chart.clone();
     let i = doc.insert_chart(S0, ChartKind::Column, data).unwrap();
-    other.anchor = doc.charts()[i].chart.anchor.clone();
+    other.anchor = doc.charts()[i].chart.anchor;
     doc.set_chart(i, other).unwrap();
 
     let formulas = |doc: &Document, i: usize| -> Vec<String> {

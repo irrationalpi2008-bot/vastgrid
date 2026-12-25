@@ -150,7 +150,8 @@ impl Ui {
     }
 
     fn put(&mut self, text: &str) {
-        self.h.state_mut().host_mut().unwrap().set_cell(0, 0, text);
+        let host = self.h.state_mut().host_mut().unwrap();
+        host.set_cell(0, 0, text).unwrap();
         self.h.run_steps(2);
     }
 }

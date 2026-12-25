@@ -2716,6 +2716,7 @@ impl VastgridApp {
         }
         self.sheet_changed(before, ctx);
         self.data_changed();
+        self.refocus_grid = true;
     }
 
     /// The sheet tab strip above the status bar (documents that can have several sheets).

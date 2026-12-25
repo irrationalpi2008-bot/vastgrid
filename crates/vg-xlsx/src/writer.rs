@@ -121,10 +121,10 @@ fn unique_name(base: &str, taken: &mut FxHashSet<String>) -> String {
 
 /// The feed the workbook opens on: the one asked for, or else the first, that is visible.
 fn active_feed(book: &WriteBook<'_>, opts: &WriteOptions) -> usize {
-    let shown = |f: &&dyn SheetFeed| f.state() == SheetState::Visible;
+    let shown = |f: &dyn SheetFeed| f.state() == SheetState::Visible;
     opts.active
-        .filter(|&i| book.sheets.get(i).is_some_and(shown))
-        .or_else(|| book.sheets.iter().position(|f| shown(&f)))
+        .filter(|&i| book.sheets.get(i).is_some_and(|f| shown(*f)))
+        .or_else(|| book.sheets.iter().position(|f| shown(*f)))
         .unwrap_or(0)
 }
 

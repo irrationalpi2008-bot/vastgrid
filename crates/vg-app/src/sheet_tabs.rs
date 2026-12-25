@@ -120,7 +120,7 @@ impl SheetTabs {
         });
     }
 
-    /// The strip. `names_ok` says what is wrong with a name typed for a sheet; `error` gets the
+    /// The strip. `check` says what is wrong with a name typed for a sheet; `error` gets the
     /// message to show.
     pub fn show(
         &mut self,
@@ -282,7 +282,7 @@ impl SheetTabs {
         if to != from {
             if let Some(r) = rects.get(to) {
                 let x = if to < from { r.left() } else { r.right() };
-                let stroke = Stroke::new(2.0, ui.visuals().selection.stroke.color);
+                let stroke = Stroke::new(2.0_f32, ui.visuals().selection.stroke.color);
                 ui.painter().vline(x, r.y_range(), stroke);
             }
         }
