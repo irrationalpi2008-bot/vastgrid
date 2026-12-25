@@ -378,6 +378,8 @@ struct CellCtx<'a> {
     backend: &'a dyn Backend,
     styles: &'a StyleSheet,
     sys: DateSystem,
+    /// The sheet is a CSV's: its numbers show the format the user gave them, as in the grid.
+    csv: Option<crate::numbers::CsvRule>,
     look_in: LookIn,
     edits: bool,
     fmts: bool,
@@ -510,6 +512,11 @@ impl<'a> CellCtx<'a> {
                         } else {
                             Txt::Text(s, false)
                         }
+                    }
+                    Raw::Text(s) => {
+                        let n = self.csv.and_then(|rule| rule.cell(self.data, r, c, s));
+                        let v = n.map_or_else(|| raw.to_value(), |n| Value::Number(n.0));
+                        self.show(&v, code.as_deref(), buf)
                     }
                     other => self.show(&other.to_value(), code.as_deref(), buf),
                 }
@@ -976,6 +983,7 @@ impl Scanner {
             backend: &*self.shared.backend,
             styles: &styles,
             sys: self.shared.date_system(),
+            csv: self.shared.csv_rule(),
             look_in: self.look_in,
             edits: data.has_cell_edits(),
             fmts: !(data.overlay.fmt.is_empty() && data.overlay.col_fmt.is_empty()),
@@ -1498,6 +1506,7 @@ impl Document {
             backend: &*self.shared.backend,
             styles: &styles,
             sys: self.shared.date_system(),
+            csv: self.shared.csv_rule(),
             look_in: LookIn::Formulas,
             edits: true,
             fmts: true,

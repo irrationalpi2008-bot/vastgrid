@@ -215,9 +215,15 @@ impl Document {
                     formula = Some(f.into_owned());
                 } else if let Value::Text(s) = &value {
                     // Untyped source text (CSV): numbers and dates count as what they look like.
-                    if let Entry::Number(n, auto) = backend.parse_entry(s, sys) {
-                        value = Value::Number(n);
-                        coerced_fmt = auto.map(Arc::from);
+                    let rule = self.shared.csv_rule();
+                    match backend.parse_entry(s, sys) {
+                        Entry::Number(n, auto)
+                            if !rule.is_some_and(|rule| rule.keeps_text(data, r, c, s)) =>
+                        {
+                            value = Value::Number(n);
+                            coerced_fmt = auto.map(Arc::from);
+                        }
+                        _ => {}
                     }
                 }
             }

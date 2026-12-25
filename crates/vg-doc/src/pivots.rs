@@ -241,7 +241,7 @@ impl PivotRows for ChartReader {
             start = 1;
         }
         let last = range.r1.min(rows.saturating_sub(1));
-        let coerce = self.coerce_text;
+        let csv = self.csv;
         while start <= last {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
@@ -251,7 +251,7 @@ impl PivotRows for ChartReader {
                 start - head..end - head + 1,
                 cols.clone(),
                 &mut |row, cells| {
-                    if blocks.is_empty() && !coerce {
+                    if blocks.is_empty() && csv.is_none() {
                         f(row + head, cells);
                         return;
                     }
@@ -263,14 +263,12 @@ impl PivotRows for ChartReader {
                         let cell = if !edited && blocks.iter().any(|b| b.range.contains(at)) {
                             owned_raw(&Raw::from(&self.calculated(id, at)))
                         } else {
-                            match raw {
-                                // A CSV's numbers are text in the file (Excel's import reads them).
-                                Raw::Text(t) if coerce && !edited => match vg_query::parse_num(t) {
-                                    Some(x) => Raw::Number(x),
-                                    None => raw.clone(),
-                                },
-                                r => r.clone(),
-                            }
+                            // A CSV's numbers are text in the file (Excel's import reads them).
+                            let number = match (raw, csv) {
+                                (Raw::Text(t), Some(rule)) => rule.cell(data, row, col, t),
+                                _ => None,
+                            };
+                            number.map_or_else(|| raw.clone(), |n| Raw::Number(n.0))
                         };
                         v.push(cell);
                     }
@@ -307,9 +305,8 @@ impl PivotRows for PivotReader {
     fn text_date(&self, text: &str) -> Option<f64> {
         // A CSV's dates are text in the file, like its numbers.
         self.rows
-            .coerce_text
-            .then(|| vg_numfmt::parse_date_text(text, self.date))
-            .flatten()
+            .csv
+            .and_then(|_| vg_numfmt::parse_date_text(text, self.date))
     }
 }
 

@@ -54,13 +54,28 @@ pub struct Provider {
     pub sheets: Vec<Arc<LogicalTable>>,
     pub names: Vec<String>,
     pub sys: DateSystem,
+    /// Set when the sheets are a CSV's: its numbers are numbers to formulas (see `crate::numbers`), as
+    /// they are once it is saved as XLSX.
+    pub csv: Option<crate::numbers::CsvRule>,
+}
+
+impl Provider {
+    /// The value formulas see for cell (`row`, `col`) of `t` holding `v`.
+    fn typed(&self, t: &LogicalTable, row: u64, col: u32, v: Value) -> Value {
+        match (&v, self.csv) {
+            (Value::Text(s), Some(rule)) => {
+                rule.cell(t, row, col, s).map_or(v, |n| Value::Number(n.0))
+            }
+            _ => v,
+        }
+    }
 }
 
 impl CellProvider for Provider {
     fn value(&self, sheet: SheetId, at: CellRef) -> Value {
-        self.sheets
-            .get(sheet.0 as usize)
-            .map_or(Value::Empty, |t| t.value(at.row, at.col))
+        self.sheets.get(sheet.0 as usize).map_or(Value::Empty, |t| {
+            self.typed(t, at.row, at.col, t.value(at.row, at.col))
+        })
     }
     fn scan(
         &self,
@@ -96,14 +111,13 @@ impl CellProvider for Provider {
                         if matches!(c, vg_core::Raw::Empty) {
                             continue;
                         }
-                        let v = c.to_value();
-                        if !f(
-                            CellRef {
-                                row: r,
-                                col: range.c0 + i as u32,
-                            },
-                            &v,
-                        ) {
+                        let col = range.c0 + i as u32;
+                        let number = match (c, self.csv) {
+                            (vg_core::Raw::Text(s), Some(rule)) => rule.cell(t, r, col, s),
+                            _ => None,
+                        };
+                        let v = number.map_or_else(|| c.to_value(), |n| Value::Number(n.0));
+                        if !f(CellRef { row: r, col }, &v) {
                             go = false;
                             return;
                         }

@@ -25,7 +25,8 @@ mod spill_index;
 mod tables;
 
 pub use adjust::{
-    adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, ColumnEdit, RefEdit,
+    adjust_name_refs, adjust_refs, adjust_table_columns, clamp_rows, column_edits, ColumnEdit,
+    RefEdit,
 };
 pub use array_eval::{implicit_intersection, legacy_form, needs_array_eval};
 pub use external::{

@@ -51,7 +51,8 @@ outline and tabular subtotals, sorting, every new function, "show values as" and
 numbers grouped: LibreOffice lays each one out again from the parts, so its cells must equal vastgrid's. One
 file per kind of grouping and one value field per pivot, because LibreOffice has a single grouping per source range
 and workbook, and mixes up three or more value fields over one column), `sheets` (12 sheets whose
-names need quoting), `wide` (all 16,384 columns), `tall` (1,048,576 rows; `--big`), `zip64_resave`
+names need quoting), `csv_numbers` (a CSV with a header row: its numbers in every notation are numeric
+cells with their number format, digits that would be lost stay text, formulas follow their cells), `wide` (all 16,384 columns), `tall` (1,048,576 rows; `--big`), `zip64_resave`
 (the repo's ZIP64 fixture, loaded and re-saved).
 
 ZIP64: vastgrid only writes ZIP64 records past 4 GiB / 65,535 entries, which is not cheap to generate;

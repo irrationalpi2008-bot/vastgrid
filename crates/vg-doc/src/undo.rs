@@ -281,6 +281,24 @@ pub fn apply(doc: &DocShared, cmd: &Command, forward: bool) {
                     }
                 });
             }
+            // The Text format makes the numbers of a CSV text, for formulas too.
+            if doc.is_csv() {
+                let text = |f: &Option<Arc<str>>| crate::numbers::is_text_format(f.as_ref());
+                let Ok(mut calc) = doc.calc.lock() else {
+                    return;
+                };
+                for (c, before, after) in cols {
+                    if text(before) != text(after) {
+                        let range = vg_core::CellRange {
+                            r0: 0,
+                            r1: vg_formula::MAX_ROW,
+                            c0: *c,
+                            c1: *c,
+                        };
+                        calc.f.mark_range_changed(*sheet, range);
+                    }
+                }
+            }
             doc.invalidate(*sheet);
         }
     }
@@ -310,6 +328,17 @@ pub fn set_cells(
             .iter()
             .map(|(k, e, _)| {
                 st.data.edit(k.0, k.1) == e.as_ref() && !e.as_ref().is_some_and(|e| e.formula)
+            })
+            .collect();
+        // The Text format makes a number of a CSV text, for formulas too.
+        let retyped: Vec<bool> = targets
+            .iter()
+            .map(|(k, _, f)| {
+                doc.is_csv()
+                    && crate::numbers::is_text_format(st.data.fmt_override(k.0, k.1))
+                        != crate::numbers::is_text_format(
+                            f.as_ref().or_else(|| st.data.overlay.col_fmt.get(&k.1)),
+                        )
             })
             .collect();
         let prev: Vec<bool> = targets
@@ -345,8 +374,13 @@ pub fn set_cells(
                     .map(|(t, _)| t.0),
             );
         });
-        for (((k, e, _), was_formula), same) in targets.iter().zip(prev).zip(&same) {
+        for ((((k, e, _), was_formula), same), retyped) in
+            targets.iter().zip(prev).zip(&same).zip(retyped)
+        {
             if *same {
+                if retyped {
+                    calc.f.mark_changed(sheet, cell(*k));
+                }
                 continue;
             }
             match e {

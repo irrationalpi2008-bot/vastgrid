@@ -1839,6 +1839,52 @@ fn sheets(dir: &Path) -> Case {
     c
 }
 
+/// A CSV with a header row saved as XLSX: numbers in every notation are numbers with a format
+/// that shows them the same, what would lose digits is text, and formulas moved down with
+/// their cells.
+fn csv_numbers(dir: &Path) -> Case {
+    let src = dir.join("_src_csv.csv");
+    let numbers: [(&str, f64, &str); 12] = [
+        ("5", 5.0, "General"),
+        ("-3.25", -3.25, "General"),
+        ("5.10", 5.1, "0.00"),
+        ("\"1,234\"", 1234.0, "#,##0"),
+        ("\"-1,234.50\"", -1234.5, "#,##0.00"),
+        ("12%", 0.12, "0%"),
+        ("\"$1,234.50\"", 1234.5, "$#,##0.00"),
+        ("(7)", -7.0, "0;(0);(0)"),
+        ("+8", 8.0, "+0;-0"),
+        ("-0.0", 0.0, "0.0;-0.0;-0.0"),
+        ("1.5E+10", 1.5e10, "0.0E+00"),
+        ("123456789012345", 123456789012345.0, "0"),
+    ];
+    let texts = ["00123", "4111111111111111", "2024-01-31", "n/a"];
+    let mut csv = String::from("kind,value\n");
+    for t in numbers.iter().map(|x| x.0).chain(texts) {
+        csv.push_str(&format!("x,{t}\n"));
+    }
+    std::fs::write(&src, csv).expect("write the CSV");
+    let mut doc = open_ready(&src);
+    let sheet = doc.sheets()[0].name.clone();
+    set(&mut doc, 0, "D1", "=SUM(B1:B5)");
+    set(&mut doc, 0, "D2", "=COUNT(B:B)");
+    let mut c = case("csv_numbers.xlsx", &[&sheet]);
+    save_doc(&mut doc, &dir.join(&c.file));
+    c.cells.push(s(&sheet, "B1", "value"));
+    for (i, (_, v, fmt)) in numbers.iter().enumerate() {
+        c.cells.push(n(&sheet, &format!("B{}", i + 2), *v).fmt(fmt));
+    }
+    for (i, t) in texts.iter().enumerate() {
+        c.cells
+            .push(s(&sheet, &format!("B{}", i + 2 + numbers.len()), t));
+    }
+    let sum = 5.0 - 3.25 + 5.1 + 1234.0 - 1234.5;
+    c.cells.push(n(&sheet, "D2", sum).formula("SUM(B2:B6)"));
+    c.cells
+        .push(n(&sheet, "D3", numbers.len() as f64).formula("COUNT(B:B)"));
+    c
+}
+
 /// Cells at the sheet's far corners.
 fn wide_tall(dir: &Path, big: bool) -> Vec<Case> {
     let mut out = Vec::new();
@@ -1963,6 +2009,7 @@ fn main() {
         pivot_layouts(&dir, "months"),
         pivot_layouts(&dir, "bins"),
         sheets(&dir),
+        csv_numbers(&dir),
     ];
     cases.extend(wide_tall(&dir, big));
     cases.extend(zip64_resave(&dir));
