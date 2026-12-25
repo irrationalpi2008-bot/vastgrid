@@ -415,11 +415,7 @@ fn a_pivot_on_a_csv_and_formulas_on_its_sheet() {
     let spec = PivotSpec {
         rows: vec![0],
         cols: vec![],
-        values: vec![PivotValue {
-            field: 1,
-            agg: PivotAgg::Sum,
-            ..Default::default()
-        }],
+        values: vec![PivotValue::new(1, PivotAgg::Sum)],
         ..Default::default()
     };
     let compute = |d: &Document| d.start_pivot(&src, &spec).unwrap().wait().unwrap().cells;
