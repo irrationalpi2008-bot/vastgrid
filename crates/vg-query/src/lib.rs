@@ -19,6 +19,7 @@ pub mod pivot;
 mod pivot_items;
 mod pivot_layout;
 mod search;
+mod shown;
 mod sort;
 mod stats;
 
@@ -65,9 +66,51 @@ pub fn sort_with_budget(
 pub trait CellRules: Send + Sync {
     /// The number statistics count for the cell, if it is one.
     fn number(&self, row: Row, col: Col, raw: &Raw<'_>) -> Option<f64>;
-    /// The text the cell shows when that is not its raw text: what text filters and the search
-    /// match (a number format can show 1000 as `1,000`).
-    fn shown(&self, row: Row, col: Col, raw: &Raw<'_>) -> Option<String>;
+    /// Writes the text the cell shows into `out` (cleared first) when that is not its raw text:
+    /// a number format can show 1000 as `1,000`. False when it is, and for a number with a format
+    /// of the first kind of [`ShownFormats`] unless `decimal`.
+    fn shown(&self, row: Row, col: Col, raw: &Raw<'_>, decimal: bool, out: &mut String) -> bool;
+    /// What the formats of all cells can show, to leave out cells that cannot match.
+    fn formats(&self) -> ShownFormats;
+}
+
+/// See [`CellRules::formats`]: two kinds of number formats and what they can show.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShownFormats {
+    /// The characters of the formats that show the digits of a number in their order, rounded
+    /// somewhere and with zeros around them (`#,##0.00`, `0%`), and no other digits.
+    pub decimal: CharSet,
+    /// The characters of all others (dates, exponents, fractions).
+    pub other: CharSet,
+    /// The most digits those show in a row.
+    pub other_run: usize,
+}
+
+/// A set of characters, letters in either case taken as the same: ASCII ones by their code,
+/// all others as one.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CharSet(u128);
+
+impl CharSet {
+    /// Every character.
+    pub const ALL: CharSet = CharSet(u128::MAX);
+    pub fn of(s: &str) -> CharSet {
+        CharSet(s.chars().fold(0, |m, c| {
+            m | 1
+                << if c.is_ascii() {
+                    c.to_ascii_lowercase() as u32
+                } else {
+                    127
+                }
+        }))
+    }
+    pub fn union(self, o: CharSet) -> CharSet {
+        CharSet(self.0 | o.0)
+    }
+    /// Whether every character of `self` is in `o`.
+    pub fn within(self, o: CharSet) -> bool {
+        self.0 & !o.0 == 0
+    }
 }
 
 /// Raw values: text that reads as a number is one, and numbers show their plain digits.
@@ -77,8 +120,11 @@ impl CellRules for RawCells {
     fn number(&self, _: Row, _: Col, raw: &Raw<'_>) -> Option<f64> {
         cell::raw_num(raw)
     }
-    fn shown(&self, _: Row, _: Col, _: &Raw<'_>) -> Option<String> {
-        None
+    fn shown(&self, _: Row, _: Col, _: &Raw<'_>, _: bool, _: &mut String) -> bool {
+        false
+    }
+    fn formats(&self) -> ShownFormats {
+        ShownFormats::default()
     }
 }
 
@@ -93,7 +139,8 @@ pub fn filter(
     filter_with(src, base, pred, Arc::new(RawCells), notify)
 }
 
-/// [`filter`] whose text conditions match what the cells show (`rules`).
+/// [`filter`] whose text conditions hold when the raw value or what the cell shows (`rules`)
+/// meets them; a list only goes by what the cell shows.
 pub fn filter_with(
     src: Arc<dyn TableSource>,
     base: RowMap,
@@ -142,7 +189,7 @@ pub fn search(src: Arc<dyn TableSource>, q: SearchQuery, notify: Arc<dyn Notifie
     search_with(src, q, Arc::new(RawCells), notify)
 }
 
-/// [`search`] matching what the cells show (`rules`). A source's own `byte_search` still wins:
+/// [`search`] matching the raw values and what the cells show (`rules`). A source's own `byte_search` still wins:
 /// it only answers for cells shown as they are stored.
 pub fn search_with(
     src: Arc<dyn TableSource>,

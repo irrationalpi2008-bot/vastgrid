@@ -12,9 +12,10 @@ use crate::backend::SourceKind;
 use crate::grid::style_code;
 use crate::overlay::LogicalTable;
 use crate::shared::DocShared;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, Mutex};
-use vg_core::{CellXf, Col, DateSystem, Raw, Row, StyleId, StyleLookup, StyleSheet, Value};
+use vg_core::{CellXf, Col, DateSystem, Locale, Raw, Row, StyleId, StyleLookup, StyleSheet};
+use vg_query::{CharSet, ShownFormats};
 
 /// Whether `code` is the format of text cells.
 pub fn is_text_format(code: Option<&Arc<str>>) -> bool {
@@ -330,6 +331,14 @@ impl CsvRule {
         let text = data.is_overlaid(r, c) || is_text_format(data.fmt_override(r, c));
         (!text).then_some(n)
     }
+
+    /// Whether the text `s` of logical cell (`r`, `c`), which entry rules would read as a number
+    /// or a date, stays text when it is copied or filled: number text formulas do not count
+    /// as a number, and cells formatted as Text. (Dates are read as when they are typed.)
+    pub fn keeps_text(self, data: &LogicalTable, r: Row, c: Col, s: &str) -> bool {
+        is_text_format(data.fmt_override(r, c))
+            || (vg_query::parse_num(s).is_some() && self.number(s).is_none())
+    }
 }
 
 /// How the jobs of a document read its cells: statistics count what `COUNT` and `SUM` do, and
@@ -340,34 +349,189 @@ pub struct DocCells {
     shared: Arc<DocShared>,
     sys: DateSystem,
     src_rows: u64,
-    /// Number format code of each style, None for General.
-    codes: Vec<Option<Arc<str>>>,
+    /// Number format id of each style.
+    ids: Vec<u32>,
+    /// The formats by id, and those of `Overlay::fmt` and `col_fmt` by code; without General,
+    /// which may round to fit a cell: the raw digits are matched then.
+    by_id: FxHashMap<u32, DocFormat>,
+    by_code: FxHashMap<Arc<str>, DocFormat>,
+    all: ShownFormats,
+}
+
+/// A number format of a document and whether it is of the first kind of [`ShownFormats`].
+struct DocFormat {
+    format: vg_numfmt::Format,
+    decimal: bool,
+}
+
+/// What a format with the code `code` can show: the kind of [`ShownFormats`] it is (true: the
+/// first), its characters and its longest run of digits. Whatever is not understood can show
+/// anything.
+fn shown_by(code: &str) -> (bool, CharSet, usize) {
+    const ANY: (bool, CharSet, usize) = (false, CharSet::ALL, usize::MAX);
+    // The code without literals (each leaves a `|`), and the characters they show.
+    let (mut rest, mut literals) = (String::new(), String::new());
+    let mut it = code.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => literals.extend(it.by_ref().take_while(|c| *c != '"')),
+            '\\' | '*' => literals.extend(it.next()),
+            // The width of a character: a space.
+            '_' => {
+                it.next();
+            }
+            '[' => {
+                let tag: String = it.by_ref().take_while(|c| *c != ']').collect();
+                let colors = [
+                    "red", "black", "blue", "green", "white", "cyan", "magenta", "yellow",
+                ];
+                match tag.strip_prefix('$') {
+                    Some(t) => literals.push_str(t.rsplit_once('-').map_or(t, |x| x.0)),
+                    None if colors.contains(&&*tag.to_ascii_lowercase()) => {}
+                    None => return ANY,
+                }
+            }
+            c => {
+                rest.extend(c.to_lowercase());
+                continue;
+            }
+        }
+        rest.push('|');
+    }
+    let rest = rest.replace("am/pm", "|").replace("a/p", "|");
+    if rest.contains(['g', 'b', 'a']) || literals.contains(|c: char| c.is_ascii_digit()) {
+        return ANY;
+    }
+    let chars = CharSet::of("0123456789-# ")
+        .union(CharSet::of(&rest))
+        .union(CharSet::of(&literals));
+    if !rest.contains(['y', 'm', 'd', 'h', 's']) {
+        // Exponents and fractions show digits of their own.
+        let plain = !rest.contains(|c: char| c == 'e' || c == '/' || ('1'..='9').contains(&c));
+        return (plain, chars.union(CharSet::of("+")), usize::MAX);
+    }
+    if rest.contains('e') {
+        return ANY;
+    }
+    // Months and days have names from three letters on; other parts two digits, years four.
+    let (mut run, mut longest) = (0, 0);
+    let b = rest.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let n = b[i..].iter().take_while(|c| **c == b[i]).count();
+        run = match b[i] {
+            b'y' => run + 4,
+            b'm' | b'd' if n > 2 => 0,
+            b'm' | b'd' | b'h' | b's' => run + 2,
+            b'0' => run + n,
+            _ => 0,
+        };
+        longest = longest.max(run);
+        i += n;
+    }
+    let names = CharSet::of("january february march april may june july august september october november december monday tuesday wednesday thursday friday saturday sunday am pm");
+    (false, chars.union(names), longest)
+}
+
+thread_local! {
+    /// Reused by [`DocCells`], whose cells are formatted by the million.
+    static OUT: std::cell::RefCell<vg_numfmt::Formatted> = Default::default();
 }
 
 impl DocCells {
     pub fn new(shared: &Arc<DocShared>, data: Arc<LogicalTable>) -> Arc<DocCells> {
         let styles = shared.style_sheet();
-        let code = |id| style_code(&styles, &*shared.backend, id);
+        let mut all = ShownFormats::default();
+        let mut parsed = |code: &str| {
+            // A number in a Text cell is shown as with General.
+            if code.eq_ignore_ascii_case("General") || code == "@" {
+                return None;
+            }
+            let format = vg_numfmt::Format::parse(code).ok()?;
+            let (decimal, chars, run) = shown_by(code);
+            if decimal {
+                all.decimal = all.decimal.union(chars);
+            } else {
+                all.other = all.other.union(chars);
+                all.other_run = all.other_run.max(run);
+            }
+            Some(DocFormat { format, decimal })
+        };
+        let mut by_id = FxHashMap::default();
+        let mut tried = FxHashSet::default();
+        for (i, xf) in styles.xfs.iter().enumerate() {
+            if tried.insert(xf.numfmt_id) {
+                let code = style_code(&styles, &*shared.backend, i as StyleId);
+                if let Some(f) = code.and_then(|c| parsed(&c)) {
+                    by_id.insert(xf.numfmt_id, f);
+                }
+            }
+        }
+        let mut by_code = FxHashMap::default();
+        let mut tried = FxHashSet::default();
+        let own = &data.overlay;
+        for code in own.fmt.values().chain(own.col_fmt.values()) {
+            if tried.insert(code) {
+                if let Some(f) = parsed(code) {
+                    by_code.insert(code.clone(), f);
+                }
+            }
+        }
         Arc::new(DocCells {
             csv: shared.csv_rule(),
+            shared: shared.clone(),
             sys: shared.date_system(),
             src_rows: data.src_rows(),
-            codes: (0..styles.xfs.len() as StyleId).map(code).collect(),
-            shared: shared.clone(),
+            ids: styles.xfs.iter().map(|x| x.numfmt_id).collect(),
+            by_id,
+            by_code,
+            all,
             data,
         })
     }
 
-    fn code(&self, row: Row, col: Col) -> Option<Arc<str>> {
+    fn format(&self, row: Row, col: Col) -> Option<&DocFormat> {
         if let Some(c) = self.data.fmt_override(row, col) {
-            return Some(c.clone());
+            return self.by_code.get(c);
+        }
+        if self.by_id.is_empty() {
+            return None;
         }
         let style = self.data.style_with(self.src_rows, row, col, None);
-        match self.codes.get(style as usize) {
-            Some(c) => c.clone(),
-            // A format made since the job started.
-            None => style_code(&self.shared.style_sheet(), &*self.shared.backend, style),
+        match self.ids.get(style as usize) {
+            Some(id) => self.by_id.get(id),
+            // A whole-column or whole-row format resolved since the job started.
+            None => self.by_id.get(&self.shared.xf(style).numfmt_id),
         }
+    }
+
+    /// See [`vg_query::CellRules::shown`]; None when the raw text is all there is to match.
+    fn write_shown(
+        &self,
+        (row, col): (Row, Col),
+        raw: &Raw<'_>,
+        decimal: bool,
+        out: &mut String,
+    ) -> Option<()> {
+        let number = match raw {
+            Raw::Number(n) => *n,
+            Raw::Text(s) => {
+                // The text itself unless the user gave a number of a CSV a format.
+                self.data.fmt_override(row, col)?;
+                self.csv?.cell(&self.data, row, col, s)?.0
+            }
+            _ => return None,
+        };
+        let f = self.format(row, col)?;
+        if f.decimal && !decimal {
+            return None;
+        }
+        OUT.with_borrow_mut(|t| {
+            vg_numfmt::format_number_into(&f.format, number, self.sys, Locale::en_us(), None, t);
+            out.clear();
+            out.push_str(&t.text);
+        });
+        Some(())
     }
 }
 
@@ -380,23 +544,12 @@ impl vg_query::CellRules for DocCells {
         }
     }
 
-    fn shown(&self, row: Row, col: Col, raw: &Raw<'_>) -> Option<String> {
-        let number = match raw {
-            Raw::Number(n) => *n,
-            Raw::Text(s) => {
-                // The text itself unless the user gave a number of a CSV a format.
-                self.data.fmt_override(row, col)?;
-                self.csv?.cell(&self.data, row, col, s)?.0
-            }
-            _ => return None,
-        };
-        // General may round to fit a cell: all digits are matched.
-        let code = self.code(row, col).filter(|c| &**c != "General")?;
-        let f = self
-            .shared
-            .backend
-            .format(&Value::Number(number), &code, self.sys);
-        Some(f.text)
+    fn shown(&self, row: Row, col: Col, raw: &Raw<'_>, decimal: bool, out: &mut String) -> bool {
+        self.write_shown((row, col), raw, decimal, out).is_some()
+    }
+
+    fn formats(&self) -> ShownFormats {
+        self.all
     }
 }
 
@@ -491,12 +644,43 @@ impl StyleLookup for NumberStyles {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use vg_core::Locale;
 
     fn shown(n: f64, shape: Shape) -> String {
         let code = shape.code().unwrap_or_else(|| "General".into());
         let f = vg_numfmt::Format::parse(&code).unwrap();
         vg_numfmt::format_number(&f, n, DateSystem::default(), Locale::en_us(), None).text
+    }
+
+    #[test]
+    fn what_formats_can_show() {
+        let kind = |code: &str| {
+            let (decimal, chars, run) = shown_by(code);
+            (decimal, CharSet::of("z").within(chars), run)
+        };
+        let any = usize::MAX;
+        for code in [
+            "0.00",
+            "#,##0_);[Red](#,##0)",
+            "0%",
+            "0\" days\"",
+            "[$€-407]0",
+            "0;0;0;@",
+        ] {
+            assert_eq!(kind(code), (true, false, any), "{code}");
+        }
+        for (code, run) in [
+            ("yyyy-mm-dd", 4),
+            ("[$-409]d-mmm-yy", 4),
+            ("yyyymmdd", 8),
+            ("h:mm:ss.000 AM/PM", 3),
+        ] {
+            assert_eq!(kind(code), (false, false, run), "{code}");
+        }
+        assert_eq!(kind("0.00E+00"), (false, false, any));
+        assert_eq!(kind("# ?/8"), (false, false, any));
+        for code in ["[h]:mm", "[>100]0", "\"7\"0", "General\" kg\""] {
+            assert_eq!(kind(code), (false, true, any), "{code}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use vg_core::{
     Cancel, CellRange, CellWindow, ChartKind, ChartRef, ChartValues, CmpOp, NoopNotifier, PivotAgg,
     PivotSource, PivotSpec, PivotValue, Pred, Raw, SearchQuery, SheetId, SortKey, SortKind, Value,
 };
-use vg_doc::{DocEvent, Document, JobId, JobResult, PivotTarget, SaveFormat, SaveScope};
+use vg_doc::{DocEvent, Document, JobId, JobResult, PasteMode, PivotTarget, SaveFormat, SaveScope};
 
 const S0: SheetId = SheetId(0);
 
@@ -601,8 +601,25 @@ fn text_filters_and_the_search_match_what_is_shown() {
             vec!["a", "b"],
         ),
     ];
-    let check = |doc: &mut Document| {
-        for (p, want) in &cases {
+    // 1000 in the file is shown as `1,000` there: either spelling finds it.
+    let saved = [
+        (contains("1000"), vec!["a", "b"]),
+        (Pred::StartsWith(1, "1000".into()), vec!["a", "b"]),
+        (Pred::Wildcard(1, "*000".into()), vec!["a", "b"]),
+        (contains("0.12"), vec!["e"]),
+        (
+            Pred::Not(Box::new(contains("1000"))),
+            vec!["k", "c", "d", "e"],
+        ),
+        (
+            Pred::Not(Box::new(contains("1,000"))),
+            vec!["k", "b", "c", "d", "e"],
+        ),
+        (Pred::InList(1, vec!["1000".into()]), vec!["b"]),
+    ];
+    let check = |doc: &mut Document, xlsx: bool| {
+        let more = saved.iter().filter(|_| xlsx);
+        for (p, want) in cases.iter().chain(more) {
             let id = doc.filter(S0, p.clone());
             wait_job(doc, id);
             let rows = doc.grid(S0).shape().rows;
@@ -610,11 +627,18 @@ fn text_filters_and_the_search_match_what_is_shown() {
             assert_eq!(col(doc, 0, 0, rows - 1), *want, "{p:?}");
         }
         doc.clear_view(S0);
-        for (needle, n) in [("1,000", 1), ("5.10", 1), ("1000", 1), ("12%", 1)] {
+        for (needle, n) in [
+            ("1,000", 1),
+            ("5.10", 1),
+            ("1000", if xlsx { 2 } else { 1 }),
+            ("2500", usize::from(xlsx)),
+            ("12%", 1),
+            ("zzz", 0),
+        ] {
             assert_eq!(found(doc, needle), n, "{needle}");
         }
     };
-    check(&mut doc);
+    check(&mut doc, false);
     // A filter that is on stays on, with its rows.
     let id = doc.filter(S0, contains(","));
     wait_job(&mut doc, id);
@@ -624,8 +648,8 @@ fn text_filters_and_the_search_match_what_is_shown() {
         d.grid(S0).shape().rows == 2
     });
     assert_eq!(col(&doc, 1, 0, 1), ["1,000", "2,500"]);
-    check(&mut doc);
-    check(&mut open(&out));
+    check(&mut doc, true);
+    check(&mut open(&out), true);
 }
 
 #[test]
@@ -670,4 +694,145 @@ fn pivots_and_the_status_bar_count_what_formulas_do() {
     assert_eq!(sum_pivot(&doc, 6), Value::Number(16.0));
     assert_eq!(summary(&mut doc, range(1, 1, 6, 1)), (6, 2, 16.0));
     assert_eq!(stats(&mut doc), (2, 16.0));
+}
+
+#[test]
+fn text_conditions_read_formats_of_every_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::new_empty(Arc::new(NoopNotifier));
+    let cells = [
+        ("5", "0\" kg\""),
+        ("45000", "d-mmm-yyyy"),
+        ("-7", "[Red](0.0)"),
+        ("5", "General"),
+    ];
+    for (r, (v, code)) in cells.iter().enumerate() {
+        let r = r as u64;
+        doc.set_cell(S0, r, 0, v).unwrap();
+        doc.set_numfmt(S0, range(r, 0, r, 0), code).unwrap();
+    }
+    let look = shown(&doc, 0, range(0, 0, 3, 0)).concat();
+    assert_eq!(look[1], "15-Mar-2023");
+    let mut doc = open(&save(&mut doc, dir.path()));
+    let eq = |op, s: &str| Pred::Cmp(0, op, Value::Text(s.into()));
+    let has = |s: &str| Pred::Contains {
+        col: 0,
+        needle: s.into(),
+        case_sensitive: false,
+    };
+    for (p, want) in [
+        (has("KG"), vec![0]),
+        (has("mar"), vec![1]),
+        (has("45000"), vec![1]),
+        (has(".0"), vec![2]),
+        (has("5"), vec![0, 1, 3]),
+        (eq(CmpOp::Eq, "5 kg"), vec![0]),
+    ] {
+        let id = doc.filter(S0, p.clone());
+        wait_job(&mut doc, id);
+        let rows = doc.grid(S0).shape().rows;
+        let want: Vec<&String> = want.iter().map(|&i: &usize| &look[i]).collect();
+        assert_eq!(rows, want.len() as u64, "{p:?}");
+        assert!(col(&doc, 0, 0, rows - 1).iter().eq(want), "{p:?}");
+    }
+    let id = doc.filter(
+        S0,
+        Pred::And(vec![Pred::Blank(0, false), eq(CmpOp::Ne, "5 kg")]),
+    );
+    wait_job(&mut doc, id);
+    assert_eq!(col(&doc, 0, 0, 2), look[1..]);
+}
+
+#[test]
+fn copying_and_filling_keep_what_is_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let texts = ["1,234", "0,750", "12E3", "00123", "2,5"];
+    let csv: String = texts.iter().map(|t| format!("x;{t}\n")).collect();
+    let mut doc = open_csv(dir.path(), &format!("{csv}x;7\n"));
+    let clip = doc.copy(S0, range(0, 1, 5, 1)).unwrap();
+    doc.paste(S0, range(0, 3, 0, 3), &clip, PasteMode::All)
+        .unwrap();
+    // Ctrl+R into the next column.
+    doc.fill_right(S0, range(0, 1, 5, 2)).unwrap();
+    for (r, f) in [
+        (0, "=COUNT(D1:D6)"),
+        (1, "=COUNT(C1:C6)"),
+        (2, "=SUM(C1:D6)"),
+    ] {
+        doc.set_cell(S0, r, 5, f).unwrap();
+    }
+    settle(&mut doc);
+    let want = [&texts[..], &["7"]].concat();
+    assert_eq!(col(&doc, 3, 0, 5), want);
+    assert_eq!(col(&doc, 2, 0, 5), want);
+    assert_eq!(col(&doc, 5, 0, 2), ["1", "1", "14"]);
+}
+
+/// Cells are ruled out by their digits before they are formatted: the result must be that of
+/// formatting every one.
+#[test]
+fn no_shown_text_is_missed() {
+    let codes = [
+        "#,##0.00", "0.0", "0%", "0.00%", "$#,##0", "0", "#,##0,", "000-00", "0;(0)", "#.##",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let others = [
+        "yyyy-mm-dd",
+        "d mmm yy h:mm",
+        "0.00E+00",
+        "# ?/?",
+        "[h]:mm",
+        "0\"5\"",
+    ];
+    // Decimal formats alone, and mixed with formats that show other digits.
+    for dates in [false, true] {
+        let mut doc = Document::new_empty(Arc::new(NoopNotifier));
+        let mut x = 88172645463325252u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let rows = 300u64;
+        let mut raw = Vec::new();
+        for r in 0..rows {
+            let v = match next() % 5 {
+                0 => format!("{}", next() % 100_000),
+                1 => format!("{}.{}", next() % 1000, next() % 1_000_000),
+                2 => format!("0.{:04}", next() % 10_000),
+                3 => format!("{}.99{}", next() % 100, next() % 1000),
+                _ => format!("-{}.5", next() % 10_000),
+            };
+            doc.set_cell(S0, r, 0, &v).unwrap();
+            let code = match r {
+                _ if dates && r % 3 == 0 => others[(next() % others.len() as u64) as usize],
+                _ => codes[(next() % codes.len() as u64) as usize],
+            };
+            doc.set_numfmt(S0, range(r, 0, r, 0), code).unwrap();
+            let n: f64 = v.parse().unwrap();
+            raw.push(format!("{n}"));
+        }
+        let mut doc = open(&save(&mut doc, dir.path()));
+        let look = col(&doc, 0, 0, rows - 1);
+        for _ in 0..150 {
+            let t = &look[(next() % rows) as usize];
+            let chars: Vec<char> = t.chars().collect();
+            let a = next() as usize % chars.len();
+            let n = 1 + next() as usize % (chars.len() - a);
+            let needle: String = chars[a..a + n].iter().collect();
+            let hit = |s: &String| s.contains(&needle);
+            let want = (0..rows as usize)
+                .filter(|&r| hit(&raw[r]) || hit(&look[r]))
+                .count();
+            let p = Pred::Contains {
+                col: 0,
+                needle: needle.clone(),
+                case_sensitive: true,
+            };
+            let id = doc.filter(S0, p);
+            wait_job(&mut doc, id);
+            assert_eq!(doc.grid(S0).shape().rows, want as u64, "{needle:?}");
+        }
+    }
 }

@@ -190,7 +190,7 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   change when the document is saved as XLSX: `SUM` over a CSV column was 0. Numbers whose digits would
   not survive (`00123`) are text to them too. A number format given to a number of a CSV now shows in the
   grid. In a file separated by semicolons, where the comma is usually the decimal sign, numbers with a
-  comma (`1,234`) stay text.
+  comma (`1,234`) stay text. Files separated by tabs are read with the comma as thousands separator.
 - Saving a CSV that has a header row as XLSX moves the references of formulas and defined names down with
   the cells: `=SUM(B1:B3)` was saved unchanged and read the header and the wrong rows. References past
   the last row of a worksheet are no longer written (a range ends at row 1,048,576, others become `#REF!`).
@@ -198,9 +198,11 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   it is calculated again.
 - The status bar and the column statistics count the numbers `COUNT` and `SUM` count: digits stored as
   text (`00123`, a card number) are no longer added up.
-- Text filters (contains, begins with, wildcards, lists) and the quick search match numbers as the grid
-  shows them: `1,000` finds 1000 formatted with a thousands separator, so a filter also keeps its rows
-  when a CSV is saved as XLSX.
+- Text filters (contains, begins with, wildcards) and the quick search also match numbers as the grid
+  shows them: `1,000` finds 1000 formatted with a thousands separator, as `1000` does. In-list filters go
+  by what the grid shows. A filter so keeps its rows when a CSV is saved as XLSX.
+- Copying and filling cells of a CSV keeps as text what formulas read as text: `00123`, `12E3` and, in a
+  file separated by semicolons, `1,234` no longer turn into numbers.
 - Saving the same workbook twice as XLSX gives the same compressed sheets again: the bytes (not the
   contents) could depend on how the compression threads were scheduled.
 - Charts on a CSV plot its numbers: cells that read as numbers (as the grid shows them) were
