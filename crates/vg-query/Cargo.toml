@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 vg-core.workspace = true
+vg-datetime.workspace = true
 rayon.workspace = true
 roaring.workspace = true
 aho-corasick.workspace = true

@@ -46,7 +46,11 @@ LibreOffice's re-save, and vastgrid's re-save of that, must keep all of them wit
 added), `charts_types_a` to `_c` (its three charts changed to other types), `pivots` (the repository's pivot fixture after rows were added to its source
 and one of its pivots was refreshed, a new pivot on a new sheet and a filtered one on an existing
 sheet: openpyxl must read every pivot with its location and source range, LibreOffice must recalculate
-the expected values, and its re-save, and vastgrid's re-save of that, must keep all of them), `sheets` (12 sheets whose
+the expected values, and its re-save, and vastgrid's re-save of that, must keep all of them), `pivot_layouts`, `pivot_years`, `pivot_months` and `pivot_bins` (new pivots with
+outline and tabular subtotals, sorting, every new function, "show values as" and number formats, and dates and
+numbers grouped: LibreOffice lays each one out again from the parts, so its cells must equal vastgrid's. One
+file per kind of grouping and one value field per pivot, because LibreOffice has a single grouping per source range
+and workbook, and mixes up three or more value fields over one column), `sheets` (12 sheets whose
 names need quoting), `wide` (all 16,384 columns), `tall` (1,048,576 rows; `--big`), `zip64_resave`
 (the repo's ZIP64 fixture, loaded and re-saved).
 

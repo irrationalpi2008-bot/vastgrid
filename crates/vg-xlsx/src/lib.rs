@@ -68,6 +68,9 @@ mod external;
 mod keep;
 mod opc;
 mod pivot;
+mod pivot_carry;
+mod pivot_spec;
+mod pivot_write;
 mod reader;
 mod rich;
 mod scan;
@@ -90,6 +93,7 @@ pub use keep::{
     AxisRemap, FormulaEdit, KeptComments, KeptHyperlink, KeptParts, KeptSheet, KeptValidation, Rect,
 };
 pub use pivot::{FilePivot, FilePivotCache, SheetPivot};
+pub use pivot_carry::PivotCarry;
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
 pub use sheet::XlsxSheet;
 pub use writer::{

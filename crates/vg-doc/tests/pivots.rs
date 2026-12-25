@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{
-    CellRange, CellRef, ChartRef, ChartValues, NoopNotifier, Notifier, PivotAgg, PivotFilter,
-    PivotOutput, PivotSource, PivotSpec, PivotValue, Raw, SheetId,
+    CellRange, CellRef, ChartRef, ChartValues, NoopNotifier, Notifier, PivotAgg, PivotBase,
+    PivotDateUnit, PivotFieldOptions, PivotFilter, PivotForm, PivotOutput, PivotShow, PivotSort,
+    PivotSource, PivotSpec, PivotValue, Raw, SheetId,
 };
 use vg_doc::{DocEvent, Document, JobId, JobResult, PivotTarget, SaveFormat, SaveScope};
 
@@ -101,11 +102,9 @@ fn by_region() -> PivotSpec {
     PivotSpec {
         rows: vec![0],
         cols: vec![],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Sum,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Sum)],
         filters: vec![],
+        ..Default::default()
     }
 }
 
@@ -236,11 +235,9 @@ fn insert_on_a_new_sheet_undo_redo_and_save() {
     let spec = PivotSpec {
         rows: vec![0],
         cols: vec![1],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Average,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Average)],
         filters: vec![],
+        ..Default::default()
     };
     let out = compute(&doc, &src, &spec);
     let i = doc
@@ -338,11 +335,9 @@ fn refresh_after_an_edit_and_change_layout() {
     let wide = PivotSpec {
         rows: vec![0],
         cols: vec![1],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Max,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Max)],
         filters: vec![],
+        ..Default::default()
     };
     let out3 = compute(&doc, &src, &wide);
     assert!(doc.update_pivot(0, wide, &out3).is_err());
@@ -411,11 +406,9 @@ fn csv_with_headers_streams_and_saves() {
     let spec = PivotSpec {
         rows: vec![0],
         cols: vec![1],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Sum,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Sum)],
         filters: vec![],
+        ..Default::default()
     };
     // Starting the job does not wait for the rows.
     let t = Instant::now();
@@ -514,11 +507,9 @@ fn table_sources_follow_the_table() {
     let spec = PivotSpec {
         rows: vec![0],
         cols: vec![],
-        values: vec![PivotValue {
-            field: 1,
-            agg: PivotAgg::Sum,
-        }],
+        values: vec![PivotValue::new(1, PivotAgg::Sum)],
         filters: vec![],
+        ..Default::default()
     };
     let out = compute(&doc, &src, &spec);
     doc.insert_pivot(
@@ -538,4 +529,689 @@ fn table_sources_follow_the_table() {
     assert_eq!(back.pivots()[0].pivot.source, src);
     let again = compute(&back, &src, &spec);
     assert_eq!(again.cells, out.cells);
+}
+
+/// Types date, city, amount into Data!E1:G5 and returns that source.
+fn dated(doc: &mut Document) -> PivotSource {
+    let rows = [
+        ["date", "city", "amount"],
+        ["2023-11-05", "Oslo", "10"],
+        ["2024-02-29", "Lima", "20"],
+        ["1/15/2024", "Oslo", "30"],
+        ["2024-02-01", "Oslo", "44"],
+    ];
+    for (r, row) in rows.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            doc.set_cell(SheetId(0), r as u64, 4 + c as u32, v).unwrap();
+        }
+    }
+    PivotSource::Range(ChartRef {
+        sheet: "Data".into(),
+        range: range(0, 4, 4, 6),
+    })
+}
+
+/// The dates of a CSV are text in the file: they are grouped as Excel would read them.
+#[test]
+fn csv_dates_are_grouped() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("dated.csv");
+    std::fs::write(&csv, "date,n\n2023-11-05,10\n1/15/2024,30\n2024-02-01,44\n").unwrap();
+    let doc = open(&csv);
+    let src = doc.pivot_source_for(SheetId(0), range(0, 0, 0, 0)).unwrap();
+    let mut spec = PivotSpec {
+        rows: vec![0],
+        values: vec![PivotValue::new(1, PivotAgg::Sum)],
+        ..Default::default()
+    };
+    let fields = doc.pivot_fields(&src).unwrap();
+    spec.group_dates(0, &[PivotDateUnit::Years], None, None, &fields);
+    let out = compute(&doc, &src, &spec);
+    let body: Vec<String> = out.cells[1..3]
+        .iter()
+        .flatten()
+        .map(vg_core::item_text)
+        .collect();
+    assert_eq!(body, ["2023", "10", "2024", "74"]);
+}
+
+fn opt(field: u32, subtotal: bool, sort: PivotSort) -> PivotFieldOptions {
+    PivotFieldOptions {
+        field,
+        subtotal,
+        sort,
+    }
+}
+
+/// Every layout option, sort, grouping, function and "show values as" comes back from a saved
+/// file, where the pivot can be changed and refreshed to the same cells.
+#[test]
+fn layouts_survive_a_save_and_stay_refreshable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    let src = dated(&mut doc);
+    let fields = doc.pivot_fields(&src).unwrap();
+    let base = |form, rows: Vec<u32>| PivotSpec {
+        rows,
+        values: vec![PivotValue::new(2, PivotAgg::Sum)],
+        form,
+        ..Default::default()
+    };
+    let by_value = PivotSort::Value {
+        value: 0,
+        descending: true,
+    };
+    let mut specs = Vec::new();
+    // Dates by three units, subtotals, compact.
+    let mut s = base(PivotForm::Compact, vec![0, 1]);
+    s.set_option(opt(0, true, PivotSort::Ascending));
+    s.group_dates(
+        0,
+        &[
+            PivotDateUnit::Months,
+            PivotDateUnit::Quarters,
+            PivotDateUnit::Years,
+        ],
+        None,
+        None,
+        &fields,
+    );
+    specs.push(s);
+    // Outline, subtotals below, sorted by value; every function.
+    let mut s = base(PivotForm::Outline, vec![1, 2]);
+    s.subtotals_below = true;
+    s.set_option(opt(1, true, by_value.clone()));
+    s.set_option(opt(2, false, PivotSort::Descending));
+    s.values = PivotAgg::ALL.map(|a| PivotValue::new(2, a)).to_vec();
+    s.values[3].num_fmt = Some("#,##0.00".into());
+    s.values[4].num_fmt = Some("0.0\" kg\"".into());
+    s.values[5].name = Some("P".into());
+    specs.push(s);
+    // Bins with given limits on the columns, years only (the days are not shown), no totals.
+    let mut s = base(PivotForm::Tabular, vec![0]);
+    s.group_dates(
+        0,
+        &[PivotDateUnit::Days, PivotDateUnit::Years],
+        None,
+        None,
+        &fields,
+    );
+    s.rows = vec![3];
+    s.cols = vec![2];
+    s.group_numbers(2, 25.0, Some(0.0), Some(40.0), 3);
+    s.hide_row_totals = true;
+    s.hide_col_totals = true;
+    specs.push(s);
+    // Show values as, with a column subtotal and a manual order.
+    let mut s = base(PivotForm::Compact, vec![]);
+    s.cols = vec![1, 2];
+    s.set_option(opt(
+        1,
+        true,
+        PivotSort::Manual(vec!["Oslo".into(), "Lima".into()]),
+    ));
+    let shows = [
+        PivotShow::PercentOfGrand,
+        PivotShow::PercentOfRow,
+        PivotShow::PercentOfCol,
+        PivotShow::Difference {
+            field: 1,
+            base: PivotBase::Previous,
+        },
+        PivotShow::Difference {
+            field: 2,
+            base: PivotBase::Item("20".into()),
+        },
+        PivotShow::RunningTotal { field: 2 },
+        PivotShow::Rank {
+            field: 1,
+            descending: true,
+        },
+    ];
+    s.values = shows
+        .map(|show| PivotValue {
+            show,
+            ..PivotValue::new(2, PivotAgg::Sum)
+        })
+        .to_vec();
+    specs.push(s);
+    let mut outs = Vec::new();
+    for spec in &specs {
+        let out = compute(&doc, &src, spec);
+        doc.insert_pivot(src.clone(), spec.clone(), &out, PivotTarget::NewSheet)
+            .unwrap();
+        outs.push(out);
+    }
+    assert_eq!(
+        cells(&doc, "Sheet3!A3:B14"),
+        [
+            "Row Labels",
+            "Sum of amount",
+            "2023",
+            "10",
+            "Qtr4",
+            "10",
+            "Nov",
+            "10",
+            "Oslo",
+            "10",
+            "2024",
+            "94",
+            "Qtr1",
+            "94",
+            "Jan",
+            "30",
+            "Oslo",
+            "30",
+            "Feb",
+            "64",
+            "Lima",
+            "20",
+            "Oslo",
+            "44"
+        ]
+    );
+    let path = dir.path().join("layouts.xlsx");
+    save(&mut doc, &path);
+    assert!(doc.dropped_by_last_save().is_empty());
+    let mut back = open(&path);
+    // After the two pivots of the fixture.
+    assert_eq!(back.pivots().len(), 2 + specs.len());
+    for (i, (spec, out)) in (2..).zip(specs.iter().zip(&outs)) {
+        let p = back.pivots()[i].clone();
+        assert_eq!(p.pivot.spec.as_ref(), Some(spec), "pivot {i}");
+        assert_eq!(p.pivot.fields, fields);
+        let again = compute(&back, &p.pivot.source, spec);
+        assert_eq!(again.cells, out.cells, "pivot {i}");
+        back.update_pivot(i, spec.clone(), &again).unwrap();
+        assert!(!back.pivots()[i].from_file());
+    }
+}
+
+/// Number formats of the value fields and the indents of compact form are cell formats; they
+/// go away when the layout no longer asks for them.
+#[test]
+fn formats_follow_the_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    let src = data_source(5);
+    let mut spec = PivotSpec {
+        rows: vec![0, 1],
+        values: vec![PivotValue::new(2, PivotAgg::Sum); 2],
+        form: PivotForm::Compact,
+        ..Default::default()
+    };
+    spec.values[0].num_fmt = Some("0.000".into());
+    spec.values[1].show = PivotShow::PercentOfGrand;
+    let mut bad = spec.clone();
+    bad.values[0].num_fmt = Some("[Red".into());
+    assert!(doc.start_pivot(&src, &bad).is_err());
+    let out = compute(&doc, &src, &spec);
+    let i = doc
+        .insert_pivot(src.clone(), spec.clone(), &out, PivotTarget::NewSheet)
+        .unwrap();
+    let fmt = |d: &Document, r, c| {
+        d.cell_numfmt(SheetId(2), r, c)
+            .map(|f| f.to_string())
+            .filter(|f| f != "General")
+    };
+    let indent = |d: &Document, r| d.cell_xf(SheetId(2), r, 0).indent;
+    let check = |d: &Document| {
+        assert_eq!(cells(d, "Sheet3!A5"), ["A"]);
+        assert_eq!((indent(d, 3), indent(d, 4)), (0, 1));
+        assert_eq!(fmt(d, 4, 1).as_deref(), Some("0.000"));
+        assert_eq!(fmt(d, 4, 2).as_deref(), Some("0.00%"));
+        assert_eq!(fmt(d, 2, 1), None);
+    };
+    check(&doc);
+    let path = dir.path().join("formats.xlsx");
+    save(&mut doc, &path);
+    check(&open(&path));
+    // The same change on the pivot as inserted and as read from the file.
+    for mut d in [doc, open(&path)] {
+        let mut plain = spec.clone();
+        plain.form = PivotForm::Tabular;
+        plain.values.truncate(1);
+        plain.values[0].num_fmt = None;
+        let out = compute(&d, &src, &plain);
+        d.update_pivot(i, plain, &out).unwrap();
+        for r in 2..9 {
+            assert_eq!(indent(&d, r), 0, "row {r}");
+            assert_eq!((fmt(&d, r, 1), fmt(&d, r, 2)), (None, None), "row {r}");
+        }
+        assert!(d.undo());
+        check(&d);
+    }
+}
+
+fn zip_part(p: &Path, name: &str) -> String {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut z.by_name(name).unwrap(), &mut s).unwrap();
+    s
+}
+
+/// The fixture with the definition of PivotTable1 changed by `f`.
+fn fixture_with(dir: &Path, f: impl Fn(String) -> String) -> PathBuf {
+    fixture_parts(dir, |n, t| match n {
+        "xl/pivotTables/pivotTable1.xml" => f(t),
+        _ => t,
+    })
+}
+
+/// The fixture with its parts (name, text) changed by `f`.
+fn fixture_parts(dir: &Path, f: impl Fn(&str, String) -> String) -> PathBuf {
+    use std::io::Write as _;
+    let mut z = zip::ZipArchive::new(std::fs::File::open(fixture()).unwrap()).unwrap();
+    let names: Vec<String> = z.file_names().map(String::from).collect();
+    drop(z.by_index(0));
+    let p = dir.join("options.xlsx");
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+    for n in names {
+        let mut text = zip_part(&fixture(), &n);
+        if n == "xl/styles.xml" {
+            text = text.replace(
+                "</styleSheet>",
+                "<dxfs count=\"1\"><dxf><font><b/></font></dxf></dxfs></styleSheet>",
+            );
+        }
+        text = f(&n, text);
+        out.start_file(n, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        out.write_all(text.as_bytes()).unwrap();
+    }
+    out.finish().unwrap();
+    p
+}
+
+/// A changed or refreshed pivot of a file keeps its options, style, alternative text and
+/// formats, these with their items renumbered; what cannot stay is named before the save.
+#[test]
+fn a_refresh_keeps_the_options_of_a_file_pivot() {
+    let dir = tempfile::tempdir().unwrap();
+    let area = |x: &str| {
+        format!("<pivotArea dataOnly=\"0\" labelOnly=\"1\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"0\" count=\"1\"><x v=\"{x}\"/></reference></references></pivotArea>")
+    };
+    let west = area("2");
+    let all = "<format dxfId=\"0\"><pivotArea type=\"all\" dataOnly=\"0\" outline=\"0\" fieldPosition=\"0\"/></format>";
+    let ext = "<extLst><ext uri=\"{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:pivotTableDefinition altText=\"Sales &amp; more\" hideValuesRow=\"1\"/></ext></extLst>";
+    let path = fixture_with(dir.path(), |t| {
+        let t = t
+            .replace("dataCaption=\"Values\"", "dataCaption=\"Figures\" enableDrill=\"0\"")
+            .replace("useAutoFormatting=\"1\"", "useAutoFormatting=\"0\"")
+            .replace("indent=\"0\"", "indent=\"3\" chartFormat=\"2\"")
+            .replace("hier=\"-1\"/>", "hier=\"-1\" cap=\"Goods\"/>")
+            .replace("PivotStyleLight16", "PivotStyleDark3")
+            .replace("showRowStripes=\"0\"", "showRowStripes=\"1\"")
+            .replace(
+                "<pivotTableStyleInfo",
+                &format!(
+                    "<formats count=\"2\">{all}<format dxfId=\"0\">{west}</format></formats><chartFormats count=\"1\"><chartFormat chart=\"1\" format=\"0\" series=\"1\"><pivotArea type=\"data\" outline=\"0\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"4294967294\" count=\"1\" selected=\"0\"><x v=\"0\"/></reference></references></pivotArea></chartFormat></chartFormats><pivotTableStyleInfo"
+                ),
+            );
+        t.replace(
+            "</pivotTableDefinition>",
+            &format!("{ext}</pivotTableDefinition>"),
+        )
+    });
+    let mut doc = open(&path);
+    // A new region sorted before West moves it from item 2 to 3.
+    doc.set_cell(SheetId(0), 1, 0, "South").unwrap();
+    let src = doc.pivots()[0].pivot.source.clone();
+    let spec = doc.pivots()[0].pivot.spec.clone().unwrap();
+    let out = compute(&doc, &src, &spec);
+    assert_eq!(cells(&doc, "Report!A6"), ["West"]);
+    doc.update_pivot(0, spec.clone(), &out).unwrap();
+    let d = doc.dropped_on_save();
+    assert!(!d.iter().any(|x| x.contains("pivot")), "{d:?}");
+    let saved = dir.path().join("kept.xlsx");
+    save(&mut doc, &saved);
+    let t = zip_part(&saved, "xl/pivotTables/pivotTable1.xml");
+    let now = area(
+        &out.layout
+            .items_of(0)
+            .unwrap()
+            .items
+            .iter()
+            .position(|v| *v == vg_core::Value::Text("West".into()))
+            .unwrap()
+            .to_string(),
+    );
+    assert!(now.contains("v=\"3\""), "{now}");
+    for want in [
+        "dataCaption=\"Figures\"",
+        "enableDrill=\"0\"",
+        "useAutoFormatting=\"0\"",
+        "indent=\"3\"",
+        "chartFormat=\"2\"",
+        "cap=\"Goods\"",
+        "PivotStyleDark3",
+        "showRowStripes=\"1\"",
+        ext,
+        all,
+        "<chartFormats count=\"1\"><chartFormat chart=\"1\"",
+    ] {
+        assert!(t.contains(want), "{want}\n{t}");
+    }
+    assert!(
+        t.contains("<reference field=\"0\" count=\"1\"><x v=\"3\"/>"),
+        "{t}"
+    );
+    assert!(zip_part(&saved, "xl/styles.xml").contains("<dxfs count=\"1\">"));
+    assert!(open(&saved).pivots()[0].refreshable());
+
+    // Another layout: the format of West's label and the caption of the filter have lost their place.
+    let mut doc = open(&path);
+    let mut moved = spec.clone();
+    moved.rows = vec![1];
+    moved.filters = vec![];
+    let out = compute(&doc, &src, &moved);
+    doc.update_pivot(0, moved, &out).unwrap();
+    let lost = "1 cell format of pivot table 'PivotTable1' on Report (it was changed or refreshed)";
+    let d = doc.dropped_on_save();
+    assert_eq!(
+        d.iter().filter(|x| x.contains("pivot")).collect::<Vec<_>>(),
+        ["the settings of report filter 'Product' of pivot table 'PivotTable1' on Report (it was changed or refreshed)", lost]
+    );
+    let saved = dir.path().join("moved.xlsx");
+    save(&mut doc, &saved);
+    assert!(doc.dropped_by_last_save().iter().any(|x| x == lost));
+    let t = zip_part(&saved, "xl/pivotTables/pivotTable1.xml");
+    assert!(
+        t.contains(&format!("<formats count=\"1\">{all}</formats>")),
+        "{t}"
+    );
+    // Undo in time brings it all back.
+    let mut doc = open(&path);
+    let out = compute(&doc, &src, &spec);
+    doc.update_pivot(0, spec, &out).unwrap();
+    assert!(doc.undo() && doc.pivots()[0].from_file());
+}
+
+/// The file's own style definitions are not kept: said so, refreshed or not.
+#[test]
+fn a_custom_style_is_named_before_it_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture_with(dir.path(), |t| {
+        t.replace("PivotStyleLight16", "House style")
+    });
+    let d = open(&path).dropped_on_save();
+    assert!(
+        d.iter()
+            .any(|x| x
+                == "the definition of style 'House style' of pivot table 'PivotTable1' on Report"),
+        "{d:?}"
+    );
+}
+
+/// A pivot with nothing to show can be written and saved: no list in its parts is empty.
+#[test]
+fn an_empty_pivot_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_copy(dir.path());
+    let src = data_source(5);
+    let spec = PivotSpec {
+        rows: vec![],
+        cols: vec![1],
+        form: PivotForm::Compact,
+        filters: vec![PivotFilter {
+            field: 0,
+            hidden: ["East", "North", "West"].map(String::from).to_vec(),
+        }],
+        ..Default::default()
+    };
+    let out = compute(&doc, &src, &spec);
+    doc.insert_pivot(src, spec.clone(), &out, PivotTarget::NewSheet)
+        .unwrap();
+    let p = dir.path().join("empty.xlsx");
+    save(&mut doc, &p);
+    let t = zip_part(&p, "xl/pivotTables/pivotTable3.xml");
+    assert!(!t.contains("count=\"0\""), "{t}");
+    let back = open(&p);
+    assert_eq!(back.pivots()[2].pivot.spec.as_ref(), Some(&spec));
+}
+
+/// Refreshes PivotTable1 of `path` as `change` lays it out and saves it: the table and cache
+/// definitions written, and the warnings about pivots.
+fn refreshed(path: &Path, change: impl Fn(&mut PivotSpec)) -> (String, String, Vec<String>) {
+    let mut doc = open(path);
+    let p = doc.pivots()[0].pivot.clone();
+    let mut spec = p.spec.expect("understood");
+    change(&mut spec);
+    let out = compute(&doc, &p.source, &spec);
+    // Room for a wider table.
+    while doc.pivots().len() > 1 {
+        doc.delete_pivot(1).unwrap();
+    }
+    doc.update_pivot(0, spec, &out).unwrap();
+    let lost = doc.dropped_on_save();
+    let saved = path.with_file_name("refreshed.xlsx");
+    save(&mut doc, &saved);
+    (
+        zip_part(&saved, "xl/pivotTables/pivotTable1.xml"),
+        zip_part(&saved, "xl/pivotCache/pivotCacheDefinition1.xml"),
+        lost.into_iter().filter(|l| l.contains("pivot")).collect(),
+    )
+}
+
+/// Formats of value fields stay with the field that shows the same thing, not with another
+/// summary of its column.
+#[test]
+fn value_formats_follow_their_value_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let format = |dxf: u32, v: u32| {
+        format!("<format dxfId=\"{dxf}\"><pivotArea outline=\"0\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"4294967294\" count=\"1\" selected=\"0\"><x v=\"{v}\"/></reference></references></pivotArea></format>")
+    };
+    let path = fixture_with(dir.path(), |t| {
+        t.replace(
+            "<dataFields count=\"1\">",
+            "<dataFields count=\"2\"><dataField name=\"Pct\" fld=\"2\" showDataAs=\"percentOfTotal\" baseField=\"0\" baseItem=\"0\" numFmtId=\"10\"/>",
+        )
+        .replace("<colItems", "<colFields count=\"1\"><field x=\"-2\"/></colFields><colItems")
+        .replace(
+            "<pivotTableStyleInfo",
+            &format!("<formats count=\"2\">{}{}</formats><pivotTableStyleInfo", format(2, 0), format(0, 1)),
+        )
+    });
+    let has = |t: &str, dxf: u32, v: u32| {
+        let f = t.split(&format!("<format dxfId=\"{dxf}\">")).nth(1);
+        let f = f.and_then(|f| f.split("</format>").next());
+        f.expect("the format").contains(&format!("<x v=\"{v}\"/>"))
+    };
+    let (t, _, lost) = refreshed(&path, |s| s.swap_values(0, 1));
+    assert!(has(&t, 2, 1) && has(&t, 0, 0), "{t}");
+    assert!(lost.is_empty(), "{lost:?}");
+    // Without the plain sum, its format goes too, and only it.
+    let (t, _, lost) = refreshed(&path, |s| s.remove_value(1));
+    assert!(has(&t, 2, 0) && !t.contains("<format dxfId=\"0\">"), "{t}");
+    assert!(
+        lost.len() == 1 && lost[0].starts_with("1 cell format of"),
+        "{lost:?}"
+    );
+}
+
+/// Whatever a definition holds is still there after a refresh, or named in the warning.
+#[test]
+fn nothing_of_a_definition_goes_away_unsaid() {
+    let dir = tempfile::tempdir().unwrap();
+    const TABLE: &str = "xl/pivotTables/pivotTable1.xml";
+    const CACHE: &str = "xl/pivotCache/pivotCacheDefinition1.xml";
+    let value = "<pivotField dataField=\"1\"";
+    let sales = "<cacheField name=\"Sales\"";
+    // (part, before what, inserted; what the warning says, or None when it is kept)
+    let cases: &[(&str, &str, &str, Option<&str>)] = &[
+        (TABLE, value, " insertPageBreak=\"1\"", None),
+        (TABLE, value, " name=\"Turnover\"", None),
+        (TABLE, value, " insertBlankRow=\"1\"", None),
+        (TABLE, value, " subtotalTop=\"0\"", None),
+        (TABLE, value, " avgSubtotal=\"1\"", None),
+        (TABLE, value, " someday=\"1\"", None),
+        (
+            TABLE,
+            "<pivotField axis=\"axisRow\"",
+            " insertPageBreak=\"1\"",
+            None,
+        ),
+        (
+            TABLE,
+            "<pivotField axis=\"axisRow\"",
+            " dragOff=\"0\"",
+            None,
+        ),
+        (
+            TABLE,
+            "<pivotTableDefinition",
+            " fieldPrintTitles=\"1\"",
+            None,
+        ),
+        (
+            TABLE,
+            "<location",
+            " someday=\"1\"",
+            Some("setting 'someday' of 'location'"),
+        ),
+        (
+            TABLE,
+            "<dataFields count=\"1\"><dataField",
+            " someday=\"1\"",
+            Some("setting 'someday' of 'dataField"),
+        ),
+        (
+            CACHE,
+            "<pivotCacheDefinition",
+            " missingItemsLimit=\"0\"",
+            None,
+        ),
+        (CACHE, "<pivotCacheDefinition", " saveData=\"0\"", None),
+        (
+            CACHE,
+            "<pivotCacheDefinition",
+            " enableRefresh=\"0\"",
+            Some("'enableRefresh'"),
+        ),
+        (CACHE, sales, " caption=\"Turnover\"", None),
+        (
+            CACHE,
+            "<worksheetSource",
+            " someday=\"1\"",
+            Some("setting 'someday' of 'worksheetSource'"),
+        ),
+    ];
+    for (part, at, add, warn) in cases {
+        let path = fixture_parts(dir.path(), |n, t| {
+            if n != *part {
+                return t;
+            }
+            assert!(t.contains(at), "{at}");
+            t.replacen(at, &format!("{at}{add}"), 1)
+        });
+        let (t, c, lost) = refreshed(&path, |_| {});
+        let xml = if *part == TABLE { &t } else { &c };
+        match warn {
+            None => assert!(
+                xml.contains(add) && lost.is_empty(),
+                "{add}: {lost:?}\n{xml}"
+            ),
+            Some(w) => assert!(lost.len() == 1 && lost[0].contains(w), "{add}: {lost:?}"),
+        }
+    }
+    // Whole elements nobody knows.
+    for (part, end, warn) in [
+        (TABLE, "</pivotTableDefinition>", "element 'future'"),
+        (CACHE, "</pivotCacheDefinition>", "element 'future'"),
+        (CACHE, "</cacheField>", "element 'future' of field 'Region'"),
+        (TABLE, "</pivotField>", "element 'future' of field 'Region'"),
+    ] {
+        let path = fixture_parts(dir.path(), |n, t| {
+            if n == part {
+                t.replacen(end, &format!("<future a=\"1\"><b/></future>{end}"), 1)
+            } else {
+                t
+            }
+        });
+        let (_, _, lost) = refreshed(&path, |_| {});
+        assert!(lost.len() == 1 && lost[0].starts_with(warn), "{lost:?}");
+    }
+    // Custom number formats keep their code under a new id.
+    let path = fixture_parts(dir.path(), |n, t| {
+        match n {
+        TABLE => t.replace(value, &format!("{value} numFmtId=\"170\"")),
+        CACHE => t.replace(&format!("{sales} numFmtId=\"0\""), &format!("{sales} numFmtId=\"170\"")),
+        "xl/styles.xml" => t.replace(
+            "<fonts",
+            "<numFmts count=\"1\"><numFmt numFmtId=\"170\" formatCode=\"0.0&quot;t&quot;\"/></numFmts><fonts",
+        ),
+        _ => t,
+    }
+    });
+    let (t, c, lost) = refreshed(&path, |_| {});
+    let styles = zip_part(&path.with_file_name("refreshed.xlsx"), "xl/styles.xml");
+    let at = styles
+        .find("formatCode=\"0.0&quot;t&quot;\"")
+        .expect("the format");
+    let id = styles[..at].rsplit("numFmtId=").next().unwrap().trim();
+    assert!(
+        t.contains(&format!("numFmtId={id}")) && c.contains(&format!("numFmtId={id}")),
+        "{id} {t} {c}"
+    );
+    assert!(lost.is_empty(), "{lost:?}");
+    // The settings of a value-only field that change cells cannot follow it onto the rows.
+    let path = fixture_with(dir.path(), |t| {
+        t.replace(value, &format!("{value} insertBlankRow=\"1\""))
+    });
+    let (_, _, lost) = refreshed(&path, |s| s.rows = vec![2]);
+    assert!(
+        lost.iter()
+            .any(|l| l.contains("'insertBlankRow' of field 'Sales'")),
+        "{lost:?}"
+    );
+}
+
+/// The number 1 and the text `1` are different items.
+#[test]
+fn item_formats_tell_types_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture_parts(dir.path(), |n, t| {
+        match n {
+        "xl/pivotCache/pivotCacheDefinition1.xml" => t.replace(
+            "<s v=\"East\"/><s v=\"West\"/>",
+            "<n v=\"1\"/><s v=\"1\"/>",
+        ),
+        "xl/pivotTables/pivotTable1.xml" => t
+            .replace("<item x=\"0\"/><item x=\"2\"/><item x=\"1\"/>", "<item x=\"0\"/><item x=\"1\"/><item x=\"2\"/>")
+            .replace(
+                "<pivotTableStyleInfo",
+                &format!("<formats count=\"2\">{}</formats><pivotTableStyleInfo", [0, 1].map(|v| {
+                    format!("<format dxfId=\"{v}\"><pivotArea fieldPosition=\"0\"><references count=\"1\"><reference field=\"0\" count=\"1\"><x v=\"{v}\"/></reference></references></pivotArea></format>")
+                }).concat()),
+            ),
+        _ => t,
+    }
+    });
+    let mut doc = open(&path);
+    // Regions: a smaller number, the number 1, the text 1.
+    for (r, v) in [(1, "0"), (2, "1"), (3, "'1"), (4, "'1"), (5, "1")] {
+        doc.set_cell(SheetId(0), r, 0, v).unwrap();
+    }
+    let p = doc.pivots()[0].pivot.clone();
+    let spec = p.spec.unwrap();
+    let out = compute(&doc, &p.source, &spec);
+    assert_eq!(out.layout.items_of(0).unwrap().items.len(), 3);
+    doc.update_pivot(0, spec, &out).unwrap();
+    let saved = dir.path().join("types.xlsx");
+    save(&mut doc, &saved);
+    let t = zip_part(&saved, "xl/pivotTables/pivotTable1.xml");
+    for (dxf, v) in [(0, 1), (1, 2)] {
+        let f = t
+            .split(&format!("<format dxfId=\"{dxf}\">"))
+            .nth(1)
+            .expect("kept");
+        assert!(
+            f.split("</format>")
+                .next()
+                .unwrap()
+                .contains(&format!("<x v=\"{v}\"/>")),
+            "{t}"
+        );
+    }
 }

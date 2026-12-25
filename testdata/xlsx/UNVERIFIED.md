@@ -59,6 +59,36 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
   group with values but no numbers shows 0, Average #DIV/0!, Min and Max 0, and an error in the
   values shows that error except for Count.
 - unverified: report filters show `(All)`, the single item shown, or `(Multiple Items)`.
+- unverified (all pivot layouts below; LibreOffice computes the same cells where the interop corpus
+  has them, no Excel-authored file confirms them): labels `Row Labels`, `Column Labels`,
+  `East Total`, `East Sum of Sales` (column subtotal of several values), `Total Sum of Sales`; a
+  second `Sum of Sales` is `Sum of Sales2`; Count Numbers is captioned `Count of ...`.
+- unverified: pivot items sorted descending or by value keep `(blank)` last when sorted by label;
+  sorted by value, items without a number come last and equal totals stay in label order.
+- unverified: Product, Count Numbers and the variances of a group without numbers show 0, 0 and
+  #DIV/0!; an error in the values does not affect Count Numbers.
+- unverified: "show values as": a blank intersection counts as 0 in percentages (0.00%) and
+  differences; a zero total gives #DIV/0!; "difference from" is blank for the base item itself, for
+  the first (last) item of previous (next) and for totals over the base field, which also have no
+  running total or rank; previous and next are the neighbours shown under the same outer item; a
+  base field or item that is not in the table gives #N/A; running totals of averages add up the
+  averages; equal values share a rank and the next rank follows without a gap.
+- unverified: numbers group from the smallest value when no start is given; the last bin is the one
+  holding the end value and the label after it is `>` and its upper edge (`>68`); bins of whole
+  numbers read `18-27`, others `0-0.1` with the lower edge included; a bin of width 1 shows its
+  number; blank cells are a `(blank)` item last (written as `<m/>` in `groupItems`), and text in
+  the column is an error.
+- unverified: dates group to `Qtr1`, `Jan`, `1-Jan` and the year as text; the automatic end is the day
+  after the last date, a given end includes its whole day; the parent fields are named `Years`,
+  `Quarters`, `Months` (newer versions of Excel say `Years (Date)`); `fieldGroup par` is the
+  highest number of the fields made for the column.
+- unverified: `baseItem` counts the cache's items (LibreOffice reads it so); a file pivot where that
+  differs from the field's own order is left read-only. `item`, `rowItems` and `colItems` count
+  the pivot field's items. `colItems` of the grand total hold the value field in `<x v>`.
+- unverified: Excel accepts ranks as `x14:dataField pivotShowAs` in the data field's `extLst` (LibreOffice
+  ignores it and shows the summary) and sorting by value as an `autoSortScope` with one reference.
+- unverified: `<x v>` in the references of pivot `<formats>` and `<chartFormats>` counts the pivot field's
+  items; after a refresh they are renumbered by item text, and formats tied to a changed layout are dropped.
 - unverified: edited charts (`src/chart_patch.rs`) open in Excel without a repair prompt after a
   type change (label positions, error bars and `extLst` of the series are dropped, axes converted);
   checked with LibreOffice and openpyxl only.

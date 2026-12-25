@@ -13,21 +13,19 @@
 //! `<pivotCaches>` are regenerated. A cache whose source moved is marked
 //! `refreshOnLoad` so its records are rebuilt by the application opening the file.
 //!
-//! New pivots are written from their model and layout ([`vg_core::PivotLayout`]): a cache
-//! definition with the fields and the items of the fields on an axis, an empty records part,
-//! `refreshOnLoad`, and a table definition in tabular form without subtotals that matches the
-//! cells written into the sheet.
+//! What a table definition says is read into a [`vg_core::PivotSpec`] by `crate::pivot_spec`;
+//! new pivots are written from their model and layout by `crate::pivot_write`.
 use crate::keep::Rect;
-use crate::opc::{attr, truthy, Package};
-use crate::util::{push_number, push_xml_attr};
+use crate::opc::Package;
+use crate::pivot_carry::PivotCarry;
+use crate::pivot_spec::{parse_cache, parse_table, spec_of, CacheDef, Formats};
+use crate::pivot_write::{new_cache, new_table};
+use crate::util::push_xml_attr;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, Writer};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use vg_core::{
-    CellRange, ChartRef, Pivot, PivotAgg, PivotFilter, PivotLayout, PivotSource, PivotSpec,
-    PivotValue, Value,
-};
+use vg_core::{CellRange, ChartRef, Pivot, PivotLayout, PivotSource};
 
 pub(crate) const CT_PIVOT_TABLE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml";
@@ -35,8 +33,8 @@ pub(crate) const CT_PIVOT_CACHE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml";
 pub(crate) const CT_PIVOT_RECORDS: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml";
-const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(crate) const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+pub(crate) const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 /// Largest records part kept (bigger caches are kept without records, refreshed on load).
 const MAX_RECORDS: u64 = 16 << 20;
 
@@ -62,6 +60,10 @@ pub struct FilePivot {
     pub(crate) cache: Arc<FilePivotCache>,
     /// The pivot as read (file coordinates).
     pub model: Pivot,
+    /// Its style, when the file defines it (style definitions are not carried over).
+    pub custom_style: Option<String>,
+    /// The file's own number formats, by id.
+    pub(crate) num_fmts: Vec<(u32, Arc<str>)>,
 }
 
 /// One pivot of a sheet as a save writes it: `model` says where it is and what it reads; a
@@ -73,6 +75,20 @@ pub struct SheetPivot {
     pub file: Option<Arc<FilePivot>>,
     /// How a new pivot's cells are laid out; required when `file` is `None`.
     pub layout: Option<Arc<PivotLayout>>,
+    /// What a pivot that replaces one of the file keeps of it ([`FilePivot::carry`]).
+    pub carry: Option<Arc<PivotCarry>>,
+}
+
+impl SheetPivot {
+    /// Whether it has cell formats that refer to the workbook's differential formats.
+    pub(crate) fn uses_dxfs(&self) -> bool {
+        let formats = |b: &[u8]| memchr::memmem::find(b, b"dxfId=").is_some();
+        self.file.as_ref().is_some_and(|f| formats(&f.xml))
+            || self
+                .carry
+                .as_ref()
+                .is_some_and(|c| formats(c.formats.as_bytes()))
+    }
 }
 
 /// The pivot tables of one worksheet found when the file was opened.
@@ -99,238 +115,6 @@ fn read_part(pkg: &mut Package, part: &str, limit: u64, cap: &mut u64) -> Option
     Some(Arc::from(v))
 }
 
-/// One `<pivotField>`: its items (`x`, hidden, type).
-#[derive(Default)]
-struct FieldItems {
-    items: Vec<(Option<u32>, bool, bool)>,
-}
-
-/// What of a table definition the model needs.
-#[derive(Default)]
-struct TableDef {
-    name: String,
-    location: Option<Rect>,
-    row_page_count: u32,
-    rows: Vec<i64>,
-    cols: Vec<i64>,
-    data: Vec<(u32, Option<String>, bool)>,
-    pages: Vec<(u32, Option<u32>)>,
-    fields: Vec<FieldItems>,
-}
-
-fn parse_table(xml: &[u8]) -> Option<TableDef> {
-    let mut r = Reader::from_reader(xml);
-    let mut t = TableDef::default();
-    let mut stack: Vec<Vec<u8>> = Vec::new();
-    let mut root = false;
-    loop {
-        let ev = r.read_event().ok()?;
-        let (e, empty) = match &ev {
-            Event::Start(e) => (e, false),
-            Event::Empty(e) => (e, true),
-            Event::End(_) => {
-                stack.pop();
-                continue;
-            }
-            Event::Eof => break,
-            _ => continue,
-        };
-        let name = e.local_name().as_ref().to_vec();
-        let parent = stack.last().map(Vec::as_slice).unwrap_or(b"");
-        match name.as_slice() {
-            b"pivotTableDefinition" => {
-                root = true;
-                t.name = attr(e, b"name").unwrap_or_default();
-            }
-            b"location" => {
-                t.location = crate::util::parse_rect(attr(e, b"ref")?.as_bytes());
-                t.row_page_count = attr(e, b"rowPageCount")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-            }
-            b"pivotField" => t.fields.push(FieldItems::default()),
-            b"item" if parent == b"items" => {
-                if let Some(f) = t.fields.last_mut() {
-                    f.items.push((
-                        attr(e, b"x").and_then(|v| v.parse().ok()),
-                        truthy(attr(e, b"h")),
-                        attr(e, b"t").is_some(),
-                    ));
-                }
-            }
-            b"field" if parent == b"rowFields" || parent == b"colFields" => {
-                let x: i64 = attr(e, b"x")?.parse().ok()?;
-                if parent == b"rowFields" {
-                    t.rows.push(x);
-                } else {
-                    t.cols.push(x);
-                }
-            }
-            b"dataField" => t.data.push((
-                attr(e, b"fld")?.parse().ok()?,
-                attr(e, b"subtotal"),
-                attr(e, b"showDataAs").is_some_and(|v| v != "normal"),
-            )),
-            b"pageField" => t.pages.push((
-                attr(e, b"fld")?.parse().ok()?,
-                attr(e, b"item").and_then(|v| v.parse().ok()),
-            )),
-            _ => {}
-        }
-        if !empty {
-            stack.push(name);
-        }
-    }
-    root.then_some(t)
-}
-
-/// What of a cache definition the model needs.
-#[derive(Default)]
-struct CacheDef {
-    /// `worksheet` source: (`ref`, `sheet`, `name`, external `r:id`).
-    kind: Option<String>,
-    src_ref: Option<String>,
-    src_sheet: Option<String>,
-    src_name: Option<String>,
-    src_external: bool,
-    /// Field names, shared items, and whether the field is calculated or grouped.
-    fields: Vec<(String, Vec<Value>, bool)>,
-    records_rid: Option<String>,
-}
-
-fn parse_cache(xml: &[u8]) -> Option<CacheDef> {
-    let mut r = Reader::from_reader(xml);
-    let mut c = CacheDef::default();
-    let mut root = false;
-    let mut in_shared = false;
-    loop {
-        let ev = r.read_event().ok()?;
-        let (e, empty) = match &ev {
-            Event::Start(e) => (e, false),
-            Event::Empty(e) => (e, true),
-            Event::End(e) => {
-                if e.local_name().as_ref() == b"sharedItems" {
-                    in_shared = false;
-                }
-                continue;
-            }
-            Event::Eof => break,
-            _ => continue,
-        };
-        match e.local_name().as_ref() {
-            b"pivotCacheDefinition" => {
-                root = true;
-                c.records_rid = e
-                    .attributes()
-                    .with_checks(false)
-                    .flatten()
-                    .find(|a| a.key.local_name().as_ref() == b"id" && a.key.prefix().is_some())
-                    .map(|a| String::from_utf8_lossy(&a.value).into_owned());
-            }
-            b"cacheSource" => c.kind = attr(e, b"type"),
-            b"worksheetSource" => {
-                c.src_ref = attr(e, b"ref");
-                c.src_sheet = attr(e, b"sheet");
-                c.src_name = attr(e, b"name");
-                c.src_external = attr(e, b"id").is_some();
-            }
-            b"cacheField" => c.fields.push((
-                attr(e, b"name").unwrap_or_default(),
-                Vec::new(),
-                attr(e, b"formula").is_some()
-                    || truthy(attr(e, b"databaseField").map(|v| {
-                        if v == "0" {
-                            "1".into()
-                        } else {
-                            "0".into()
-                        }
-                    })),
-            )),
-            b"fieldGroup" => {
-                if let Some(f) = c.fields.last_mut() {
-                    f.2 = true;
-                }
-            }
-            b"sharedItems" => in_shared = !empty,
-            k if in_shared => {
-                let v = match k {
-                    b"s" => Value::Text(Arc::from(attr(e, b"v").unwrap_or_default())),
-                    b"n" => Value::Number(attr(e, b"v")?.parse().ok()?),
-                    b"b" => Value::Bool(truthy(attr(e, b"v"))),
-                    b"m" => Value::Empty,
-                    b"e" => Value::Text(Arc::from(attr(e, b"v").unwrap_or_default())),
-                    b"d" => Value::Text(Arc::from(attr(e, b"v").unwrap_or_default())),
-                    _ => continue,
-                };
-                if let Some(f) = c.fields.last_mut() {
-                    f.1.push(v);
-                }
-            }
-            _ => {}
-        }
-    }
-    root.then_some(c)
-}
-
-/// The layout of a file's pivot, when every part of it is understood.
-fn spec_of(t: &TableDef, c: &CacheDef) -> Option<PivotSpec> {
-    let n = c.fields.len();
-    if c.fields.iter().any(|f| f.2) {
-        return None;
-    }
-    let axis = |xs: &[i64]| -> Option<Vec<u32>> {
-        xs.iter()
-            .filter(|&&x| x != -2)
-            .map(|&x| u32::try_from(x).ok().filter(|&x| (x as usize) < n))
-            .collect()
-    };
-    let rows = axis(&t.rows)?;
-    let cols = axis(&t.cols)?;
-    let mut values = Vec::new();
-    for (fld, sub, shown_as) in &t.data {
-        if *shown_as || *fld as usize >= n {
-            return None;
-        }
-        let agg = match sub {
-            None => PivotAgg::Sum,
-            Some(s) => PivotAgg::from_xlsx(s)?,
-        };
-        values.push(PivotValue { field: *fld, agg });
-    }
-    let mut filters = Vec::new();
-    for (fld, item) in &t.pages {
-        let f = *fld as usize;
-        let shared = &c.fields.get(f)?.1;
-        let items = &t.fields.get(f)?.items;
-        let text =
-            |x: Option<u32>| -> Option<String> { shared.get(x? as usize).map(vg_core::item_text) };
-        let data_items = items.iter().filter(|i| !i.2);
-        let hidden: Vec<String> = match item {
-            Some(i) => {
-                let keep = items.get(*i as usize).and_then(|it| text(it.0))?;
-                data_items
-                    .filter_map(|it| text(it.0))
-                    .filter(|s| *s != keep)
-                    .collect()
-            }
-            None => data_items
-                .filter(|it| it.1)
-                .filter_map(|it| text(it.0))
-                .collect(),
-        };
-        filters.push(PivotFilter {
-            field: *fld,
-            hidden,
-        });
-    }
-    Some(PivotSpec {
-        rows,
-        cols,
-        values,
-        filters,
-    })
-}
-
 fn rect_range(r: Rect) -> CellRange {
     CellRange {
         r0: u64::from(r.r0),
@@ -348,12 +132,13 @@ pub(crate) fn read_sheet_pivots(
     sheet_part: &str,
     sheet_name: &str,
     caches: &mut CacheMap,
+    formats: &Formats<'_>,
     cap: &mut u64,
 ) -> SheetPivots {
     let mut out = SheetPivots::default();
     let rels = pkg.rels(sheet_part).unwrap_or_default();
     for rel in rels.iter().filter(|r| r.is("pivotTable") && !r.external) {
-        match read_one(pkg, &rel.target, sheet_name, caches, cap) {
+        match read_one(pkg, &rel.target, sheet_name, caches, formats, cap) {
             Some(p) => out.pivots.push(Arc::new(p)),
             None => out.lost += 1,
         }
@@ -380,10 +165,11 @@ fn read_cache(
     pkg: &mut Package,
     part: &str,
     sheet_name: &str,
+    formats: &Formats<'_>,
     cap: &mut u64,
 ) -> Option<(Arc<FilePivotCache>, Arc<CacheFields>)> {
     let def = read_part(pkg, part, 16 << 20, cap)?;
-    let c = parse_cache(&def)?;
+    let c = parse_cache(&def, formats.date)?;
     if c.kind.as_deref() != Some("worksheet") || c.src_external {
         return None;
     }
@@ -439,6 +225,7 @@ fn read_one(
     part: &str,
     sheet_name: &str,
     caches: &mut CacheMap,
+    formats: &Formats<'_>,
     cap: &mut u64,
 ) -> Option<FilePivot> {
     let xml = read_part(pkg, part, 16 << 20, cap)?;
@@ -450,18 +237,19 @@ fn read_one(
     }
     let cache_part = rels.first()?.target.clone();
     if !caches.contains_key(&cache_part) {
-        let c = read_cache(pkg, &cache_part, sheet_name, cap);
+        let c = read_cache(pkg, &cache_part, sheet_name, formats, cap);
         caches.insert(cache_part.clone(), c);
     }
     let (cache, fields) = caches.get(&cache_part)?.clone()?;
     let location = rect_range(t.location?);
     let page_rows = if t.row_page_count > 0 {
-        (t.row_page_count + 1).min(location.r0 as u32)
+        let above = location.r0.min(u64::from(u32::MAX)) as u32;
+        t.row_page_count.saturating_add(1).min(above)
     } else {
         0
     };
-    let mut spec = spec_of(&t, &fields.0);
-    let names: Vec<String> = fields.0.fields.iter().map(|f| f.0.clone()).collect();
+    let mut spec = spec_of(&t, &fields.0, formats);
+    let names = fields.0.source_names();
     if let (Some(_), PivotSource::Range(r)) = (&spec, &cache.source) {
         if r.range.cols() as usize != names.len() {
             spec = None;
@@ -477,6 +265,8 @@ fn read_one(
             spec,
             fields: names,
         },
+        custom_style: t.custom_style,
+        num_fmts: formats.styles.custom_numfmts.clone(),
         cache,
     })
 }
@@ -543,12 +333,12 @@ pub(crate) fn edit_elements(xml: &[u8], edits: &[ElementEdit<'_>]) -> Option<Vec
 }
 
 /// Whether a range fits a worksheet (a source of a sheet split on save may not).
-fn fits(r: &CellRange) -> bool {
+pub(crate) fn fits(r: &CellRange) -> bool {
     r.r1 < vg_core::MAX_ROWS_XLSX && r.c1 < vg_core::MAX_COLS_XLSX
 }
 
 /// A1 text of a range.
-fn a1(r: &CellRange) -> String {
+pub(crate) fn a1(r: &CellRange) -> String {
     Rect {
         r0: r.r0.min(u64::from(u32::MAX)) as u32,
         c0: r.c0,
@@ -558,7 +348,7 @@ fn a1(r: &CellRange) -> String {
     .to_a1()
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut v = Vec::new();
     push_xml_attr(&mut v, s);
     String::from_utf8(v).unwrap_or_default()
@@ -579,16 +369,26 @@ pub(crate) struct PivotParts {
     pub failed: Vec<String>,
 }
 
+/// What the parts of new pivots take from the workbook being written.
+pub(crate) struct FormatIds<'a> {
+    /// The id a number format code has in the styles part.
+    pub id: &'a dyn Fn(&str) -> u32,
+    pub date: vg_core::DateSystem,
+}
+
 /// Builds the pivot parts: `sheets` gives, per worksheet part (number, first free relationship
-/// number), its pivots.
-pub(crate) fn build_pivots(sheets: &[(usize, usize, &[SheetPivot])]) -> PivotParts {
+/// number), its pivots; `ids` the workbook's number formats.
+pub(crate) fn build_pivots(
+    sheets: &[(usize, usize, &[SheetPivot])],
+    ids: &FormatIds<'_>,
+) -> PivotParts {
     let mut out = PivotParts::default();
     let mut cache_no: FxHashMap<*const FilePivotCache, usize> = FxHashMap::default();
     let mut table_no = 0usize;
     for (sheet, first_rid, pivots) in sheets {
         let mut rid = *first_rid;
         for p in pivots.iter() {
-            let Some((table, no)) = out.one(p, &mut cache_no) else {
+            let Some((table, no)) = out.one(p, &mut cache_no, ids) else {
                 out.failed.push(p.model.name.clone());
                 continue;
             };
@@ -631,6 +431,7 @@ impl PivotParts {
         &mut self,
         p: &SheetPivot,
         cache_no: &mut FxHashMap<*const FilePivotCache, usize>,
+        ids: &FormatIds<'_>,
     ) -> Option<(Vec<u8>, usize)> {
         match &p.file {
             Some(f) => {
@@ -654,10 +455,13 @@ impl PivotParts {
             None => {
                 let layout = p.layout.as_deref()?;
                 let no = self.caches + 1;
-                let def = new_cache(&p.model, layout)?.into_bytes();
-                let table = new_table(&p.model, layout, no)?.into_bytes();
+                let carry = p.carry.as_deref();
+                let def = new_cache(&p.model, layout, carry, ids)?.into_bytes();
+                let table = new_table(&p.model, layout, carry, no, ids.id)?.into_bytes();
                 self.caches = no;
-                self.push_cache(no, def, Some((Some("rId1".to_string()), empty_records())));
+                let records = (!carry.is_some_and(|c| c.no_records))
+                    .then(|| (Some("rId1".to_string()), empty_records()));
+                self.push_cache(no, def, records);
                 Some((table, no))
             }
         }
@@ -729,302 +533,6 @@ fn file_cache(f: &FilePivot, model: &Pivot) -> Option<Vec<u8>> {
     }
 }
 
-const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
-
-/// `<sharedItems>` of a field with items.
-fn shared_items(items: &[Value]) -> String {
-    let (mut text, mut num, mut blank, mut other, mut int) = (false, false, false, false, true);
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for v in items {
-        match v {
-            Value::Text(_) => text = true,
-            Value::Number(x) => {
-                num = true;
-                int &= x.fract() == 0.0;
-                lo = lo.min(*x);
-                hi = hi.max(*x);
-            }
-            Value::Empty => blank = true,
-            _ => other = true,
-        }
-    }
-    let mut a = String::new();
-    if !text && !other {
-        if !blank {
-            a.push_str(" containsSemiMixedTypes=\"0\"");
-        }
-        a.push_str(" containsString=\"0\"");
-    }
-    if [text, num, other].iter().filter(|x| **x).count() > 1 {
-        a.push_str(" containsMixedTypes=\"1\"");
-    }
-    if num {
-        a.push_str(" containsNumber=\"1\"");
-        if int {
-            a.push_str(" containsInteger=\"1\"");
-        }
-        let mut b = Vec::new();
-        push_number(&mut b, lo);
-        a.push_str(&format!(" minValue=\"{}\"", String::from_utf8_lossy(&b)));
-        b.clear();
-        push_number(&mut b, hi);
-        a.push_str(&format!(" maxValue=\"{}\"", String::from_utf8_lossy(&b)));
-    }
-    if blank {
-        a.push_str(" containsBlank=\"1\"");
-    }
-    let mut s = format!("<sharedItems{a} count=\"{}\">", items.len());
-    for v in items {
-        match v {
-            Value::Text(t) => s.push_str(&format!("<s v=\"{}\"/>", esc(t))),
-            Value::Number(x) => {
-                let mut b = Vec::new();
-                push_number(&mut b, *x);
-                s.push_str(&format!("<n v=\"{}\"/>", String::from_utf8_lossy(&b)));
-            }
-            Value::Bool(b) => s.push_str(&format!("<b v=\"{}\"/>", u8::from(*b))),
-            Value::Error(e) => s.push_str(&format!("<e v=\"{}\"/>", esc(e.as_str()))),
-            Value::Empty | Value::Array(_) => s.push_str("<m/>"),
-        }
-    }
-    s.push_str("</sharedItems>");
-    s
-}
-
-/// The cache definition of a new pivot (no records; refreshed when the file is opened).
-fn new_cache(model: &Pivot, layout: &PivotLayout) -> Option<String> {
-    let source = match &model.source {
-        PivotSource::Range(r) if !fits(&r.range) => return None,
-        PivotSource::Range(r) => format!(
-            "<worksheetSource ref=\"{}\" sheet=\"{}\"/>",
-            a1(&r.range),
-            esc(&r.sheet)
-        ),
-        PivotSource::Named(n) => format!("<worksheetSource name=\"{}\"/>", esc(n)),
-    };
-    let mut fields = String::new();
-    for (i, name) in model.fields.iter().enumerate() {
-        let items = match layout.items_of(i as u32) {
-            Some(it) => shared_items(&it.items),
-            None => "<sharedItems/>".to_string(),
-        };
-        fields.push_str(&format!(
-            "<cacheField name=\"{}\" numFmtId=\"0\">{items}</cacheField>",
-            esc(name)
-        ));
-    }
-    Some(format!(
-        "{XML_DECL}<pivotCacheDefinition xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_R}\" r:id=\"rId1\" refreshOnLoad=\"1\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\" recordCount=\"0\"><cacheSource type=\"worksheet\">{source}</cacheSource><cacheFields count=\"{}\">{fields}</cacheFields></pivotCacheDefinition>",
-        model.fields.len()
-    ))
-}
-
-/// `<i>` elements for a list of tuples: `r` repeats the leading items of the previous one,
-/// `data(j)` is the value field of line `j` (written when not 0).
-fn item_lines(tuples: &[Vec<u32>], data: &dyn Fn(usize) -> usize, out: &mut String) {
-    for (j, t) in tuples.iter().enumerate() {
-        let r = if j == 0 {
-            0
-        } else {
-            tuples[j - 1]
-                .iter()
-                .zip(t)
-                .take_while(|(a, b)| a == b)
-                .count()
-        };
-        let r = r.min(t.len().saturating_sub(1));
-        out.push_str("<i");
-        if r > 0 {
-            out.push_str(&format!(" r=\"{r}\""));
-        }
-        let k = data(j);
-        if k > 0 {
-            out.push_str(&format!(" i=\"{k}\""));
-        }
-        out.push('>');
-        for x in &t[r..] {
-            if *x == 0 {
-                out.push_str("<x/>");
-            } else {
-                out.push_str(&format!("<x v=\"{x}\"/>"));
-            }
-        }
-        out.push_str("</i>");
-    }
-}
-
-/// The table definition of a new pivot, in tabular form without subtotals (the layout of
-/// the cells written into the sheet).
-fn new_table(model: &Pivot, layout: &PivotLayout, cache_id: usize) -> Option<String> {
-    let spec = model.spec.as_ref()?;
-    if !fits(&model.location) {
-        return None;
-    }
-    let nv = spec.values.len();
-    let nc = spec.cols.len();
-    let mut s = String::with_capacity(4096);
-    s.push_str(XML_DECL);
-    s.push_str(&format!(
-        "<pivotTableDefinition xmlns=\"{NS_MAIN}\" name=\"{}\" cacheId=\"{cache_id}\" applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" dataCaption=\"Values\" updatedVersion=\"6\" minRefreshableVersion=\"3\" useAutoFormatting=\"1\" itemPrintTitles=\"1\" createdVersion=\"6\" indent=\"0\" compact=\"0\" compactData=\"0\" outline=\"1\" outlineData=\"1\" multipleFieldFilters=\"0\">",
-        esc(&model.name)
-    ));
-    let first_header = if nc == 0 && nv > 1 { 0 } else { 1 };
-    s.push_str(&format!(
-        "<location ref=\"{}\" firstHeaderRow=\"{first_header}\" firstDataRow=\"{}\" firstDataCol=\"{}\"",
-        a1(&model.location),
-        layout.header_rows,
-        layout.label_cols
-    ));
-    if !spec.filters.is_empty() {
-        s.push_str(&format!(
-            " rowPageCount=\"{}\" colPageCount=\"1\"",
-            spec.filters.len()
-        ));
-    }
-    s.push_str("/>");
-    // Fields.
-    s.push_str(&format!("<pivotFields count=\"{}\">", model.fields.len()));
-    for i in 0..model.fields.len() as u32 {
-        let axis = if spec.rows.contains(&i) {
-            Some("axisRow")
-        } else if spec.cols.contains(&i) {
-            Some("axisCol")
-        } else if spec.filters.iter().any(|f| f.field == i) {
-            Some("axisPage")
-        } else {
-            None
-        };
-        s.push_str("<pivotField");
-        if let Some(a) = axis {
-            s.push_str(&format!(" axis=\"{a}\""));
-        }
-        if spec.values.iter().any(|v| v.field == i) {
-            s.push_str(" dataField=\"1\"");
-        }
-        let items = layout.items_of(i).filter(|_| axis.is_some());
-        if items.is_some_and(|it| it.hidden.iter().filter(|h| **h).count() > 0) {
-            s.push_str(" multipleItemSelectionAllowed=\"1\"");
-        }
-        s.push_str(" compact=\"0\" outline=\"0\" showAll=\"0\" defaultSubtotal=\"0\"");
-        match items {
-            Some(it) => {
-                s.push_str(&format!("><items count=\"{}\">", it.items.len()));
-                for (k, h) in it.hidden.iter().enumerate() {
-                    if *h {
-                        s.push_str(&format!("<item h=\"1\" x=\"{k}\"/>"));
-                    } else {
-                        s.push_str(&format!("<item x=\"{k}\"/>"));
-                    }
-                }
-                s.push_str("</items></pivotField>");
-            }
-            None => s.push_str("/>"),
-        }
-    }
-    s.push_str("</pivotFields>");
-    // Rows.
-    if !spec.rows.is_empty() {
-        s.push_str(&format!("<rowFields count=\"{}\">", spec.rows.len()));
-        for f in &spec.rows {
-            s.push_str(&format!("<field x=\"{f}\"/>"));
-        }
-        s.push_str("</rowFields>");
-        s.push_str(&format!(
-            "<rowItems count=\"{}\">",
-            layout.row_tuples.len() + 1
-        ));
-        item_lines(&layout.row_tuples, &|_| 0, &mut s);
-        s.push_str("<i t=\"grand\"><x/></i></rowItems>");
-    } else {
-        s.push_str("<rowItems count=\"1\"><i/></rowItems>");
-    }
-    // Columns (the values are an extra, innermost column field when there are several).
-    let mut col_fields: Vec<i64> = spec.cols.iter().map(|&c| i64::from(c)).collect();
-    if nv > 1 {
-        col_fields.push(-2);
-    }
-    if !col_fields.is_empty() {
-        s.push_str(&format!("<colFields count=\"{}\">", col_fields.len()));
-        for f in &col_fields {
-            s.push_str(&format!("<field x=\"{f}\"/>"));
-        }
-        s.push_str("</colFields>");
-    }
-    let mut cols = String::new();
-    let n = if nv > 1 {
-        let all: Vec<Vec<u32>> = layout
-            .col_tuples
-            .iter()
-            .flat_map(|t| {
-                (0..nv as u32).map(move |k| {
-                    let mut tk = t.clone();
-                    tk.push(k);
-                    tk
-                })
-            })
-            .collect();
-        item_lines(&all, &|j| j % nv, &mut cols);
-        let mut m = all.len();
-        if nc > 0 {
-            for k in 0..nv {
-                m += 1;
-                if k == 0 {
-                    cols.push_str("<i t=\"grand\"><x/></i>");
-                } else {
-                    cols.push_str(&format!("<i t=\"grand\" i=\"{k}\"><x v=\"{k}\"/></i>"));
-                }
-            }
-        }
-        m
-    } else if nc > 0 {
-        item_lines(&layout.col_tuples, &|_| 0, &mut cols);
-        let mut m = layout.col_tuples.len();
-        if nv == 1 {
-            cols.push_str("<i t=\"grand\"><x/></i>");
-            m += 1;
-        }
-        m
-    } else {
-        cols.push_str("<i/>");
-        1
-    };
-    s.push_str(&format!("<colItems count=\"{n}\">{cols}</colItems>"));
-    // Filters.
-    if !spec.filters.is_empty() {
-        s.push_str(&format!("<pageFields count=\"{}\">", spec.filters.len()));
-        for f in &spec.filters {
-            s.push_str(&format!("<pageField fld=\"{}\" hier=\"-1\"", f.field));
-            if let Some(it) = layout.items_of(f.field) {
-                let shown: Vec<usize> = (0..it.hidden.len()).filter(|&k| !it.hidden[k]).collect();
-                if shown.len() == 1 && it.hidden.len() > 1 {
-                    s.push_str(&format!(" item=\"{}\"", shown[0]));
-                }
-            }
-            s.push_str("/>");
-        }
-        s.push_str("</pageFields>");
-    }
-    if nv > 0 {
-        s.push_str(&format!("<dataFields count=\"{nv}\">"));
-        for v in &spec.values {
-            let name = model.fields.get(v.field as usize)?;
-            s.push_str(&format!(
-                "<dataField name=\"{}\" fld=\"{}\"",
-                esc(&v.agg.caption(name)),
-                v.field
-            ));
-            if v.agg != PivotAgg::Sum {
-                s.push_str(&format!(" subtotal=\"{}\"", v.agg.xlsx()));
-            }
-            s.push_str(" baseField=\"0\" baseItem=\"0\"/>");
-        }
-        s.push_str("</dataFields>");
-    }
-    s.push_str("<pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"0\" showColStripes=\"0\" showLastColumn=\"1\"/>");
-    s.push_str("</pivotTableDefinition>");
-    Some(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,31 +553,5 @@ mod tests {
             r#"<a xmlns:r="x" k="2" n="&lt;"><b ref="C3"/><b ref="B2"></b><c>t &amp; u</c></a>"#
         );
         assert!(edit_elements(b"<a><b></a>", &[]).is_none());
-    }
-
-    #[test]
-    fn shared_items_describe_their_types() {
-        let n = |x: f64| Value::Number(x);
-        let s = shared_items(&[n(1.0), n(3.5)]);
-        assert!(s.starts_with("<sharedItems containsSemiMixedTypes=\"0\" containsString=\"0\" containsNumber=\"1\" minValue=\"1\" maxValue=\"3.5\" count=\"2\">"), "{s}");
-        let s = shared_items(&[n(1.0), Value::Text("a".into()), Value::Empty]);
-        assert!(
-            s.starts_with("<sharedItems containsMixedTypes=\"1\" containsNumber=\"1\" containsInteger=\"1\" minValue=\"1\" maxValue=\"1\" containsBlank=\"1\" count=\"3\"><n v=\"1\"/><s v=\"a\"/><m/>"),
-            "{s}"
-        );
-        assert_eq!(
-            shared_items(&[Value::Text("x\"y".into())]),
-            "<sharedItems count=\"1\"><s v=\"x&quot;y\"/></sharedItems>"
-        );
-    }
-
-    #[test]
-    fn item_lines_repeat_leading_items() {
-        let mut s = String::new();
-        item_lines(&[vec![0, 0], vec![0, 1], vec![1, 0]], &|_| 0, &mut s);
-        assert_eq!(
-            s,
-            "<i><x/><x/></i><i r=\"1\"><x v=\"1\"/></i><i><x v=\"1\"/><x/></i>"
-        );
     }
 }

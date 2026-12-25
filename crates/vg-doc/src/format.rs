@@ -156,7 +156,7 @@ pub struct StyleChange {
 }
 
 impl StyleChange {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.cells.is_empty()
             && self.cols.is_empty()
             && self.rows.is_empty()
