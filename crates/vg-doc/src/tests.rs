@@ -1389,6 +1389,53 @@ fn stopped_short_source_ends_loading_but_refuses_to_save() {
 
 /// A dynamic-array anchor is written as an array formula over its spill extent; the other
 /// spill cells carry values only.
+/// The header cells of a table on a CSV stay the text they are; its other numbers are numbers.
+#[test]
+fn a_table_on_a_csv_keeps_its_header_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("t.csv");
+    std::fs::write(&csv, "1,\"2,020\"\n2,\"3,000\"\n3,7\n").unwrap();
+    let notify: Arc<dyn Notifier> = Arc::new(vg_core::NoopNotifier);
+    let mut doc = Document::open(&csv, notify).unwrap();
+    let col = |s: &str| vg_core::ListColumn {
+        name: s.into(),
+        ..Default::default()
+    };
+    doc.tables.push(vg_core::ListObject {
+        name: "T".into(),
+        sheet: S0,
+        range: CellRange {
+            r0: 0,
+            c0: 0,
+            r1: 2,
+            c1: 1,
+        },
+        header_rows: 1,
+        totals_rows: 0,
+        columns: vec![col("1"), col("2,020")],
+        auto_filter: true,
+        filter: Default::default(),
+        style: None,
+        removed_columns: Vec::new(),
+        dxfs: Default::default(),
+    });
+    let out = dir.path().join("t.xlsx");
+    doc.save(&out, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    // Saved, and showing the saved file.
+    let t = Instant::now();
+    while doc.kind != SourceKind::Xlsx || !doc.grid(S0).shape().rows_exact {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(2));
+        doc.poll();
+    }
+    let names: Vec<&str> = doc.tables[0].columns.iter().map(|c| &*c.name).collect();
+    assert_eq!(names, ["1", "2,020"]);
+    let data = doc.shared.sheet(S0).unwrap().data();
+    assert_eq!(data.value(0, 1), Value::Text("2,020".into()));
+    assert_eq!(data.value(1, 1), Value::Number(3000.0));
+    assert_eq!(data.value(2, 0), Value::Number(3.0));
+}
+
 #[test]
 fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
     use vg_core::{OutCell, SheetFeed};
@@ -1444,6 +1491,8 @@ fn save_feed_marks_spill_anchors_as_dynamic_arrays() {
             sheet: S0,
             sheet_names: vec!["s".into()],
         },
+        numbers: None,
+        header_shift: None,
     };
     let mut seen: Vec<(u64, u32, bool, Option<vg_core::ArrayFormula>)> = Vec::new();
     feed.for_each_row(&Cancel::new(), &mut |r, cells: &[OutCell<'_>]| {

@@ -47,7 +47,8 @@ added), `charts_types_a` to `_c` (its three charts changed to other types), `piv
 and one of its pivots was refreshed, a new pivot on a new sheet and a filtered one on an existing
 sheet: openpyxl must read every pivot with its location and source range, LibreOffice must recalculate
 the expected values, and its re-save, and vastgrid's re-save of that, must keep all of them), `sheets` (12 sheets whose
-names need quoting), `wide` (all 16,384 columns), `tall` (1,048,576 rows; `--big`), `zip64_resave`
+names need quoting), `csv_numbers` (a CSV with a header row: its numbers in every notation are numeric
+cells with their number format, digits that would be lost stay text, formulas follow their cells), `wide` (all 16,384 columns), `tall` (1,048,576 rows; `--big`), `zip64_resave`
 (the repo's ZIP64 fixture, loaded and re-saved).
 
 ZIP64: vastgrid only writes ZIP64 records past 4 GiB / 65,535 entries, which is not cheap to generate;

@@ -159,6 +159,19 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Save As XLSX of a CSV writes its numbers as numbers. They were written as text, so in Excel `SUM`
+  over them was 0, and charts of the reopened document dropped to zero. Every cell the grid reads as a
+  number is now a numeric cell with a number format that shows it as the CSV wrote it (thousands
+  separators, decimals, percent, currency, brackets, signs, exponents). What would lose digits stays
+  text: leading zeros (`00123`), more than 15 significant digits (card numbers, long ids), exponents
+  Excel would rewrite (`12E3`); so do dates, cells formatted as Text and cells entered as text. Only
+  spaces around a number and a lower-case `e` are not kept. Such saves are also faster and use less memory.
+- Formulas, charts and pivot tables on an open CSV read the same cells as numbers, so results do not
+  change when the document is saved as XLSX: `SUM` over a CSV column was 0. Numbers whose digits would
+  not survive (`00123`) are text to them too. A number format given to a number of a CSV now shows in the
+  grid.
+- Saving a CSV that has a header row as XLSX moves the references of formulas and defined names down with
+  the cells: `=SUM(B1:B3)` was saved unchanged and read the header and the wrong rows.
 - Charts on a CSV plot its numbers: cells that read as numbers (as the grid shows them) were
   plotted as zero.
 - A press on a chart, a window or a menu no longer reaches the cells under it (it changed the

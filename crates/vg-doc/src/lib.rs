@@ -36,6 +36,7 @@ pub use charts::{ChartReader, DocChart};
 mod pivots;
 pub use pivots::{DocPivot, PivotTarget};
 mod links;
+mod numbers;
 pub use links::{
     is_network_path, is_network_target, resolve_link_path, LinkCounter, LinkInfo, LinkRefresh,
     LinkStatus, LinkUpdatePlan, LinkUpdateReport, LINK_MEMORY_BUDGET, MAX_LINK_CELLS,
@@ -483,6 +484,7 @@ impl Document {
                 backend,
                 styles: RwLock::new(opened.styles.clone()),
                 sys: RwLock::new(opened.props.date_system),
+                csv: matches!(opened.kind, SourceKind::Csv { .. }).into(),
                 events: Mutex::new(Vec::new()),
                 notify,
                 recalc_wanted: std::sync::atomic::AtomicBool::new(false),
@@ -2319,6 +2321,10 @@ impl Document {
         }
         self.meta = opened.sheets.into_iter().map(|(m, _)| m).collect();
         self.kind = opened.kind;
+        self.shared.csv.store(
+            matches!(self.kind, SourceKind::Csv { .. }),
+            std::sync::atomic::Ordering::Release,
+        );
         self.props = opened.props;
         self.names = opened.names;
         self.shared.set_range_names(&self.names);
@@ -2916,6 +2922,32 @@ fn save_job(
         }
         _ => defined,
     };
+    // A CSV holds text only: what it reads as numbers is written as numbers.
+    let numbers = (matches!(format, SaveFormat::Xlsx) && shared.is_csv()).then(|| {
+        let builtin = |code: &str| (0..164).find(|&id| backend.builtin_code(id) == Some(code));
+        numbers::NumberStyles::install(&mut out_styles.styles, &builtin)
+    });
+    // A header row moves the cells of its sheet down: references follow them.
+    let with_headers: Vec<SheetId> = parts
+        .iter()
+        .filter(|p| p.1.src.info().has_header)
+        .map(|p| p.0)
+        .collect();
+    let header_shift =
+        (matches!(format, SaveFormat::Xlsx) && !with_headers.is_empty()).then(|| {
+            Arc::new(feed::HeaderShift {
+                sheets: with_headers,
+                names: names.to_vec(),
+            })
+        });
+    let shifted_names: Vec<DefinedName>;
+    let defined = match &header_shift {
+        Some(s) if !defined.is_empty() => {
+            shifted_names = s.defined_names(defined);
+            &shifted_names[..]
+        }
+        _ => defined,
+    };
     let any_blocks = parts.iter().any(|p| !p.3.is_empty());
     let provider = any_blocks.then(|| shared.provider());
     let total: u64 = parts
@@ -2947,6 +2979,7 @@ fn save_job(
                     sheets: p.sheets.clone(),
                     names: p.names.clone(),
                     sys: p.sys,
+                    csv: p.csv,
                 }),
                 styles: Some(&out_styles),
                 backend,
@@ -2959,6 +2992,18 @@ fn save_job(
                     sheet: id,
                     sheet_names: names.to_vec(),
                 },
+                numbers: numbers.clone().map(|styles| feed::CsvNumbers {
+                    styles,
+                    keep_text: tables
+                        .iter()
+                        .filter(|t| t.sheet == id && t.header_rows > 0)
+                        .map(|t| CellRange {
+                            r1: t.range.r0,
+                            ..t.range
+                        })
+                        .collect(),
+                }),
+                header_shift: header_shift.clone(),
             }
         })
         .collect();

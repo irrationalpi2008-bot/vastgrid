@@ -1120,6 +1120,12 @@ impl LogicalTable {
     /// [`TableSource::style`] given `src_rows()` (see [`Self::src_cell_in`]): what the user
     /// formatted first, then the source cell's own format. The source's whole-column and
     /// whole-row defaults are not consulted (see [`Self::style_with`]).
+    /// Whether logical cell (`r`, `c`) shows something else than its source cell: an edit or a
+    /// derived value.
+    pub fn is_overlaid(&self, r: Row, c: Col) -> bool {
+        self.has_cell_edits() && self.cell_raw(r, c).is_some()
+    }
+
     pub fn style_in(&self, src_rows: u64, row: Row, col: Col) -> StyleId {
         self.style_with(src_rows, row, col, None)
     }

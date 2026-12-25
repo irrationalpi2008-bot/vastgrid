@@ -249,6 +249,11 @@ impl Sheet {
                                     Self::push_cell(out, s, f, None, &styles, style, &mut pal);
                                     continue;
                                 }
+                                // A number of a CSV takes the format the user gave its cell.
+                                Raw::Text(s) if doc.is_csv() => {
+                                    crate::numbers::cell_number(&data, r, c, s)
+                                        .map_or_else(|| raw.to_value(), |n| Value::Number(n.0))
+                                }
                                 other => other.to_value(),
                             };
                             let (text, mut f, color) = display(&v, code.as_deref(), &*backend, sys);

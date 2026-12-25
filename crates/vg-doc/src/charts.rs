@@ -202,7 +202,8 @@ pub struct ChartReader {
     /// Per sheet, its sort or filter when it has one.
     views: Vec<Option<ReaderView>>,
     provider: Option<Provider>,
-    /// The sheets are a CSV's: their text cells that read as numbers are numbers to a pivot.
+    /// The sheets are a CSV's: their text cells that read as numbers are numbers to charts and
+    /// pivots (see `crate::numbers`).
     pub(crate) coerce_text: bool,
 }
 
@@ -310,13 +311,6 @@ impl ChartReader {
 }
 
 impl ChartValues for ChartReader {
-    fn text_number(&self, t: &str) -> Option<f64> {
-        if !self.coerce_text {
-            return None;
-        }
-        vg_query::parse_num(t)
-    }
-
     fn len(&self, r: &ChartRef) -> Option<u64> {
         let (_, g) = self.clip(r)?;
         if g.r1 < g.r0 || g.c1 < g.c0 {
@@ -370,7 +364,19 @@ impl ChartValues for ChartReader {
                                 .unwrap_or(Value::Empty);
                             f(index(row, col), &Raw::from(&v));
                         }
-                        _ => f(index(row, col), raw),
+                        _ => {
+                            // As in the XLSX the CSV is saved as.
+                            let number = match raw {
+                                Raw::Text(t) if self.coerce_text => {
+                                    crate::numbers::cell_number(data, row, col, t)
+                                }
+                                _ => None,
+                            };
+                            match number {
+                                Some((n, _)) => f(index(row, col), &Raw::Number(n)),
+                                None => f(index(row, col), raw),
+                            }
+                        }
                     }
                 }
             })?;
@@ -659,7 +665,7 @@ impl Document {
         let csv = matches!(self.kind, crate::SourceKind::Csv { .. });
         let raw = |v: &Value| -> Raw<'static> {
             match v {
-                Value::Text(t) if csv && vg_query::parse_num(t).is_some() => Raw::Number(0.0),
+                Value::Text(t) if csv && crate::numbers::number(t).is_some() => Raw::Number(0.0),
                 Value::Number(x) => Raw::Number(*x),
                 Value::Text(t) => Raw::Text(t.to_string().into()),
                 _ => Raw::Empty,

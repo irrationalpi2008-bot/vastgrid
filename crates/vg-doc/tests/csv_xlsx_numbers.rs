@@ -1,0 +1,461 @@
+//! Save As XLSX of a CSV: what the CSV reads as numbers is written as numbers that look the
+//! same, everything whose digits would change stays text, and the document behaves the same
+//! before the save, after it (it then shows the saved file) and in a fresh open of the file.
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use vg_core::{
+    Cancel, CellRange, CellWindow, ChartKind, ChartRef, ChartValues, CmpOp, NoopNotifier, PivotAgg,
+    PivotSource, PivotSpec, PivotValue, Pred, Raw, SheetId, SortKey, SortKind, Value,
+};
+use vg_doc::{DocEvent, Document, JobId, JobResult, PivotTarget, SaveFormat, SaveScope};
+
+const S0: SheetId = SheetId(0);
+
+fn wait(doc: &mut Document, what: &str, mut ready: impl FnMut(&mut Document) -> bool) {
+    let start = Instant::now();
+    while !ready(doc) {
+        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn settle(doc: &mut Document) {
+    wait(doc, "loading", |d| {
+        d.poll();
+        (0..d.sheets().len() as u32).all(|i| d.grid(SheetId(i)).shape().rows_exact)
+            && d.source_formulas_ready()
+            && !d.is_recalculating()
+    });
+}
+
+fn open(p: &Path) -> Document {
+    let mut doc = Document::open(p, Arc::new(NoopNotifier)).unwrap();
+    settle(&mut doc);
+    doc
+}
+
+fn open_csv(dir: &Path, text: &str) -> Document {
+    let p = dir.join("data.csv");
+    std::fs::write(&p, text).unwrap();
+    open(&p)
+}
+
+fn wait_job(doc: &mut Document, id: JobId) {
+    let mut result = None;
+    wait(doc, "job", |d| {
+        for e in d.poll() {
+            if let DocEvent::JobDone { id: i, result: r } = e {
+                if i == id {
+                    result = Some(r);
+                }
+            }
+        }
+        result.is_some()
+    });
+    assert!(
+        !matches!(result, Some(JobResult::Failed(_) | JobResult::Cancelled)),
+        "{result:?}"
+    );
+}
+
+fn save(doc: &mut Document, dir: &Path) -> PathBuf {
+    let out = dir.join("out.xlsx");
+    let id = doc.save(&out, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    wait_job(doc, id);
+    settle(doc);
+    out
+}
+
+fn range(r0: u64, c0: u32, r1: u64, c1: u32) -> CellRange {
+    CellRange { r0, c0, r1, c1 }
+}
+
+/// What the grid shows in a block.
+fn shown(doc: &Document, sheet: u32, g: CellRange) -> Vec<Vec<String>> {
+    let (rows, cols) = (g.r0..g.r1 + 1, g.c0..g.c1 + 1);
+    let mut w = CellWindow::new(rows.clone(), cols.clone());
+    doc.grid(SheetId(sheet))
+        .fetch(rows.clone(), cols.clone(), &mut w);
+    rows.map(|r| {
+        cols.clone()
+            .map(|c| w.get(r, c).map(|x| x.0.to_string()).unwrap_or_default())
+            .collect()
+    })
+    .collect()
+}
+
+fn col(doc: &Document, c: u32, r0: u64, r1: u64) -> Vec<String> {
+    shown(doc, 0, range(r0, c, r1, c)).concat()
+}
+
+fn part(path: &Path, name: &str) -> String {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut s = String::new();
+    let mut f = z.by_name(name).unwrap_or_else(|_| panic!("no part {name}"));
+    std::io::Read::read_to_string(&mut f, &mut s).unwrap();
+    s
+}
+
+/// The `<c>` element of cell `at` (`B2`) without its address and style.
+fn cell_xml(sheet: &str, at: &str) -> String {
+    let i = sheet
+        .find(&format!("<c r=\"{at}\""))
+        .unwrap_or_else(|| panic!("no {at}"));
+    let c = &sheet[i..i + sheet[i..].find("</c>").unwrap()];
+    let (tag, body) = c.split_once('>').unwrap();
+    let t = tag.find(" t=").map_or("", |i| &tag[i..]);
+    format!("{t}>{body}")
+}
+
+/// What a chart plots of `c0:c0` rows `r0..=r1`.
+fn plotted(doc: &Document, c: u32, r0: u64, r1: u64) -> Vec<Option<f64>> {
+    let reader = doc.chart_reader();
+    let r = ChartRef {
+        sheet: doc.sheets()[0].name.clone(),
+        range: range(r0, c, r1, c),
+    };
+    let mut out = Vec::new();
+    reader
+        .read(&r, &Cancel::new(), &mut |_, v| {
+            out.push(match v {
+                Raw::Number(n) => Some(*n),
+                Raw::Text(t) => reader.text_number(t),
+                _ => None,
+            })
+        })
+        .unwrap();
+    out
+}
+
+#[test]
+fn the_reported_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(dir.path(), "k,v\na,5\nb,7\nc,9\n");
+    assert_eq!(doc.grid(S0).shape().rows, 3, "a header row and three rows");
+    doc.set_cell(S0, 0, 3, "=SUM(B1:B3)").unwrap();
+    doc.set_cell(S0, 1, 3, "=SUM(B:B)").unwrap();
+    doc.set_cell(S0, 2, 3, "=B1+$B$2").unwrap();
+    settle(&mut doc);
+    assert_eq!(col(&doc, 3, 0, 2), ["21", "21", "12"]);
+    let out = save(&mut doc, dir.path());
+
+    let xml = part(&out, "xl/worksheets/sheet1.xml");
+    assert_eq!(cell_xml(&xml, "B1"), " t=\"s\"><v>1</v>", "header");
+    for (at, v) in [("B2", 5), ("B3", 7), ("B4", 9)] {
+        assert_eq!(cell_xml(&xml, at), format!("><v>{v}</v>"));
+    }
+    // The rows moved down below the header, and the references with them.
+    assert_eq!(cell_xml(&xml, "D2"), "><f>SUM(B2:B4)</f><v>21</v>");
+    assert_eq!(cell_xml(&xml, "D3"), "><f>SUM(B:B)</f><v>21</v>");
+    assert_eq!(cell_xml(&xml, "D4"), "><f>B2+$B$3</f><v>12</v>");
+
+    // Both documents still calculate the same.
+    for mut d in [doc, open(&out)] {
+        assert_eq!(col(&d, 3, 1, 3), ["21", "21", "12"]);
+        d.set_cell(S0, 1, 1, "6").unwrap();
+        settle(&mut d);
+        assert_eq!(col(&d, 3, 1, 3), ["22", "22", "13"]);
+    }
+}
+
+#[test]
+fn every_way_of_writing_a_number_looks_the_same_afterwards() {
+    let numbers = [
+        "5",
+        "-5",
+        "0",
+        "3.25",
+        "5.10",
+        "0.0",
+        "-0.00",
+        ".5",
+        "+5",
+        "\"1,234\"",
+        "\"-1,234.50\"",
+        "12%",
+        "12.50%",
+        "$5",
+        "\"$1,234.50\"",
+        "-$3.00",
+        "(5)",
+        "\"($1,234)\"",
+        "1.5E+10",
+        "1E5",
+        "123456789012",
+        "123456789012345",
+        "3.24159265358979",
+    ];
+    let texts = [
+        "00123",
+        "-007",
+        "4111111111111111",
+        "12345678901234567890",
+        "0.12345678901234567",
+        "12E3",
+        "1E400",
+        "2024-01-31",
+        "1/2",
+        "12:30",
+        "TRUE",
+        "abc",
+        "\"1,23\"",
+        "=1+1",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let rows: Vec<String> = numbers
+        .iter()
+        .chain(&texts)
+        .map(|s| format!("x,{s}\n"))
+        .collect();
+    let mut doc = open_csv(dir.path(), &rows.concat());
+    let last = rows.len() as u64 - 1;
+    assert_eq!(doc.grid(S0).shape().rows, last + 1, "no header row");
+    let before = col(&doc, 1, 0, last);
+    let want: Vec<&str> = numbers
+        .iter()
+        .chain(&texts)
+        .map(|s| s.trim_matches('"'))
+        .collect();
+    assert_eq!(before, want);
+    for r in 0..=last {
+        let f = format!("=ISNUMBER(B{})", r + 1);
+        doc.set_cell(S0, r, 2, &f).unwrap();
+    }
+    settle(&mut doc);
+    let is_number: Vec<String> = (0..=last)
+        .map(|r| {
+            if (r as usize) < numbers.len() {
+                "TRUE"
+            } else {
+                "FALSE"
+            }
+            .to_string()
+        })
+        .collect();
+    assert_eq!(col(&doc, 2, 0, last), is_number);
+    let chart = plotted(&doc, 1, 0, numbers.len() as u64 - 1);
+
+    let out = save(&mut doc, dir.path());
+    let xml = part(&out, "xl/worksheets/sheet1.xml");
+    for r in 0..=last {
+        let c = cell_xml(&xml, &format!("B{}", r + 1));
+        let text = r as usize >= numbers.len();
+        assert_eq!(c.starts_with(" t=\"s\""), text, "{}: {c}", want[r as usize]);
+    }
+    // Only the number formats in use are written.
+    let formats = part(&out, "xl/styles.xml").matches("<numFmt ").count();
+    assert!((5..25).contains(&formats), "{formats} number formats");
+    for mut d in [doc, open(&out)] {
+        assert_eq!(col(&d, 1, 0, last), want);
+        assert_eq!(plotted(&d, 1, 0, numbers.len() as u64 - 1), chart);
+        // Calculated again from the cells of the file.
+        for r in 0..=last {
+            d.set_cell(S0, r, 3, &format!("=ISNUMBER(B{})", r + 1))
+                .unwrap();
+        }
+        settle(&mut d);
+        assert_eq!(col(&d, 3, 0, last), is_number);
+    }
+}
+
+#[test]
+fn text_cells_and_formats_of_the_user_win() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(dir.path(), "x,1\nx,2\nx,3\nx,4\nx,5.10\n");
+    doc.set_cell(S0, 0, 3, "=SUM(B1:B5)").unwrap();
+    doc.set_cell(S0, 0, 2, "=SUM(A:A)").unwrap();
+    settle(&mut doc);
+    assert_eq!(col(&doc, 3, 0, 0), ["15.1"]);
+    // Entered as text, formatted as text, given a number format, and bold.
+    doc.set_cell(S0, 0, 1, "'1").unwrap();
+    doc.set_numfmt(S0, range(1, 1, 1, 1), "@").unwrap();
+    doc.set_numfmt(S0, range(2, 1, 2, 1), "0.00").unwrap();
+    let bold = vg_doc::StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    doc.set_style(S0, range(3, 1, 4, 1), &bold).unwrap();
+    settle(&mut doc);
+    let bars = [None, None, Some(3.0), Some(4.0), Some(5.1)];
+    assert_eq!(plotted(&doc, 1, 0, 4), bars);
+    let sum = ["12.1"];
+    assert_eq!(col(&doc, 3, 0, 0), sum, "the formula left the texts out");
+    let looks = ["1", "2", "3.00", "4", "5.10"];
+    assert_eq!(col(&doc, 1, 0, 4), looks);
+
+    let out = save(&mut doc, dir.path());
+    let xml = part(&out, "xl/worksheets/sheet1.xml");
+    let text: Vec<bool> = (1..=5)
+        .map(|r| cell_xml(&xml, &format!("B{r}")).starts_with(" t=\"s\""))
+        .collect();
+    assert_eq!(text, [true, true, false, false, false]);
+    let styles = part(&out, "xl/styles.xml");
+    assert!(styles.contains("numFmtId=\"49\""), "{styles}");
+    for d in [&doc, &open(&out)] {
+        assert_eq!(col(d, 1, 0, 4), looks);
+        assert_eq!(col(d, 3, 0, 0), sum);
+        assert_eq!(plotted(d, 1, 0, 4), bars);
+        let mut w = CellWindow::new(4..5, 1..2);
+        d.grid(S0).fetch(4..5, 1..2, &mut w);
+        assert!(w
+            .get(4, 1)
+            .unwrap()
+            .1
+            .flags
+            .contains(vg_core::CellFlags::BOLD));
+    }
+}
+
+#[test]
+fn a_column_formatted_as_text_is_text_to_formulas() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(dir.path(), "x,1\nx,2\n");
+    doc.set_cell(S0, 0, 2, "=SUM(B1:B2)").unwrap();
+    settle(&mut doc);
+    assert_eq!(col(&doc, 2, 0, 0), ["3"]);
+    doc.set_numfmt(S0, range(0, 1, 1_048_575, 1), "@").unwrap();
+    settle(&mut doc);
+    assert_eq!(col(&doc, 2, 0, 0), ["0"]);
+    assert!(doc.undo());
+    settle(&mut doc);
+    assert_eq!(col(&doc, 2, 0, 0), ["3"]);
+    doc.set_numfmt(S0, range(0, 1, 1_048_575, 1), "@").unwrap();
+    settle(&mut doc);
+    let out = save(&mut doc, dir.path());
+    let xml = part(&out, "xl/worksheets/sheet1.xml");
+    assert!(cell_xml(&xml, "B1").starts_with(" t=\"s\""));
+    assert_eq!(col(&open(&out), 2, 0, 0), ["0"]);
+}
+
+#[test]
+fn charts_sort_and_filter_before_and_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(
+        dir.path(),
+        "a,\"1,000\"\nb,5%\nc,$20\nd,007\ne,n/a\nf,-3.50\n",
+    );
+    doc.insert_chart(S0, ChartKind::Column, range(0, 0, 5, 1))
+        .unwrap();
+    let vals = [Some(1000.0), Some(0.05), Some(20.0), None, None, Some(-3.5)];
+    let check = |d: &mut Document| {
+        let c = d.charts()[0].chart.series[0].val.clone().unwrap();
+        assert_eq!(c.range.unwrap().range, range(0, 1, 5, 1));
+        assert_eq!(plotted(d, 1, 0, 5), vals);
+        let id = d.sort(
+            S0,
+            vec![SortKey {
+                col: 1,
+                descending: false,
+                kind: SortKind::Auto,
+            }],
+        );
+        wait_job(d, id);
+        assert_eq!(col(d, 0, 0, 5), ["f", "b", "d", "c", "a", "e"]);
+        d.clear_view(S0);
+        let id = d.filter(S0, Pred::Cmp(1, CmpOp::Gt, Value::Number(6.0)));
+        wait_job(d, id);
+        assert_eq!(col(d, 0, 0, 2), ["a", "c", "d"]);
+        d.clear_view(S0);
+    };
+    check(&mut doc);
+    let out = save(&mut doc, dir.path());
+    check(&mut doc);
+    check(&mut open(&out));
+}
+
+#[test]
+fn an_exported_view_and_a_split_save_hold_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let text: String = (0..11)
+        .map(|i| format!("{i},\"{i},500.00\",0{i}\n"))
+        .collect();
+    let mut doc = open_csv(dir.path(), &format!("id,amount,zip\n{text}"));
+    let id = doc.filter(S0, Pred::Cmp(0, CmpOp::Ge, Value::Number(9.0)));
+    wait_job(&mut doc, id);
+    let view = dir.path().join("view.xlsx");
+    let id = doc.save(&view, SaveFormat::Xlsx, SaveScope::CurrentView);
+    wait_job(&mut doc, id);
+    let xml = part(&view, "xl/worksheets/sheet1.xml");
+    assert_eq!(cell_xml(&xml, "A3"), "><v>10</v>");
+    assert_eq!(cell_xml(&xml, "B3"), "><v>10500</v>");
+    assert!(cell_xml(&xml, "C3").starts_with(" t=\"s\""));
+    doc.clear_view(S0);
+
+    doc.set_xlsx_row_limit(5);
+    let out = save(&mut doc, dir.path());
+    assert_eq!(doc.sheets().len(), 3);
+    let last = part(&out, "xl/worksheets/sheet3.xml");
+    assert!(cell_xml(&last, "A1").starts_with(" t=\"s\""), "header");
+    assert_eq!(cell_xml(&last, "A2"), "><v>8</v>");
+    assert_eq!(cell_xml(&last, "B4"), "><v>10500</v>");
+    // "0,500.00" has a leading zero.
+    let first = part(&out, "xl/worksheets/sheet1.xml");
+    assert!(cell_xml(&first, "B2").starts_with(" t=\"s\""));
+    for d in [&doc, &open(&out)] {
+        assert_eq!(
+            shown(d, 2, range(3, 0, 3, 2)),
+            [["10", "10,500.00", "010"]],
+            "last row of the last part"
+        );
+    }
+}
+
+#[test]
+fn a_pivot_on_a_csv_and_formulas_on_its_sheet() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(
+        dir.path(),
+        "city,amount\nOslo,\"1,000\"\nLima,$5\nOslo,2.50\nLima,0099\n",
+    );
+    let src = PivotSource::Range(ChartRef {
+        sheet: doc.sheets()[0].name.clone(),
+        range: range(0, 0, 4, 1),
+    });
+    let spec = PivotSpec {
+        rows: vec![0],
+        cols: vec![],
+        values: vec![PivotValue {
+            field: 1,
+            agg: PivotAgg::Sum,
+        }],
+        filters: vec![],
+    };
+    let compute = |d: &Document| d.start_pivot(&src, &spec).unwrap().wait().unwrap().cells;
+    let out = doc.start_pivot(&src, &spec).unwrap().wait().unwrap();
+    doc.insert_pivot(src.clone(), spec.clone(), &out, PivotTarget::NewSheet)
+        .unwrap();
+    // A formula on the pivot's sheet reads the sheet that gets the header row.
+    let name = doc.sheets()[0].name.clone();
+    doc.set_cell(SheetId(1), 0, 5, &format!("=SUM({name}!B1:B3)"))
+        .unwrap();
+    settle(&mut doc);
+    let cells = compute(&doc);
+    assert_eq!(shown(&doc, 1, range(0, 5, 0, 5)), [["1007.5"]]);
+    let path = save(&mut doc, dir.path());
+    let xml = part(&path, "xl/worksheets/sheet2.xml");
+    assert_eq!(
+        cell_xml(&xml, "F1"),
+        format!("><f>SUM({name}!B2:B4)</f><v>1007.5</v>")
+    );
+    for d in [&doc, &open(&path)] {
+        assert_eq!(compute(d), cells, "a refresh gives the same");
+        assert_eq!(shown(d, 1, range(0, 5, 0, 5)), [["1007.5"]]);
+    }
+}
+
+#[test]
+fn saving_as_csv_writes_the_text_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(dir.path(), "x,\"1,234.50\"\ny,5.10\n");
+    doc.set_cell(S0, 0, 0, "z").unwrap();
+    let out = dir.path().join("out.csv");
+    let f = SaveFormat::Csv {
+        delimiter: b',',
+        bom: false,
+    };
+    let id = doc.save(&out, f, SaveScope::WholeSheet);
+    wait_job(&mut doc, id);
+    let text = std::fs::read_to_string(&out).unwrap().replace('\r', "");
+    assert_eq!(text, "z,\"1,234.50\"\ny,5.10\n");
+}

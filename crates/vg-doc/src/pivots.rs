@@ -258,10 +258,12 @@ impl PivotRows for ChartReader {
                         } else {
                             match raw {
                                 // A CSV's numbers are text in the file (Excel's import reads them).
-                                Raw::Text(t) if coerce && !edited => match vg_query::parse_num(t) {
-                                    Some(x) => Raw::Number(x),
-                                    None => raw.clone(),
-                                },
+                                Raw::Text(t) if coerce && !edited => {
+                                    match crate::numbers::number(t) {
+                                        Some((x, _)) => Raw::Number(x),
+                                        None => raw.clone(),
+                                    }
+                                }
                                 r => r.clone(),
                             }
                         };

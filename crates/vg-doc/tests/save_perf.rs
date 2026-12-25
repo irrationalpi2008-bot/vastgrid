@@ -66,3 +66,77 @@ fn save_csv_timing() {
         t.elapsed().as_secs_f64()
     );
 }
+
+/// Peak resident memory of this process so far, in MB (0 where /proc does not say).
+fn peak_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            let l = s.lines().find(|l| l.starts_with("VmHWM:"))?;
+            l.split_whitespace().nth(1)?.parse::<u64>().ok()
+        })
+        .unwrap_or(0)
+        >> 10
+}
+
+/// Save As XLSX of a CSV whose cells are mostly numbers of every shape a save has a format for.
+/// `VG_SAVE_ROWS=3000000 cargo test --release -p vg-doc --test save_perf csv_as_xlsx -- --ignored --nocapture`
+#[test]
+#[ignore = "timing harness; run manually in release mode"]
+fn save_csv_as_xlsx_timing() {
+    let rows: u64 = std::env::var("VG_SAVE_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_000_000);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.csv");
+    {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        writeln!(w, "id,name,amount,price,share,zip,date,note").unwrap();
+        for i in 0..rows {
+            let k = (i * 7919) % 100_000;
+            writeln!(
+                w,
+                "{i},name {},{k},\"${},{:03}.{:02}\",{}.{}%,0{:04},2024-01-{:02},text {}",
+                i % 97,
+                1 + i % 900,
+                k % 1000,
+                k % 100,
+                k % 100,
+                k % 10,
+                k % 10_000,
+                1 + i % 28,
+                i % 13
+            )
+            .unwrap();
+        }
+    }
+    let mut doc = Document::open(&path, Arc::new(NoopNotifier)).unwrap();
+    while !doc.grid(SheetId(0)).shape().rows_exact {
+        doc.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let before = peak_mb();
+    let out = dir.path().join("out.xlsx");
+    let t = Instant::now();
+    // The view's export: the document does not open the file afterwards, so this is the
+    // time and the memory of writing alone.
+    let id = doc.save(&out, SaveFormat::Xlsx, SaveScope::CurrentView);
+    let result = loop {
+        let done = doc.poll().into_iter().find_map(|e| match e {
+            DocEvent::JobDone { id: i, result } if i == id => Some(result),
+            _ => None,
+        });
+        if let Some(r) = done {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(matches!(result, JobResult::Saved(_)), "{result:?}");
+    println!(
+        "SAVE XLSX rows={rows} elapsed={:.3}s size={}MB peak={before}->{}MB",
+        t.elapsed().as_secs_f64(),
+        std::fs::metadata(&out).unwrap().len() >> 20,
+        peak_mb()
+    );
+}

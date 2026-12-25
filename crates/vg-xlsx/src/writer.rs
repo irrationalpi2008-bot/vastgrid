@@ -245,7 +245,10 @@ fn clamp_font_name(n: &str) -> Arc<str> {
 }
 
 struct StyleOut {
-    numfmts: Vec<(u32, String)>,
+    /// Custom number formats in use: output id and code, each code once.
+    numfmts: Vec<(u32, Arc<str>)>,
+    /// All custom number formats of the document by their id there.
+    codes: FxHashMap<u32, Arc<str>>,
     fonts: Vec<FontKey>,
     fills: Vec<[u8; 3]>,
     borders: Vec<Borders>,
@@ -253,11 +256,14 @@ struct StyleOut {
     /// Output format of each style id, filled on first use: only the formats the sheets
     /// refer to are written (a document may hold thousands it never shows).
     map: Vec<Option<u32>>,
+    /// The same for ids far past the end of `map`.
+    far: FxHashMap<StyleId, u32>,
     src: Vec<CellXf>,
     live: Option<Arc<dyn vg_core::StyleLookup>>,
     header_xf: u32,
     /// Carried-over `<dxf>` elements (conditional formats refer to them by index).
     dxfs: Arc<Vec<Vec<u8>>>,
+    /// Document number-format id -> output id, filled on first use.
     id_map: FxHashMap<u32, u32>,
     default_name: Arc<str>,
     default_half: u16,
@@ -272,17 +278,7 @@ const MAX_XFS_XLSX: usize = 64_000;
 
 impl StyleOut {
     fn build(st: &StyleSheet) -> StyleOut {
-        let mut numfmts: Vec<(u32, String)> = Vec::new();
-        let mut code_ids: FxHashMap<&str, u32> = FxHashMap::default();
-        let mut id_map: FxHashMap<u32, u32> = FxHashMap::default();
-        for (id, code) in &st.custom_numfmts {
-            let next = 164 + numfmts.len() as u32;
-            let out = *code_ids.entry(code).or_insert_with(|| {
-                numfmts.push((next, code.to_string()));
-                next
-            });
-            id_map.insert(*id, out);
-        }
+        let codes = st.custom_numfmts.iter().cloned().collect();
         // The file's own default font (say Arial 10) stays font 0.
         let (default_name, default_half): (Arc<str>, u16) = match &st.default_font {
             Some((n, h)) => (clamp_font_name(n), *h),
@@ -299,17 +295,19 @@ impl StyleOut {
         );
         let xf0: XfKey = (0, 0, 0, 0, HAlign::General, VAlign::Bottom, false, 0);
         let mut s = StyleOut {
-            numfmts,
+            numfmts: Vec::new(),
+            codes,
             fonts: vec![font0.clone()],
             fills: Vec::new(),
             borders: vec![Borders::default()],
             xfs: vec![xf0],
             map: vec![None; st.xfs.len()],
+            far: FxHashMap::default(),
             src: st.xfs.clone(),
             live: st.live.clone(),
             header_xf: 0,
             dxfs: Arc::default(),
-            id_map,
+            id_map: FxHashMap::default(),
             default_name,
             default_half,
             xf_index: FxHashMap::default(),
@@ -326,13 +324,29 @@ impl StyleOut {
         s
     }
 
+    /// The output id of the document's number format `id`, added to the table when new.
+    fn numfmt(&mut self, id: u32) -> u32 {
+        if let Some(&o) = self.id_map.get(&id) {
+            return o;
+        }
+        let Some(code) = self.codes.get(&id) else {
+            return if id < 164 { id } else { 0 };
+        };
+        let out = match self.numfmts.iter().find(|f| f.1 == *code) {
+            Some(f) => f.0,
+            None => {
+                let next = 164 + self.numfmts.len() as u32;
+                self.numfmts.push((next, code.clone()));
+                next
+            }
+        };
+        self.id_map.insert(id, out);
+        out
+    }
+
     /// The output format for `xf`, added to the tables when new.
     fn intern(&mut self, xf: &CellXf) -> u32 {
-        let numfmt = match self.id_map.get(&xf.numfmt_id) {
-            Some(&o) => o,
-            None if xf.numfmt_id < 164 => xf.numfmt_id,
-            None => 0,
-        };
+        let numfmt = self.numfmt(xf.numfmt_id);
         let fk: FontKey = (
             xf.bold,
             xf.italic,
@@ -403,10 +417,19 @@ impl StyleOut {
     /// The output format of style `id` (added on first use).
     fn get(&mut self, id: StyleId) -> u32 {
         if id as usize >= self.map.len() {
+            if let Some(&o) = self.far.get(&id) {
+                return o;
+            }
             // A format the document made after the sheet was copied.
             let Some(xf) = self.live.as_ref().and_then(|l| l.xf(id)) else {
                 return 0;
             };
+            // Ids need not follow each other: far ones get no table up to them.
+            if id as usize - self.map.len() > MAX_XFS_XLSX {
+                let o = self.intern(&xf);
+                self.far.insert(id, o);
+                return o;
+            }
             self.map.resize(id as usize + 1, None);
             self.src.resize(id as usize + 1, CellXf::default());
             self.src[id as usize] = xf;
@@ -2371,7 +2394,10 @@ mod tests {
             live: None,
         };
         let mut s = StyleOut::build(&st);
-        assert_eq!(s.numfmts, vec![(164, "0.000".into()), (165, "yyyy".into())]);
+        assert!(
+            s.numfmts.is_empty(),
+            "number formats are added on first use"
+        );
         let (g1, g2) = (s.get(1), s.get(2));
         assert_eq!(g1, g2);
         assert_eq!(s.get(0), 0);
@@ -2382,6 +2408,7 @@ mod tests {
             (14, 1, 0, 0, HAlign::General, VAlign::Bottom, false, 0)
         );
         assert_eq!(s.xfs[g4 as usize].2, 2);
+        assert_eq!(s.numfmts, vec![(164, "0.000".into())]);
         let xml = String::from_utf8(s.xml()).unwrap();
         let order = [
             "<numFmts",

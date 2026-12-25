@@ -61,7 +61,8 @@ Windows SmartScreen and macOS Gatekeeper prompts, and how to build from source.
   Create: the summary is computed in the background, even over a multi-gigabyte CSV, and written on
   a new sheet or at the active cell. Change the layout and Apply again, or use Data > Refresh
   PivotTable after the data changed. Pivot tables of an opened XLSX are kept and saved back.
-- **Save** as CSV (`Ctrl+S`) or as an Excel workbook from the File menu.
+- **Save** as CSV (`Ctrl+S`) or as an Excel workbook from the File menu. Numbers of a CSV become
+  numbers of the workbook, shown as they were; `00123`, dates and numbers of more than 15 digits stay text.
 
 The full shortcut table is in the
 [README](https://github.com/irrationalpi2008-bot/vastgrid#keyboard-shortcuts).
