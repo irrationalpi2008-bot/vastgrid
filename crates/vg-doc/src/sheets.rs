@@ -50,6 +50,8 @@ pub struct SheetsChange {
     /// The slot itself is new (undoing takes it away again).
     pub(crate) added: Option<Arc<Sheet>>,
     pub(crate) meta: (SheetMeta, SheetMeta),
+    /// The active sheet before a sheet was added.
+    pub(crate) from: SheetId,
     /// The tab order.
     pub(crate) order: (Vec<SheetId>, Vec<SheetId>),
 }
@@ -225,14 +227,14 @@ impl Document {
                 .is_some_and(|b| b.kept_parts().has_comments(sheet.0 as usize))
     }
 
-    /// The sheets a CSV save leaves out (a CSV file holds one sheet, see
-    /// [`Self::set_active_sheet`]), for a warning. `None` when it leaves out none.
-    pub fn dropped_on_csv_save(&self) -> Option<String> {
+    /// The sheets a CSV save leaves out (a CSV file holds one sheet, here
+    /// `sheet`), for a warning. `None` when it leaves out none.
+    pub fn dropped_on_csv_save(&self, sheet: SheetId) -> Option<String> {
         let names: Vec<String> = self
             .shared
             .order()
             .iter()
-            .filter(|s| **s != self.active)
+            .filter(|s| **s != sheet)
             .map(|s| format!("\"{}\"", self.sheet_name(*s)))
             .collect();
         let shown = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
@@ -243,7 +245,7 @@ impl Document {
         };
         Some(format!(
             "a CSV file holds one sheet: only \"{}\" is saved, not {shown}{more}",
-            self.sheet_name(self.active)
+            self.sheet_name(sheet)
         ))
     }
 
@@ -281,6 +283,7 @@ impl Document {
                 (100, 26),
             ))),
             meta: (meta.clone(), meta),
+            from: self.active,
             order: (order.to_vec(), new),
         }))
     }
@@ -430,6 +433,7 @@ impl Document {
             id,
             added: None,
             meta: (was.unwrap_or_else(|| meta.clone()), meta),
+            from: self.active,
             order: (before.clone(), order.unwrap_or(before)),
         }));
         let cmd = match refs {
@@ -569,6 +573,10 @@ impl Document {
             self.meta.truncate(at);
             self.views.truncate(at);
             self.seen_rows.truncate(at);
+            if self.active == ch.id && self.meta.get(ch.from.0 as usize).is_some_and(|m| !m.hidden)
+            {
+                self.active = ch.from;
+            }
         } else if ch.added.is_some() {
             self.meta.push(to.clone());
             self.views.push(Default::default());

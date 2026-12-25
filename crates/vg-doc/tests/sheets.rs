@@ -706,14 +706,12 @@ fn a_csv_with_added_sheets_says_what_a_csv_save_drops() {
     let p = dir.path().join("in.csv");
     std::fs::write(&p, "a,b\n1,2\n3,4\n").unwrap();
     let mut doc = open(&p);
-    assert_eq!(doc.dropped_on_csv_save(), None);
+    assert_eq!(doc.dropped_on_csv_save(S0), None);
     let s = doc.add_sheet(Some(S0)).unwrap();
     doc.set_cell(s, 0, 0, "=SUM(in!A:A)").unwrap();
-    doc.set_active_sheet(S0);
-    let w = doc.dropped_on_csv_save().unwrap();
+    let w = doc.dropped_on_csv_save(S0).unwrap();
     assert!(w.contains("only \"in\"") && w.contains("\"Sheet2\""), "{w}");
-    doc.set_active_sheet(s);
-    assert!(doc.dropped_on_csv_save().unwrap().contains("not \"in\""));
+    assert!(doc.dropped_on_csv_save(s).unwrap().contains("not \"in\""));
     let x = dir.path().join("out.xlsx");
     save(&mut doc, &x);
     let back = open(&x);

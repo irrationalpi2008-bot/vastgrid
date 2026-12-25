@@ -25,6 +25,9 @@ pub enum SaveKind {
 pub enum HostEvent {
     /// Sort or filter finished: the view changed shape.
     ViewChanged,
+    /// The document was re-opened on the file it saved and its sheets have other ids:
+    /// [`DocumentHost::grid`] is another one (of the same sheet).
+    SheetsRenumbered,
     Stats {
         col: Col,
         stats: Box<ColumnStats>,
@@ -137,6 +140,21 @@ pub enum EditOp {
     Charts,
     /// Inserting, changing and refreshing pivot tables.
     Pivots,
+    /// Adding, renaming, moving, hiding and deleting sheets.
+    Sheets,
+}
+
+/// A change of the document's sheets, by the ids of [`SheetTab`]. One undo step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SheetOp {
+    /// An empty sheet after this one; it becomes the active one.
+    AddAfter(u32),
+    Rename(u32, String),
+    /// To this position among the visible tabs.
+    Move(u32, usize),
+    Hide(u32),
+    Unhide(u32),
+    Delete(u32),
 }
 
 /// A pivot table being set up (from a selection) or changed (an existing one).
@@ -164,6 +182,7 @@ impl EditOp {
             EditOp::FillSeries => "Fill series",
             EditOp::PasteSpecial => "Paste Special",
             EditOp::Charts => "Charts",
+            EditOp::Sheets => "Sheets",
             EditOp::Pivots => "PivotTables",
         }
     }
@@ -363,6 +382,23 @@ pub trait DocumentHost {
     /// [`DocumentHost::grid`] afterwards. `false` for an unknown sheet.
     fn set_active_sheet(&mut self, _id: u32) -> bool {
         false
+    }
+    /// Changes the sheets. The active sheet may be another one afterwards (as after an undo or
+    /// redo of it): see [`DocumentHost::active_sheet`].
+    fn sheet_op(&mut self, _op: SheetOp) -> Result<(), String> {
+        Err(unsupported(EditOp::Sheets))
+    }
+    /// The hidden sheets the user can show again, in tab order.
+    fn hidden_sheets(&self) -> Vec<SheetTab> {
+        Vec::new()
+    }
+    /// What is wrong with `name` as the name of sheet `id`.
+    fn check_sheet_name(&self, _id: u32, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether deleting sheet `id` loses anything (then the app asks first).
+    fn sheet_has_data(&self, _id: u32) -> bool {
+        true
     }
     /// Fill-handle drag: extends `source` to `target` (see `vg_grid::fill_target`) following
     /// Excel's AutoFill rules, or by plain copying when `copy` (Ctrl held). One undo step.
@@ -1198,7 +1234,11 @@ impl DocumentHost for DemoHost {
     fn supports(&self, op: EditOp) -> bool {
         !matches!(
             op,
-            EditOp::FillSeries | EditOp::PasteSpecial | EditOp::Charts | EditOp::Pivots
+            EditOp::FillSeries
+                | EditOp::PasteSpecial
+                | EditOp::Charts
+                | EditOp::Pivots
+                | EditOp::Sheets
         )
     }
 
@@ -1634,6 +1674,41 @@ pub mod doc {
     }
 
     impl DocHost {
+        /// Makes sheet `to` the one shown, with the sort/filter state it had.
+        fn show(&mut self, to: SheetId) {
+            if to != self.sheet {
+                self.other_views.insert(self.sheet.0, self.view_active);
+                self.view_active = self.other_views.remove(&to.0).unwrap_or(false);
+                self.sheet = to;
+            }
+        }
+
+        /// Runs `f`, which may add, delete or hide sheets, and shows the sheet that is active
+        /// then.
+        fn changing_sheets<T>(&mut self, f: impl FnOnce(&mut Document) -> T) -> T {
+            self.doc.set_active_sheet(self.sheet);
+            let gen = self.doc.sheets_generation();
+            let r = f(&mut self.doc);
+            if self.doc.sheets_generation() != gen {
+                self.show(self.doc.active_sheet());
+            }
+            r
+        }
+
+        fn tabs(&self, keep: impl Fn(&vg_core::SheetMeta) -> bool) -> Vec<SheetTab> {
+            let all = self.doc.sheets();
+            self.doc
+                .tab_order()
+                .into_iter()
+                .filter_map(|s| all.get(s.0 as usize).map(|m| (s, m)))
+                .filter(|(_, m)| keep(m))
+                .map(|(s, m)| SheetTab {
+                    id: s.0,
+                    name: m.name.clone(),
+                })
+                .collect()
+        }
+
         fn chart_index(&self, id: usize) -> Result<usize, String> {
             self.doc
                 .chart_index(id)
@@ -1643,16 +1718,8 @@ pub mod doc {
         /// Opens `path` (CSV/TSV return immediately and keep indexing in the background).
         pub fn open(path: &Path, notify: Arc<dyn Notifier>) -> Result<Self, String> {
             let doc = Document::open(path, notify.clone()).map_err(|e| e.to_string())?;
-            // Start on the first sheet that has a tab: hidden and very hidden sheets have
-            // none (and the app has no Unhide command), so they are never active.
-            let first_shown = doc
-                .sheets()
-                .iter()
-                .position(|m| !m.hidden)
-                .map_or(0, |i| i as u32);
-            let sheet = SheetId(first_shown);
-            let mut doc = doc;
-            doc.set_active_sheet(sheet);
+            // The sheet the file opens on: never a hidden one, which has no tab.
+            let sheet = doc.active_sheet();
             // Loading until the document's first `poll` reports each sheet's progress (it
             // reports every sheet once), so `busy` is right before then too.
             let indexing = (0..doc.sheets().len() as u32)
@@ -1724,7 +1791,15 @@ pub mod doc {
             build_find_query(q, self.find_opts, self.sheet, self.grid().shape().rows)
         }
 
+        /// The sheets a CSV save of the sheet shown leaves out.
+        fn other_sheets_lost(&self) -> Option<String> {
+            self.doc.dropped_on_csv_save(self.sheet)
+        }
+
         fn start_save(&mut self, path: &Path, kind: SaveKind, allow_row_loss: bool) {
+            // The sheet a CSV holds, and the one an XLSX opens on: an edit (a replacement in
+            // the whole workbook) may have made another one active.
+            self.doc.set_active_sheet(self.sheet);
             let format = match kind {
                 SaveKind::Csv => SaveFormat::Csv {
                     delimiter: b',',
@@ -1895,10 +1970,10 @@ pub mod doc {
             Ok(())
         }
         fn undo(&mut self) -> bool {
-            self.doc.undo()
+            self.changing_sheets(Document::undo)
         }
         fn redo(&mut self) -> bool {
-            self.doc.redo()
+            self.changing_sheets(Document::redo)
         }
         fn is_dirty(&self) -> bool {
             self.doc.is_dirty()
@@ -2080,16 +2155,42 @@ pub mod doc {
             self.find_opts = opts;
         }
         fn sheets(&self) -> Vec<SheetTab> {
-            self.doc
-                .sheets()
-                .into_iter()
-                .enumerate()
-                .filter(|(_, m)| !m.hidden)
-                .map(|(i, m)| SheetTab {
-                    id: i as u32,
-                    name: m.name,
-                })
-                .collect()
+            self.tabs(|m| !m.hidden)
+        }
+        fn hidden_sheets(&self) -> Vec<SheetTab> {
+            self.tabs(|m| m.hidden && !m.very_hidden)
+        }
+        fn check_sheet_name(&self, id: u32, name: &str) -> Result<(), String> {
+            self.doc.check_sheet_name(Some(SheetId(id)), name)
+        }
+        fn sheet_has_data(&self, id: u32) -> bool {
+            self.doc.sheet_has_data(SheetId(id))
+        }
+        fn sheet_op(&mut self, op: SheetOp) -> Result<(), String> {
+            let place = match &op {
+                // Among the tabs shown -> among all, hidden sheets included.
+                SheetOp::Move(id, to) => {
+                    let mut others = self.sheets();
+                    others.retain(|t| t.id != *id);
+                    let mut order = self.doc.tab_order();
+                    order.retain(|s| s.0 != *id);
+                    let at = |t: &SheetTab| order.iter().position(|s| s.0 == t.id);
+                    match others.get(*to) {
+                        Some(next) => at(next).unwrap_or(order.len()),
+                        None => others.last().and_then(at).map_or(0, |i| i + 1),
+                    }
+                }
+                _ => 0,
+            };
+            self.changing_sheets(|d| match op {
+                SheetOp::AddAfter(id) => d.add_sheet(Some(SheetId(id))).map(|_| ()),
+                SheetOp::Rename(id, name) => d.rename_sheet(SheetId(id), &name),
+                SheetOp::Move(id, _) => d.move_sheet(SheetId(id), place),
+                SheetOp::Hide(id) => d.set_sheet_hidden(SheetId(id), true),
+                SheetOp::Unhide(id) => d.set_sheet_hidden(SheetId(id), false),
+                SheetOp::Delete(id) => d.delete_sheet(SheetId(id)),
+            })
+            .map_err(|e| e.to_string())
         }
         fn active_sheet(&self) -> u32 {
             self.sheet.0
@@ -2106,9 +2207,7 @@ pub mod doc {
             if self.find_opts.within == FindWithin::Sheet {
                 self.cancel_kind(JobKind::Search);
             }
-            self.other_views.insert(self.sheet.0, self.view_active);
-            self.view_active = self.other_views.remove(&id).unwrap_or(false);
-            self.sheet = SheetId(id);
+            self.show(SheetId(id));
             self.doc.set_active_sheet(self.sheet);
             true
         }
@@ -2159,6 +2258,7 @@ pub mod doc {
                 if self.doc.has_formatting() {
                     d.push(crate::save_guard::CSV_FORMATTING_LOSS.to_string());
                 }
+                d.extend(self.other_sheets_lost());
             }
             Some(d)
         }
@@ -2362,6 +2462,7 @@ pub mod doc {
                 vg_doc::PivotTarget::Cell(self.sheet, at)
             };
             let before = self.doc.sheets().len();
+            // The app shows the new sheet (`Some` below).
             let i = self
                 .doc
                 .insert_pivot(draft.source.clone(), spec, out, target)
@@ -2587,6 +2688,19 @@ pub mod doc {
                 }
             }
             let events = self.doc.poll();
+            if let Some(was) = self.doc.take_sheet_map() {
+                // The saved file has the sheets in tab order, without the deleted ones.
+                let now = |id: u32| was.iter().position(|s| s.0 == id).map(|i| i as u32);
+                let views = std::mem::take(&mut self.other_views);
+                self.other_views = views
+                    .into_iter()
+                    .filter_map(|(id, v)| now(id).map(|id| (id, v)))
+                    .collect();
+                self.sheet = now(self.sheet.0).map_or(self.doc.active_sheet(), SheetId);
+                self.doc.set_active_sheet(self.sheet);
+                self.indexing.clear();
+                out.push(HostEvent::SheetsRenumbered);
+            }
             // Once every sheet has loaded and its formulas are registered, so neither list
             // waits for the file (both would otherwise block the UI thread).
             if self.save_warn_pending && self.all_loaded() && self.doc.dropped_on_save_ready() {

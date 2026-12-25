@@ -70,6 +70,7 @@ pub mod paste_special;
 pub mod pivot_panel;
 pub mod save_guard;
 pub mod settings;
+pub mod sheet_tabs;
 pub mod sort_dialog;
 pub mod stats_panel;
 
