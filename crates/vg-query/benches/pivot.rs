@@ -46,11 +46,9 @@ fn bench(c: &mut Criterion) {
     let spec = PivotSpec {
         rows: vec![0],
         cols: vec![1],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Sum,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Sum)],
         filters: vec![],
+        ..Default::default()
     };
     g.bench_function("10M rows, 8x12 groups, sum", |b| {
         b.iter(|| {

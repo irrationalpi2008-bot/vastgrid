@@ -178,3 +178,47 @@ fn undo_of_a_pivot_on_a_new_sheet_returns_to_a_sheet_that_exists() {
             .is_some_and(|h| h.sheets().len() == 2 && h.active_sheet() == 0)
     });
 }
+
+/// A new pivot is laid out like Excel's (compact), and the field list reaches the layout,
+/// sorting and Show Values As settings.
+#[test]
+fn field_list_changes_the_layout() {
+    let mut ui = open_fixture();
+    let a1 = ui.cell_pos(0, 0);
+    ui.click_at(a1);
+    ui.menu("Insert", "PivotTable…");
+    {
+        let p = ui.h.state_mut().pivot.as_mut().unwrap();
+        assert_eq!(p.spec.form, vg_core::PivotForm::Compact);
+        p.set_area(0, Area::Rows);
+        p.set_area(1, Area::Rows);
+        p.set_value(2, true);
+    }
+    ui.h.run_steps(2);
+    ui.h.get_by_label("Create").click();
+    common::wait::until(&mut ui.h, "the pivot on a new sheet", |a: &VastgridApp| {
+        a.host().is_some_and(|h| h.active_sheet() == 2)
+    });
+    common::wait::settle(&mut ui.h);
+    // Through the controls: no grand total line, subtotals below their group.
+    ui.h.get_by_label("for columns").click();
+    ui.h.run_steps(2);
+    ui.h.get_by_label("Subtotals below").click();
+    ui.h.run_steps(2);
+    {
+        let p = ui.h.state().pivot.as_ref().unwrap();
+        assert!(p.spec.hide_col_totals && p.spec.subtotals_below);
+        assert!(p.spec.option(0).subtotal);
+    }
+    ui.h.get_by_label("Apply").click();
+    common::wait::settle(&mut ui.h);
+    ui.h.run_steps(4);
+    let a = ui.h.state();
+    assert!(a.pivot.as_ref().unwrap().error.is_none());
+    // Row Labels, 3 regions with their products and subtotals: no line after the last one.
+    let host = a.host().unwrap();
+    let last = (3..40)
+        .take_while(|&row| host.pivot_at(CellRef { row, col: 0 }).is_some())
+        .last();
+    assert_eq!(last, Some(13));
+}

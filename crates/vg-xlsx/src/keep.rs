@@ -599,8 +599,11 @@ impl KeptParts {
         k
     }
 
-    pub(crate) fn any_cond_formats(&self) -> bool {
-        self.sheets.iter().any(|s| s.cond_formats.is_some())
+    /// Whether a sheet has conditional formats or a pivot table that use [`Self::dxfs`].
+    pub(crate) fn uses_dxfs(&self) -> bool {
+        self.sheets
+            .iter()
+            .any(|s| s.cond_formats.is_some() || s.pivots.iter().any(|p| p.uses_dxfs()))
     }
 }
 
@@ -1099,8 +1102,8 @@ mod tests {
         };
         assert!(k.retain_sheets(|i| i == 1).has_cond_formats(1));
         assert!(!k.retain_sheets(|i| i == 1).has_cond_formats(0));
-        assert!(!k.without_cond_formats().any_cond_formats());
-        assert!(k.without_cross_sheet_cond_formats().any_cond_formats());
+        assert!(!k.without_cond_formats().uses_dxfs());
+        assert!(k.without_cross_sheet_cond_formats().uses_dxfs());
         let x = KeptSheet {
             comments: None,
             cond_formats: Some(Arc::from(&b"<c><f>A!$B$5&gt;0</f></c>"[..])),
@@ -1110,7 +1113,7 @@ mod tests {
             sheets: vec![x],
             ..KeptParts::default()
         };
-        assert!(!k.without_cross_sheet_cond_formats().any_cond_formats());
+        assert!(!k.without_cross_sheet_cond_formats().uses_dxfs());
     }
 
     #[test]

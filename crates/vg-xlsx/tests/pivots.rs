@@ -5,8 +5,9 @@ use common::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use vg_core::{
-    Cancel, CellRange, ChartRef, Pivot, PivotAgg, PivotFilter, PivotItems, PivotLayout,
-    PivotSource, PivotSpec, PivotValue, Value, WorkbookSource,
+    Cancel, CellRange, ChartRef, Pivot, PivotAgg, PivotFieldOptions, PivotFilter, PivotForm,
+    PivotItems, PivotLayout, PivotLine, PivotLineKind, PivotSource, PivotSpec, PivotValue, Value,
+    WorkbookSource,
 };
 use vg_xlsx::{write_workbook, KeptParts, SheetPivot, WriteBook, WriteOptions, XlsxBook};
 
@@ -91,14 +92,18 @@ fn pivots_are_read_with_their_layout() {
         Some(PivotSpec {
             rows: vec![0],
             cols: vec![],
-            values: vec![PivotValue {
-                field: 2,
-                agg: PivotAgg::Sum
-            }],
+            values: vec![PivotValue::new(2, PivotAgg::Sum)],
             filters: vec![PivotFilter {
                 field: 1,
                 hidden: vec![]
             }],
+            form: PivotForm::Compact,
+            options: vec![PivotFieldOptions {
+                field: 0,
+                subtotal: true,
+                ..Default::default()
+            }],
+            ..Default::default()
         })
     );
     assert_eq!(p[1].location, range(2, 3, 5, 4));
@@ -207,6 +212,22 @@ fn t(s: &str) -> Value {
     Value::Text(Arc::from(s))
 }
 
+/// Lines with these items, and the grand total.
+fn lines(items: &[&[u32]]) -> Vec<PivotLine> {
+    let mut v: Vec<PivotLine> = items
+        .iter()
+        .map(|i| PivotLine {
+            kind: PivotLineKind::Items,
+            items: i.to_vec(),
+        })
+        .collect();
+    v.push(PivotLine {
+        kind: PivotLineKind::Grand,
+        items: vec![],
+    });
+    v
+}
+
 /// A new pivot of Data: rows Region, columns Product, Sum and Count of Sales, nothing hidden.
 fn new_pivot() -> SheetPivot {
     let layout = PivotLayout {
@@ -215,15 +236,17 @@ fn new_pivot() -> SheetPivot {
                 field: 0,
                 items: vec![t("East"), t("North"), t("West")],
                 hidden: vec![false; 3],
+                ..Default::default()
             },
             PivotItems {
                 field: 1,
                 items: vec![t("A"), t("B")],
                 hidden: vec![false; 2],
+                ..Default::default()
             },
         ],
-        row_tuples: vec![vec![0], vec![1], vec![2]],
-        col_tuples: vec![vec![0], vec![1]],
+        row_lines: lines(&[&[0], &[1], &[2]]),
+        col_lines: lines(&[&[0], &[1]]),
         header_rows: 3,
         label_cols: 1,
         records: 5,
@@ -238,21 +261,17 @@ fn new_pivot() -> SheetPivot {
                 rows: vec![0],
                 cols: vec![1],
                 values: vec![
-                    PivotValue {
-                        field: 2,
-                        agg: PivotAgg::Sum,
-                    },
-                    PivotValue {
-                        field: 2,
-                        agg: PivotAgg::Count,
-                    },
+                    PivotValue::new(2, PivotAgg::Sum),
+                    PivotValue::new(2, PivotAgg::Count),
                 ],
                 filters: vec![],
+                ..Default::default()
             }),
             fields: vec!["Region".into(), "Product".into(), "Sales".into()],
         },
         file: None,
         layout: Some(Arc::new(layout)),
+        carry: None,
     }
 }
 
@@ -312,7 +331,10 @@ fn new_pivot_with_a_filter_and_a_named_source() {
         hidden: vec!["A".into()],
     }];
     let mut l = (**p.layout.as_ref().unwrap()).clone();
-    l.col_tuples = vec![vec![]];
+    l.col_lines = vec![PivotLine {
+        kind: PivotLineKind::Items,
+        items: vec![],
+    }];
     l.header_rows = 1;
     l.items[1].hidden = vec![true, false];
     p.layout = Some(Arc::new(l));
@@ -354,4 +376,55 @@ fn a_source_larger_than_a_worksheet_is_not_written() {
     let m = models(&open_all(out), 1);
     assert_eq!(m.len(), 1);
     assert_eq!(m[0].name, "PivotTable2");
+}
+
+/// `zip` with the text of part `name` changed.
+fn patched(zip: &[u8], name: &str, f: impl Fn(String) -> String) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for n in parts(zip) {
+        out.start_file(n.as_str(), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let text = part(zip, &n);
+        let text = if n == name { f(text) } else { text };
+        out.write_all(text.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+#[test]
+fn absurd_filter_counts_do_not_overflow() {
+    let src = patched(&fixture(), "xl/pivotTables/pivotTable1.xml", |t| {
+        assert!(t.contains("rowPageCount=\"1\""));
+        t.replace("rowPageCount=\"1\"", "rowPageCount=\"4294967295\"")
+    });
+    let p = models(&open_all(src), 1);
+    // At most the rows there are above it.
+    assert_eq!((p[0].page_rows, p[0].extent().r0), (2, 0));
+}
+
+/// Pivot formats refer to the differential formats, which stay even when nothing else uses
+/// them.
+#[test]
+fn formats_keep_their_styles() {
+    let src = patched(&fixture(), "xl/pivotTables/pivotTable1.xml", |t| {
+        t.replace(
+            "<pivotTableStyleInfo",
+            "<formats count=\"1\"><format dxfId=\"0\"><pivotArea type=\"all\"/></format></formats><pivotTableStyleInfo",
+        )
+    });
+    let src = patched(&src, "xl/styles.xml", |s| {
+        let at = s
+            .find("<dxfs")
+            .unwrap_or_else(|| s.find("</styleSheet>").unwrap());
+        let rest = s[at..].find("</styleSheet>").unwrap() + at;
+        format!(
+            "{}<dxfs count=\"1\"><dxf><font><b/></font></dxf></dxfs>{}",
+            &s[..at],
+            &s[rest..]
+        )
+    });
+    let b = open_all(src);
+    let out = rewrite(&b, &b.kept_parts());
+    assert!(part(&out, "xl/styles.xml").contains("<dxfs count=\"1\"><dxf><font><b/>"));
 }

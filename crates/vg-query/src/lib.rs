@@ -16,13 +16,17 @@ mod filter;
 mod findpat;
 pub mod index;
 pub mod pivot;
+mod pivot_items;
+mod pivot_layout;
 mod search;
 mod sort;
 mod stats;
 
 pub use cell::{parse_num, Wildcard};
 pub use findpat::FindPattern;
-pub use pivot::{compute_pivot, pivot, PIVOT_MAX_COLS, PIVOT_MAX_GROUPS, PIVOT_MAX_ROWS};
+pub use pivot::{
+    compute_pivot, pivot, PIVOT_MAX_CELLS, PIVOT_MAX_COLS, PIVOT_MAX_GROUPS, PIVOT_MAX_ROWS,
+};
 pub use search::Matcher;
 #[doc(hidden)]
 pub use sort::SortBudget;

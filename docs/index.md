@@ -57,10 +57,15 @@ Windows SmartScreen and macOS Gatekeeper prompts, and how to build from source.
   asks for hidden ones too. Charts of an opened XLSX are shown and saved back.
 - **PivotTables:** select the data with its heading row (or one cell of an Excel table, or one cell
   to use the whole sheet) and choose Insert > PivotTable…. In the field list, put fields on rows,
-  columns or report filters and tick the ones to summarise (Sum, Count, Average, Min or Max), then
-  Create: the summary is computed in the background, even over a multi-gigabyte CSV, and written on
+  columns or report filters and tick the ones to summarise, then Create: the summary is computed in the background, even over a multi-gigabyte CSV, and written on
   a new sheet or at the active cell. Change the layout and Apply again, or use Data > Refresh
-  PivotTable after the data changed. Pivot tables of an opened XLSX are kept and saved back.
+  PivotTable after the data changed. The field list also sets the report layout (compact, outline,
+  tabular), subtotals and grand totals; per row and column field the sort order (by label, or by the
+  totals of a value field) and a grouping (dates by years, quarters, months and days; numbers in
+  bins); and per value field the function (Sum, Count, Average, Max, Min, Product, Count Numbers,
+  StdDev, StdDevp, Var, Varp), "show values as" (% of the grand, row or column total, difference
+  from, running total, rank) and the number format. Pivot tables of an opened XLSX are kept and
+  saved back; those that use only these features can be changed and refreshed too.
 - **Save** as CSV (`Ctrl+S`) or as an Excel workbook from the File menu.
 
 The full shortcut table is in the
@@ -100,8 +105,9 @@ sheets; series of millions of points are folded so a
 frame stays within budget), pivot tables (those of an XLSX are kept on save with their caches and
 records, follow inserted or deleted rows and columns, and are removed and named in the save
 warning when an edit cuts through one or through its source's columns; new ones are inserted from
-a range, a table or a CSV, with rows, columns, report filters and Sum/Count/Average/Min/Max values,
-computed in one streaming background pass, refreshed on request, and saved as pivot parts that
+a range, a table or a CSV, with rows, columns, report filters, Excel's eleven summary functions,
+compact, outline and tabular layouts, subtotals, sorting, grouped dates and numbers, "show values
+as" and number formats, computed in one streaming background pass, refreshed on request, and saved as pivot parts that
 Excel and LibreOffice open), saving a
 sheet of more than 1,048,576 rows as several XLSX worksheets (with a confirmation naming the split,
 and the header row repeated on every part), fallback fonts for CJK and emoji (emoji in colour where the system has a colour emoji font: Noto Color Emoji on Linux, Apple Color Emoji on macOS), and screen-reader support through AccessKit (VoiceOver, NVDA,
@@ -117,11 +123,13 @@ Still open:
 - Colour emoji on Windows (Segoe UI Emoji is a layered COLR font, drawn in
   one colour there) and joined ZWJ/flag/skin-tone glyphs (they are drawn as their parts); screen-reader announcements of whole selected ranges
   (the active cell is announced, other selected cells are only marked as selected).
-- Pivot tables, phase 2: compact and outline layouts, subtotals, sorting by value, grouping of
-  dates and numbers, calculated fields, "show values as", more summary functions (a file pivot that
-  uses them is kept but cannot be changed or refreshed), slicers, `GETPIVOTDATA`, number formats
-  of the value fields, refresh when the file opens; pivots on a sorted or filtered sheet and on a
-  sheet split into several worksheets (they are not saved).
+- Pivot tables, next: `GETPIVOTDATA`; label and value filters and hidden items on row and column
+  fields, collapsed items, calculated fields and items, items grouped by hand, days grouped by a
+  number of days, hours, minutes and seconds, the remaining "show values as" calculations (a file
+  pivot that uses any of these is kept but cannot be changed or refreshed), start and end of a
+  grouping in the field list, slicers, refresh when the file opens; date labels of ungrouped date
+  fields (they show as serial numbers); pivots on a sorted or filtered sheet and on a sheet split
+  into several worksheets (they are not saved).
 - Charts, phase 3: editing formatting (colours, fonts, axis scales, data labels) and building a
   combination chart from an ordinary one; drawing chart styles, data labels, trend lines, the lines of
   scatter charts and axis scales set in the file; the remaining chart types (radar, stock, surface and

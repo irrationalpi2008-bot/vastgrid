@@ -1444,22 +1444,14 @@ fn pivots(dir: &Path) -> Case {
     let spec = p.spec.clone().expect("understood");
     let out = run(&doc, &p.source, &spec);
     doc.update_pivot(0, spec, &out).expect("refresh");
-    let sum = |field| PivotValue {
-        field,
-        agg: PivotAgg::Sum,
-    };
+    let sum = |field| PivotValue::new(field, PivotAgg::Sum);
     // A new pivot on a new sheet.
     let wide = PivotSpec {
         rows: vec![0],
         cols: vec![1],
-        values: vec![
-            sum(2),
-            PivotValue {
-                field: 2,
-                agg: PivotAgg::Count,
-            },
-        ],
+        values: vec![sum(2), PivotValue::new(2, PivotAgg::Count)],
         filters: vec![],
+        ..Default::default()
     };
     let out = run(&doc, &p.source, &wide);
     doc.insert_pivot(p.source.clone(), wide, &out, PivotTarget::NewSheet)
@@ -1473,6 +1465,7 @@ fn pivots(dir: &Path) -> Case {
             field: 0,
             hidden: vec!["West".into()],
         }],
+        ..Default::default()
     };
     let out = run(&doc, &p.source, &filtered);
     doc.insert_pivot(
@@ -1528,6 +1521,269 @@ fn pivots(dir: &Path) -> Case {
     ] {
         c.pivots.push((sheet.into(), loc.into(), "A1:C8".into()));
     }
+    c
+}
+
+/// Pivots with the layouts LibreOffice has too: outline and tabular subtotals, sorting by
+/// label and value, dates by year and month, bins, functions, number formats and "show values as". It
+/// lays them out again from its own reading of the parts, so its cells must equal vastgrid's.
+/// `groups` is what the pivots of the file group by: LibreOffice has one grouping per source
+/// range and workbook (the one of the pivot it loads first, which varies), so pivots grouped
+/// differently need files of their own.
+fn pivot_layouts(dir: &Path, groups: &str) -> Case {
+    use vg_core::{
+        PivotAgg, PivotBase, PivotDateUnit, PivotFieldOptions, PivotForm, PivotShow, PivotSort,
+        PivotSpec, PivotValue,
+    };
+    let file = format!("pivot_{groups}.xlsx");
+    let src = dir.join(format!("_src_{file}"));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/xlsx/pivots.xlsx");
+    std::fs::copy(&fixture, &src).expect("copy the pivot fixture");
+    let mut doc = open_ready(&src);
+    while !doc.pivots().is_empty() {
+        doc.delete_pivot(0).expect("delete the fixture's pivots");
+    }
+    for (r, row) in [
+        ["Date", "City", "Qty", "Size"],
+        ["2023-11-05", "Oslo", "10", "25"],
+        ["2024-02-29", "Lima", "20", "3"],
+        ["2024-01-15", "Oslo", "30", "19"],
+        ["2024-02-01", "Oslo", "44", "59"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (c, v) in row.iter().enumerate() {
+            set(
+                &mut doc,
+                0,
+                &format!("{}{}", ["E", "F", "G", "H"][c], r + 1),
+                v,
+            );
+        }
+    }
+    let source =
+        vg_core::PivotSource::Range(vg_core::ChartRef::parse("Data!$E$1:$H$5").expect("ref"));
+    let fields = ["Date", "City", "Qty", "Size"].map(String::from);
+    let opt = |field, subtotal, sort| PivotFieldOptions {
+        field,
+        subtotal,
+        sort,
+    };
+    let sum = || PivotValue::new(2, PivotAgg::Sum);
+    let base = |form, rows: &[u32]| PivotSpec {
+        rows: rows.to_vec(),
+        values: vec![sum()],
+        form,
+        ..Default::default()
+    };
+    let mut c = case(&file, &["Data", "Report"]);
+    let mut add = |doc: &mut Document, spec: PivotSpec, loc: &str, want: &[(&str, &[&str])]| {
+        let out = doc
+            .start_pivot(&source, &spec)
+            .expect("start pivot")
+            .wait()
+            .expect("compute pivot");
+        doc.insert_pivot(source.clone(), spec, &out, vg_doc::PivotTarget::NewSheet)
+            .expect("insert pivot");
+        let sheet = doc.sheets().last().expect("a sheet").name.clone();
+        c.sheets.push(sheet.clone());
+        c.pivots.push((sheet.clone(), loc.into(), "E1:H5".into()));
+        for (first, row) in want {
+            let (col, line) = first.split_at(1);
+            for (k, v) in row.iter().enumerate() {
+                let a = format!("{}{line}", (col.as_bytes()[0] + k as u8) as char);
+                match v.parse::<f64>() {
+                    // Group labels are text.
+                    _ if v.starts_with('\'') => c.cells.push(s(&sheet, &a, &v[1..])),
+                    Ok(x) => c.cells.push(n(&sheet, &a, x)),
+                    _ if !v.is_empty() => c.cells.push(s(&sheet, &a, v)),
+                    _ => {}
+                }
+            }
+        }
+    };
+    let text = |x: f64| x.to_string();
+    match groups {
+        "years" => {
+            // Outline: years over cities, the subtotals on the line of the year.
+            let mut spec = base(PivotForm::Outline, &[0, 1]);
+            spec.group_dates(
+                0,
+                &[PivotDateUnit::Months, PivotDateUnit::Years],
+                None,
+                None,
+                &fields,
+            );
+            spec.rows = vec![4, 1];
+            spec.set_option(opt(4, true, PivotSort::Descending));
+            add(
+                &mut doc,
+                spec,
+                "A3:C9",
+                &[
+                    ("A4", &["'2024", "", "94"]),
+                    ("B5", &["Lima", "20"]),
+                    ("B6", &["Oslo", "74"]),
+                    ("A7", &["'2023", "", "10"]),
+                    ("B8", &["Oslo", "10"]),
+                    ("C9", &["104"]),
+                ],
+            );
+        }
+        "months" => {
+            // Tabular: cities over months, a subtotal below each city.
+            let mut spec = base(PivotForm::Tabular, &[1, 0]);
+            spec.group_dates(0, &[PivotDateUnit::Months], None, None, &fields);
+            spec.set_option(opt(1, true, PivotSort::Ascending));
+            add(
+                &mut doc,
+                spec,
+                "A3:C10",
+                &[
+                    ("A4", &["Lima", "'Feb", "20"]),
+                    ("C5", &["20"]),
+                    ("A6", &["Oslo", "'Jan", "30"]),
+                    ("B7", &["'Feb", "44"]),
+                    ("B8", &["'Nov", "10"]),
+                    ("C9", &["84"]),
+                    ("C10", &["104"]),
+                ],
+            );
+            // Percentages across columns: Feb has both cities, the other months Oslo only.
+            for (show, feb, total) in [
+                (
+                    PivotShow::PercentOfRow,
+                    [20.0 / 64.0, 44.0 / 64.0, 1.0],
+                    [20.0 / 104.0, 84.0 / 104.0, 1.0],
+                ),
+                (
+                    PivotShow::PercentOfCol,
+                    [1.0, 44.0 / 84.0, 64.0 / 104.0],
+                    [1.0, 1.0, 1.0],
+                ),
+            ] {
+                let mut spec = base(PivotForm::Tabular, &[0]);
+                spec.group_dates(0, &[PivotDateUnit::Months], None, None, &fields);
+                spec.cols = vec![1];
+                spec.values[0].show = show;
+                let (feb, total) = (feb.map(text), total.map(text));
+                add(
+                    &mut doc,
+                    spec,
+                    "A3:D8",
+                    &[
+                        ("B4", &["Lima", "Oslo"]),
+                        ("A6", &["'Feb", &feb[0], &feb[1], &feb[2]]),
+                        ("B8", &[&total[0], &total[1], &total[2]]),
+                    ],
+                );
+            }
+        }
+        "bins" => {
+            // Bins of one column with the sums of another.
+            let mut spec = base(PivotForm::Tabular, &[3]);
+            spec.group_numbers(3, 20.0, Some(0.0), Some(59.0), 4);
+            add(
+                &mut doc,
+                spec,
+                "A3:B7",
+                &[
+                    ("A4", &["'0-19", "50"]),
+                    ("A5", &["'20-39", "10"]),
+                    ("A6", &["'40-59", "44"]),
+                    ("B7", &["104"]),
+                ],
+            );
+        }
+        _ => {
+            // Each function: Oslo 10, 30, 44; Lima 20. LibreOffice mixes up several value fields over
+            // one column, so every pivot has one.
+            let var = |xs: &[f64], less: f64| {
+                let m = xs.iter().sum::<f64>() / xs.len() as f64;
+                xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (xs.len() as f64 - less)
+            };
+            let (oslo, all) = ([10.0, 30.0, 44.0], [10.0, 20.0, 30.0, 44.0]);
+            for (agg, lima, city, total) in [
+                (PivotAgg::Product, 20.0, 13_200.0, 264_000.0),
+                (PivotAgg::CountNums, 1.0, 3.0, 4.0),
+                (
+                    PivotAgg::StdDevp,
+                    0.0,
+                    var(&oslo, 0.0).sqrt(),
+                    var(&all, 0.0).sqrt(),
+                ),
+                (PivotAgg::Varp, 0.0, var(&oslo, 0.0), var(&all, 0.0)),
+                (
+                    PivotAgg::StdDev,
+                    f64::NAN,
+                    var(&oslo, 1.0).sqrt(),
+                    var(&all, 1.0).sqrt(),
+                ),
+                (PivotAgg::Var, f64::NAN, var(&oslo, 1.0), var(&all, 1.0)),
+            ] {
+                let mut spec = base(PivotForm::Tabular, &[1]);
+                spec.values = vec![PivotValue::new(2, agg)];
+                spec.values[0].num_fmt = Some("0.0000".into());
+                let lima = if lima.is_nan() {
+                    String::new()
+                } else {
+                    text(lima)
+                };
+                add(
+                    &mut doc,
+                    spec,
+                    "A3:B6",
+                    &[
+                        ("A4", &["Lima", &lima]),
+                        ("A5", &["Oslo", &text(city)]),
+                        ("B6", &[&text(total)]),
+                    ],
+                );
+            }
+            // Show values as, sorted by the sum, largest first.
+            for (show, first, second, total) in [
+                (PivotShow::PercentOfGrand, 84.0 / 104.0, 20.0 / 104.0, "1"),
+                (PivotShow::RunningTotal { field: 1 }, 84.0, 104.0, ""),
+                (
+                    PivotShow::Difference {
+                        field: 1,
+                        base: PivotBase::Previous,
+                    },
+                    f64::NAN,
+                    -64.0,
+                    "",
+                ),
+            ] {
+                let mut spec = base(PivotForm::Tabular, &[1]);
+                spec.set_option(opt(
+                    1,
+                    false,
+                    PivotSort::Value {
+                        value: 0,
+                        descending: true,
+                    },
+                ));
+                spec.values[0].show = show;
+                let first = if first.is_nan() {
+                    String::new()
+                } else {
+                    text(first)
+                };
+                add(
+                    &mut doc,
+                    spec,
+                    "A3:B6",
+                    &[
+                        ("A4", &["Oslo", &first]),
+                        ("A5", &["Lima", &text(second)]),
+                        ("B6", &[total]),
+                    ],
+                );
+            }
+        }
+    }
+    save_doc(&mut doc, &dir.join(&c.file));
     c
 }
 
@@ -1702,6 +1958,10 @@ fn main() {
             "charts_types_c.xlsx",
         ),
         pivots(&dir),
+        pivot_layouts(&dir, "layouts"),
+        pivot_layouts(&dir, "years"),
+        pivot_layouts(&dir, "months"),
+        pivot_layouts(&dir, "bins"),
         sheets(&dir),
     ];
     cases.extend(wide_tall(&dir, big));

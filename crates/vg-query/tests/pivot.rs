@@ -59,11 +59,9 @@ fn large_source_streams() {
     let spec = PivotSpec {
         rows: vec![0],
         cols: vec![1],
-        values: vec![PivotValue {
-            field: 2,
-            agg: PivotAgg::Sum,
-        }],
+        values: vec![PivotValue::new(2, PivotAgg::Sum)],
         filters: vec![],
+        ..Default::default()
     };
     let ctl = JobCtl::default();
     let t = Instant::now();
@@ -84,8 +82,8 @@ fn large_source_streams() {
     assert_eq!(o.layout.records, rows);
     assert_eq!(ctl.progress().done, rows);
     // 6 regions x 7 years, header rows 2, grand total row.
-    assert_eq!(o.layout.row_tuples.len(), 6);
-    assert_eq!(o.layout.col_tuples.len(), 7);
+    assert_eq!(o.layout.row_lines.len(), 6 + 1);
+    assert_eq!(o.layout.col_lines.len(), 7 + 1);
     assert_eq!(o.cells.len(), 2 + 6 + 1);
     let want: f64 = (1..=rows).map(|r| (r % 100) as f64).sum();
     assert_eq!(o.cells.last().unwrap()[8], Value::Number(want));
@@ -181,11 +179,10 @@ proptest! {
             rows: vec![0],
             cols: vec![],
             values: vec![
-                PivotValue { field: 1, agg: PivotAgg::Sum },
-                PivotValue { field: 1, agg: PivotAgg::Count },
+                PivotValue::new(1, PivotAgg::Sum),
+                PivotValue::new(1, PivotAgg::Count),
             ],
-            filters: vec![PivotFilter { field: 2, hidden: vec!["2".into()] }],
-        };
+            filters: vec![PivotFilter { field: 2, hidden: vec!["2".into()] }], ..Default::default() };
         let range = CellRange { r0: 0, c0: 0, r1: rows.len() as u64 - 1, c1: 2 };
         let o = compute_pivot(&m, "s", range, &spec, &JobCtl::default()).unwrap();
         let mut want: BTreeMap<String, (f64, f64)> = BTreeMap::new();
