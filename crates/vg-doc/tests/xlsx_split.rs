@@ -357,4 +357,11 @@ fn two_and_a_half_million_rows_split_into_three_with_flat_memory() {
         text(&doc, SheetId(2), sizes[2] - 1, 1),
         format!("n{}", (DATA - 1) % 1000)
     );
+    // The CSV's numbers are numbers on every part, the last row included.
+    let mut doc = doc;
+    for i in 0..3 {
+        let f = format!("=AND(ISNUMBER(A2),ISNUMBER(A{}))", sizes[i as usize]);
+        doc.set_cell(SheetId(i), 0, 3, &f).unwrap();
+        assert_eq!(text(&doc, SheetId(i), 0, 3), "TRUE", "part {i}");
+    }
 }

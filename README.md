@@ -41,7 +41,13 @@ database instead:
   directly on the mapped bytes in parallel; column statistics are a single streaming pass. Every
   long job shows progress and can be cancelled.
 - **Lossless by default.** Opening a CSV never converts your data: no lost leading zeros, no dates
-  invented out of `1-2`, cells starting with `=` stay text.
+  invented out of `1-2`, cells starting with `=` stay text. Saving a CSV as an Excel workbook writes
+  its numbers as numbers that look the same (`1,234.50`, `12%`, `$5`), and keeps as text what Excel
+  would change: `00123`, dates, numbers of more than 15 digits, and in a file separated by semicolons
+  numbers with a comma (`1,234` may be a decimal there; a tab-separated file with decimal commas is not recognised, and
+  its `1,234` becomes 1234). A header row becomes row 1 of the worksheet:
+  references in formulas move with the cells, but not those written as text (`INDIRECT("B1:B4")`),
+  and `ROW(B2)` gives the new row number once it is calculated again.
 
 Measured numbers are in [Benchmarks](#benchmarks): on a 4-vCPU cloud VM a 5 GB CSV shows its first
 screen in 8 ms and is fully indexed in 1.2 s (warm page cache).

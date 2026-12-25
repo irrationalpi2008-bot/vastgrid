@@ -66,7 +66,8 @@ Windows SmartScreen and macOS Gatekeeper prompts, and how to build from source.
   StdDev, StdDevp, Var, Varp), "show values as" (% of the grand, row or column total, difference
   from, running total, rank) and the number format. Pivot tables of an opened XLSX are kept and
   saved back; those that use only these features can be changed and refreshed too.
-- **Save** as CSV (`Ctrl+S`) or as an Excel workbook from the File menu.
+- **Save** as CSV (`Ctrl+S`) or as an Excel workbook from the File menu. Numbers of a CSV become
+  numbers of the workbook, shown as they were; `00123`, dates and numbers of more than 15 digits stay text.
 
 The full shortcut table is in the
 [README](https://github.com/irrationalpi2008-bot/vastgrid#keyboard-shortcuts).

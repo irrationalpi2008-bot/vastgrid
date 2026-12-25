@@ -55,13 +55,44 @@ fn adjust(
     abs_only: bool,
 ) -> Result<Option<String>, ParseError> {
     let e = parse(src, ctx)?;
-    let t = Target {
-        ctx,
-        target,
-        abs_only,
+    let t = Target { ctx, target };
+    let mut changed = false;
+    let mut f = |r: &RefExpr| match t.targets(r) {
+        true => adjust_kind(&r.kind, edit, abs_only),
+        false => Adjusted::Same,
+    };
+    let out = walk(&e, &mut f, &mut changed);
+    Ok(changed.then(|| print(&out)))
+}
+
+/// Rewrites `src` (without the leading '=') for a grid whose last row is `max_row` (0-based),
+/// smaller than the one formulas may use here: a range reaching past it ends there, a cell or a
+/// range past it becomes `#REF!`. `Ok(None)` when every reference fits.
+pub fn clamp_rows(src: &str, ctx: &ParseCtx, max_row: Row) -> Result<Option<String>, ParseError> {
+    let e = parse(src, ctx)?;
+    let clamp = |lo, hi| match (lo > max_row, hi > max_row) {
+        (true, _) => Span::Gone,
+        (_, true) => Span::To(lo, max_row),
+        _ => Span::Same,
+    };
+    let mut f = |r: &RefExpr| {
+        let kind = match r.kind {
+            RefKind::Cell { row, .. } if row.idx > max_row => return Adjusted::Invalid,
+            RefKind::Range { r0, c0, r1, c1 } => axis_pair(r0, r1, clamp)
+                .map(|o| o.map(|(r0, r1)| RefKind::Range { r0, c0, r1, c1 })),
+            RefKind::Rows { r0, r1 } => {
+                axis_pair(r0, r1, clamp).map(|o| o.map(|(r0, r1)| RefKind::Rows { r0, r1 }))
+            }
+            _ => return Adjusted::Same,
+        };
+        match kind {
+            None => Adjusted::Invalid,
+            Some(None) => Adjusted::Same,
+            Some(Some(k)) => Adjusted::To(k),
+        }
     };
     let mut changed = false;
-    let out = walk(&e, &t, edit, &mut changed);
+    let out = walk(&e, &mut f, &mut changed);
     Ok(changed.then(|| print(&out)))
 }
 
@@ -69,8 +100,6 @@ fn adjust(
 struct Target<'a> {
     ctx: &'a ParseCtx,
     target: SheetId,
-    /// Only absolute axes are adjusted ([`adjust_name_refs`]).
-    abs_only: bool,
 }
 
 impl Target<'_> {
@@ -93,9 +122,9 @@ impl Target<'_> {
     }
 }
 
-fn walk(e: &Expr, ctx: &Target<'_>, edit: &RefEdit, changed: &mut bool) -> Expr {
+fn walk(e: &Expr, f: &mut dyn FnMut(&RefExpr) -> Adjusted, changed: &mut bool) -> Expr {
     match e {
-        Expr::Ref(r) if ctx.targets(r) => match adjust_kind(&r.kind, edit, ctx.abs_only) {
+        Expr::Ref(r) => match f(r) {
             Adjusted::Same => e.clone(),
             Adjusted::To(kind) => {
                 *changed = true;
@@ -106,25 +135,25 @@ fn walk(e: &Expr, ctx: &Target<'_>, edit: &RefEdit, changed: &mut bool) -> Expr 
                 Expr::Err(ErrorKind::Ref)
             }
         },
-        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(walk(x, ctx, edit, changed))),
-        Expr::Percent(x) => Expr::Percent(Box::new(walk(x, ctx, edit, changed))),
+        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(walk(x, f, changed))),
+        Expr::Percent(x) => Expr::Percent(Box::new(walk(x, f, changed))),
         Expr::Binary(op, a, b) => Expr::Binary(
             *op,
-            Box::new(walk(a, ctx, edit, changed)),
-            Box::new(walk(b, ctx, edit, changed)),
+            Box::new(walk(a, f, changed)),
+            Box::new(walk(b, f, changed)),
         ),
         Expr::Call { name, args } => Expr::Call {
             name: name.clone(),
-            args: args.iter().map(|a| walk(a, ctx, edit, changed)).collect(),
+            args: args.iter().map(|a| walk(a, f, changed)).collect(),
         },
         Expr::Array(rows) => Expr::Array(
             rows.iter()
-                .map(|r| r.iter().map(|x| walk(x, ctx, edit, changed)).collect())
+                .map(|r| r.iter().map(|x| walk(x, f, changed)).collect())
                 .collect(),
         ),
-        Expr::Invoke(f, args) => Expr::Invoke(
-            Box::new(walk(f, ctx, edit, changed)),
-            args.iter().map(|a| walk(a, ctx, edit, changed)).collect(),
+        Expr::Invoke(g, args) => Expr::Invoke(
+            Box::new(walk(g, f, changed)),
+            args.iter().map(|a| walk(a, f, changed)).collect(),
         ),
         other => other.clone(),
     }
@@ -498,6 +527,29 @@ fn map_tables(e: &Expr, f: &mut dyn FnMut(&crate::TableRef) -> Option<Expr>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_clamped_to_a_smaller_grid() {
+        let ctx = ParseCtx {
+            sheet: SheetId(0),
+            sheet_names: vec!["S".into()],
+        };
+        for (src, want) in [
+            ("SUM(B1:B1048576)", None),
+            ("SUM(B2:B1048577)", Some("SUM(B2:B1048576)")),
+            ("SUM(S!$B$1048577:B2)", Some("SUM(S!$B$1048576:B2)")),
+            ("SUM(5:1048577)", Some("SUM(5:1048576)")),
+            ("B1048577+A1048576", Some("#REF!+A1048576")),
+            ("SUM(B1048577:B1048580)", Some("SUM(#REF!)")),
+            ("SUM(B:B)", None),
+        ] {
+            assert_eq!(
+                clamp_rows(src, &ctx, 1_048_575).unwrap().as_deref(),
+                want,
+                "{src}"
+            );
+        }
+    }
     use proptest::prelude::*;
 
     fn names() -> Vec<String> {

@@ -1,6 +1,7 @@
 //! Cell search: delegates to `TableSource::byte_search` when the source offers it, else scans
 //! cells in parallel chunks. Hits are appended in row-major discovery order.
-use crate::cell;
+use crate::shown::Needle;
+use crate::{cell, CellRules, CharSet};
 use aho_corasick::AhoCorasick;
 use memchr::memmem;
 use rayon::prelude::*;
@@ -98,6 +99,7 @@ impl<'a> Sink<'a> {
 pub(crate) fn search_blocking(
     src: Arc<dyn TableSource>,
     q: SearchQuery,
+    rules: &dyn CellRules,
     sink: &mut Sink<'_>,
     ctl: &JobCtl,
 ) -> Result<()> {
@@ -125,6 +127,7 @@ pub(crate) fn search_blocking(
         None => 0..info.cols,
     };
     let m = Matcher::new(&q);
+    let needle = Needle::new(&q.needle, CharSet::of(&q.needle), rules.formats());
     let rows = info.rows;
     ctl.set_total(rows);
     let chunks: Vec<std::ops::Range<u64>> = (0..rows.div_ceil(CHUNK))
@@ -136,15 +139,17 @@ pub(crate) fn search_blocking(
             .par_iter()
             .map(|range| {
                 ctl.check()?;
-                let (mut buf, mut lbuf) = (String::new(), String::new());
+                let (mut buf, mut lbuf, mut text) = (String::new(), String::new(), String::new());
                 let mut hits = Vec::new();
                 src.read(range.clone(), cols.clone(), &mut |row, cells| {
                     for (i, raw) in cells.iter().enumerate() {
-                        if m.matches(raw, &mut buf, &mut lbuf) {
-                            hits.push(CellRef {
-                                row,
-                                col: cols.start + i as Col,
-                            });
+                        let col = cols.start + i as Col;
+                        let hit = m.matches(raw, &mut buf, &mut lbuf)
+                            // The raw text of a number is in `buf` now.
+                            || (needle.shown(rules, (row, col), raw, &buf, &mut text)
+                                && m.matches_text(&text, &mut lbuf));
+                        if hit {
+                            hits.push(CellRef { row, col });
                         }
                     }
                 })?;

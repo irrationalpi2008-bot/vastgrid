@@ -959,6 +959,8 @@ fn select_all_and_a_bold_row_make_no_per_cell_entries_in_the_save_feed() {
             sheet: S0,
             sheet_names: vec!["s".into()],
         },
+        numbers: None,
+        file_refs: None,
     };
     // The extent is the data, not the 16,384 columns the formats cover.
     assert_eq!((feed.rows(), feed.cols()), (1000, 3));

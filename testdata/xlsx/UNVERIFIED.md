@@ -110,3 +110,5 @@ Each item is a decision made without an Excel-authored fixture (AGENTS.md rule 8
   two are kept or dropped together.
 - not Excel behaviour (vastgrid policy): in an export of a sorted or filtered view, comments below the
   data stay the same distance below it.
+- unverified: the number formats given to a CSV's numbers for rarer notations (`+0;-0`, `0.0;-0.0;-0.0`
+  for `-0.0`, `.00`, `0.`, `0E-0`, `$0;$-0;$-0`) show them in Excel as they do in vastgrid.

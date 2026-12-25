@@ -179,6 +179,30 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Save As XLSX of a CSV writes its numbers as numbers. They were written as text, so in Excel `SUM`
+  over them was 0, and charts of the reopened document dropped to zero. Every cell the grid reads as a
+  number is now a numeric cell with a number format that shows it as the CSV wrote it (thousands
+  separators, decimals, percent, currency, brackets, signs, exponents). What would lose digits stays
+  text: leading zeros (`00123`), more than 15 significant digits (card numbers, long ids), exponents
+  Excel would rewrite (`12E3`); so do dates, cells formatted as Text and cells entered as text. Only
+  spaces around a number and a lower-case `e` are not kept. Such saves are also faster and use less memory.
+- Formulas, charts and pivot tables on an open CSV read the same cells as numbers, so results do not
+  change when the document is saved as XLSX: `SUM` over a CSV column was 0. Numbers whose digits would
+  not survive (`00123`) are text to them too. A number format given to a number of a CSV now shows in the
+  grid. In a file separated by semicolons, where the comma is usually the decimal sign, numbers with a
+  comma (`1,234`) stay text. Files separated by tabs are read with the comma as thousands separator.
+- Saving a CSV that has a header row as XLSX moves the references of formulas and defined names down with
+  the cells: `=SUM(B1:B3)` was saved unchanged and read the header and the wrong rows. References past
+  the last row of a worksheet are no longer written (a range ends at row 1,048,576, others become `#REF!`).
+  References in texts, such as `INDIRECT("B1:B4")`, are not moved, and `ROW(B2)` gives the new row when
+  it is calculated again.
+- The status bar and the column statistics count the numbers `COUNT` and `SUM` count: digits stored as
+  text (`00123`, a card number) are no longer added up.
+- Text filters (contains, begins with, wildcards) and the quick search also match numbers as the grid
+  shows them: `1,000` finds 1000 formatted with a thousands separator, as `1000` does. In-list filters go
+  by what the grid shows. A filter so keeps its rows when a CSV is saved as XLSX.
+- Copying and filling cells of a CSV keeps as text what formulas read as text: `00123`, `12E3` and, in a
+  file separated by semicolons, `1,234` no longer turn into numbers.
 - Saving the same workbook twice as XLSX gives the same compressed sheets again: the bytes (not the
   contents) could depend on how the compression threads were scheduled.
 - Charts on a CSV plot its numbers: cells that read as numbers (as the grid shows them) were

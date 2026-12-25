@@ -482,6 +482,22 @@ impl Wildcard {
         Wildcard { toks }
     }
 
+    /// The longest piece without wildcards, and the characters of all of them: what a matching
+    /// text has at least.
+    pub(crate) fn literal(&self) -> (String, crate::CharSet) {
+        let lit = |t: &WTok| match t {
+            WTok::Lit(c) => Some(*c),
+            _ => None,
+        };
+        let pieces = self.toks.split(|t| lit(t).is_none());
+        let piece = pieces.max_by_key(|p| p.len()).unwrap_or_default();
+        let all: String = self.toks.iter().filter_map(lit).collect();
+        (
+            piece.iter().filter_map(lit).collect(),
+            crate::CharSet::of(&all),
+        )
+    }
+
     /// Iterative glob matching with single-star backtracking (linear for typical patterns).
     pub fn matches(&self, s: &str) -> bool {
         let mut chars: Vec<char> = Vec::new();
