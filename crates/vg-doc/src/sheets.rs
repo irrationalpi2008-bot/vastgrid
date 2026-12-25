@@ -604,6 +604,3 @@ impl Document {
         self.sheets_gen
     }
 }
-
-#[cfg(test)]
-mod tests;

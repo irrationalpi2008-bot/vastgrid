@@ -1463,6 +1463,8 @@ impl SheetJob<'_> {
         adjust_formula(text, &self.ctx(), self.edit).or_else(|e| {
             match rename_in_text(text, self.names, self.target, self.edit) {
                 Some(t) => Ok(Some(t)),
+                // Only the ends of spans of sheets depend on the order.
+                None if matches!(self.edit, RefEdit::MoveSheet { .. }) => Ok(None),
                 None => Err(self.unreadable(&a1(at), &e)),
             }
         })
