@@ -8,6 +8,8 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 ## [Unreleased]
 
 ### Changed
+- `vg_core::CellProvider` has a provided method `sheets_between`, `vg_formula::RefEdit` has the
+  sheet edits, and `vg_xlsx::WriteOptions` has `active`, the sheet the file opens on.
 - Release workflow: optional Azure Trusted Signing for the Windows `.exe` and `.msi` (alongside the
   existing `.pfx` method), a check that notarization finished `Accepted` and that the stapled `.dmg`
   validates, Authenticode verification of the signed `.exe` and `.msi`, and release notes that mention
@@ -15,6 +17,17 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   requests and are skipped when their secrets are absent. New guide: `docs/signing.md`.
 
 ### Added
+- Sheets can be added, renamed, reordered, hidden, unhidden and deleted: from the sheet tabs (`+`,
+  double-click to rename, drag to reorder, right-click for a menu), the Insert, Format and Edit
+  menus, and the native macOS menu. Names follow Excel's rules (31 characters, none of `: \ / ? * [ ]`,
+  unique whatever the case), one sheet always stays visible, and deleting a sheet with data asks
+  first. Formulas (3D references included), defined names, tables, charts, pivot sources, conditional
+  formats, validations and hyperlinks follow; references to a deleted sheet become `#REF!` (a rule
+  that reads one is removed and listed before saving). Every change is one undo step; a deleted
+  sheet comes back with its charts, pivots, comments and tables, and its cells are never copied.
+- An XLSX is saved in tab order and opens on the sheet that was shown; the app opens a file on its
+  active tab too. Saving a workbook with several sheets as CSV first names the sheets that are
+  left out. Duplicating a sheet is not possible yet.
 - Chart editing. Drag a chart to move it, or a handle of the selected one to resize it (Esc
   cancels); double-click it, or use Insert > Edit Chart… or its context menu, to change its type and
   stacking, title, axis titles, legend, and the names, categories and values of its series, or to add

@@ -1035,9 +1035,13 @@ fn ref_ranges(
     let Some(first) = ref_range(p, lo, &None, kind) else {
         return Vec::new();
     };
-    (lo.0..=hi.0)
-        .map(|k| SheetRange {
-            sheet: SheetId(k),
+    if lo == hi {
+        return vec![first];
+    }
+    p.sheets_between(lo, hi)
+        .into_iter()
+        .map(|sheet| SheetRange {
+            sheet,
             range: first.range,
         })
         .collect()
@@ -1671,20 +1675,34 @@ impl EngineImpl {
         }
     }
 
+    /// See [`crate::Engine::sheets_changed`].
+    pub(crate) fn sheets_changed(&mut self, names: &[String]) {
+        self.version += 1;
+        self.recalc_users(|e| {
+            crate::shift::precedents(e).iter().any(|r| {
+                r.is_3d()
+                    || r.sheet
+                        .as_ref()
+                        .is_some_and(|s| names.iter().any(|n| n.eq_ignore_ascii_case(s)))
+            })
+        });
+    }
+
     /// Replaces the cached cells of the linked workbooks external references read; formulas
     /// with an external reference are recalculated.
     pub(crate) fn set_externals(&mut self, books: &[vg_core::ExternalBook]) {
         self.externals = crate::external::ExternalReg::new(books);
         self.version += 1;
-        // Formulas with an external reference, and those that reach one through a defined
-        // name.
+        self.recalc_users(|e| !crate::external::external_refs(e).is_empty());
+    }
+
+    /// Recalculates every formula for which `reads` is true, and those that use a defined name
+    /// (they may reach the same through it).
+    fn recalc_users(&mut self, reads: impl Fn(&Expr) -> bool) {
         let users: Vec<(SheetId, CellRef)> = self
             .cells
             .iter()
-            .filter(|(k, fc)| {
-                !crate::external::external_refs(&fc.expr).is_empty()
-                    || self.name_users.contains(&Node::Cell(**k))
-            })
+            .filter(|(k, fc)| reads(&fc.expr) || self.name_users.contains(&Node::Cell(**k)))
             .map(|(k, _)| *k)
             .collect();
         for k in users {
@@ -1694,9 +1712,7 @@ impl EngineImpl {
             let Some(Some(b)) = self.blocks.get_mut(i) else {
                 continue;
             };
-            if crate::external::external_refs(&b.expr).is_empty()
-                && !self.name_users.contains(&Node::Block(i as u32))
-            {
+            if !reads(&b.expr) && !self.name_users.contains(&Node::Block(i as u32)) {
                 continue;
             }
             b.deps_known = false;
@@ -2594,10 +2610,10 @@ impl EngineImpl {
                     }
                 }
             };
-            let rs = (lo.0..=hi.0).map(|k| SheetRange {
-                sheet: SheetId(k),
-                range,
-            });
+            let rs = p
+                .sheets_between(lo, hi)
+                .into_iter()
+                .map(|sheet| SheetRange { sheet, range });
             if r.is_3d() {
                 cube.extend(rs.clone());
             }

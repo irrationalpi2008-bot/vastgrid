@@ -98,6 +98,12 @@ What works today on `main`:
   column's data (left column first, then right), searched off the UI thread.
 - Insert and delete rows and columns anywhere in a sheet (`Ctrl+Shift+=` / `Ctrl+-`), with
   Excel's formula reference updates (`#REF!` for deleted references) and undo.
+- Add, rename, reorder, hide, unhide and delete sheets: the sheet tabs (`+`, double-click to rename,
+  drag to reorder, right-click for a menu) or the Insert, Format and Edit menus. Excel's rules for
+  names apply. Formulas, defined names, tables, charts, pivot sources, conditional formats,
+  validations and hyperlinks follow a renamed sheet; references to a deleted one become `#REF!`, and
+  3D references shrink to the sheets left. Each is one undo step, deleting a sheet with everything
+  on it included (no cells are copied for that, however big it is).
 - Formulas with Excel semantics: operators and precedence, A1/range/whole-column references,
   array constants, error values and propagation, 15-significant-digit comparison and display, and
   432 registered worksheet functions (math, statistics and distributions, text, logical, lookup
@@ -181,9 +187,13 @@ shaping of complex scripts).
   or replacing text beyond that is refused with an error and changes nothing. A CSV field that
   long is cut to the limit on load, as Excel does on import, and the cut is listed in the
   warnings. XLSX text is never cut silently on save.
-- Sheets hidden or "very hidden" in an opened XLSX keep that state on save. Neither has a tab and
-  there is no Unhide command yet, so a hidden sheet stays out of reach (but is saved); the app
-  opens on the first sheet that has a tab.
+- Sheets hidden or "very hidden" in an opened XLSX keep that state on save. Format > Unhide Sheet
+  lists the hidden ones, not the very hidden ones, as in Excel. The app opens on the sheet the file
+  was saved on.
+- Sheets cannot be duplicated yet. A conditional format or validation that reads a deleted sheet is
+  removed (and listed before saving) rather than written with `#REF!`. A sheet cannot be deleted
+  while a formula names it in a way vastgrid cannot read (`Sheet1!Name`): the message says which
+  cell. A CSV file holds one sheet, so saving a workbook as CSV first says which sheets are left out.
 - Rich text (bold, colour, font runs inside a cell) is kept for cells you do not edit, in
   shared and inline strings; an edited cell becomes plain text. At most 50,000 distinct rich
   strings (16 MiB of formatting, 500,000 cells) are kept per workbook, and runs over 8 KiB each

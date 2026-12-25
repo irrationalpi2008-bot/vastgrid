@@ -25,7 +25,8 @@ mod spill_index;
 mod tables;
 
 pub use adjust::{
-    adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, ColumnEdit, RefEdit,
+    adjust_name_refs, adjust_refs, adjust_table_columns, column_edits, rename_sheet_text,
+    ColumnEdit, RefEdit,
 };
 pub use array_eval::{implicit_intersection, legacy_form, needs_array_eval};
 pub use external::{
@@ -73,9 +74,10 @@ pub fn reads_tables(e: &Expr, reads_table: &dyn Fn(&str) -> bool) -> bool {
     false
 }
 
-/// The sheets the reference `r` of a formula on sheet `own` covers, first to last in tab
-/// order (`SheetId` order): one sheet for an ordinary reference, the span between its
-/// endpoints (either way round) for a 3D one. None when a named sheet does not exist.
+/// The first and last sheet the reference `r` of a formula on sheet `own` covers, as written:
+/// one sheet for an ordinary reference, the endpoints of a 3D one (either way round; the
+/// sheets between them are [`CellProvider::sheets_between`]). None when a named sheet does not
+/// exist.
 pub(crate) fn sheet_span(
     p: &dyn CellProvider,
     own: SheetId,
@@ -85,10 +87,6 @@ pub(crate) fn sheet_span(
 }
 
 /// [`sheet_span`] of a reference given by its sheet names.
-///
-/// Relies on `SheetId` order being workbook tab order (true while sheets cannot be inserted,
-/// deleted or moved). Sheet operations must keep that, or change this lookup; see
-/// ARCHITECTURE.md §7 for how Excel adjusts 3D references when sheets change.
 pub(crate) fn sheet_span_of(
     p: &dyn CellProvider,
     own: SheetId,
@@ -98,10 +96,7 @@ pub(crate) fn sheet_span_of(
     match (sheet, sheet_end) {
         (None, _) => Some((own, own)),
         (Some(a), None) => p.sheet_id(a).map(|s| (s, s)),
-        (Some(a), Some(b)) => {
-            let (x, y) = (p.sheet_id(a)?, p.sheet_id(b)?);
-            Some((x.min(y), x.max(y)))
-        }
+        (Some(a), Some(b)) => Some((p.sheet_id(a)?, p.sheet_id(b)?)),
     }
 }
 
@@ -618,6 +613,12 @@ impl Engine {
     /// `#REF!` when evaluated.
     pub fn set_externals(&mut self, books: &[vg_core::ExternalBook]) {
         self.inner.set_externals(books)
+    }
+    /// Sheets were added, renamed, moved, deleted or brought back: recalculates the formulas
+    /// that cover a span of sheets (3D references, also through a defined name) and those that
+    /// name one of `names`, which may exist now or no longer.
+    pub fn sheets_changed(&mut self, names: &[String]) {
+        self.inner.sheets_changed(names)
     }
     /// Replaces the Excel tables structured references (`Sales[Amount]`, `[@Qty]`,
     /// `Sales[#Totals]`) and bare table names (`SUM(Sales)`) refer to. Table and column names

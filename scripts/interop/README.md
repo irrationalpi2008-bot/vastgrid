@@ -35,7 +35,8 @@ returning dates), `formulas` (36 functions, error results), `shared_arrays` (sha
 legacy single- and multi-cell array formulas, dynamic arrays `SEQUENCE`/`SORT`), `implicit_intersection` (formulas that need array evaluation, stored as single-cell dynamic arrays; plain legacy formulas of a loaded file, evaluated with implicit intersection and written back unchanged), `names` (workbook /
 sheet scoped names, constants, formula names), `tables` (Excel table + structured references),
 `comments_cf` (comments and conditional formats kept from a loaded file), `comments_sorted` (that
-file exported while sorted: each comment on the row it was written for), `x14_rules` (extended data
+file exported while sorted: each comment on the row it was written for), `sheets_edited` (sheets renamed, moved,
+deleted and added, with the formulas, 3D span, scoped names, table and chart that refer to them), `x14_rules` (extended data
 bar, icon set and list validation, and plain rules reading another sheet, after rows and columns were
 inserted on both sheets: checked from the package itself, as openpyxl does not read worksheet
 extensions, and kept by LibreOffice's re-save and vastgrid's re-save of that), `charts` (the

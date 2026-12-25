@@ -3,7 +3,7 @@
 //! A pivot's output is ordinary cells of its sheet: inserting or refreshing one writes its
 //! computed cells (`vg_query::compute_pivot`) as one undo step together with the pivot list
 //! ([`Command::Pivots`]), and a pivot inserted on a new sheet adds that sheet in the same step
-//! ([`Command::AddSheet`]). The value cells get the number formats of their value fields.
+//! ([`Command::Sheets`]). The value cells get the number formats of their value fields.
 //! The aggregation runs on a background thread over a snapshot of the
 //! sheets ([`Document::start_pivot`]), so a multi-gigabyte source never blocks the window; the
 //! caller hands the finished [`PivotOutput`] to [`Document::insert_pivot`] or
@@ -19,7 +19,6 @@
 //! headers), a pivot source counts that header as row 0 and the sheet's rows from 1, the way
 //! the sheet is saved as XLSX; everywhere else they are the sheet's coordinates.
 use crate::charts::{ChartReader, EditSpans};
-use crate::shared::Sheet;
 use crate::structure::AxisEdit;
 use crate::undo::Command;
 use crate::{DocError, Document};
@@ -29,7 +28,7 @@ use std::sync::Arc;
 use vg_core::{
     next_pivot_name, Cancel, CellRange, CellRef, ChartRef, Col, CoreError, DateSystem, HAlign,
     JobHandle, Pivot, PivotForm, PivotLayout, PivotLoss, PivotMove, PivotOutput, PivotRows,
-    PivotSource, PivotSpec, Raw, SheetId, SheetMeta, TableSource, Value,
+    PivotSource, PivotSpec, Raw, SheetId, TableSource, Value,
 };
 
 /// One pivot table of the document.
@@ -87,24 +86,6 @@ pub enum PivotTarget {
     NewSheet,
     /// The top-left cell of the pivot (its filters included) on an existing sheet.
     Cell(SheetId, CellRef),
-}
-
-/// A sheet added by an undo step: the sheet and its name.
-pub struct AddedSheet {
-    pub(crate) sheet: Arc<Sheet>,
-    pub(crate) meta: SheetMeta,
-}
-
-impl std::fmt::Debug for AddedSheet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "AddedSheet({})", self.meta.name)
-    }
-}
-
-impl PartialEq for AddedSheet {
-    fn eq(&self, o: &Self) -> bool {
-        Arc::ptr_eq(&self.sheet, &o.sheet) && self.meta.name == o.meta.name
-    }
 }
 
 /// Rows of a sheet edit that move a source given with the sheet's header counted as row 0.
@@ -551,13 +532,13 @@ impl Document {
         let mut cmds = Vec::new();
         let (sheet, at) = match target {
             PivotTarget::Cell(s, at) => {
-                self.shared
-                    .sheet(s)
-                    .ok_or_else(|| DocError::Unsupported(format!("no sheet {}", s.0)))?;
+                if !self.has_sheet(s) {
+                    return Err(DocError::Unsupported(format!("no sheet {}", s.0)));
+                }
                 (s, at)
             }
             PivotTarget::NewSheet => {
-                let cmd = self.new_sheet_command();
+                let cmd = self.new_sheet_command(None);
                 self.apply(&cmd, true);
                 self.after_apply(&cmd, true);
                 let id = SheetId(self.meta.len() as u32 - 1);
@@ -925,42 +906,6 @@ impl Document {
                 }
             }
             v => vg_core::item_text(v),
-        }
-    }
-
-    /// The command adding an empty sheet after the last one, named `SheetN`.
-    fn new_sheet_command(&self) -> Command {
-        let taken: Vec<String> = self.meta.iter().map(|m| m.name.to_lowercase()).collect();
-        let name = (self.meta.len() + 1..)
-            .map(|i| format!("Sheet{i}"))
-            .find(|n| !taken.contains(&n.to_lowercase()))
-            .unwrap_or_else(|| "Pivot".into());
-        let id = SheetId(self.meta.len() as u32);
-        let sheet = Arc::new(Sheet::new(
-            id,
-            crate::empty_source(),
-            Arc::downgrade(&self.shared),
-            (100, 26),
-        ));
-        Command::AddSheet(Arc::new(AddedSheet {
-            sheet,
-            meta: SheetMeta::visible(name),
-        }))
-    }
-
-    /// The document-level part of an added sheet (undo, redo).
-    pub(crate) fn sheet_added(&mut self, a: &AddedSheet, forward: bool) {
-        if forward {
-            self.meta.push(a.meta.clone());
-            self.views.push(Default::default());
-            self.seen_rows.push((u64::MAX, false, -1.0));
-        } else if self.meta.len() as u32 == a.sheet.id.0 + 1 {
-            self.meta.pop();
-            self.views.pop();
-            self.seen_rows.pop();
-            if self.active.0 as usize >= self.meta.len() {
-                self.active = SheetId(0);
-            }
         }
     }
 

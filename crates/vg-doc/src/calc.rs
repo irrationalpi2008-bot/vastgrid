@@ -53,6 +53,8 @@ impl Calc {
 pub struct Provider {
     pub sheets: Vec<Arc<LogicalTable>>,
     pub names: Vec<String>,
+    /// The sheets in tab order.
+    pub order: Arc<Vec<SheetId>>,
     pub sys: DateSystem,
 }
 
@@ -131,6 +133,14 @@ impl CellProvider for Provider {
             .iter()
             .position(|n| n.eq_ignore_ascii_case(name))
             .map(|i| SheetId(i as u32))
+    }
+    fn sheets_between(&self, a: SheetId, b: SheetId) -> Vec<SheetId> {
+        let at = |s: SheetId| self.order.iter().position(|x| *x == s);
+        match (at(a), at(b)) {
+            (Some(a), Some(b)) => self.order[a.min(b)..=a.max(b)].to_vec(),
+            // Formulas of a deleted sheet, which nobody sees.
+            _ => vec![a],
+        }
     }
     fn date_system(&self) -> DateSystem {
         self.sys

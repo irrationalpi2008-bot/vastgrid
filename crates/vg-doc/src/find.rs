@@ -1519,9 +1519,10 @@ impl Document {
     fn find_plans(&self, q: &FindQuery) -> Result<Vec<Plan>, String> {
         let ids: Vec<SheetId> = match q.scope {
             FindScope::Sheet(s) => vec![s],
-            FindScope::Workbook => (0..self.meta.len())
-                .filter(|&i| !self.meta[i].hidden)
-                .map(|i| SheetId(i as u32))
+            FindScope::Workbook => self
+                .tab_order()
+                .into_iter()
+                .filter(|s| self.meta.get(s.0 as usize).is_some_and(|m| !m.hidden))
                 .collect(),
         };
         let mut plans = Vec::new();

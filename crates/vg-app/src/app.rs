@@ -12,7 +12,7 @@ use crate::format_ui::{
 use crate::grid_view::{selected_ranges, GridAction, GridView, Palette, Whole, MAC};
 use crate::host::{
     same_clipboard, unsupported, DemoHost, DocumentHost, EditOp, HostEvent, PasteKind, SaveKind,
-    HTML_CLIPBOARD_LIMIT,
+    SheetOp, HTML_CLIPBOARD_LIMIT,
 };
 use crate::insert_delete::{
     direct_op, InsDelDialog, InsDelKind, InsDelOp, InsDelOutcome, CONFIRM_LIMIT,
@@ -26,6 +26,7 @@ use crate::notifier::EguiNotifier;
 use crate::paste_special::{PasteSpecialDialog, PasteSpecialOutcome};
 use crate::save_guard::{open_warning, save_action, SaveAction};
 use crate::settings::{Settings, ThemeChoice};
+use crate::sheet_tabs::{SheetCmd, SheetTabs, SheetsState, TabEvent};
 use crate::sort_dialog::{SortDialog, SortOutcome};
 use egui::{vec2, Color32, Context, Event, Key, Modifiers, RichText};
 use std::collections::HashSet;
@@ -282,6 +283,8 @@ pub struct VastgridApp {
     actions: Vec<GridAction>,
     /// Charts of the active sheet, floating over the grid.
     pub charts: crate::chart_view::ChartLayer,
+    /// The sheet tabs: a name being edited, a tab being dragged, their dialogs.
+    pub tabs: SheetTabs,
     /// The Edit Chart window, with the chart generation it last followed.
     pub chart_panel: Option<crate::chart_panel::ChartPanel>,
     chart_panel_gen: u64,
@@ -375,6 +378,7 @@ impl VastgridApp {
             toasts: Vec::new(),
             actions: Vec::new(),
             charts: Default::default(),
+            tabs: SheetTabs::default(),
             chart_panel: None,
             chart_panel_gen: 0,
             chart_cells: None,
@@ -565,6 +569,7 @@ impl VastgridApp {
         self.jump_since = None;
         self.host = Some(host);
         self.charts.reset();
+        self.tabs = SheetTabs::default();
         self.chart_panel = None;
         self.grid.reset();
         self.find.reset_hits();
@@ -902,6 +907,7 @@ impl VastgridApp {
             || self.save_prompt.is_some()
             || self.confirm_close
             || self.confirm_open.is_some()
+            || self.tabs.modal_open()
     }
 
     /// Once per context: egui's built-in Ctrl+Minus / Ctrl+Plus / Ctrl+= zoom would also fire
@@ -1160,9 +1166,11 @@ impl VastgridApp {
             return;
         };
         let mut pending_view = false;
+        let mut renumbered = false;
         for ev in host.poll() {
             match ev {
                 HostEvent::ViewChanged => pending_view = true,
+                HostEvent::SheetsRenumbered => renumbered = true,
                 HostEvent::Stats { col, stats } => {
                     if let Some(sv) = &mut self.stats {
                         if sv.col == col {
@@ -1304,6 +1312,11 @@ impl VastgridApp {
                 }
             }
         }
+        if renumbered {
+            // The same sheet, but another model of it.
+            self.attach_grid(ctx);
+            self.find.reset_hits();
+        }
         if pending_view {
             self.view_changed();
         }
@@ -1416,6 +1429,11 @@ impl VastgridApp {
             MenuAction::InsertPivot => self.open_pivot(),
             MenuAction::RefreshPivot => self.refresh_pivot(),
             MenuAction::EditLinks => self.open_links_dialog(),
+            MenuAction::Sheet(c) => {
+                if let Some(id) = self.host.as_ref().map(|h| h.active_sheet()) {
+                    self.sheet_command(c, id, ctx);
+                }
+            }
             MenuAction::SetTheme(t) => {
                 if t != self.settings.theme {
                     self.settings.theme = t;
@@ -1478,6 +1496,7 @@ impl VastgridApp {
             theme: self.settings.theme,
             frozen_first_col: self.grid.metrics.frozen_cols > 0,
             stats_shown: self.stats.is_some(),
+            sheets: self.sheets_state(),
         }
     }
 
@@ -1579,8 +1598,8 @@ impl VastgridApp {
                 }
             }
             Command::Format(f) => self.format_command(f, ctx),
-            Command::Undo => self.undo(),
-            Command::Redo => self.redo(),
+            Command::Undo => self.undo(ctx),
+            Command::Redo => self.redo(ctx),
             Command::FillDown => self.fill(true),
             Command::FillRight => self.fill(false),
             Command::InsertCells => self.insert_delete(InsDelKind::Insert),
@@ -1637,34 +1656,40 @@ impl VastgridApp {
 
     /// Undo and redo restore data and row/column layouts, and custom column widths with them
     /// (see [`crate::col_widths`]).
-    fn undo(&mut self) {
+    fn undo(&mut self, ctx: &Context) {
         let before = self.shape().cols;
-        if let Some(h) = &mut self.host {
-            if !h.undo() {
-                self.toast("Nothing to undo", false);
-            }
+        let Some(h) = &mut self.host else { return };
+        let sheet = h.active_sheet();
+        let done = h.undo();
+        if !done {
+            self.toast("Nothing to undo", false);
+        }
+        if !self.sheet_changed(sheet, ctx) {
             let after = self.shape().cols;
             self.grid
                 .col_log
                 .undone(&mut self.grid.metrics, before, after);
-            self.data_changed();
-            self.grid.clear_header_cache();
         }
+        self.data_changed();
+        self.grid.clear_header_cache();
     }
 
-    fn redo(&mut self) {
+    fn redo(&mut self, ctx: &Context) {
         let before = self.shape().cols;
-        if let Some(h) = &mut self.host {
-            if !h.redo() {
-                self.toast("Nothing to redo", false);
-            }
+        let Some(h) = &mut self.host else { return };
+        let sheet = h.active_sheet();
+        let done = h.redo();
+        if !done {
+            self.toast("Nothing to redo", false);
+        }
+        if !self.sheet_changed(sheet, ctx) {
             let after = self.shape().cols;
             self.grid
                 .col_log
                 .redone(&mut self.grid.metrics, before, after);
-            self.data_changed();
-            self.grid.clear_header_cache();
         }
+        self.data_changed();
+        self.grid.clear_header_cache();
     }
 
     /// Ctrl+D (`down`) / Ctrl+R. As in Excel, a single-row selection copies the row above it
@@ -2140,11 +2165,24 @@ impl VastgridApp {
                             run = Some(cmd);
                         }
                     }
+                    let delete = SheetCmd::Delete;
+                    if item(ui, delete.enabled(&self.sheets_state()), delete.label(), "") {
+                        ui.close_menu();
+                        self.run_menu_action(MenuAction::Sheet(delete), ctx);
+                    }
                     if let Some(cmd) = run {
                         ui.close_menu();
                         self.run_command(cmd, ctx);
                     }
                 });
+                let sheets = self.sheets_state();
+                let sheet_item = |ui: &mut egui::Ui, c: SheetCmd, run: &mut Option<SheetCmd>| {
+                    if item(ui, c.enabled(&sheets), c.label(), "") {
+                        ui.close_menu();
+                        *run = Some(c);
+                    }
+                };
+                let mut sheet_cmd = None;
                 ui.menu_button("Format", |ui| {
                     let can = self.can_format();
                     let mut run = None;
@@ -2165,6 +2203,16 @@ impl VastgridApp {
                         if item(ui, can, text, label(Command::Format(f))) {
                             run = Some(Command::Format(f));
                         }
+                    }
+                    ui.separator();
+                    for c in [
+                        SheetCmd::Rename,
+                        SheetCmd::MoveLeft,
+                        SheetCmd::MoveRight,
+                        SheetCmd::Hide,
+                        SheetCmd::Unhide,
+                    ] {
+                        sheet_item(ui, c, &mut sheet_cmd);
                     }
                     if let Some(cmd) = run {
                         ui.close_menu();
@@ -2200,7 +2248,12 @@ impl VastgridApp {
                         ui.close_menu();
                         self.run_menu_action(MenuAction::InsertPivot, ctx);
                     }
+                    ui.separator();
+                    sheet_item(ui, SheetCmd::Insert, &mut sheet_cmd);
                 });
+                if let Some(c) = sheet_cmd {
+                    self.run_menu_action(MenuAction::Sheet(c), ctx);
+                }
                 ui.menu_button("Data", |ui| {
                     if item(ui, has_doc, "Sort…", "") {
                         ui.close_menu();
@@ -2560,6 +2613,11 @@ impl VastgridApp {
         if !host.set_active_sheet(id) {
             return;
         }
+        self.show_active_sheet(ctx);
+    }
+
+    /// Reads the grid of the host's active sheet from now on.
+    fn attach_grid(&mut self, ctx: &Context) {
         let notify: Arc<dyn Notifier> = self.notifier(ctx);
         let Some(host) = &self.host else {
             return;
@@ -2571,47 +2629,127 @@ impl VastgridApp {
         self.fill_dbl = None;
         self.seeker = Some(EdgeSeeker::new(host.grid(), host.edge_fn(), notify));
         self.jump_since = None;
+        self.formula = None;
+        self.formula_req = None;
+        self.summary_for = None;
+        ctx.request_repaint();
+    }
+
+    /// Shows the host's active sheet, which is another one than before.
+    fn show_active_sheet(&mut self, ctx: &Context) {
+        self.attach_grid(ctx);
         self.grid.reset();
         if self.find.panel.options.within == crate::host::FindWithin::Sheet {
             self.find.reset_hits();
         }
         self.stats = None;
         self.summary = None;
-        self.summary_for = None;
-        self.formula = None;
-        self.formula_req = None;
         self.cut = None;
         self.name_box_for = None;
-        ctx.request_repaint();
     }
 
-    /// The sheet tab strip above the status bar (documents with more than one sheet).
+    /// Follows the host when its active sheet is no longer `before` (a sheet was added, deleted,
+    /// hidden or brought back). Whether it was.
+    fn sheet_changed(&mut self, before: u32, ctx: &Context) -> bool {
+        let changed = self
+            .host
+            .as_ref()
+            .is_some_and(|h| h.active_sheet() != before);
+        if changed {
+            self.show_active_sheet(ctx);
+        }
+        changed
+    }
+
+    /// What the sheet commands of the menus depend on.
+    fn sheets_state(&self) -> SheetsState {
+        let Some(h) = &self.host else {
+            return SheetsState::default();
+        };
+        let tabs = h.sheets();
+        let active = h.active_sheet();
+        SheetsState {
+            editable: h.supports(EditOp::Sheets),
+            visible: tabs.len(),
+            hidden: h.hidden_sheets().len(),
+            at: tabs.iter().position(|t| t.id == active).unwrap_or(0),
+        }
+    }
+
+    /// Runs a menu command on sheet `id`.
+    fn sheet_command(&mut self, c: SheetCmd, id: u32, ctx: &Context) {
+        let Some(h) = &self.host else { return };
+        let tabs = h.sheets();
+        let Some(at) = tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let op = match c {
+            SheetCmd::Insert => SheetOp::AddAfter(id),
+            SheetCmd::Rename => {
+                self.commit_open_editor(ctx);
+                self.tabs.start_rename(&tabs[at]);
+                return;
+            }
+            SheetCmd::MoveLeft => SheetOp::Move(id, at.saturating_sub(1)),
+            SheetCmd::MoveRight => SheetOp::Move(id, at + 1),
+            SheetCmd::Hide => SheetOp::Hide(id),
+            SheetCmd::Unhide => {
+                self.tabs.unhide = true;
+                return;
+            }
+            SheetCmd::Delete if tabs.len() > 1 && h.sheet_has_data(id) => {
+                self.tabs.confirm_delete = Some(tabs[at].clone());
+                return;
+            }
+            SheetCmd::Delete => SheetOp::Delete(id),
+        };
+        self.sheet_op(op, ctx);
+    }
+
+    fn sheet_op(&mut self, op: SheetOp, ctx: &Context) {
+        self.commit_open_editor(ctx);
+        let Some(h) = &mut self.host else { return };
+        let before = h.active_sheet();
+        if let Err(e) = h.sheet_op(op) {
+            self.toast(e, true);
+            return;
+        }
+        self.sheet_changed(before, ctx);
+        self.data_changed();
+        self.refocus_grid = true;
+    }
+
+    /// The sheet tab strip above the status bar (documents that can have several sheets).
     fn sheet_tabs(&mut self, ctx: &Context) {
         let Some(host) = &self.host else {
             return;
         };
+        let state = self.sheets_state();
         let tabs = host.sheets();
-        if tabs.len() < 2 {
+        if tabs.len() < 2 && !state.editable {
             return;
         }
         let active = host.active_sheet();
-        let mut chosen = None;
+        let mut events = Vec::new();
+        let mut error = None;
+        let strip = &mut self.tabs;
         egui::TopBottomPanel::bottom("sheet-tabs").show(ctx, |ui| {
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    crate::a11y::set_tab_list(ctx, ui.id(), "Sheets");
-                    for t in &tabs {
-                        let r = ui.selectable_label(t.id == active, &t.name);
-                        crate::a11y::set_tab(ctx, r.id, t.id == active);
-                        if r.clicked() {
-                            chosen = Some(t.id);
-                        }
-                    }
+                    let check = |id: u32, name: &str| host.check_sheet_name(id, name);
+                    events = strip.show(ui, &tabs, active, &state, &check, &mut error);
                 });
             });
         });
-        if let Some(id) = chosen {
-            self.switch_sheet(id, ctx);
+        if let Some(e) = error {
+            self.toast(e, true);
+        }
+        for e in events {
+            match e {
+                TabEvent::Switch(id) => self.switch_sheet(id, ctx),
+                TabEvent::Cmd(c, id) => self.sheet_command(c, id, ctx),
+                TabEvent::Do(op) => self.sheet_op(op, ctx),
+            }
         }
     }
 
@@ -3424,6 +3562,16 @@ impl VastgridApp {
     fn dialogs(&mut self, ctx: &Context) {
         self.pivot_ui(ctx);
         self.chart_ui(ctx);
+        if self.tabs.modal_open() {
+            let hidden = self
+                .host
+                .as_ref()
+                .map_or_else(Vec::new, |h| h.hidden_sheets());
+            if let Some(op) = self.tabs.dialogs(ctx, &hidden) {
+                self.sheet_op(op, ctx);
+            }
+            self.refocus_grid = !self.tabs.modal_open();
+        }
         if let Some((text, focus)) = &mut self.goto {
             let mut open = true;
             let mut go = false;
