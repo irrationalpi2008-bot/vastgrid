@@ -265,6 +265,10 @@ fn scan(t: &str) -> Option<(Shape, bool, bool)> {
         if !(1..=3).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_digit) {
             return None;
         }
+        // An exponent of zero is shown without its `-`.
+        if e[0] == b'-' && digits.iter().all(|d| *d == b'0') {
+            return None;
+        }
         let shape = Shape::sci(pre, sign, digits.len() as u16, d);
         return Some((shape, zero, minus));
     }
@@ -752,6 +756,8 @@ mod tests {
             "12E3",
             "0E5",
             "0.5E3",
+            "1E-0",
+            "2.5E-00",
             "1E400",
             "1E-400",
             "4.9E-324",
