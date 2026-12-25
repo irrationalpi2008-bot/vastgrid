@@ -3,7 +3,8 @@
 //! A pivot's output is ordinary cells of its sheet: inserting or refreshing one writes its
 //! computed cells (`vg_query::compute_pivot`) as one undo step together with the pivot list
 //! ([`Command::Pivots`]), and a pivot inserted on a new sheet adds that sheet in the same step
-//! ([`Command::AddSheet`]). The aggregation runs on a background thread over a snapshot of the
+//! ([`Command::AddSheet`]). The value cells get the number formats of their value fields.
+//! The aggregation runs on a background thread over a snapshot of the
 //! sheets ([`Document::start_pivot`]), so a multi-gigabyte source never blocks the window; the
 //! caller hands the finished [`PivotOutput`] to [`Document::insert_pivot`] or
 //! [`Document::update_pivot`].
@@ -22,12 +23,13 @@ use crate::shared::Sheet;
 use crate::structure::AxisEdit;
 use crate::undo::Command;
 use crate::{DocError, Document};
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::sync::Arc;
 use vg_core::{
-    next_pivot_name, Cancel, CellRange, CellRef, ChartRef, Col, CoreError, JobHandle, Pivot,
-    PivotLayout, PivotLoss, PivotMove, PivotOutput, PivotRows, PivotSource, PivotSpec, Raw,
-    SheetId, SheetMeta, TableSource, Value,
+    next_pivot_name, Cancel, CellRange, CellRef, ChartRef, Col, CoreError, DateSystem, HAlign,
+    JobHandle, Pivot, PivotForm, PivotLayout, PivotLoss, PivotMove, PivotOutput, PivotRows,
+    PivotSource, PivotSpec, Raw, SheetId, SheetMeta, TableSource, Value,
 };
 
 /// One pivot table of the document.
@@ -40,6 +42,9 @@ pub struct DocPivot {
     pub(crate) file: Option<Arc<vg_xlsx::FilePivot>>,
     /// The layout of the cells last written, for a pivot inserted or refreshed here.
     pub(crate) layout: Option<Arc<PivotLayout>>,
+    /// The pivot of the file that this one replaced when it was changed or refreshed, and what
+    /// it keeps of its definition.
+    pub(crate) replaced: Option<(Arc<vg_xlsx::FilePivot>, Arc<vg_xlsx::PivotCarry>)>,
 }
 
 impl DocPivot {
@@ -126,6 +131,7 @@ impl PivotSet {
                         pivot: p.model,
                         file: p.file,
                         layout: None,
+                        replaced: None,
                     });
                 }
             }
@@ -198,6 +204,7 @@ impl PivotSet {
                 model: p.pivot.clone(),
                 file: p.file.clone(),
                 layout: p.layout.clone(),
+                carry: p.replaced.as_ref().map(|r| r.1.clone()),
             })
             .collect()
     }
@@ -278,6 +285,36 @@ impl PivotRows for ChartReader {
     }
 }
 
+/// What the aggregation reads: the sheets' rows, and how their dates are written.
+struct PivotReader {
+    rows: ChartReader,
+    date: DateSystem,
+}
+
+impl PivotRows for PivotReader {
+    fn read_rows(
+        &self,
+        sheet: &str,
+        range: CellRange,
+        cancel: &Cancel,
+        f: &mut dyn FnMut(u64, &[Raw<'_>]),
+    ) -> vg_core::Result<()> {
+        self.rows.read_rows(sheet, range, cancel, f)
+    }
+
+    fn date_system(&self) -> DateSystem {
+        self.date
+    }
+
+    fn text_date(&self, text: &str) -> Option<f64> {
+        // A CSV's dates are text in the file, like its numbers.
+        self.rows
+            .coerce_text
+            .then(|| vg_numfmt::parse_date_text(text, self.date))
+            .flatten()
+    }
+}
+
 /// A cell that does not borrow from its source.
 fn owned_raw(r: &Raw<'_>) -> Raw<'static> {
     match r {
@@ -292,18 +329,35 @@ fn owned_raw(r: &Raw<'_>) -> Raw<'static> {
 /// Whether a field appears on more than one of the rows, columns and filters.
 fn axis_clash(spec: &PivotSpec) -> bool {
     let mut seen: Vec<u32> = Vec::new();
-    for f in spec
-        .rows
-        .iter()
-        .chain(&spec.cols)
-        .chain(spec.filters.iter().map(|f| &f.field))
-    {
-        if seen.contains(f) {
+    for f in spec.axis_fields() {
+        if seen.contains(&f) {
             return true;
         }
-        seen.push(*f);
+        seen.push(f);
     }
     false
+}
+
+/// What a pivot written over an older one has to know to take back the formats of that one.
+#[derive(Default)]
+struct OldFormats {
+    /// Number formats its value fields gave their cells.
+    codes: Vec<String>,
+    /// Its labels were indented (compact form).
+    indented: bool,
+}
+
+impl OldFormats {
+    fn of(spec: Option<&PivotSpec>) -> OldFormats {
+        spec.map_or_else(OldFormats::default, |s| OldFormats {
+            codes: s
+                .values
+                .iter()
+                .filter_map(|v| v.format().map(String::from))
+                .collect(),
+            indented: s.form == PivotForm::Compact,
+        })
+    }
 }
 
 impl Document {
@@ -456,8 +510,8 @@ impl Document {
     }
 
     /// Starts computing `spec` over `src` on a background thread (over a snapshot of the
-    /// sheets' current values). Errors at once for a source that does not exist or a field
-    /// placed on two of rows, columns and filters.
+    /// sheets' current values). Errors at once for a source that does not exist, a field placed
+    /// on two of rows, columns and filters, or a number format that is not valid.
     pub fn start_pivot(
         &self,
         src: &PivotSource,
@@ -468,9 +522,16 @@ impl Document {
                 "a field can be on only one of rows, columns and filters".into(),
             ));
         }
+        for code in spec.values.iter().filter_map(|v| v.num_fmt.as_deref()) {
+            self.check_numfmt(code)
+                .map_err(|e| DocError::Unsupported(format!("number format '{code}': {e}")))?;
+        }
         let (sheet, range) = self.resolve_pivot_source(src)?;
         Ok(vg_query::pivot(
-            Arc::new(self.chart_reader()),
+            Arc::new(PivotReader {
+                rows: self.chart_reader(),
+                date: self.shared.date_system(),
+            }),
             sheet,
             range,
             spec.clone(),
@@ -507,7 +568,7 @@ impl Document {
                 (id, CellRef { row, col: 0 })
             }
         };
-        let placed = self.place(sheet, at, out, None, None);
+        let placed = self.place(sheet, at, out, &spec, None);
         let cells = match placed {
             Ok(c) => c,
             Err(e) => {
@@ -546,6 +607,7 @@ impl Document {
             pivot,
             file: None,
             layout: Some(Arc::new(out.layout.clone())),
+            replaced: None,
         });
         let index = after.list.len() - 1;
         let pc = Command::Pivots(Arc::new((before, after)));
@@ -558,7 +620,8 @@ impl Document {
     /// Replaces pivot `index`'s layout with `spec` and its cells with `out` (computed for
     /// `spec` over its source): Refresh when `spec` is its current one. Its top-left cell
     /// stays; cells it no longer covers are cleared. A pivot of the file becomes a new one
-    /// (its parts are generated on save). One undo step.
+    /// (its parts are generated on save) that keeps the options, style and formats of the
+    /// file's; those that cannot stay are listed by `Document::dropped_on_save`. One undo step.
     pub fn update_pivot(
         &mut self,
         index: usize,
@@ -577,8 +640,15 @@ impl Document {
             row: old.r0,
             col: old.c0,
         };
-        let (extent, cells) = self.place(p.sheet, at, out, Some(old), Some(index))?;
+        let (extent, cells) = self.place(p.sheet, at, out, &spec, Some(index))?;
         self.apply(&cells, true);
+        // The options, style and formats of the file's definition stay as far as they can.
+        let origin = p.file.or(p.replaced.map(|r| r.0));
+        let replaced = origin.map(|f| {
+            let date = self.shared.date_system();
+            let c = f.carry(&spec, &out.layout, &out.fields, date);
+            (f, Arc::new(c))
+        });
         let before = self.pivots.clone();
         let mut after = before.clone();
         after.list[index] = DocPivot {
@@ -595,6 +665,7 @@ impl Document {
             },
             file: None,
             layout: Some(Arc::new(out.layout.clone())),
+            replaced,
         };
         let pc = Command::Pivots(Arc::new((before, after)));
         self.after_apply(&pc, true);
@@ -619,7 +690,7 @@ impl Document {
                 col: e.c0,
             },
             &empty,
-            Some(e),
+            &PivotSpec::default(),
             Some(index),
         )?;
         self.apply(&cells, true);
@@ -646,17 +717,22 @@ impl Document {
         Ok(())
     }
 
-    /// The command writing `out` with its top-left cell at `at` on `sheet` (clearing `clear`
-    /// first), and the cells it covers. Refused when it would overlap another pivot (other
-    /// than `skip`), leave the grid, or the sheet is sorted or filtered.
+    /// The command writing `out` (computed for `spec`) with its top-left cell at `at` on
+    /// `sheet`, with the number formats of the value fields and the indents of compact form,
+    /// and the cells it covers. It takes the place of pivot `replaces`: that one's other
+    /// cells are cleared and its formats taken back. Refused when it would overlap another
+    /// pivot, leave the grid, or the sheet is sorted or filtered.
     fn place(
         &mut self,
         sheet: SheetId,
         at: CellRef,
         out: &PivotOutput,
-        clear: Option<CellRange>,
-        skip: Option<usize>,
+        spec: &PivotSpec,
+        replaces: Option<usize>,
     ) -> Result<(CellRange, Command), DocError> {
+        let before = replaces.and_then(|i| self.pivots.list.get(i));
+        let clear = before.map(|p| p.pivot.extent());
+        let was = OldFormats::of(before.and_then(|p| p.pivot.spec.as_ref()));
         let h = out.cells.len() as u64;
         let w = out.width.max(1);
         let extent = CellRange {
@@ -676,7 +752,7 @@ impl Document {
                 .list
                 .iter()
                 .enumerate()
-                .any(|(i, p)| Some(i) != skip && p.sheet == sheet && p.pivot.overlaps(&extent))
+                .any(|(i, p)| Some(i) != replaces && p.sheet == sheet && p.pivot.overlaps(&extent))
         {
             return Err(DocError::Unsupported(
                 "a PivotTable report cannot overlap another PivotTable report".into(),
@@ -737,7 +813,65 @@ impl Document {
         }
         let mut changes = Vec::with_capacity(keys.len());
         let date = self.shared.date_system();
+        let first_value = out.page_rows as usize + out.layout.header_rows as usize;
+        let label_cols = out.layout.label_cols as usize;
+        // The number format a value cell gets from its field.
+        let code_at = |r: u64, c: Col| -> Option<Arc<str>> {
+            let i = r.checked_sub(at.row)? as usize;
+            let j = (c.checked_sub(at.col)? as usize).checked_sub(label_cols)?;
+            if i < first_value || i >= out.cells.len() || j as u32 + label_cols as u32 >= w {
+                return None;
+            }
+            let v = spec.values.get(j % spec.values.len().max(1))?;
+            v.format().map(Arc::from)
+        };
+        let sheet_styles = self.shared.style_sheet();
+        let defaults = crate::overlay::SrcDefaults::new(&*data.src);
+        let src_rows = data.src_rows();
+        let style_at = |r: u64, c: Col| data.style_with(src_rows, r, c, Some(&defaults));
+        let mut indents: FxHashMap<(u64, Col), vg_core::StyleId> = FxHashMap::default();
         for ((r, c), v) in keys {
+            // Compact form indents the inner items below their outer one.
+            let line = (r.checked_sub(at.row))
+                .and_then(|i| (i as usize).checked_sub(first_value))
+                .and_then(|i| out.layout.row_lines.get(i));
+            let indent = match line {
+                Some(l) if spec.form == PivotForm::Compact => l.items.len().saturating_sub(1),
+                _ => 0,
+            };
+            if c == at.col && (indent > 0 || was.indented) {
+                let mut xf = sheet_styles.xf(style_at(r, c));
+                let indent = indent.min(15) as u8;
+                if xf.indent != indent {
+                    xf.halign = if indent > 0 {
+                        HAlign::Left
+                    } else {
+                        HAlign::General
+                    };
+                    xf.indent = indent;
+                    indents.insert((r, c), self.shared.intern_xf(xf));
+                }
+            }
+            let old_fmt = data.overlay.fmt.get(&(r, c)).cloned();
+            let given = |f: &str| was.codes.iter().any(|x| x == f);
+            let new_fmt = match code_at(r, c) {
+                Some(f) => Some(f),
+                None if was.codes.is_empty() => old_fmt.clone(),
+                None => {
+                    let below = old_fmt.clone().filter(|f| !given(f));
+                    let own = below.is_none().then(|| {
+                        crate::grid::style_code(
+                            &sheet_styles,
+                            &*self.shared.backend,
+                            style_at(r, c),
+                        )
+                    });
+                    match own.flatten() {
+                        Some(f) if given(&f) => Some(Arc::from("General")),
+                        _ => below,
+                    }
+                }
+            };
             let new = match &v {
                 Value::Empty => {
                     let src_empty = r >= data.src_rows() || data.src_value(r, c) == Value::Empty;
@@ -751,27 +885,32 @@ impl Document {
                 }),
             };
             let old = data.edit(r, c).cloned();
-            if old.is_none() && new.is_none() {
+            if old.is_none() && new.is_none() && old_fmt == new_fmt {
                 continue;
             }
             changes.push(crate::undo::Change {
                 key: (r, c),
                 old,
                 new,
-                old_fmt: data.overlay.fmt.get(&(r, c)).cloned(),
-                new_fmt: data.overlay.fmt.get(&(r, c)).cloned(),
+                old_fmt,
+                new_fmt,
             });
+        }
+        let change = self.style_assign(&data, &indents);
+        let mut cmd = Command::Cells {
+            sheet,
+            changes,
+            appended: (data.overlay.appended, appended),
+        };
+        if !change.is_empty() {
+            cmd = Command::Group(vec![cmd, Command::Style { sheet, change }]);
         }
         Ok((
             CellRange {
                 r1: if h == 0 { extent.r0 } else { extent.r1 },
                 ..extent
             },
-            Command::Cells {
-                sheet,
-                changes,
-                appended: (data.overlay.appended, appended),
-            },
+            cmd,
         ))
     }
 
@@ -835,16 +974,30 @@ impl Document {
         }
     }
 
-    /// `dropped_on_save` lines for the file pivots that edits removed.
+    /// `dropped_on_save` lines for the file pivots that edits removed, and for what the others
+    /// cannot keep.
     pub(crate) fn lost_pivots(&self) -> Vec<String> {
-        self.pivots
+        let place = |s: SheetId, name: &str| {
+            let sheet = self.meta.get(s.0 as usize).map_or("", |m| m.name.as_str());
+            format!("pivot table '{name}' on {sheet}")
+        };
+        let mut v: Vec<String> = self
+            .pivots
             .lost
             .iter()
-            .map(|(s, name, why)| {
-                let sheet = self.meta.get(s.0 as usize).map_or("", |m| m.name.as_str());
-                format!("pivot table '{name}' on {sheet} ({})", why.reason())
-            })
-            .collect()
+            .map(|(s, name, why)| format!("{} ({})", place(*s, name), why.reason()))
+            .collect();
+        for p in &self.pivots.list {
+            let at = || place(p.sheet, &p.pivot.name);
+            let origin = p.file.as_ref().or(p.replaced.as_ref().map(|r| &r.0));
+            if let Some(style) = origin.and_then(|f| f.custom_style.as_ref()) {
+                v.push(format!("the definition of style '{style}' of {}", at()));
+            }
+            for what in p.replaced.iter().flat_map(|r| &r.1.lost) {
+                v.push(format!("{what} of {} (it was changed or refreshed)", at()));
+            }
+        }
+        v
     }
 }
 

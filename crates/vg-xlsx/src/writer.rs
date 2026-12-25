@@ -329,19 +329,33 @@ impl StyleOut {
         if let Some(&o) = self.id_map.get(&id) {
             return o;
         }
-        let Some(code) = self.codes.get(&id) else {
+        let Some(code) = self.codes.get(&id).cloned() else {
             return if id < 164 { id } else { 0 };
         };
-        let out = match self.numfmts.iter().find(|f| f.1 == *code) {
-            Some(f) => f.0,
-            None => {
-                let next = 164 + self.numfmts.len() as u32;
-                self.numfmts.push((next, code.clone()));
-                next
-            }
-        };
+        let out = self.custom_numfmt(&code);
         self.id_map.insert(id, out);
         out
+    }
+
+    /// The output id of the custom format `code`, added to the table when new.
+    fn custom_numfmt(&mut self, code: &str) -> u32 {
+        match self.numfmts.iter().find(|(_, c)| &**c == code) {
+            Some((id, _)) => *id,
+            None => {
+                let id = 164 + self.numfmts.len() as u32;
+                self.numfmts.push((id, code.into()));
+                id
+            }
+        }
+    }
+
+    /// The output id of the number format `code`, added to the table when new.
+    fn numfmt_id(&mut self, code: &str) -> u32 {
+        let builtin = (0..50).find(|&i| vg_numfmt::Format::builtin(i) == Some(code));
+        if let Some(id) = builtin {
+            return id;
+        }
+        self.custom_numfmt(code)
     }
 
     /// The output format for `xf`, added to the tables when new.
@@ -1756,9 +1770,7 @@ fn write_inner(
         rich_row: None,
     };
     w.styles.dxfs = match book.keep {
-        Some(k) if k.any_cond_formats() || book.tables.iter().any(ListObject::uses_dxfs) => {
-            k.dxfs.clone()
-        }
+        Some(k) if k.uses_dxfs() || book.tables.iter().any(ListObject::uses_dxfs) => k.dxfs.clone(),
         _ => Arc::default(),
     };
     let feeds: &[&dyn SheetFeed] = book.sheets;
@@ -1864,6 +1876,23 @@ fn write_inner(
             "the workbook has {n} distinct cell formats; Excel opens at most {MAX_XFS_XLSX} without repairing the file"
         ));
     }
+    // The number formats of the value fields of new pivots.
+    let mut pivot_fmts: FxHashMap<&str, u32> = FxHashMap::default();
+    for p in book
+        .keep
+        .iter()
+        .flat_map(|k| &k.sheets)
+        .flat_map(|s| &s.pivots)
+    {
+        if let (None, Some(spec)) = (&p.file, &p.model.spec) {
+            for code in spec.values.iter().filter_map(|v| v.format()) {
+                pivot_fmts.insert(code, w.styles.numfmt_id(code));
+            }
+            for code in p.carry.iter().flat_map(|c| c.num_fmts()) {
+                pivot_fmts.insert(code, w.styles.numfmt_id(code));
+            }
+        }
+    }
     let styles = w.styles.xml();
     w.small("xl/styles.xml", &styles)?;
 
@@ -1957,7 +1986,13 @@ fn write_inner(
                 .map(|s| (*n, *rid, s.pivots.as_slice()))
         })
         .collect();
-    let pivots = crate::pivot::build_pivots(&pivot_lists);
+    let pivots = crate::pivot::build_pivots(
+        &pivot_lists,
+        &crate::pivot::FormatIds {
+            id: &|code| pivot_fmts.get(code).copied().unwrap_or(0),
+            date: opts.date_system,
+        },
+    );
     for name in &pivots.failed {
         w.warn(format!("pivot table '{name}' could not be written"));
     }

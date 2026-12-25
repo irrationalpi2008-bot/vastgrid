@@ -482,7 +482,7 @@ impl VastgridApp {
 
     /// What the app is still waiting for off the UI thread, if anything: a queued open, the
     /// viewport fetch, the cell text for an editor (F2), a host job (including selection summaries and loading, see
-    /// [`DocumentHost::busy`]), a Ctrl+Arrow jump or a fill-handle search. Tests and headless
+    /// [`DocumentHost::busy`]), a PivotTable being computed, a Ctrl+Arrow jump or a fill-handle search. Tests and headless
     /// tools run frames until this is `None` (the UI never waits); the text names the work for
     /// a timeout message.
     pub fn background_work(&self) -> Option<&'static str> {
@@ -503,6 +503,9 @@ impl VastgridApp {
             if h.busy() {
                 return Some(h.job_status().map_or("background job", |j| j.label));
             }
+        }
+        if self.pivot_run.is_some() {
+            return Some("PivotTable");
         }
         if self.jump_pending() {
             return Some("Ctrl+Arrow jump");

@@ -112,7 +112,6 @@ impl Pool {
             let h = std::thread::Builder::new()
                 .name(format!("vg-xlsx-deflate-{i}"))
                 .spawn(move || {
-                    let mut c = Compress::new(Compression::new(LEVEL), false);
                     loop {
                         let job = match jrx.lock().map(|r| r.recv()) {
                             Ok(Ok(j)) => j,
@@ -121,7 +120,9 @@ impl Pool {
                         let mut out = Vec::with_capacity(job.data.len() / 2 + 1024);
                         // A panic must not leave the writer waiting for this block forever.
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            c.reset();
+                            // A new one each time: `reset` leaves traces of earlier blocks, and
+                            // which worker had those is chance.
+                            let mut c = Compress::new(Compression::new(LEVEL), false);
                             if !job.dict.is_empty() {
                                 c.set_dictionary(&job.dict).map_err(|e| e.to_string())?;
                             }
@@ -859,5 +860,49 @@ mod spec_tests {
         let mut v = Vec::new();
         ar.by_name("l.xml").unwrap().read_to_end(&mut v).unwrap();
         assert_eq!(v, corpus_like(3 * BLOCK));
+    }
+
+    /// A block compresses to the same bytes whatever its worker compressed before, so a file
+    /// does not depend on how the threads were scheduled.
+    #[test]
+    fn blocks_do_not_depend_on_earlier_ones() {
+        let sheet = |from: u64, n: usize| {
+            let mut v = Vec::with_capacity(n + 128);
+            let mut r = from;
+            while v.len() < n {
+                r += 1;
+                let x = (r as f64 * 0.37).sin() * 1e3;
+                v.extend_from_slice(
+                    format!(
+                        "<c r=\"A{r}\"><v>{}</v></c><c r=\"B{r}\" t=\"s\"><v>{}</v></c><c r=\"C{r}\"><v>{x}</v></c>",
+                        r * 8,
+                        r % 97
+                    )
+                    .as_bytes(),
+                );
+            }
+            v
+        };
+        let job = |i: u64, len, last| Job {
+            seq: i,
+            data: sheet(i * 5000, len),
+            dict: sheet(i * 777, DICT),
+            last,
+        };
+        let run = |p: &Pool, j: Job| {
+            p.jobs.as_ref().unwrap().send(j).unwrap();
+            p.results.recv().unwrap().out
+        };
+        // One worker that goes on, against a new one for every block.
+        let used = Pool::new(1).unwrap();
+        for i in 0..40 {
+            for (len, last) in [(BLOCK + 37, false), (BLOCK / 3, true), (900, true)] {
+                let new = Pool::new(1).unwrap();
+                assert!(
+                    run(&used, job(i, len, last)) == run(&new, job(i, len, last)),
+                    "block {i} of {len} bytes"
+                );
+            }
+        }
     }
 }

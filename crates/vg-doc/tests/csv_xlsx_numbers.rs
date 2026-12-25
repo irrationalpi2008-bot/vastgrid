@@ -418,8 +418,9 @@ fn a_pivot_on_a_csv_and_formulas_on_its_sheet() {
         values: vec![PivotValue {
             field: 1,
             agg: PivotAgg::Sum,
+            ..Default::default()
         }],
-        filters: vec![],
+        ..Default::default()
     };
     let compute = |d: &Document| d.start_pivot(&src, &spec).unwrap().wait().unwrap().cells;
     let out = doc.start_pivot(&src, &spec).unwrap().wait().unwrap();
