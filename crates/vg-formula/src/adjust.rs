@@ -85,7 +85,7 @@ fn adjust(
             adjust_sheets(r, ctx, target, edit).map_or(Adjusted::Same, Adjusted::To)
         }
         Expr::Ref(r) if t.targets(r) => adjust_kind(r, edit, abs_only),
-        Expr::Name(n) if bound.contains(&n.as_str()) => Adjusted::Same,
+        Expr::Name(n) if bound.iter().any(|b| b.eq_ignore_ascii_case(n)) => Adjusted::Same,
         _ => adjust_tables(e, edit),
     };
     let out = walk(&e, &mut f, &mut changed);
