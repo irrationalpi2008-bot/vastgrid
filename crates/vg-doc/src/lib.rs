@@ -681,7 +681,7 @@ impl Document {
         // The reader assumes comments, conditional formats, validations and hyperlinks are
         // carried over. They are tied to cell addresses, so what `save_job` drops is listed here.
         if let Some(book) = &self.xlsx {
-            let kept = book.kept_parts();
+            let kept = keep_remap::kept_of(book, &self.shared.sheet_list());
             let moves = self
                 .shared
                 .sheet_list()
@@ -780,7 +780,7 @@ impl Document {
         }
         // What is tied to addresses of the file and cannot follow the rows to their worksheet.
         if let Some(book) = &self.xlsx {
-            let kept = book.kept_parts();
+            let kept = keep_remap::kept_of(book, &self.shared.sheet_list());
             for s in &plan.sheets {
                 let i = s.id.0 as usize;
                 let mut lost = Vec::new();
@@ -2281,8 +2281,13 @@ impl Document {
         for (i, (s, (overlay, base, blocks))) in
             self.shared.sheet_list().iter().zip(p.sheets).enumerate()
         {
-            // A sheet added since has nothing but its edits.
-            let src = match opened.sheets.get(i) {
+            // A sheet added since has nothing but its edits, or the cells of the sheet it was
+            // duplicated from.
+            let origin = s.state.read().ok().and_then(|st| st.origin);
+            let from = origin
+                .filter(|_| i >= opened.sheets.len())
+                .map_or(i, |o| o.0 as usize);
+            let src = match opened.sheets.get(from) {
                 Some((_, src)) => src.clone(),
                 None => empty_source(),
             };
@@ -2399,6 +2404,7 @@ impl Document {
                             None,
                         ));
                         st.blocks.clear();
+                        st.origin = None;
                         st.view = if same_rows { view } else { None };
                         st.shown = shown;
                         if !same_rows && !self.views[i].is_empty() {
@@ -2991,7 +2997,7 @@ fn save_job(
     // exported view. What cannot follow is dropped and listed by `dropped_on_save_as`.
     let (kept, mut lost) = match (format, xlsx) {
         (SaveFormat::Xlsx, Some(book)) => {
-            let file = book.kept_parts();
+            let file = keep_remap::kept_of(book, &sheets);
             let remap =
                 keep_remap::BookRemap::new(moves, &layout.file_names, layout.written.clone());
             let mut kept = remap.adjust(&file);

@@ -97,6 +97,9 @@ pub struct SheetState {
     /// while there is a `view`.
     pub shown: Option<RowMap>,
     pub blocks: Vec<Block>,
+    /// The sheet of the opened file this one was duplicated from: it has a copy of what the
+    /// file has there besides cells (comments, rules, links; see `crate::keep_remap`).
+    pub origin: Option<SheetId>,
 }
 
 impl SheetState {
@@ -182,6 +185,7 @@ impl Sheet {
                 view: None,
                 shown: None,
                 blocks: Vec::new(),
+                origin: None,
             }),
             epoch: AtomicU64::new(1),
             doc,

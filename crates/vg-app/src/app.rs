@@ -2213,6 +2213,7 @@ impl VastgridApp {
                     ui.separator();
                     for c in [
                         SheetCmd::Rename,
+                        SheetCmd::Duplicate,
                         SheetCmd::MoveLeft,
                         SheetCmd::MoveRight,
                         SheetCmd::Hide,
@@ -2696,6 +2697,7 @@ impl VastgridApp {
                 self.tabs.start_rename(&tabs[at]);
                 return;
             }
+            SheetCmd::Duplicate => SheetOp::Duplicate(id),
             SheetCmd::MoveLeft => SheetOp::Move(id, at.saturating_sub(1)),
             SheetCmd::MoveRight => SheetOp::Move(id, at + 1),
             SheetCmd::Hide => SheetOp::Hide(id),

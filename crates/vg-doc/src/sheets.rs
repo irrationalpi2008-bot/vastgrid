@@ -1,4 +1,4 @@
-//! Adding, renaming, moving, hiding and deleting sheets.
+//! Adding, duplicating, renaming, moving, hiding and deleting sheets.
 //!
 //! # Model
 //!
@@ -19,6 +19,10 @@
 //! re-opens on the saved file with new ids, which are the tab positions
 //! ([`Document::take_sheet_map`] says which sheet became which).
 //!
+//! A duplicate is a slot of its own that shares the source and the edits of the sheet it was made
+//! from until either is edited, so it costs no memory for the cells however big the sheet is
+//! ([`Document::duplicate_sheet`]).
+//!
 //! # References
 //!
 //! Formulas (typed, filled, stored in the file), defined names, the formulas of tables, charts
@@ -37,10 +41,13 @@ use crate::structure::StructureChange;
 use crate::undo::Command;
 use crate::{poisoned, DocError, Document, JobResult, Kind, Work};
 use std::sync::Arc;
-use vg_core::{SheetId, SheetMeta};
+use vg_core::{DefinedName, RowMap, SheetId, SheetMeta};
 
 /// The most characters (UTF-16 code units) a sheet name has.
 pub const MAX_SHEET_NAME: usize = 31;
+
+/// The most characters the name of an Excel table has.
+const MAX_TABLE_NAME: usize = 255;
 
 /// A sheet added, renamed, moved, hidden, shown or deleted: the state of its slot before and
 /// after. What refers to the sheet is a [`Command::Structure`] next to it in the undo step.
@@ -54,6 +61,20 @@ pub struct SheetsChange {
     pub(crate) from: SheetId,
     /// The tab order.
     pub(crate) order: (Vec<SheetId>, Vec<SheetId>),
+    /// The new slot is a copy of a sheet.
+    pub(crate) copy: Option<CopiedSheet>,
+}
+
+/// What a duplicate starts with besides its cells.
+#[derive(Clone)]
+pub(crate) struct CopiedSheet {
+    of: SheetId,
+    /// The sort and filter, and the rows they show.
+    spec: crate::ViewSpec,
+    view: Option<RowMap>,
+    shown: Option<RowMap>,
+    /// They were still being computed.
+    unfinished: bool,
 }
 
 impl std::fmt::Debug for SheetsChange {
@@ -131,12 +152,80 @@ pub(crate) fn apply(doc: &DocShared, ch: &SheetsChange, forward: bool) {
     if let Ok(mut o) = doc.order.write() {
         *o = Arc::new(order.clone());
     }
+    if ch.added.is_some() && !forward {
+        // Not above: the engine's lock comes before those of the sheets.
+        if let Ok(mut calc) = doc.calc.lock() {
+            calc.f.clear(ch.id, crate::undo::WHOLE_SHEET);
+        }
+    }
     if ch.order.0 != ch.order.1 || ch.meta.0.name != ch.meta.1.name {
         if let Ok(mut calc) = doc.calc.lock() {
             calc.f
                 .sheets_changed(&[ch.meta.0.name.clone(), ch.meta.1.name.clone()]);
         }
     }
+}
+
+/// Registers the formulas of the duplicate `ch.id` with the engine; those of the file keep the
+/// results they have on the sheet it was made from.
+fn register_copy(doc: &DocShared, ch: &SheetsChange, of: SheetId) {
+    let (Some(from), Some(to)) = (doc.sheet(of), doc.sheet(ch.id)) else {
+        return;
+    };
+    let Ok(mut calc) = doc.calc.lock() else {
+        return;
+    };
+    // Results of formulas of the file are shown from the overlay: the copy starts with those the
+    // engine has now, as it does not publish what stays the same.
+    let changed = doc.write_back(&mut calc, false);
+    let (data, blocks) = {
+        let spill = from.data().overlay.spill.clone();
+        let Ok(mut st) = to.state.write() else { return };
+        if !Arc::ptr_eq(&st.data.overlay.spill, &spill) {
+            st.update_overlay(|o| o.spill = spill);
+        }
+        (st.data.clone(), st.blocks.clone())
+    };
+    let cells = crate::source::scanned(&to);
+    let mut prior = crate::undo::source_results(
+        &calc,
+        of,
+        Some(&from.data()),
+        cells.as_deref().map(Vec::as_slice),
+    );
+    // What says which sheet it is on is not the same there.
+    for (at, _, value) in prior.iter_mut().filter(|p| p.2.is_some()) {
+        let text = data.src.formula(at.0, at.1).unwrap_or_default();
+        let text = text.to_ascii_uppercase();
+        if ["SHEET(", "CELL("].iter().any(|f| text.contains(f)) {
+            *value = None;
+        }
+    }
+    crate::undo::register_all(&mut calc, doc, ch.id, &data, &blocks, &prior);
+    drop(calc);
+    for s in changed {
+        doc.invalidate(s);
+    }
+}
+
+/// The first of `base 2`, `base 3`, ... (joined by `join`) that is `free`, with `base` cut so that
+/// it has at most `max` UTF-16 code units.
+fn numbered(
+    base: &str,
+    max: usize,
+    join: impl Fn(&str, u32) -> String,
+    free: impl Fn(&str) -> bool,
+) -> String {
+    (2..)
+        .map(|n| {
+            let mut base = base.to_string();
+            while !base.is_empty() && join(&base, n).encode_utf16().count() > max {
+                base.pop();
+            }
+            join(&base, n)
+        })
+        .find(|n| free(n))
+        .unwrap_or_default()
 }
 
 impl Document {
@@ -221,10 +310,11 @@ impl Document {
             || self.charts.list.iter().any(|c| c.sheet == sheet)
             || self.pivots.list.iter().any(|p| p.sheet == sheet)
             || self.tables.iter().any(|t| t.sheet == sheet)
-            || self
-                .xlsx
-                .as_ref()
-                .is_some_and(|b| b.kept_parts().has_comments(sheet.0 as usize))
+            || self.xlsx.as_ref().is_some_and(|b| {
+                let origin = sh.state.read().ok().and_then(|st| st.origin);
+                b.kept_parts()
+                    .has_comments(origin.unwrap_or(sheet).0 as usize)
+            })
     }
 
     /// The sheets a CSV save leaves out (a CSV file holds one sheet, here
@@ -285,7 +375,224 @@ impl Document {
             meta: (meta.clone(), meta),
             from: self.active,
             order: (order.to_vec(), new),
+            copy: None,
         }))
+    }
+
+    /// Adds a copy of `sheet` after it in the tab order, named `Name (2)` as in Excel, and makes
+    /// it the active one. One undo step; returns its id.
+    ///
+    /// The copy has the cells, formats, formulas, sort and filter, charts, pivots, tables and, in
+    /// an XLSX, the comments, conditional formats, validations and hyperlinks. References on it to
+    /// the sheet itself mean the copy; those to other sheets, and to spans of sheets, stay. Its
+    /// tables get names of their own, which its formulas follow. Defined names of the sheet are
+    /// copied, and so are, as names of the copy, those of the workbook that refer to the sheet
+    /// (as Excel does). Pivots keep reading what they read.
+    pub fn duplicate_sheet(&mut self, sheet: SheetId) -> Result<SheetId, DocError> {
+        let meta = self.live_meta(sheet)?;
+        self.not_saving()?;
+        let sh = self
+            .shared
+            .sheet(sheet)
+            .ok_or_else(|| DocError::Unsupported("that sheet does not exist".into()))?;
+        if !sh.data().src.info().done {
+            return Err(DocError::Unsupported(
+                "a sheet can be duplicated once the file has finished loading".into(),
+            ));
+        }
+        let id = SheetId(self.meta.len() as u32);
+        // A copy of `Name (2)` is `Name (3)`.
+        let base = meta
+            .name
+            .strip_suffix(')')
+            .and_then(|s| s.rsplit_once(" ("))
+            .filter(|(b, n)| {
+                !b.is_empty() && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+            })
+            .map_or(meta.name.as_str(), |(b, _)| b);
+        let name = numbered(
+            base,
+            MAX_SHEET_NAME,
+            |b, n| format!("{b} ({n})"),
+            |n| self.check_sheet_name(None, n).is_ok(),
+        );
+
+        let mut renamed: Vec<(String, String)> = Vec::new();
+        for t in self.tables.iter().filter(|t| t.sheet == sheet) {
+            // A copy of the copy `Sales_2` is `Sales_3`. (Not `Sales2`: `T` would become a cell.)
+            let base = t
+                .name
+                .rsplit_once('_')
+                .filter(|(b, n)| {
+                    n.parse::<u32>().is_ok()
+                        && self.tables.iter().any(|t| t.name.eq_ignore_ascii_case(b))
+                })
+                .map_or(t.name.as_str(), |(b, _)| b);
+            let to = numbered(
+                base,
+                MAX_TABLE_NAME,
+                |b, n| format!("{b}_{n}"),
+                |n| {
+                    let is = |o: &str| o.eq_ignore_ascii_case(n);
+                    !self.tables.iter().any(|t| is(&t.name))
+                        && !self.names.iter().any(|d| is(&d.name))
+                        && !renamed.iter().any(|r| is(&r.1))
+                },
+            );
+            renamed.push((t.name.clone(), to));
+        }
+        let edit = RefEdit::CopySheet {
+            to: name.clone(),
+            tables: renamed,
+        };
+        let refs = self.copied_refs(sheet, id, &edit)?;
+        let sheet_names: Vec<String> = self.shared.names.read().map_err(|_| poisoned())?.clone();
+        let (data, blocks) = self.copied_cells(&sh, &sheet_names, &edit)?;
+
+        let new = Sheet::new(id, data.src.clone(), Arc::downgrade(&self.shared), sh.pad);
+        // An undone duplicate had the same id: what is cached of its cells is not this one's.
+        new.epoch.store(
+            (self.sheets_gen + 1) << 32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let copy = {
+            let from = sh.state.read().map_err(|_| poisoned())?;
+            let mut st = new.state.write().map_err(|_| poisoned())?;
+            st.data = data;
+            st.blocks = blocks;
+            st.origin = from
+                .origin
+                .or_else(|| ((sheet.0 as usize) < self.file_names.len()).then_some(sheet));
+            CopiedSheet {
+                of: sheet,
+                spec: self
+                    .views
+                    .get(sheet.0 as usize)
+                    .cloned()
+                    .unwrap_or_default(),
+                view: from.view.clone(),
+                shown: from.shown.clone(),
+                unfinished: self
+                    .jobs
+                    .iter()
+                    .any(|j| j.kind == Kind::View(sheet) && !matches!(j.work, Work::Ready(_))),
+            }
+        };
+        // The same formulas in the same source: no need to look for them again.
+        if let (Ok(from), Ok(mut to)) = (sh.src_formulas.lock(), new.src_formulas.lock()) {
+            *to = from.clone();
+        }
+
+        let before = self.tab_order();
+        let mut after = before.clone();
+        let at = before.iter().position(|s| *s == sheet);
+        after.insert(at.map_or(before.len(), |i| i + 1), id);
+        let meta = SheetMeta::visible(name);
+        let sheets = Command::Sheets(Arc::new(SheetsChange {
+            id,
+            added: Some(Arc::new(new)),
+            meta: (meta.clone(), meta),
+            from: self.active,
+            order: (before, after),
+            copy: Some(copy),
+        }));
+        // Names and tables first: the formulas of the copy use them.
+        let cmd = match refs {
+            Some(r) => Command::Group(vec![Command::Structure(Arc::new(r)), sheets]),
+            None => sheets,
+        };
+        self.apply(&cmd, true);
+        self.after_apply(&cmd, true);
+        self.record(cmd);
+        Ok(id)
+    }
+
+    /// The defined names, tables, charts and pivots of sheet `from` with copies of them for the
+    /// sheet `id`; `None` when it has none.
+    fn copied_refs(
+        &mut self,
+        from: SheetId,
+        id: SheetId,
+        edit: &RefEdit,
+    ) -> Result<Option<StructureChange>, DocError> {
+        let RefEdit::CopySheet {
+            tables: renamed, ..
+        } = edit
+        else {
+            return Ok(None);
+        };
+        let sheet_names: Vec<String> = self.shared.names.read().map_err(|_| poisoned())?.clone();
+
+        let own: Vec<_> = self
+            .names
+            .iter()
+            .filter(|d| d.scope == Some(from))
+            .cloned()
+            .collect();
+        let mut names = self.names.clone();
+        for d in &self.names {
+            let new =
+                crate::structure::rewrite_names(std::slice::from_ref(d), &sheet_names, from, edit)
+                    .and_then(|mut v| v.pop());
+            let hidden_by_own = || own.iter().any(|o| o.name.eq_ignore_ascii_case(&d.name));
+            let copied = match d.scope {
+                Some(s) if s == from => Some(new.unwrap_or_else(|| d.clone())),
+                None if !hidden_by_own() => new,
+                _ => None,
+            };
+            names.extend(copied.map(|d| DefinedName {
+                scope: Some(id),
+                ..d
+            }));
+        }
+
+        let mut copies: Vec<_> = self
+            .tables
+            .iter()
+            .filter(|t| t.sheet == from)
+            .cloned()
+            .collect();
+        crate::structure::adjust_table_refs(&mut copies, &[], &sheet_names, from, edit);
+        for (t, (_, name)) in copies.iter_mut().zip(renamed) {
+            t.sheet = id;
+            t.name = name.clone();
+        }
+        let mut tables = self.tables.clone();
+        tables.extend(copies);
+
+        let own_name = self.sheet_name(from).to_string();
+        let mut charts = self.charts_after(from, &own_name, &sheet_names, edit);
+        charts.list.retain(|c| c.sheet == from);
+        for c in &mut charts.list {
+            c.sheet = id;
+            c.id = self.next_chart_id;
+            self.next_chart_id += 1;
+        }
+        let mut all_charts = self.charts.clone();
+        all_charts.list.extend(charts.list);
+
+        let mut pivots = self.pivots.clone();
+        let mut copied: Vec<_> = pivots
+            .list
+            .iter()
+            .filter(|p| p.sheet == from)
+            .cloned()
+            .collect();
+        for p in &mut copied {
+            p.sheet = id;
+        }
+        pivots.list.extend(copied);
+
+        let ch = StructureChange {
+            sheets: Vec::new(),
+            names: (names != self.names).then(|| (self.names.clone(), names)),
+            tables: (tables != self.tables).then(|| (self.tables.clone(), tables)),
+            charts: (all_charts != self.charts).then(|| (self.charts.clone(), all_charts)),
+            pivots: (pivots != self.pivots).then(|| (self.pivots.clone(), pivots)),
+        };
+        let any =
+            ch.names.is_some() || ch.tables.is_some() || ch.charts.is_some() || ch.pivots.is_some();
+        Ok(any.then_some(ch))
     }
 
     /// Renames `sheet`; everything that refers to it follows. One undo step (none when it
@@ -435,6 +742,7 @@ impl Document {
             meta: (was.unwrap_or_else(|| meta.clone()), meta),
             from: self.active,
             order: (before.clone(), order.unwrap_or(before)),
+            copy: None,
         }));
         let cmd = match refs {
             Some(r) => Command::Group(vec![Command::Structure(Arc::new(r)), sheets]),
@@ -519,7 +827,9 @@ impl Document {
             };
             for s in c.chart.sources_mut() {
                 match (&mut s.range, edit) {
-                    (Some(r), RefEdit::RenameSheet { to }) if r.is_on(own) => {
+                    (Some(r), RefEdit::RenameSheet { to } | RefEdit::CopySheet { to, .. })
+                        if r.is_on(own) =>
+                    {
                         r.sheet = to.clone();
                         s.formula = Some(r.to_formula());
                     }
@@ -582,6 +892,9 @@ impl Document {
             self.views.push(Default::default());
             self.seen_rows.push((u64::MAX, false, -1.0));
             self.active = ch.id;
+            if let Some(c) = &ch.copy {
+                self.start_copy(ch, c);
+            }
         } else if let Some(m) = self.meta.get_mut(at) {
             *m = to.clone();
             // Brought back, or shown: Excel goes there.
@@ -604,6 +917,24 @@ impl Document {
             }
         }
         self.sheets_gen += 1;
+    }
+
+    /// Puts the duplicate `ch.id`, just added, in step with the engine and with the sort and
+    /// filter of the sheet it was made from.
+    fn start_copy(&mut self, ch: &SheetsChange, c: &CopiedSheet) {
+        register_copy(&self.shared, ch, c.of);
+        if let Some(v) = self.views.get_mut(ch.id.0 as usize) {
+            *v = c.spec.clone();
+        }
+        if let Some(mut st) = ch.added.as_ref().and_then(|s| s.state.write().ok()) {
+            st.view = c.view.clone();
+            st.shown = c.shown.clone();
+        }
+        if c.unfinished {
+            self.relaunch_view(ch.id);
+        }
+        self.shared.invalidate(ch.id);
+        self.recalc.kick();
     }
 
     /// Changes whenever a sheet is added, renamed, moved, hidden, shown, deleted or brought
