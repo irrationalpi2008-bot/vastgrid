@@ -36,6 +36,8 @@ pub(crate) struct SheetEntry {
 }
 
 pub(crate) struct Structure {
+    /// The sheet the workbook opens on (`activeTab`).
+    pub active: usize,
     pub sheets: Vec<SheetEntry>,
     pub props: WorkbookProps,
     pub names: Vec<DefinedName>,
@@ -75,6 +77,7 @@ pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
     let rels = pkg.rels(&wb)?;
     let by_id: FxHashMap<&str, &Rel> = rels.iter().map(|r| (r.id.as_str(), r)).collect();
     let mut s = Structure {
+        active: 0,
         sheets: Vec::new(),
         props: WorkbookProps::default(),
         names: Vec::new(),
@@ -112,6 +115,11 @@ pub(crate) fn read_structure(pkg: &mut Package) -> Result<Structure> {
                     b"workbookPr" => {
                         if truthy(attr(e, b"date1904")) {
                             s.props.date_system = DateSystem::Y1904;
+                        }
+                    }
+                    b"workbookView" => {
+                        if let Some(i) = attr(e, b"activeTab").and_then(|v| v.parse().ok()) {
+                            s.active = i;
                         }
                     }
                     b"calcPr" => {

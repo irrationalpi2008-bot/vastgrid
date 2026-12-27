@@ -175,7 +175,7 @@ pub trait TableSource: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetMeta {
     pub name: String,
     /// Not shown in the tab strip (`state="hidden"` or `"veryHidden"`). Excel lists these

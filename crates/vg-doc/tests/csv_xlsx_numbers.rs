@@ -836,3 +836,91 @@ fn no_shown_text_is_missed() {
         }
     }
 }
+
+/// The ids of the sheets are not their places in the file here: the header row still moves the
+/// references into the CSV's sheet, and only that sheet's text is read by the CSV's rules.
+#[test]
+fn a_csv_whose_sheets_were_added_deleted_moved_and_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(dir.path(), "city,amount\nOslo,\"1,000\"\nLima,$5\n");
+    let gone = doc.add_sheet(None).unwrap();
+    doc.set_cell(gone, 0, 0, "1").unwrap();
+    let new = doc.add_sheet(None).unwrap();
+    doc.set_cell(new, 0, 0, "=SUM(data!B1:B2)").unwrap();
+    doc.set_cell(new, 1, 0, "'1,234").unwrap();
+    doc.set_cell(new, 2, 0, "7").unwrap();
+    doc.set_cell(S0, 0, 3, &format!("={}!A3+B1", doc.sheets()[2].name))
+        .unwrap();
+    doc.rename_sheet(S0, "It's data").unwrap();
+    doc.move_sheet(new, 0).unwrap();
+    doc.delete_sheet(gone).unwrap();
+    doc.rename_sheet(new, "Sums").unwrap();
+    settle(&mut doc);
+    assert_eq!(
+        shown(&doc, new.0, range(0, 0, 2, 0)).concat(),
+        ["1005", "1,234", "7"]
+    );
+    assert_eq!(col(&doc, 3, 0, 0), ["1007"]);
+
+    let path = save(&mut doc, dir.path());
+    let sums = part(&path, "xl/worksheets/sheet1.xml");
+    assert_eq!(
+        cell_xml(&sums, "A1"),
+        "><f>SUM('It''s data'!B2:B3)</f><v>1005</v>"
+    );
+    let data = part(&path, "xl/worksheets/sheet2.xml");
+    assert_eq!(cell_xml(&data, "D2"), "><f>Sums!A3+B2</f><v>1007</v>");
+    assert_eq!(cell_xml(&data, "B2"), "><v>1000</v>");
+    for d in [&doc, &open(&path)] {
+        let names: Vec<_> = d.sheets().iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, ["Sums", "It's data"]);
+        assert_eq!(
+            shown(d, 0, range(0, 0, 2, 0)).concat(),
+            ["1005", "1,234", "7"]
+        );
+        // An XLSX has no header row of its own: the file's rows are the document's.
+        assert_eq!(
+            shown(d, 1, range(1, 1, 2, 3)),
+            [["1,000", "", "1007"], ["$5", "", ""]]
+        );
+    }
+}
+
+/// A span of sheets names the same cells on each of them, and a header row moves those of one:
+/// no reference reads both, so the file has the value.
+#[test]
+fn a_span_over_a_csv_with_a_header_is_saved_as_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open_csv(dir.path(), "city,amount\nOslo,10\nLima,200\n");
+    let last = doc.add_sheet(None).unwrap();
+    doc.set_cell(last, 0, 1, "3").unwrap();
+    let sum = doc.add_sheet(None).unwrap();
+    let to = doc.sheets()[last.0 as usize].name.clone();
+    let own = doc.sheets()[sum.0 as usize].name.clone();
+    for (r, f) in [
+        format!("=SUM(data:{to}!B1)"),
+        format!("=SUM(data:{to}!B:B)"),
+        format!("=SUM({to}:{own}!B1)"),
+        "=SUM(data:data!B1)".into(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        doc.set_cell(sum, r as u64, 0, f).unwrap();
+    }
+    settle(&mut doc);
+    let want = ["13", "213", "3", "10"];
+    assert_eq!(shown(&doc, sum.0, range(0, 0, 3, 0)).concat(), want);
+    let path = save(&mut doc, dir.path());
+    let xml = part(&path, "xl/worksheets/sheet3.xml");
+    assert_eq!(cell_xml(&xml, "A1"), "><v>13</v>");
+    assert!(cell_xml(&xml, "A2").contains(&format!("<f>SUM(data:{to}!B:B)</f>")));
+    assert!(cell_xml(&xml, "A3").contains(&format!("<f>SUM({to}:{own}!B1)</f>")));
+    assert!(cell_xml(&xml, "A4").contains("!B2)</f>"));
+    let lost = doc.dropped_by_last_save();
+    assert!(
+        lost.iter().any(|l| l.contains("as their values")),
+        "{lost:?}"
+    );
+    assert_eq!(shown(&open(&path), 2, range(0, 0, 3, 0)).concat(), want);
+}
