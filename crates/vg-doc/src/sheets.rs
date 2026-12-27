@@ -41,7 +41,7 @@ use crate::structure::StructureChange;
 use crate::undo::Command;
 use crate::{poisoned, DocError, Document, JobResult, Kind, Work};
 use std::sync::Arc;
-use vg_core::{DefinedName, RowMap, SheetId, SheetMeta};
+use vg_core::{CellRef, DefinedName, RowMap, SheetId, SheetMeta};
 
 /// The most characters (UTF-16 code units) a sheet name has.
 pub const MAX_SHEET_NAME: usize = 31;
@@ -194,14 +194,20 @@ fn register_copy(doc: &DocShared, ch: &SheetsChange, of: SheetId) {
         cells.as_deref().map(Vec::as_slice),
     );
     // What says which sheet it is on is not the same there.
-    for (at, _, value) in prior.iter_mut().filter(|p| p.2.is_some()) {
+    let mut own: Vec<CellRef> = Vec::new();
+    for (at, key, value) in prior.iter_mut().filter(|p| p.2.is_some()) {
         let text = data.src.formula(at.0, at.1).unwrap_or_default();
         let text = text.to_ascii_uppercase();
         if ["SHEET(", "CELL("].iter().any(|f| text.contains(f)) {
             *value = None;
+            own.extend(key.map(|(row, col)| CellRef { row, col }));
         }
     }
     crate::undo::register_all(&mut calc, doc, ch.id, &data, &blocks, &prior);
+    // Nor is what reads it.
+    for at in own {
+        calc.f.mark_changed(ch.id, at);
+    }
     drop(calc);
     for s in changed {
         doc.invalidate(s);
@@ -209,7 +215,8 @@ fn register_copy(doc: &DocShared, ch: &SheetsChange, of: SheetId) {
 }
 
 /// The first of `base 2`, `base 3`, ... (joined by `join`) that is `free`, with `base` cut so that
-/// it has at most `max` UTF-16 code units.
+/// it has at most `max` UTF-16 code units. `free` must hold for some of them: there is no other
+/// end to the search.
 fn numbered(
     base: &str,
     max: usize,
@@ -410,8 +417,12 @@ impl Document {
                 !b.is_empty() && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
             })
             .map_or(meta.name.as_str(), |(b, _)| b);
+        // The name of a CSV sheet is that of its file, which need not be valid (`data[1]`): the
+        // copy starts from the name an XLSX save would give it.
+        let valid = name_problem(base)
+            .and_then(|_| vg_xlsx::written_sheet_names(&[base.to_string()]).pop());
         let name = numbered(
-            base,
+            valid.as_deref().unwrap_or(base),
             MAX_SHEET_NAME,
             |b, n| format!("{b} ({n})"),
             |n| self.check_sheet_name(None, n).is_ok(),
@@ -883,6 +894,10 @@ impl Document {
             self.meta.truncate(at);
             self.views.truncate(at);
             self.seen_rows.truncate(at);
+            // The next sheet added has the same id: nothing found out about this one is for it.
+            // (A replace may be about any sheet.)
+            self.supersede(Kind::View(ch.id));
+            self.supersede(Kind::Replace);
             if self.active == ch.id && self.meta.get(ch.from.0 as usize).is_some_and(|m| !m.hidden)
             {
                 self.active = ch.from;

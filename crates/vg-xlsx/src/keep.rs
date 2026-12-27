@@ -58,10 +58,20 @@ impl KeptComments {
         })
     }
 
-    /// The comments for a copy of their sheet, `sheet` telling the copies apart: threaded
-    /// comments have ids that are unique in the workbook (the fallback notes name them), so the
-    /// copy's get new ones.
-    fn for_copy(&self, sheet: usize) -> KeptComments {
+    /// The ids of the threaded comments, without braces.
+    fn thread_ids(&self) -> Vec<String> {
+        let threaded = self.threaded.as_deref().unwrap_or_default();
+        String::from_utf8_lossy(threaded)
+            .split(" id=\"{")
+            .skip(1)
+            .filter_map(|s| s.split_once("}\"").map(|x| x.0.to_string()))
+            .collect()
+    }
+
+    /// The comments for a copy of their sheet: threaded comments have ids that are unique in
+    /// the workbook (the fallback notes name them), so the copy's get new ones, not in `used`
+    /// (upper case), which are added to it.
+    fn for_copy(&self, used: &mut FxHashSet<String>) -> KeptComments {
         let mut out = self.clone();
         let Some(threaded) = &self.threaded else {
             return out;
@@ -74,13 +84,15 @@ impl KeptComments {
             out.threaded = None;
             return out;
         };
-        let ids: Vec<String> = t
-            .split(" id=\"{")
-            .skip(1)
-            .filter_map(|s| s.split_once("}\"").map(|x| x.0.to_string()))
-            .collect();
-        for id in ids {
-            let new = copied_guid(&id, sheet);
+        for id in self.thread_ids() {
+            let mut n = 0;
+            let new = loop {
+                let new = copied_guid(&id, n);
+                if used.insert(new.clone()) {
+                    break new;
+                }
+                n += 1;
+            };
             t = t.replace(&id, &new);
             c = c.replace(&id, &new);
         }
@@ -95,12 +107,12 @@ impl KeptComments {
     }
 }
 
-/// Another GUID (without braces) made from `id` for sheet `sheet`.
-fn copied_guid(id: &str, sheet: usize) -> String {
+/// The `n`-th other GUID (without braces, upper case) made from `id`.
+fn copied_guid(id: &str, n: usize) -> String {
     use std::hash::{Hash, Hasher};
     let half = |salt: u8| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (salt, sheet, id.to_ascii_uppercase()).hash(&mut h);
+        (salt, n, id.to_ascii_uppercase()).hash(&mut h);
         h.finish()
     };
     let (a, b) = (half(0), half(1));
@@ -559,6 +571,13 @@ impl KeptParts {
     /// added to the workbook as copies of its sheets.
     pub fn with_copies(&self, copies: impl IntoIterator<Item = (usize, usize)>) -> KeptParts {
         let mut k = self.clone();
+        let mut used: FxHashSet<String> = self
+            .sheets
+            .iter()
+            .filter_map(|s| s.comments.as_ref())
+            .flat_map(KeptComments::thread_ids)
+            .map(|id| id.to_ascii_uppercase())
+            .collect();
         for (from, to) in copies {
             let Some(s) = self.sheets.get(from) else {
                 continue;
@@ -567,7 +586,7 @@ impl KeptParts {
                 k.sheets.resize(to + 1, KeptSheet::default());
             }
             k.sheets[to] = KeptSheet {
-                comments: s.comments.as_ref().map(|c| c.for_copy(to)),
+                comments: s.comments.as_ref().map(|c| c.for_copy(&mut used)),
                 ..s.clone()
             };
         }
@@ -1159,6 +1178,21 @@ mod tests {
             assert!(!threads.contains(a) && !threads.contains(b), "{threads}");
             ids.push(new);
         }
+        // Saved without some sheet and opened again, the copy's slot is free for another one.
+        let saved = KeptParts {
+            sheets: vec![k.sheets[1].clone(), k.sheets[3].clone()],
+            ..Default::default()
+        };
+        let again = saved.with_copies([(0, 2), (1, 3)]);
+        let mut all: Vec<String> = again
+            .sheets
+            .iter()
+            .flat_map(|s| s.comments.as_ref().unwrap().thread_ids())
+            .collect();
+        assert_eq!(all.len(), 8);
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 8, "{all:?}");
     }
 
     #[test]

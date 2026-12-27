@@ -1196,6 +1196,21 @@ fn a_csv_sheet_is_duplicated() {
     doc.set_cell(S0, 0, 2, "=A1+in!B1").unwrap();
     let c = doc.duplicate_sheet(S0).unwrap();
     assert_eq!(text(&doc, c, 0, 0), "1");
+    // A CSV of the copy, as it is sorted.
+    sort_down(&mut doc, c);
+    let y = dir.path().join("copy.csv");
+    let csv = SaveFormat::Csv {
+        delimiter: b',',
+        bom: false,
+    };
+    let id = doc.save(&y, csv, SaveScope::CurrentView);
+    let r = wait_job(&mut doc, id);
+    assert!(matches!(r, JobResult::Saved(_)), "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(&y).unwrap().replace('\r', ""),
+        "a,b,C\n3,4,\n1,2,3\n"
+    );
+    doc.clear_view(c);
     doc.set_cell(c, 0, 0, "9").unwrap();
     assert_eq!(text(&doc, S0, 0, 0), "1");
     let x = dir.path().join("out.xlsx");
@@ -1205,6 +1220,89 @@ fn a_csv_sheet_is_duplicated() {
     assert_eq!(shown(&mut back, S1, 1, 0), "9");
     assert_eq!(shown(&mut back, S1, 1, 2), "11");
     assert_eq!(shown(&mut back, S0, 1, 2), "3");
+}
+
+/// The sheet of a CSV is called what its file is, which need not be a valid sheet name.
+#[test]
+fn a_sheet_with_an_invalid_name_is_duplicated() {
+    let dir = tempfile::tempdir().unwrap();
+    // (`:` is no file name on Windows.)
+    for (stem, copy) in [
+        ("data[1]", "data_1_ (2)"),
+        ("'24 sales", "24 sales (2)"),
+        ("''", "Sheet (2)"),
+        ("History", "History_ (2)"),
+    ] {
+        let p = dir.path().join(format!("{stem}.csv"));
+        std::fs::write(&p, "a,b\n1,2\n").unwrap();
+        let mut doc = open(&p);
+        let c = doc.duplicate_sheet(S0).unwrap();
+        assert_eq!(tabs(&doc), [stem, copy]);
+        assert!(doc.check_sheet_name(Some(c), copy).is_ok());
+    }
+}
+
+/// A sort, filter or replace still running on a duplicate ends with it: the sheet added next
+/// has the same id.
+#[test]
+fn jobs_of_an_undone_duplicate_end_with_it() {
+    use vg_doc::{FindQuery, FindScope};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("in.csv");
+    let rows: String = (0..2000).map(|r| format!("{r},x\n")).collect();
+    std::fs::write(&p, format!("n,t\n{rows}")).unwrap();
+    type Start = fn(&mut Document, SheetId) -> JobId;
+    let jobs: [Start; 3] = [
+        |doc, s| {
+            let key = vg_core::SortKey {
+                col: 0,
+                descending: true,
+                kind: vg_core::SortKind::Auto,
+            };
+            doc.sort(s, vec![key])
+        },
+        |doc, s| {
+            let five = vg_core::Value::Number(5.0);
+            doc.filter(s, vg_core::Pred::Cmp(0, vg_core::CmpOp::Gt, five))
+        },
+        |doc, s| doc.replace_all(FindQuery::new("x", FindScope::Sheet(s)), "y"),
+    ];
+    for start in jobs {
+        let mut doc = open(&p);
+        let c = doc.duplicate_sheet(S0).unwrap();
+        let job = start(&mut doc, c);
+        // Finished, but not taken yet.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(doc.undo());
+        let n = doc.add_sheet(Some(S0)).unwrap();
+        assert_eq!(n, c);
+        doc.set_cell(n, 0, 0, "mine").unwrap();
+        doc.set_cell(n, 1, 0, "second").unwrap();
+        assert!(matches!(wait_job(&mut doc, job), JobResult::Cancelled));
+        assert_eq!(shown(&mut doc, n, 0, 0), "mine");
+        assert_eq!(shown(&mut doc, n, 1, 0), "second");
+        assert_eq!(text(&doc, n, 0, 1), "");
+        assert_eq!(text(&doc, S0, 0, 1), "x");
+    }
+}
+
+/// What reads a cell that says which sheet it is on follows it.
+#[test]
+fn readers_of_sheet_are_calculated_on_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.xlsx");
+    let mut doc = new();
+    doc.set_cell(S0, 0, 0, "=SHEET()").unwrap();
+    doc.set_cell(S0, 0, 1, "=A1*10").unwrap();
+    doc.set_cell(S0, 0, 2, "=B1+1").unwrap();
+    assert_eq!(shown(&mut doc, S0, 0, 2), "11");
+    save(&mut doc, &p);
+    let mut doc = open(&p);
+    let c = doc.duplicate_sheet(S0).unwrap();
+    assert_eq!(shown(&mut doc, c, 0, 0), "2");
+    assert_eq!(shown(&mut doc, c, 0, 1), "20");
+    assert_eq!(shown(&mut doc, c, 0, 2), "21");
+    assert_eq!(shown(&mut doc, S0, 0, 2), "11");
 }
 
 /// The cells of a big sheet are shared, not copied.
