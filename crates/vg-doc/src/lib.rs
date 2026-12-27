@@ -1961,12 +1961,19 @@ impl Document {
                 }
             }
         }
+        // The document would re-open on a file that has none of the other sheets.
+        if same_path && csv_sheet.is_some() && scope == SaveScope::WholeSheet && sheets.len() > 1 {
+            return Err(
+                "a CSV file holds one sheet, so saving over the open one would lose the other \
+                 sheets; save the workbook as XLSX, or this sheet as a CSV with another name"
+                    .into(),
+            );
+        }
         // Writing over the open file: stage next to it, swap in poll() after the source is dropped.
         let staged = same_path.then(|| tmp_path(path));
         // Only a save that holds the whole document becomes its new source; an exported view
         // (or one sheet of several as CSV) leaves the document as it is.
-        let reopen = scope == SaveScope::WholeSheet
-            && (same_path || csv_sheet.is_none() || sheets.len() == 1);
+        let reopen = scope == SaveScope::WholeSheet && (csv_sheet.is_none() || sheets.len() == 1);
         let shared = self.shared.clone();
         let target = path.to_path_buf();
         let mut defined = self.names.clone();
@@ -2355,6 +2362,10 @@ impl Document {
         self.active = SheetId(now(self.active).unwrap_or(0) as u32);
         self.sheet_map =
             (!slots.iter().copied().eq((0..old.len() as u32).map(SheetId))).then(|| slots.to_vec());
+        if self.sheet_map.is_some() {
+            // Cells cut before name their sheet by its old id: that cut is over.
+            self.edit_gen += 1;
+        }
         let mut rerun = Vec::new();
         let mut sheets = Vec::new();
         for (i, (_, src)) in opened.sheets.iter().enumerate() {
@@ -2978,7 +2989,7 @@ fn save_job(
     // Comments (threaded ones too), conditional formats, data validations and hyperlinks are tied
     // to cell addresses: they follow rows and columns that moved, and comments the rows of an
     // exported view. What cannot follow is dropped and listed by `dropped_on_save_as`.
-    let (kept, lost) = match (format, xlsx) {
+    let (kept, mut lost) = match (format, xlsx) {
         (SaveFormat::Xlsx, Some(book)) => {
             let file = book.kept_parts();
             let remap =
@@ -3072,6 +3083,8 @@ fn save_job(
                 .map(|p| p.0)
                 .collect(),
             names: names.to_vec(),
+            order: layout.order.clone(),
+            values_written: Default::default(),
         })
     });
     let shifted_names: Vec<DefinedName>;
@@ -3201,6 +3214,12 @@ fn save_job(
             backend.write_xlsx(out, &book, ctl.cancel_token(), &progress)
         }
     }?;
+    if file_refs.is_some_and(|f| f.values_written.load(Ordering::Relaxed)) {
+        lost.push(
+            "formulas over several sheets of which one gets a header row (saved as their values)"
+                .into(),
+        );
+    }
     Ok(lost)
 }
 

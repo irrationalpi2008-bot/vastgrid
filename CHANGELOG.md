@@ -27,7 +27,9 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   sheet comes back with its charts, pivots, comments and tables, and its cells are never copied.
 - An XLSX is saved in tab order and opens on the sheet that was shown; the app opens a file on its
   active tab too. Saving a workbook with several sheets as CSV first names the sheets that are
-  left out. Duplicating a sheet is not possible yet.
+  left out; saving over the open CSV while the workbook has other sheets is refused, as they would
+  be lost. A formula over several sheets of which one is a CSV's with a header row is saved in an XLSX
+  as its value, which the save reports. Duplicating a sheet is not possible yet.
 - Chart editing. Drag a chart to move it, or a handle of the selected one to resize it (Esc
   cancels); double-click it, or use Insert > Edit Chart… or its context menu, to change its type and
   stacking, title, axis titles, legend, and the names, categories and values of its series, or to add

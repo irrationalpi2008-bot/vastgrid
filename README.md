@@ -200,6 +200,7 @@ shaping of complex scripts).
   removed (and listed before saving) rather than written with `#REF!`. A sheet cannot be deleted
   while a formula names it in a way vastgrid cannot read (`Sheet1!Name`): the message says which
   cell. A CSV file holds one sheet, so saving a workbook as CSV first says which sheets are left out.
+  A CSV cannot be saved over itself while the workbook has other sheets.
 - Rich text (bold, colour, font runs inside a cell) is kept for cells you do not edit, in
   shared and inline strings; an edited cell becomes plain text. At most 50,000 distinct rich
   strings (16 MiB of formatting, 500,000 cells) are kept per workbook, and runs over 8 KiB each

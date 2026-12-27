@@ -550,10 +550,7 @@ impl VastgridApp {
         self.goto = None;
         self.filter = None;
         self.sort = None;
-        self.pivot = None;
-        if let Some(r) = self.pivot_run.take() {
-            r.job.cancel();
-        }
+        self.close_pivot();
         self.insdel = None;
         self.confirm_open = None;
         self.paste_special = None;
@@ -842,6 +839,11 @@ impl VastgridApp {
         let Some(h) = self.host.as_mut() else {
             return;
         };
+        // Its sheet may be renamed while the window is open.
+        let active = h.active_sheet();
+        if let Some(t) = h.sheets().into_iter().find(|t| t.id == active) {
+            panel.sheet = t.name;
+        }
         let g = h.charts_generation();
         if self.chart_panel_gen != g {
             self.chart_panel_gen = g;
@@ -1316,6 +1318,10 @@ impl VastgridApp {
             // The same sheet, but another model of it.
             self.attach_grid(ctx);
             self.find.reset_hits();
+            // What is open for a sheet, a pivot or a chart knows it by its old id or index.
+            self.tabs = Default::default();
+            self.close_pivot();
+            self.chart_panel = None;
         }
         if pending_view {
             self.view_changed();
@@ -3461,6 +3467,13 @@ impl VastgridApp {
         }
     }
 
+    fn close_pivot(&mut self) {
+        self.pivot = None;
+        if let Some(r) = self.pivot_run.take() {
+            r.job.cancel();
+        }
+    }
+
     /// The field list, and the pivot being computed (written once it is done).
     fn pivot_ui(&mut self, ctx: &Context) {
         // Undoing a pivot inserted on a new sheet removes that sheet: show the first one.
@@ -3489,10 +3502,10 @@ impl VastgridApp {
                     p.running = None;
                 }
                 match result {
-                    Ok((index, sheet)) => {
+                    Ok((key, sheet)) => {
                         if let Some(p) = self.pivot.as_mut().filter(|_| run.from_panel) {
                             p.error = None;
-                            p.draft.existing = Some(index);
+                            p.draft.existing = Some(key);
                             p.draft.spec = run.spec.clone();
                         }
                         if let Some(id) = sheet {

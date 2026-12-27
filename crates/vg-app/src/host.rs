@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vg_core::{
     CellRange, CellRef, Col, ColumnStats, CoreError, GridModel, JobHandle, Notifier, Pred,
-    RangeSummary, SearchQuery, SortKey,
+    RangeSummary, SearchQuery, SheetId, SortKey,
 };
 use vg_grid::{parse_tsv, selection_to_tsv, DemoModel, Selection};
 
@@ -157,6 +157,10 @@ pub enum SheetOp {
     Delete(u32),
 }
 
+/// A pivot table of the document: its sheet and its name there. (Its index changes when another
+/// pivot goes.)
+pub type PivotKey = (SheetId, String);
+
 /// A pivot table being set up (from a selection) or changed (an existing one).
 #[derive(Clone, Debug)]
 pub struct PivotDraft {
@@ -165,8 +169,8 @@ pub struct PivotDraft {
     pub source_text: String,
     /// The source's field names.
     pub fields: Vec<String>,
-    /// The document's index of the pivot being changed; `None` for a new one.
-    pub existing: Option<usize>,
+    /// The sheet and name of the pivot being changed; `None` for a new one.
+    pub existing: Option<PivotKey>,
     /// Its current layout (empty for a new one).
     pub spec: vg_core::PivotSpec,
 }
@@ -534,7 +538,7 @@ pub trait DocumentHost {
     }
     /// Writes a computed pivot: changes `draft.existing`, or inserts a new one on a new sheet
     /// or with its top-left cell at `at` of the active sheet. One undo step. Returns the
-    /// pivot's index and the new sheet's id, if one was added.
+    /// pivot's key and the new sheet's id, if one was added.
     fn pivot_apply(
         &mut self,
         _draft: &PivotDraft,
@@ -542,7 +546,7 @@ pub trait DocumentHost {
         _out: &vg_core::PivotOutput,
         _new_sheet: bool,
         _at: CellRef,
-    ) -> Result<(usize, Option<u32>), String> {
+    ) -> Result<(PivotKey, Option<u32>), String> {
         Err(unsupported(EditOp::Pivots))
     }
     /// Inserts `count` empty rows before view row `at`. One undo step.
@@ -2406,7 +2410,7 @@ pub mod doc {
                     source_text: text(&p.pivot.source),
                     source: p.pivot.source.clone(),
                     fields,
-                    existing: Some(i),
+                    existing: Some((p.sheet, p.pivot.name.clone())),
                     spec,
                 });
             }
@@ -2446,12 +2450,18 @@ pub mod doc {
             out: &vg_core::PivotOutput,
             new_sheet: bool,
             at: CellRef,
-        ) -> Result<(usize, Option<u32>), String> {
-            if let Some(i) = draft.existing {
+        ) -> Result<(PivotKey, Option<u32>), String> {
+            if let Some(key) = &draft.existing {
+                let i = self
+                    .doc
+                    .pivots()
+                    .iter()
+                    .position(|p| p.sheet == key.0 && p.pivot.name == key.1)
+                    .ok_or_else(|| format!("PivotTable '{}' is no longer there", key.1))?;
                 self.doc
                     .update_pivot(i, spec, out)
                     .map_err(|e| e.to_string())?;
-                return Ok((i, None));
+                return Ok((key.clone(), None));
             }
             let target = if new_sheet {
                 vg_doc::PivotTarget::NewSheet
@@ -2468,7 +2478,8 @@ pub mod doc {
                 .insert_pivot(draft.source.clone(), spec, out, target)
                 .map_err(|e| e.to_string())?;
             let added = (self.doc.sheets().len() > before).then_some(before as u32);
-            Ok((i, added))
+            let p = &self.doc.pivots()[i];
+            Ok(((p.sheet, p.pivot.name.clone()), added))
         }
         fn insert_rows(&mut self, at: u64, count: u64) -> Result<(), String> {
             self.doc

@@ -76,11 +76,16 @@ fn adjust(
         edit,
         RefEdit::RenameSheet { .. } | RefEdit::DeleteSheet { .. } | RefEdit::MoveSheet { .. }
     );
+    let bound = match edit {
+        RefEdit::DeleteSheet { .. } => bound_names(&e),
+        _ => Vec::new(),
+    };
     let mut f = |e: &Expr| match e {
         Expr::Ref(r) if of_sheets => {
             adjust_sheets(r, ctx, target, edit).map_or(Adjusted::Same, Adjusted::To)
         }
         Expr::Ref(r) if t.targets(r) => adjust_kind(r, edit, abs_only),
+        Expr::Name(n) if bound.contains(&n.as_str()) => Adjusted::Same,
         _ => adjust_tables(e, edit),
     };
     let out = walk(&e, &mut f, &mut changed);
@@ -258,6 +263,38 @@ fn adjust_sheets(r: &RefExpr, ctx: &ParseCtx, target: SheetId, edit: &RefEdit) -
         }
         _ => None,
     }
+}
+
+/// The variables of the `LET`s and `LAMBDA`s in `e`: they hide tables of the same name.
+fn bound_names(e: &Expr) -> Vec<&str> {
+    let (mut out, mut st) = (Vec::new(), vec![e]);
+    while let Some(e) = st.pop() {
+        match e {
+            Expr::Call { name, args } => {
+                let step = match name.as_str() {
+                    "LET" => 2,
+                    "LAMBDA" => 1,
+                    _ => 0,
+                };
+                if let (true, Some((_, vars))) = (step > 0, args.split_last()) {
+                    out.extend(vars.iter().step_by(step).filter_map(|v| match v {
+                        Expr::Name(n) => Some(n.as_str()),
+                        _ => None,
+                    }));
+                }
+                st.extend(args);
+            }
+            Expr::Unary(_, x) | Expr::Percent(x) => st.push(x),
+            Expr::Binary(_, a, b) => st.extend([&**a, &**b]),
+            Expr::Array(rows) => st.extend(rows.iter().flatten()),
+            Expr::Invoke(g, args) => {
+                st.push(g);
+                st.extend(args);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// What a deleted sheet does to a table or a name: the tables that were on it are gone too.
@@ -896,6 +933,11 @@ mod tests {
             sheets("SUM(Sales[Qty])+SUM(Sales)", 1, &e),
             "SUM(#REF!)+SUM(#REF!)"
         );
+        // A variable hides the table of the same name.
+        for f in ["LET(sales,1,Sales+1)", "MAP(A1:A3,LAMBDA(sales,sales*2))"] {
+            assert_eq!(sheets(f, 1, &e), f);
+        }
+        assert_eq!(sheets("LET(x,Sales,x)", 1, &e), "LET(x,#REF!,x)");
         assert_eq!(sheets("SUM(Two:Four!A1)", 1, &e), "SUM(Three:Four!A1)");
         assert_eq!(sheets("SUM(Two:Four!A1)", 3, &e), "SUM(Two:Three!A1)");
         assert_eq!(sheets("SUM(Four:Two!A1)", 1, &e), "SUM(Four:Three!A1)");

@@ -290,6 +290,28 @@ fn saving_after_moves_and_deletes_keeps_the_sheet_shown() {
     assert_eq!(svc.edit_text(0, 0), "again");
 }
 
+/// The question names a sheet by the id it had before the save.
+#[test]
+fn a_save_that_renumbers_the_sheets_closes_the_question() {
+    let mut ui = three();
+    ui.put("last");
+    let id = ui.h.state().host().unwrap().active_sheet();
+    let host = ui.h.state_mut().host_mut().unwrap();
+    host.sheet_op(SheetOp::Move(id, 0)).unwrap();
+    ui.h.run_steps(2);
+    ui.menu("Edit", "Delete Sheet");
+    assert!(ui.h.state().tabs.modal_open());
+    let out = ui.dir.path().join("out.xlsx");
+    let host = ui.h.state_mut().host_mut().unwrap();
+    host.save(&out, SaveKind::Xlsx);
+    common::wait::until(&mut ui.h, "the save", |a: &VastgridApp| {
+        a.toast_texts().iter().any(|t| t.starts_with("Saved"))
+    });
+    common::wait::settle(&mut ui.h);
+    assert!(!ui.h.state().tabs.modal_open());
+    assert_eq!(ui.tabs(), ["Sheet3", "data", "Sheet2"]);
+}
+
 /// Writes the strip as a picture when `VG_SHEETS_PNG` names a file (to look at it).
 #[test]
 fn the_strip_can_be_drawn() {

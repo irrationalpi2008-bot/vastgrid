@@ -1460,11 +1460,14 @@ impl SheetJob<'_> {
         if !self.relevant(text) {
             return Ok(None);
         }
+        let own = self.names.get(self.id.0 as usize);
         adjust_formula(text, &self.ctx(), self.edit).or_else(|e| {
             match rename_in_text(text, self.names, self.target, self.edit) {
                 Some(t) => Ok(Some(t)),
                 // Only the ends of spans of sheets depend on the order.
                 None if matches!(self.edit, RefEdit::MoveSheet { .. }) => Ok(None),
+                // On a deleted sheet (no other name has a `*`): nobody could fix it.
+                None if own.is_some_and(|n| n.starts_with('*')) => Ok(None),
                 None => Err(self.unreadable(&a1(at), &e)),
             }
         })
@@ -1851,7 +1854,7 @@ enum Part {
     Cells(Vec<(Key, String)>),
 }
 
-fn collect_refs<'e>(e: &'e Expr, out: &mut Vec<&'e vg_formula::RefExpr>) {
+pub(crate) fn collect_refs<'e>(e: &'e Expr, out: &mut Vec<&'e vg_formula::RefExpr>) {
     match e {
         Expr::Ref(r) => out.push(r),
         Expr::Unary(_, x) | Expr::Percent(x) => collect_refs(x, out),
@@ -1880,6 +1883,20 @@ fn rename_in_text(
         return None;
     };
     vg_formula::rename_sheet_text(text, sheet_names.get(target.0 as usize)?, to)
+}
+
+/// A definition that cannot be parsed, after the deletion `edit` of sheet `target` if it names
+/// that sheet: it must not find a later sheet of the same name.
+fn deleted_in_text(
+    text: &str,
+    sheet_names: &[String],
+    target: SheetId,
+    edit: &RefEdit,
+) -> Option<String> {
+    let own = sheet_names.get(target.0 as usize)?;
+    let named = matches!(edit, RefEdit::DeleteSheet { .. })
+        && vg_formula::rename_sheet_text(text, own, own).is_some();
+    named.then(|| "#REF!".into())
 }
 
 /// Defined names after the edit, or None when none of them changes.
@@ -1912,7 +1929,9 @@ pub(crate) fn rewrite_names(
                     }
                 }
                 // Not a formula this version reads (a union of areas, `Sheet1!Name`).
-                Err(_) => match rename_in_text(body, sheet_names, target, edit) {
+                Err(_) => match rename_in_text(body, sheet_names, target, edit)
+                    .or_else(|| deleted_in_text(body, sheet_names, target, edit))
+                {
                     Some(t) => {
                         changed = true;
                         DefinedName {

@@ -193,6 +193,10 @@ pub struct FileRefs {
     /// The sheets written with a header row.
     pub sheets: Vec<SheetId>,
     pub names: Vec<String>,
+    /// The tab order: the sheets a span covers.
+    pub order: Vec<SheetId>,
+    /// Set when a formula was written as its value (see [`FileRefs::splits_span`]).
+    pub values_written: std::sync::atomic::AtomicBool,
 }
 
 impl FileRefs {
@@ -205,6 +209,45 @@ impl FileRefs {
             crate::refs::adjust_formula(t, &ctx, &Self::EDIT)
                 .ok()
                 .flatten()
+        })
+    }
+
+    /// Whether formula `text` of sheet `own` reads a span of sheets of which only some are
+    /// written with a header row. The span names the same cells on every sheet, but in the file
+    /// they are a row lower on some: no reference says that, so the value is written.
+    fn splits_span(&self, text: &str, own: SheetId) -> bool {
+        if self.sheets.is_empty() || !text.contains(':') || !text.contains('!') {
+            return false;
+        }
+        let ctx = vg_formula::ParseCtx {
+            sheet: own,
+            sheet_names: self.names.clone(),
+        };
+        let Ok(e) = vg_formula::parse(text, &ctx) else {
+            return false;
+        };
+        let place = |name: &str| {
+            self.order.iter().position(|s| {
+                let n = self.names.get(s.0 as usize);
+                n.is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+        };
+        let mut refs = Vec::new();
+        crate::structure::collect_refs(&e, &mut refs);
+        refs.iter().any(|r| {
+            let (Some(a), Some(b)) = (&r.sheet, &r.sheet_end) else {
+                return false;
+            };
+            // Whole columns are the same cells with and without a header row.
+            if matches!(r.kind, vg_formula::RefKind::Cols { .. }) {
+                return false;
+            }
+            let (Some(a), Some(b)) = (place(a), place(b)) else {
+                return false;
+            };
+            let span = &self.order[a.min(b)..=a.max(b)];
+            let moved = span.iter().filter(|s| self.sheets.contains(s)).count();
+            moved > 0 && moved < span.len()
         })
     }
 
@@ -400,6 +443,13 @@ impl SaveFeed<'_> {
     fn formula_out(&self, text: &str, at: CellRef) -> Option<Option<String>> {
         if let Some(r) = self.values_for_tables {
             if r.reads(text, &self.ctx) {
+                return None;
+            }
+        }
+        if let Some(f) = &self.file_refs {
+            if f.splits_span(text, self.sheet) {
+                f.values_written
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 return None;
             }
         }

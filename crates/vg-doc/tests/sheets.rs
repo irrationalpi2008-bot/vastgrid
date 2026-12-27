@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vg_core::{CellFlags, CellRange, CellWindow, ChartKind, NoopNotifier, PivotSource, SheetId};
-use vg_doc::{DocEvent, Document, JobId, JobResult, SaveFormat, SaveScope};
+use vg_doc::{DocEvent, Document, JobId, JobResult, PasteMode, SaveFormat, SaveScope};
 
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -506,7 +506,7 @@ fn write_book(path: &Path) {
         (
             "xl/workbook.xml",
             format!(
-                r#"<workbook xmlns="{NS}" xmlns:r="{NS_R}"><bookViews><workbookView activeTab="3"/></bookViews><sheets>{sheets}</sheets><definedNames><definedName name="LastOnly" localSheetId="3">Last!$B$2</definedName><definedName name="Own" localSheetId="1">Data!$B$2</definedName><definedName name="_xlnm.Print_Area" localSheetId="0">First!$A$1:$B$2,First!$D$1</definedName><definedName name="Rate">Data!$B$2</definedName></definedNames></workbook>"#
+                r#"<workbook xmlns="{NS}" xmlns:r="{NS_R}"><bookViews><workbookView activeTab="3"/></bookViews><sheets>{sheets}</sheets><definedNames><definedName name="Areas">Data!$A$1,Data!$B$2</definedName><definedName name="LastOnly" localSheetId="3">Last!$B$2</definedName><definedName name="Own" localSheetId="1">Data!$B$2</definedName><definedName name="_xlnm.Print_Area" localSheetId="0">First!$A$1:$B$2,First!$D$1</definedName><definedName name="Rate">Data!$B$2</definedName></definedNames></workbook>"#
             ),
         ),
         ("xl/_rels/workbook.xml.rels", rels(&wb_rels)),
@@ -587,6 +587,7 @@ fn an_xlsx_keeps_everything_through_rename_and_move() {
         r#"name="Own" localSheetId="3">'My Data'!$B$2<"#,
         r#"name="_xlnm.Print_Area" localSheetId="0">First!$A$1:$B$2,First!$D$1<"#,
         r#"name="Rate">'My Data'!$B$2<"#,
+        r#"name="Areas">'My Data'!$A$1,'My Data'!$B$2<"#,
     ] {
         assert!(wb.contains(want), "{want} in {wb}");
     }
@@ -668,10 +669,88 @@ fn an_xlsx_saved_without_a_deleted_sheet_has_nothing_of_it() {
     let wb = part(&b, "xl/workbook.xml");
     assert!(wb.contains(r#"name="LastOnly" localSheetId="2">Last!$B$2<"#));
     assert!(wb.contains(r#"name="Rate">#REF!<"#), "{wb}");
+    // Not a definition that can be read: it does not wait for the next sheet called `Data`.
+    assert!(wb.contains(r#"name="Areas">#REF!<"#), "{wb}");
     assert!(!wb.contains("Own") && !wb.contains("Data"), "{wb}");
     let one = part(&b, "xl/worksheets/sheet1.xml").replace("&apos;", "'");
     assert!(one.contains(r##"location="#REF!""##) && !one.contains("Data!"));
     assert!(one.contains("Mid!$B$2&gt;1"));
+}
+
+/// `First!B2` names `Data` in a way that cannot be read, but `First` is gone: nobody could fix it.
+#[test]
+fn a_formula_on_a_deleted_sheet_blocks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.xlsx");
+    write_book(&p);
+    let mut doc = open(&p);
+    doc.delete_sheet(S0).unwrap();
+    doc.delete_sheet(S1).unwrap();
+    assert_eq!(tabs(&doc), ["Mid", "Last"]);
+    doc.undo();
+    doc.undo();
+    assert_eq!(tabs(&doc), ["First", "Data", "Mid", "Last"]);
+    assert_eq!(text(&doc, S0, 1, 1), "=Data!Own+1");
+    assert_eq!(shown(&mut doc, S0, 0, 0), "20");
+}
+
+/// A save gives the sheets new ids: cells cut before it would be moved from another sheet.
+#[test]
+fn a_cut_ends_when_a_save_renumbers_the_sheets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = four();
+    let cell = |c| CellRange {
+        r0: 0,
+        c0: c,
+        r1: 0,
+        c1: c,
+    };
+    doc.move_sheet(S1, 0).unwrap();
+    let clip = doc.cut(S1, cell(0)).unwrap();
+    save(&mut doc, &dir.path().join("a.xlsx"));
+    assert_eq!(tabs(&doc), ["Sheet2", "Sheet1", "Sheet3", "Sheet4"]);
+    assert!(doc.paste(S1, cell(2), &clip, PasteMode::All).is_err());
+    assert_eq!(text(&doc, S1, 0, 0), "1");
+    assert_eq!(text(&doc, S1, 0, 2), "");
+    assert!(!doc.is_dirty());
+}
+
+/// The document would be left with the CSV's one sheet.
+#[test]
+fn a_csv_is_not_saved_over_itself_while_there_are_other_sheets() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("in.csv");
+    std::fs::write(&p, "a,b\n1,2\n").unwrap();
+    let mut doc = open(&p);
+    let s = doc.add_sheet(Some(S0)).unwrap();
+    doc.set_cell(s, 0, 0, "keep me").unwrap();
+    let csv = SaveFormat::Csv {
+        delimiter: b',',
+        bom: false,
+    };
+    for active in [S0, s] {
+        doc.set_active_sheet(active);
+        let id = doc.save(&p, csv.clone(), SaveScope::WholeSheet);
+        let r = wait_job(&mut doc, id);
+        assert!(
+            matches!(&r, JobResult::Failed(m) if m.contains("other sheets")),
+            "{r:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "a,b\n1,2\n");
+    assert_eq!(text(&doc, s, 0, 0), "keep me");
+    // To another file each sheet can be saved, and the document stays as it is.
+    let out = dir.path().join("out.csv");
+    let id = doc.save(&out, csv.clone(), SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert!(std::fs::read_to_string(&out).unwrap().contains("keep me"));
+    assert_eq!(doc.sheets().len(), 2);
+    // Alone again, the sheet is saved over its file.
+    doc.delete_sheet(s).unwrap();
+    doc.set_cell(S0, 0, 0, "9").unwrap();
+    let id = doc.save(&p, csv, SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    assert!(std::fs::read_to_string(&p).unwrap().contains("9,2"));
 }
 
 #[test]
