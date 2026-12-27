@@ -11,7 +11,7 @@ Pivot tables are layered the same way: the model (`vg_core::Pivot`, `PivotSpec`,
 2. The UI thread never touches disk, never waits on a job and never allocates per frame in steady state. A dedicated viewport thread performs every read that can page-fault.
 3. Everything long-running is a cancellable job with progress, a `Notifier` wake-up and bounded memory.
 4. Excel behaviour is the spec. LibreOffice is only a cheap differential oracle; Excel-authored fixtures in `testdata/` are ground truth.
-5. Opening a CSV is lossless: no date/number auto-conversion, no leading-zero loss, cells starting with `= + - @` stay text. Typed edits use Excel entry rules.
+5. Opening a CSV is lossless: no date/number auto-conversion, no leading-zero loss, cells starting with `= + - @` stay text. Typed edits use Excel entry rules. The cells stay text in memory; `vg-doc`'s `numbers` module decides which of them formulas, charts, pivots and an XLSX save take as numbers (those `parse_num` reads and a number format can show digit for digit), so a document behaves the same before and after Save As XLSX.
 6. Parallel agents only collide at `vg-core`. Cross-crate types live there and nowhere else; every other boundary is a trait declared in the stubs.
 
 ## 2. Git and cloud workflow (do this first, one human or one agent)

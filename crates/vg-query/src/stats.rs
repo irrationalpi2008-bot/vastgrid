@@ -1,6 +1,6 @@
 //! Column statistics with fixed-memory mergeable accumulators, and the status-bar range summary.
-use crate::cell;
 use crate::index::{self, Base, RowSet};
+use crate::{cell, CellRules};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::cmp::Ordering;
@@ -448,13 +448,14 @@ impl StatsAcc {
         }
     }
 
-    pub fn add(&mut self, raw: &Raw<'_>) {
+    /// Counts a cell, as the number `number` when it is one.
+    pub fn add(&mut self, raw: &Raw<'_>, number: Option<f64>) {
         if cell::is_blank(raw) {
             self.blanks += 1;
             return;
         }
         let mut h = FxHasher::default();
-        if let Some(x) = cell::raw_num(raw) {
+        if let Some(x) = number {
             self.numeric += 1;
             self.sum += x;
             self.moments.add(x);
@@ -796,6 +797,7 @@ pub(crate) fn column_stats_blocking(
     src: Arc<dyn TableSource>,
     view: RowMap,
     col: Col,
+    rules: &dyn CellRules,
     ctl: &JobCtl,
 ) -> Result<ColumnStats> {
     let vr = ViewRows::new(&view, src.info().rows, ctl)?;
@@ -811,7 +813,7 @@ pub(crate) fn column_stats_blocking(
                 let set = vr.set();
                 src.scan_col(col, range.clone(), ctl.cancel_token(), &mut |r, raw| {
                     if set.is_none_or(|m| m.contains(r)) {
-                        acc.add(raw);
+                        acc.add(raw, rules.number(r, col, raw));
                     }
                 })?;
                 acc.flush_distinct();
@@ -841,12 +843,12 @@ struct SumAcc {
 }
 
 impl SumAcc {
-    fn add(&mut self, raw: &Raw<'_>) {
+    fn add(&mut self, raw: &Raw<'_>, number: Option<f64>) {
         if cell::is_blank(raw) {
             return;
         }
         self.count += 1;
-        if let Some(x) = cell::raw_num(raw) {
+        if let Some(x) = number {
             self.numeric += 1;
             self.sum += x;
             self.min = Some(self.min.map_or(x, |m| m.min(x)));
@@ -873,6 +875,7 @@ pub(crate) fn range_summary_blocking(
     src: Arc<dyn TableSource>,
     view: RowMap,
     range: CellRange,
+    rules: &dyn CellRules,
     ctl: &JobCtl,
 ) -> Result<RangeSummary> {
     let vlen = view.len();
@@ -907,9 +910,9 @@ pub(crate) fn range_summary_blocking(
                 src.read(
                     src_rows[i]..src_rows[j - 1] + 1,
                     cols.clone(),
-                    &mut |_, cells| {
-                        for c in cells {
-                            acc.add(c);
+                    &mut |r, cells| {
+                        for (raw, c) in cells.iter().zip(cols.clone()) {
+                            acc.add(raw, rules.number(r, c, raw));
                         }
                     },
                 )?;

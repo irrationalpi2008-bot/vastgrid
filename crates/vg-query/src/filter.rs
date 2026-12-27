@@ -4,6 +4,8 @@
 //! `RowSet` (or, over an ordered base, a `Perm` that keeps the base's order).
 use crate::cell::{self, Wildcard};
 use crate::index::{self, Base, PermWriter, QIndex, RowSet};
+use crate::shown::{self, Needle};
+use crate::{CellRules, CharSet, ShownFormats};
 use aho_corasick::AhoCorasick;
 use memchr::memmem;
 use rayon::prelude::*;
@@ -45,6 +47,74 @@ enum Test {
         largest: bool,
         threshold: Option<f64>,
     },
+}
+
+/// What a condition on the text of a cell does with the text the cell shows.
+enum OnShown {
+    /// It has no part in the condition.
+    No,
+    /// The condition also holds when it holds for the shown text.
+    Either(Needle),
+    /// It fails when the shown text is the text.
+    Neither(Needle),
+    /// Only the shown text counts.
+    Only,
+}
+
+impl Test {
+    fn on_shown(&self, formats: ShownFormats) -> OnShown {
+        let needle = |s: &str| Needle::new(s, CharSet::of(s), formats);
+        match self {
+            Test::Cmp(CmpOp::Eq, Crit::Text(t)) => OnShown::Either(needle(t)),
+            Test::Cmp(CmpOp::Ne, Crit::Text(t)) => OnShown::Neither(needle(t)),
+            Test::Contains { lower_needle, .. } => OnShown::Either(needle(lower_needle)),
+            Test::StartsWith(p) => OnShown::Either(needle(p)),
+            Test::Wildcard(w) => {
+                let (piece, chars) = w.literal();
+                OnShown::Either(Needle::new(&piece, chars, formats))
+            }
+            Test::InList(_) => OnShown::Only,
+            _ => OnShown::No,
+        }
+    }
+}
+
+/// [`test_cell`] of a cell that may show another text than its raw one; `text` is a buffer.
+#[allow(clippy::too_many_arguments)]
+fn test_shown(
+    test: &Test,
+    on: &OnShown,
+    raw: &Raw<'_>,
+    at: (Row, Col),
+    rules: &dyn CellRules,
+    buf: &mut String,
+    lbuf: &mut String,
+    text: &mut String,
+) -> bool {
+    let needle = match on {
+        OnShown::Only if rules.shown(at.0, at.1, raw, true, text) => {
+            return test_cell(test, &Raw::Text(text.as_str().into()), buf, lbuf);
+        }
+        OnShown::Only | OnShown::No => return test_cell(test, raw, buf, lbuf),
+        OnShown::Either(n) | OnShown::Neither(n) => n,
+    };
+    let holds = test_cell(test, raw, buf, lbuf);
+    // The shown text can only turn a miss into a hit (of `<>`, a hit into a miss).
+    if holds == matches!(on, OnShown::Either(_)) {
+        return holds;
+    }
+    if matches!(test, Test::Cmp(..)) {
+        // The other conditions have left it there.
+        shown::number_text(raw, buf);
+    }
+    if !needle.shown(rules, at, raw, buf, text) {
+        return holds;
+    }
+    match test {
+        // The shown text as text, also when it reads as a number.
+        Test::Cmp(op, Crit::Text(t)) => apply(*op, cell::cmp_ci(text, t)),
+        _ => test_cell(test, &Raw::Text(text.as_str().into()), buf, lbuf),
+    }
 }
 
 struct Leaf {
@@ -462,6 +532,7 @@ pub(crate) fn filter_blocking(
     src: Arc<dyn TableSource>,
     base: RowMap,
     pred: Pred,
+    rules: &dyn CellRules,
     ctl: &JobCtl,
 ) -> Result<RowMap> {
     let src_rows = src.info().rows;
@@ -496,6 +567,10 @@ pub(crate) fn filter_blocking(
             *threshold = top_threshold(&*src, &scope, *col, *n, *largest, ctl)?;
         }
     }
+    let on_shown: Vec<OnShown> = leaves
+        .iter()
+        .map(|l| l.test.on_shown(rules.formats()))
+        .collect();
     let mut cols: Vec<Col> = leaves.iter().map(|l| l.col).collect();
     cols.sort_unstable();
     cols.dedup();
@@ -507,7 +582,7 @@ pub(crate) fn filter_blocking(
         .map(|range| {
             ctl.check()?;
             let n = (range.end - range.start) as usize;
-            let (mut buf, mut lbuf) = (String::new(), String::new());
+            let (mut buf, mut lbuf, mut text) = (String::new(), String::new(), String::new());
             // Rows a scan does not visit are blank.
             let mut bits: Vec<Vec<u64>> = leaves
                 .iter()
@@ -526,7 +601,9 @@ pub(crate) fn filter_blocking(
                     let i = (r - range.start) as usize;
                     for &l in &mine {
                         let w = &mut bits[l][i / 64];
-                        if test_cell(&leaves[l].test, raw, &mut buf, &mut lbuf) {
+                        let (test, on) = (&leaves[l].test, &on_shown[l]);
+                        let at = (r, c);
+                        if test_shown(test, on, raw, at, rules, &mut buf, &mut lbuf, &mut text) {
                             *w |= 1 << (i % 64);
                         } else {
                             *w &= !(1 << (i % 64));

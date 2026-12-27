@@ -70,13 +70,54 @@ fn adjust(
     abs_only: bool,
 ) -> Result<Option<String>, ParseError> {
     let e = parse(src, ctx)?;
-    let t = Target {
-        ctx,
-        target,
-        abs_only,
+    let t = Target { ctx, target };
+    let mut changed = false;
+    let of_sheets = matches!(
+        edit,
+        RefEdit::RenameSheet { .. } | RefEdit::DeleteSheet { .. } | RefEdit::MoveSheet { .. }
+    );
+    let mut f = |e: &Expr| match e {
+        Expr::Ref(r) if of_sheets => {
+            adjust_sheets(r, ctx, target, edit).map_or(Adjusted::Same, Adjusted::To)
+        }
+        Expr::Ref(r) if t.targets(r) => adjust_kind(r, edit, abs_only),
+        _ => adjust_tables(e, edit),
+    };
+    let out = walk(&e, &mut f, &mut changed);
+    Ok(changed.then(|| print(&out)))
+}
+
+/// Rewrites `src` (without the leading '=') for a grid whose last row is `max_row` (0-based),
+/// smaller than the one formulas may use here: a range reaching past it ends there, a cell or a
+/// range past it becomes `#REF!`. `Ok(None)` when every reference fits.
+pub fn clamp_rows(src: &str, ctx: &ParseCtx, max_row: Row) -> Result<Option<String>, ParseError> {
+    let e = parse(src, ctx)?;
+    let clamp = |lo, hi| match (lo > max_row, hi > max_row) {
+        (true, _) => Span::Gone,
+        (_, true) => Span::To(lo, max_row),
+        _ => Span::Same,
+    };
+    let mut f = |e: &Expr| {
+        let Expr::Ref(r) = e else {
+            return Adjusted::Same;
+        };
+        let kind = match r.kind {
+            RefKind::Cell { row, .. } if row.idx > max_row => return Adjusted::Invalid,
+            RefKind::Range { r0, c0, r1, c1 } => axis_pair(r0, r1, clamp)
+                .map(|o| o.map(|(r0, r1)| RefKind::Range { r0, c0, r1, c1 })),
+            RefKind::Rows { r0, r1 } => {
+                axis_pair(r0, r1, clamp).map(|o| o.map(|(r0, r1)| RefKind::Rows { r0, r1 }))
+            }
+            _ => return Adjusted::Same,
+        };
+        match kind {
+            None => Adjusted::Invalid,
+            Some(None) => Adjusted::Same,
+            Some(Some(k)) => Adjusted::To(Expr::Ref(r.with_kind(k))),
+        }
     };
     let mut changed = false;
-    let out = walk(&e, &t, edit, &mut changed);
+    let out = walk(&e, &mut f, &mut changed);
     Ok(changed.then(|| print(&out)))
 }
 
@@ -134,8 +175,6 @@ pub fn rename_sheet_text(text: &str, old: &str, new: &str) -> Option<String> {
 struct Target<'a> {
     ctx: &'a ParseCtx,
     target: SheetId,
-    /// Only absolute axes are adjusted ([`adjust_name_refs`]).
-    abs_only: bool,
 }
 
 impl Target<'_> {
@@ -221,74 +260,56 @@ fn adjust_sheets(r: &RefExpr, ctx: &ParseCtx, target: SheetId, edit: &RefEdit) -
     }
 }
 
-fn walk(e: &Expr, ctx: &Target<'_>, edit: &RefEdit, changed: &mut bool) -> Expr {
-    match e {
-        Expr::Ref(r)
-            if matches!(
-                edit,
-                RefEdit::RenameSheet { .. }
-                    | RefEdit::DeleteSheet { .. }
-                    | RefEdit::MoveSheet { .. }
-            ) =>
+/// What a deleted sheet does to a table or a name: the tables that were on it are gone too.
+fn adjust_tables(e: &Expr, edit: &RefEdit) -> Adjusted {
+    let table = match e {
+        Expr::Table(t) => t.table.as_deref(),
+        Expr::Name(n) => Some(n.as_str()),
+        _ => None,
+    };
+    match (edit, table) {
+        (RefEdit::DeleteSheet { tables, .. }, Some(n))
+            if tables.iter().any(|t| t.eq_ignore_ascii_case(n)) =>
         {
-            match adjust_sheets(r, ctx.ctx, ctx.target, edit) {
-                Some(x) => {
-                    *changed = true;
-                    x
-                }
-                None => e.clone(),
-            }
+            Adjusted::Invalid
         }
-        // The tables of a deleted sheet are gone too.
-        Expr::Table(_) | Expr::Name(_) => {
-            let table = match e {
-                Expr::Table(t) => t.table.as_deref(),
-                Expr::Name(n) => Some(n.as_str()),
-                _ => None,
-            };
-            let gone = match (edit, table) {
-                (RefEdit::DeleteSheet { tables, .. }, Some(n)) => {
-                    tables.iter().any(|t| t.eq_ignore_ascii_case(n))
-                }
-                _ => false,
-            };
-            if gone {
-                *changed = true;
-                Expr::Err(ErrorKind::Ref)
-            } else {
-                e.clone()
-            }
-        }
-        Expr::Ref(r) if ctx.targets(r) => match adjust_kind(&r.kind, edit, ctx.abs_only) {
+        _ => Adjusted::Same,
+    }
+}
+
+/// Rewrites the references, tables and names of `e` by `f`.
+fn walk(e: &Expr, f: &mut dyn FnMut(&Expr) -> Adjusted, changed: &mut bool) -> Expr {
+    match e {
+        Expr::Ref(_) | Expr::Table(_) | Expr::Name(_) => match f(e) {
             Adjusted::Same => e.clone(),
-            Adjusted::To(kind) => {
+            Adjusted::To(x) => {
                 *changed = true;
-                Expr::Ref(r.with_kind(kind))
+                x
             }
             Adjusted::Invalid => {
                 *changed = true;
                 Expr::Err(ErrorKind::Ref)
             }
         },
-        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(walk(x, ctx, edit, changed))),
-        Expr::Percent(x) => Expr::Percent(Box::new(walk(x, ctx, edit, changed))),
+        Expr::Unary(op, x) => Expr::Unary(*op, Box::new(walk(x, f, changed))),
+        Expr::Percent(x) => Expr::Percent(Box::new(walk(x, f, changed))),
         Expr::Binary(op, a, b) => Expr::Binary(
             *op,
-            Box::new(walk(a, ctx, edit, changed)),
-            Box::new(walk(b, ctx, edit, changed)),
+            Box::new(walk(a, f, changed)),
+            Box::new(walk(b, f, changed)),
         ),
         Expr::Call { name, args } => Expr::Call {
             name: name.clone(),
-            args: args.iter().map(|a| walk(a, ctx, edit, changed)).collect(),
+            args: args.iter().map(|a| walk(a, f, changed)).collect(),
         },
         Expr::Array(rows) => Expr::Array(
             rows.iter()
-                .map(|r| r.iter().map(|x| walk(x, ctx, edit, changed)).collect())
+                .map(|r| r.iter().map(|x| walk(x, f, changed)).collect())
                 .collect(),
         ),
-        Expr::Invoke(f, args) => Expr::Invoke(
-            Box::new(walk(f, ctx, edit, changed)),
-            args.iter().map(|a| walk(a, ctx, edit, changed)).collect(),
+        Expr::Invoke(g, args) => Expr::Invoke(
+            Box::new(walk(g, f, changed)),
+            args.iter().map(|a| walk(a, f, changed)).collect(),
         ),
         other => other.clone(),
     }
@@ -296,7 +317,8 @@ fn walk(e: &Expr, ctx: &Target<'_>, edit: &RefEdit, changed: &mut bool) -> Expr 
 
 enum Adjusted {
     Same,
-    To(RefKind),
+    To(Expr),
+    /// Becomes `#REF!`.
     Invalid,
 }
 
@@ -399,13 +421,13 @@ impl AxisEdit {
     }
 }
 
-fn adjust_kind(k: &RefKind, edit: &RefEdit, abs_only: bool) -> Adjusted {
+fn adjust_kind(r: &RefExpr, edit: &RefEdit, abs_only: bool) -> Adjusted {
     let (rows, ax) = match *edit {
         RefEdit::InsertRows { at, n } => (true, AxisEdit::Insert(at, n)),
         RefEdit::DeleteRows { at, n } => (true, AxisEdit::Delete(at, n)),
         RefEdit::InsertCols { at, n } => (false, AxisEdit::Insert(at as u64, n as u64)),
         RefEdit::DeleteCols { at, n } => (false, AxisEdit::Delete(at as u64, n as u64)),
-        RefEdit::Move { from, to } => return adjust_move(k, from, to),
+        RefEdit::Move { from, to } => return adjust_move(r, from, to),
         // These change which sheet a reference names, not its cells (see `adjust_sheets`).
         RefEdit::RenameSheet { .. } | RefEdit::DeleteSheet { .. } | RefEdit::MoveSheet { .. } => {
             return Adjusted::Same
@@ -423,7 +445,7 @@ fn adjust_kind(k: &RefKind, edit: &RefEdit, abs_only: bool) -> Adjusted {
             axis_pair(a, b, f)
         }
     };
-    let res = match k {
+    let res = match &r.kind {
         RefKind::Cell { row, col } => {
             let (a, b) = if rows { (*row, *row) } else { (*col, *col) };
             pair(a, b).map(|o| {
@@ -469,7 +491,7 @@ fn adjust_kind(k: &RefKind, edit: &RefEdit, abs_only: bool) -> Adjusted {
     match res {
         None => Adjusted::Invalid,
         Some(None) => Adjusted::Same,
-        Some(Some(k)) => Adjusted::To(k),
+        Some(Some(k)) => Adjusted::To(Expr::Ref(r.with_kind(k))),
     }
 }
 
@@ -501,7 +523,8 @@ fn overlaps(a: &CellRange, b: &CellRange) -> bool {
 
 /// Excel cut-paste: references entirely inside the cut range follow it; references to cells
 /// that the paste overwrote (and that were not part of the cut) become #REF!.
-fn adjust_move(k: &RefKind, from: CellRange, to: CellRef) -> Adjusted {
+fn adjust_move(r: &RefExpr, from: CellRange, to: CellRef) -> Adjusted {
+    let k = &r.kind;
     let Some(b) = bounds(k) else {
         return Adjusted::Same;
     };
@@ -540,7 +563,7 @@ fn adjust_move(k: &RefKind, from: CellRange, to: CellRef) -> Adjusted {
             },
             _ => return Adjusted::Same,
         };
-        return Adjusted::To(k2);
+        return Adjusted::To(Expr::Ref(r.with_kind(k2)));
     }
     // A single cell overwritten by the paste is lost; so is a range lying wholly in the
     // overwritten area. Ranges that only partly overlap keep their address (as in Excel).
@@ -666,6 +689,29 @@ fn map_tables(e: &Expr, f: &mut dyn FnMut(&crate::TableRef) -> Option<Expr>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_clamped_to_a_smaller_grid() {
+        let ctx = ParseCtx {
+            sheet: SheetId(0),
+            sheet_names: vec!["S".into()],
+        };
+        for (src, want) in [
+            ("SUM(B1:B1048576)", None),
+            ("SUM(B2:B1048577)", Some("SUM(B2:B1048576)")),
+            ("SUM(S!$B$1048577:B2)", Some("SUM(S!$B$1048576:B2)")),
+            ("SUM(5:1048577)", Some("SUM(5:1048576)")),
+            ("B1048577+A1048576", Some("#REF!+A1048576")),
+            ("SUM(B1048577:B1048580)", Some("SUM(#REF!)")),
+            ("SUM(B:B)", None),
+        ] {
+            assert_eq!(
+                clamp_rows(src, &ctx, 1_048_575).unwrap().as_deref(),
+                want,
+                "{src}"
+            );
+        }
+    }
     use proptest::prelude::*;
 
     fn names() -> Vec<String> {
