@@ -642,7 +642,7 @@ impl<'a> Ev<'a> {
         }
     }
 
-    /// The sheets a reference covers, first to last in tab order (one for an ordinary
+    /// The first and last sheet a reference covers, as written (the same for an ordinary
     /// reference); `#REF!` when a named sheet does not exist.
     pub(crate) fn ref_sheets(&self, r: &RefExpr) -> Result<(SheetId, SheetId), ErrorKind> {
         crate::sheet_span(self.p, self.sheet, r).ok_or(ErrorKind::Ref)
@@ -658,8 +658,11 @@ impl<'a> Ev<'a> {
     fn resolve_3d(&self, r: &RefExpr) -> Result<Vec<SheetRange>, ErrorKind> {
         let r = self.shifted(r).ok_or(ErrorKind::Ref)?;
         let (lo, hi) = self.ref_sheets(&r)?;
-        let v: Vec<SheetRange> = (lo.0..=hi.0)
-            .map(|s| self.resolve_on(&r, SheetId(s)))
+        let v: Vec<SheetRange> = self
+            .p
+            .sheets_between(lo, hi)
+            .into_iter()
+            .map(|s| self.resolve_on(&r, s))
             .collect();
         self.cube_deps.borrow_mut().extend(v.iter().copied());
         Ok(v)

@@ -94,6 +94,7 @@ impl BookShared {
 pub struct XlsxBook {
     shared: Arc<BookShared>,
     entries: Vec<SheetEntry>,
+    active: usize,
     tables: Vec<OnceLock<Arc<XlsxSheet>>>,
     props: WorkbookProps,
     names: Vec<DefinedName>,
@@ -540,6 +541,7 @@ impl XlsxBook {
             tables: st.sheets.iter().map(|_| OnceLock::new()).collect(),
             entries: st.sheets,
             props: st.props,
+            active: st.active,
             names: st.names,
             list_objects,
             pkg_features,
@@ -591,6 +593,15 @@ impl XlsxBook {
                 s
             })
             .clone()
+    }
+
+    /// The sheet the file opens on: index into its sheets (0 when it says none, or a wrong one).
+    pub fn active_sheet(&self) -> usize {
+        if self.active < self.entries.len() {
+            self.active
+        } else {
+            0
+        }
     }
 
     /// The comments and conditional formats the writer can carry over (see

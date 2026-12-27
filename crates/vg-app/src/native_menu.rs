@@ -8,6 +8,7 @@
 //! [`Command`] must spell the same chord as [`shortcut_label`] (checked by a test).
 use crate::keymap::{Command, FormatCmd};
 use crate::settings::ThemeChoice;
+use crate::sheet_tabs::{SheetCmd, SheetsState};
 use vg_core::ChartKind;
 
 /// What a menu item does.
@@ -43,6 +44,8 @@ pub enum MenuAction {
     /// Data > Refresh PivotTable.
     RefreshPivot,
     EditLinks,
+    /// A command on the active sheet, or a new one.
+    Sheet(SheetCmd),
     SetTheme(ThemeChoice),
     ToggleFreezeFirstColumn,
     ToggleColumnStats,
@@ -112,6 +115,7 @@ pub struct MenuState {
     pub theme: ThemeChoice,
     pub frozen_first_col: bool,
     pub stats_shown: bool,
+    pub sheets: SheetsState,
 }
 
 impl MenuState {
@@ -132,6 +136,12 @@ impl MenuState {
         theme: ThemeChoice::System,
         frozen_first_col: false,
         stats_shown: false,
+        sheets: SheetsState {
+            editable: false,
+            visible: 0,
+            hidden: 0,
+            at: 0,
+        },
     };
 }
 
@@ -158,6 +168,7 @@ pub fn enabled(a: MenuAction, s: &MenuState) -> bool {
         EditChart => s.can_edit_chart,
         InsertPivot => s.can_pivot,
         RefreshPivot => s.can_refresh_pivot,
+        Sheet(c) => c.enabled(&s.sheets),
         Cmd(c) => match c {
             Command::PasteSpecial => s.can_paste_special,
             Command::Replace => s.has_doc && s.can_replace,
@@ -269,6 +280,10 @@ fn fmt(id: &'static str, label: &'static str, f: FormatCmd, accel: Option<&'stat
     item(id, label, MenuAction::Cmd(Command::Format(f)), accel)
 }
 
+fn sheet(id: &'static str, c: SheetCmd) -> Entry {
+    item(id, c.label(), MenuAction::Sheet(c), None)
+}
+
 /// The whole menu bar, in display order. The first menu is the application menu.
 pub fn menus() -> Vec<Menu> {
     use Command as C;
@@ -344,6 +359,8 @@ pub fn menus() -> Vec<Menu> {
                     c(C::FillRight),
                     Some("Cmd+R"),
                 ),
+                Entry::Separator,
+                sheet("edit.delete_sheet", SheetCmd::Delete),
                 Entry::Separator,
                 item("edit.select_all", "Select All", A::SelectAll, Some("Cmd+A")),
                 item("edit.find", "Find…", c(C::Find), Some("Cmd+F")),
@@ -453,6 +470,8 @@ pub fn menus() -> Vec<Menu> {
                 item("insert.edit_chart", "Edit Chart…", A::EditChart, None),
                 Entry::Separator,
                 item("insert.pivot", "PivotTable…", A::InsertPivot, None),
+                Entry::Separator,
+                sheet("insert.sheet", SheetCmd::Insert),
             ],
         },
         Menu {
@@ -488,6 +507,12 @@ pub fn menus() -> Vec<Menu> {
                 fmt("fmt.scientific", "Scientific", FormatCmd::Scientific, None),
                 fmt("fmt.date", "Date", FormatCmd::Date, None),
                 fmt("fmt.time", "Time", FormatCmd::Time, None),
+                Entry::Separator,
+                sheet("fmt.sheet_rename", SheetCmd::Rename),
+                sheet("fmt.sheet_left", SheetCmd::MoveLeft),
+                sheet("fmt.sheet_right", SheetCmd::MoveRight),
+                sheet("fmt.sheet_hide", SheetCmd::Hide),
+                sheet("fmt.sheet_unhide", SheetCmd::Unhide),
             ],
         },
         Menu {
@@ -823,6 +848,20 @@ mod tests {
             SetTheme(ThemeChoice::Dark),
         ] {
             assert!(acts.contains(&want), "{want:?} missing");
+        }
+        for c in SheetCmd::ALL {
+            assert!(acts.contains(&Sheet(c)), "{c:?} missing");
+            assert!(!enabled(Sheet(c), &MenuState::EMPTY));
+            let on = MenuState {
+                sheets: SheetsState {
+                    editable: true,
+                    visible: 3,
+                    hidden: 1,
+                    at: 1,
+                },
+                ..MenuState::EMPTY
+            };
+            assert!(enabled(Sheet(c), &on), "{c:?}");
         }
         for c in [
             Command::Undo,

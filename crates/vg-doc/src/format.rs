@@ -526,7 +526,7 @@ impl Document {
         {
             return true;
         }
-        self.shared.sheet_list().iter().any(|s| {
+        self.shared.live_sheets().iter().any(|s| {
             s.state.read().is_ok_and(|st| {
                 let o = &st.data.overlay;
                 let l = &o.style;

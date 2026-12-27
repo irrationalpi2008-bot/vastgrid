@@ -222,3 +222,52 @@ fn field_list_changes_the_layout() {
         .last();
     assert_eq!(last, Some(13));
 }
+
+/// The open field list belongs to its pivot, also when an earlier one goes with its sheet.
+#[test]
+fn deleting_a_sheet_with_another_pivot_leaves_the_field_list_on_its_own() {
+    let mut ui = open_fixture();
+    for sheet in [2, 3] {
+        // The sheet tab is after the menu of the same name.
+        ui.h.get_all_by_label("Data").last().expect("tab").click();
+        ui.h.run_steps(4);
+        let a1 = ui.cell_pos(0, 0);
+        ui.click_at(a1);
+        ui.menu("Insert", "PivotTable…");
+        {
+            let p = ui.h.state_mut().pivot.as_mut().unwrap();
+            p.set_area(0, Area::Rows);
+            p.set_value(2, true);
+        }
+        ui.h.run_steps(2);
+        ui.h.get_by_label("Create").click();
+        common::wait::until(&mut ui.h, "the pivot on a new sheet", |a: &VastgridApp| {
+            a.host().is_some_and(|h| h.active_sheet() == sheet)
+        });
+        common::wait::settle(&mut ui.h);
+        if sheet == 2 {
+            ui.h.get_by_label("Close").click();
+            ui.h.run_steps(2);
+        }
+    }
+    let host = ui.h.state_mut().host_mut().unwrap();
+    host.sheet_op(vg_app::host::SheetOp::Delete(2)).unwrap();
+    {
+        let p = ui.h.state_mut().pivot.as_mut().unwrap();
+        p.set_area(1, Area::Rows);
+    }
+    ui.h.run_steps(2);
+    let rows = |ui: &Ui| {
+        let h = ui.h.state().host().unwrap();
+        (3..40)
+            .take_while(|&row| h.pivot_at(CellRef { row, col: 0 }).is_some())
+            .count()
+    };
+    let before = rows(&ui);
+    ui.h.get_by_label("Apply").click();
+    common::wait::settle(&mut ui.h);
+    ui.h.run_steps(4);
+    let p = ui.h.state().pivot.as_ref().unwrap();
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert!(rows(&ui) > before, "the second field shows");
+}

@@ -72,6 +72,12 @@ pub trait CellProvider: Send + Sync {
     /// Bounding box of non-empty data (rows may be an estimate while a CSV is indexing).
     fn used_range(&self, sheet: SheetId) -> CellRange;
     fn sheet_id(&self, name: &str) -> Option<SheetId>;
+    /// The sheets from `a` to `b` (either way round), both included, first to last in tab
+    /// order: what a 3D reference covers. Providers whose tab order is not `SheetId` order
+    /// override this.
+    fn sheets_between(&self, a: SheetId, b: SheetId) -> Vec<SheetId> {
+        (a.0.min(b.0)..=a.0.max(b.0)).map(SheetId).collect()
+    }
     fn date_system(&self) -> DateSystem;
 }
 

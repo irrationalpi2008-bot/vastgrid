@@ -598,7 +598,8 @@ impl Chart {
             .chain(self.series.iter_mut().filter_map(|s| s.name.as_mut()))
     }
 
-    fn sources_mut(&mut self) -> impl Iterator<Item = &mut ChartSource> {
+    /// [`Self::sources`], to change them.
+    pub fn sources_mut(&mut self) -> impl Iterator<Item = &mut ChartSource> {
         self.title
             .iter_mut()
             .chain(&mut self.cat_title)
