@@ -39,7 +39,10 @@ fn settle(doc: &mut Document) {
     let start = Instant::now();
     loop {
         doc.poll();
-        if doc.source_formulas_ready() && !doc.is_recalculating() {
+        // A file saved and re-opened loads in the background.
+        let loaded =
+            (0..doc.sheets().len() as u32).all(|i| doc.grid(SheetId(i)).shape().rows_exact);
+        if loaded && doc.source_formulas_ready() && !doc.is_recalculating() {
             return;
         }
         assert!(start.elapsed() < Duration::from_secs(60), "not settled");
@@ -709,7 +712,9 @@ fn a_cut_ends_when_a_save_renumbers_the_sheets() {
     let clip = doc.cut(S1, cell(0)).unwrap();
     save(&mut doc, &dir.path().join("a.xlsx"));
     assert_eq!(tabs(&doc), ["Sheet2", "Sheet1", "Sheet3", "Sheet4"]);
-    assert!(doc.paste(S1, cell(2), &clip, PasteMode::All).is_err());
+    let e = doc.paste(S1, cell(2), &clip, PasteMode::All).unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    settle(&mut doc);
     assert_eq!(text(&doc, S1, 0, 0), "1");
     assert_eq!(text(&doc, S1, 0, 2), "");
     assert!(!doc.is_dirty());
@@ -774,7 +779,12 @@ fn a_sort_follows_its_sheet_through_a_save() {
     doc.delete_sheet(S2).unwrap();
     save(&mut doc, &p);
     assert_eq!(doc.take_sheet_map(), Some(vec![S1, S0, S3]));
-    assert_eq!(shown(&mut doc, S0, 0, 0), "4", "still sorted");
+    // Sorted again in the background when the file was not loaded yet.
+    let start = Instant::now();
+    while shown(&mut doc, S0, 0, 0) != "4" {
+        assert!(start.elapsed() < Duration::from_secs(20), "still sorted");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(shown(&mut doc, S1, 0, 0), "1");
     assert_eq!(shown(&mut doc, S2, 0, 0), "4");
 }
