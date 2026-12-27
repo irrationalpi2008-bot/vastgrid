@@ -31,7 +31,7 @@ pub struct ChartPanel {
     /// The chart's id in the document.
     pub index: usize,
     /// Name of the sheet a range without one is on.
-    sheet: String,
+    pub sheet: String,
     /// The chart as it is in the document.
     base: Chart,
     /// The type picked; `None` keeps a combination chart (or a type that is not drawn).

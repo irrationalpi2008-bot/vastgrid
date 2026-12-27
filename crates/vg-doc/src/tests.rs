@@ -1003,30 +1003,36 @@ fn failed_replace_keeps_added_and_deleted_sheets() {
     let backend = Arc::new(crate::testkit::MockBackend::default());
     let set =
         |b: &std::sync::atomic::AtomicBool, v| b.store(v, std::sync::atomic::Ordering::Relaxed);
+    let mut doc = crate::testkit::mock_open_with(backend.clone(), &src, noop()).unwrap();
+    // The open file is a workbook from here on: a CSV is not saved over with other sheets.
+    let src = dir.path().join("data.xlsx");
+    let id = doc.save(&src, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    let data = column(&doc, 0);
     set(&backend.release_first, true);
     set(&backend.replace_fails, true);
-    let mut doc = crate::testkit::mock_open_with(backend.clone(), &src, noop()).unwrap();
     let a = doc.add_sheet(None).unwrap();
     doc.set_cell(a, 0, 0, "7").unwrap();
     let b = doc.add_sheet(None).unwrap();
     doc.set_cell(b, 0, 0, "8").unwrap();
     doc.delete_sheet(a).unwrap();
     doc.set_active_sheet(S0);
-    let id = doc.save(&src, csv(), SaveScope::WholeSheet);
+    let id = doc.save(&src, SaveFormat::Xlsx, SaveScope::WholeSheet);
     assert!(matches!(wait_job(&mut doc, id), JobResult::Failed(_)));
     assert_eq!(doc.tab_order(), [S0, b]);
     assert_eq!(doc.grid(b).edit_text(0, 0), "8");
-    assert_eq!(column(&doc, 0), vec!["1", "2"]);
+    assert_eq!(column(&doc, 0), data);
     assert!(doc.undo());
     assert_eq!(doc.grid(a).edit_text(0, 0), "7");
-    // A save that goes through holds one sheet, and so does the document then.
+    assert!(doc.redo());
+    // A save that goes through leaves the deleted sheet out, and so does the document then.
     set(&backend.replace_fails, false);
     doc.set_active_sheet(S0);
-    let id = doc.save(&src, csv(), SaveScope::WholeSheet);
+    let id = doc.save(&src, SaveFormat::Xlsx, SaveScope::WholeSheet);
     assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
-    assert_eq!(doc.tab_order(), [S0]);
-    assert_eq!(doc.sheets().len(), 1);
-    assert_eq!(doc.take_sheet_map(), Some(vec![S0]));
+    assert_eq!(doc.tab_order(), [S0, a]);
+    assert_eq!(doc.sheets().len(), 2);
+    assert_eq!(doc.take_sheet_map(), Some(vec![S0, b]));
 }
 
 #[test]
