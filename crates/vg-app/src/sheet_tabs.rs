@@ -391,7 +391,10 @@ mod tests {
         let on = |s: &SheetsState| -> Vec<SheetCmd> {
             SheetCmd::ALL.into_iter().filter(|c| c.enabled(s)).collect()
         };
-        assert_eq!(on(&one), [SheetCmd::Insert, SheetCmd::Rename]);
+        assert_eq!(
+            on(&one),
+            [SheetCmd::Insert, SheetCmd::Rename, SheetCmd::Duplicate]
+        );
         assert!(on(&SheetsState::default()).is_empty());
         let mid = SheetsState {
             visible: 3,

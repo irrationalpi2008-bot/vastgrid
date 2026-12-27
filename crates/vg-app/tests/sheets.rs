@@ -302,12 +302,9 @@ fn duplicating_shows_the_copy() {
     assert_eq!(cell(&ui), "one");
     ui.put("two");
     assert_eq!(cell(&ui), "two");
-    let host = ui.h.state_mut().host_mut().unwrap();
-    let id = host.sheets()[2].id;
-    assert!(host.set_active_sheet(id));
-    ui.h.run_steps(2);
-    let host = ui.h.state().host().unwrap();
-    assert_eq!(host.active_sheet(), id);
+    let p = ui.tab("Sheet3");
+    ui.click(p, PointerButton::Primary);
+    assert_eq!(ui.active(), "Sheet3");
     assert_eq!(cell(&ui), "one");
 }
 
