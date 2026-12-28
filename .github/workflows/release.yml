@@ -263,10 +263,16 @@ jobs:
 
   checksums:
     needs: [meta, linux, macos, windows]
+    # GitHub cancels the macOS job when it has no runner for it: the release goes out without those
+    # files, and re-running the job adds them. One that failed stops the release.
+    if: >-
+      always() && needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      (needs.macos.result == 'success' || needs.macos.result == 'cancelled')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
+      MACOS_BUILT: ${{ needs.macos.result == 'success' }}
       VERSION: ${{ needs.meta.outputs.version }}
       MACOS_NOTARIZED: ${{ needs.macos.outputs.notarized }}
       WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
@@ -299,8 +305,11 @@ jobs:
           Downloads: Windows `.msi` (installer) or `.zip` (portable); macOS `.dmg` or `.zip` (universal: Apple silicon and Intel);
           Linux `.AppImage`, `.deb` or `.tar.gz` (x86_64, glibc 2.35+). Verify with `sha256sum -c SHA256SUMS.txt`.
           EOF
+          if [ "$MACOS_BUILT" != true ]; then
+            echo "The macOS files are not ready yet and will be added to this release." >> notes.md
+          fi
           unsigned=""
-          [ "$MACOS_NOTARIZED" = true ] || unsigned="macOS"
+          [ "$MACOS_NOTARIZED" = true ] || [ "$MACOS_BUILT" != true ] || unsigned="macOS"
           [ "$WINDOWS_SIGNED" = true ] || unsigned="${unsigned:+$unsigned and }Windows"
           if [ -n "$unsigned" ]; then
             echo "The $unsigned binaries in this release are unsigned: see the README's install section for the one-time OS prompts." >> notes.md

@@ -59,7 +59,9 @@ The `meta` job refuses a tag that does not equal `v` + the Cargo version. A vers
 suffix is published as a pre-release. The MSI drops the suffix (MSI versions are numeric), so
 install a release candidate over an older one rather than over the final release.
 
-If a platform job fails on a tag, nothing is published; fix it on `main`, delete the tag
+When GitHub has no macOS runner, that job is cancelled and the release is published without the macOS
+files; `gh run rerun <run> --failed` builds and adds them. If a platform job fails on a tag, nothing is
+published; fix it on `main`, delete the tag
 (`git push origin :vX.Y.Z`) and tag again.
 
 ## Code signing
