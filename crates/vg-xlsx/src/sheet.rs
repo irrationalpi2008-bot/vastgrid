@@ -583,6 +583,22 @@ impl TableSource for XlsxSheet {
         })
     }
 
+    fn array_formulas(&self) -> Vec<ArrayFormula> {
+        let d = self.data.read_recursive();
+        d.arrays()
+            .map(|(k, (lr, lc, dynamic))| {
+                let (row, col) = unkey(k);
+                ArrayFormula {
+                    first_row: row as Row,
+                    first_col: col,
+                    last_row: lr as Row,
+                    last_col: lc,
+                    dynamic,
+                }
+            })
+            .collect()
+    }
+
     fn for_each_formula(
         &self,
         cancel: &Cancel,

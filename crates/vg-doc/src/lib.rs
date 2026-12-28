@@ -419,19 +419,6 @@ fn empty_source() -> Arc<dyn TableSource> {
 }
 
 impl Document {
-    /// How the guards find the file's arrays: published ones, plus (until the file's formulas
-    /// are registered) a cached scan of the source (see `arrays`).
-    pub(crate) fn array_scan(&self) -> arrays::Scan<'_> {
-        if self.source_formulas_ready() {
-            if let Ok(mut c) = self.shared.array_scans.lock() {
-                c.clear();
-            }
-            arrays::Scan(None)
-        } else {
-            arrays::Scan(Some(&self.shared.array_scans))
-        }
-    }
-
     /// By extension + magic. CSV/TSV return immediately (index continues in background).
     pub fn open(path: &Path, notify: Arc<dyn Notifier>) -> Result<Document, DocError> {
         Self::open_with(Arc::new(RealBackend::default()), path, notify)
@@ -500,7 +487,6 @@ impl Document {
                 })
                 .collect();
             DocShared {
-                array_scans: Mutex::new(Default::default()),
                 sheets: RwLock::new(sheets),
                 names: RwLock::new(opened.sheets.iter().map(|(m, _)| m.name.clone()).collect()),
                 order: RwLock::new(Arc::new(
@@ -1043,7 +1029,7 @@ impl Document {
             let r = st.logical_row(view_row);
             (st.data.clone(), r, st.block_at(r, col).is_some())
         };
-        arrays::guard(&data, self.array_scan(), &[r], col..=col)?;
+        arrays::guard(&data, &[r], col..=col)?;
         let input = &*self.with_link_numbers(&data, (r, col), input)?;
         let appended = self.appended_for(&data, r)?;
         let (new, new_fmt) = self.make_edit(&data, (r, col), input, in_block);
@@ -1114,7 +1100,7 @@ impl Document {
         };
         let width = grid.iter().map(|l| l.len()).max().unwrap_or(0) as Col;
         if width > 0 {
-            arrays::guard(&data, self.array_scan(), &rows, at.1..=at.1 + width - 1)?;
+            arrays::guard(&data, &rows, at.1..=at.1 + width - 1)?;
         }
         // Pasting next to a table grows it (see the `autoexpand` module).
         let growth = (width > 0 && !grid.is_empty())
@@ -1198,7 +1184,7 @@ impl Document {
         if rows.is_empty() {
             return Ok(());
         }
-        arrays::guard(&data, self.array_scan(), &rows, range.c0..=range.c1)?;
+        arrays::guard(&data, &rows, range.c0..=range.c1)?;
         // Formula blocks inside the cleared area are removed as a whole.
         let contiguous = rows.windows(2).all(|w| w[1] == w[0] + 1);
         let (rmin, rmax) = (rows[0], rows[rows.len() - 1]);
@@ -1296,7 +1282,7 @@ impl Document {
             } else {
                 rows.clone()
             };
-            arrays::guard(&data, self.array_scan(), &written, range.c0..=range.c1)?;
+            arrays::guard(&data, &written, range.c0..=range.c1)?;
         }
         let last_needed = if rows.is_empty() {
             top + n

@@ -442,6 +442,11 @@ impl SheetData {
         self.arrays.get(&fkey(row, col)).copied()
     }
 
+    /// The array formulas: key of the anchor, and what [`SheetData::array`] returns for it.
+    pub fn arrays(&self) -> impl Iterator<Item = (u64, (u32, u32, bool))> + '_ {
+        self.arrays.iter().map(|(k, a)| (*k, *a))
+    }
+
     /// Positions of all formula cells, row-major.
     pub fn formula_positions(&self) -> Vec<u64> {
         let mut v: Vec<u64> = self.formulas.keys().copied().collect();

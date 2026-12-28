@@ -974,6 +974,39 @@ fn the_array_guard_holds_right_after_a_structural_edit() {
     doc.set_cell(S0, 0, 0, "1").unwrap();
 }
 
+/// The file is still being read (the array is at its top, many rows follow): what the guard and
+/// a cut know of the array must not wait for the end of it.
+#[test]
+fn arrays_are_known_while_the_file_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loading.xlsx");
+    let mut rows = vec![
+        vec![
+            Some(C::Num(1.0)),
+            Some(C::A("A1:A3*10", 10.0, (2, 1), false)),
+        ],
+        vec![Some(C::Num(2.0)), Some(C::Num(20.0))],
+        vec![Some(C::Num(3.0)), Some(C::Num(30.0))],
+    ];
+    rows.extend((0..150_000).map(|i| vec![Some(C::Num(f64::from(i)))]));
+    write(&path, vec![("S", rows)]);
+    let mut doc = Document::open(&path, Arc::new(NoopNotifier)).unwrap();
+    let t0 = std::time::Instant::now();
+    while formula_text(&doc, 0, 1) != "=A1:A3*10" {
+        assert!(t0.elapsed().as_secs() < 60, "the formula never showed");
+        std::thread::yield_now();
+    }
+    assert!(is_part_of_array(doc.set_cell(S0, 1, 1, "5")));
+    let cut = doc.cut(S0, range(0, 1, 2, 1)).unwrap();
+    doc.paste(S0, range(0, 7, 0, 7), &cut, vg_doc::PasteMode::All)
+        .unwrap();
+    expect(&mut doc, S0, 1, 7, "20");
+    let out = dir.path().join("moved.xlsx");
+    save_xlsx(&mut doc, &out);
+    let a = array_in(&out, 0, 7).expect("the moved array is an array formula");
+    assert!(!a.dynamic && (a.last_row, a.last_col) == (2, 7), "{a:?}");
+}
+
 #[test]
 fn paste_values_of_a_copied_array_keeps_every_cell() {
     let dir = tempfile::tempdir().unwrap();
