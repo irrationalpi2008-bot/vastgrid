@@ -849,6 +849,8 @@ struct Parser<'a> {
     col_runs: Vec<(Col, Col, StyleId)>,
     col_widths: Vec<(Col, Col, f32)>,
     row_styles: Vec<(Row, StyleId)>,
+    /// The format of the current row.
+    row_style: StyleId,
     /// Depth of `extLst` elements around the current position.
     ext_depth: u32,
     /// Capture of the `<conditionalFormatting>` element being read.
@@ -1022,6 +1024,7 @@ impl<'a> Parser<'a> {
             col_runs: Vec::new(),
             col_widths: Vec::new(),
             row_styles: Vec::new(),
+            row_style: 0,
             ext_depth: 0,
             cf_cap: None,
             dv_cap: None,
@@ -1533,7 +1536,14 @@ impl<'a> Parser<'a> {
                         self.view.cols(min - 1, max.min(MAX_COLS_XLSX) - 1, fmt);
                     }
                 }
-                if let (Some(min), Some(max), Some(w), true) = (min, max, width, custom) {
+                // Some writers do not say that a width is set by hand: one that differs from
+                // the default is, except on the last columns, which only carry a format.
+                let other = |w: f32| {
+                    max.is_some_and(|m| m < MAX_COLS_XLSX)
+                        && (w - self.view.default_width()).abs() > 0.05
+                };
+                let width = width.filter(|w| custom || other(*w));
+                if let (Some(min), Some(max), Some(w)) = (min, max, width) {
                     if min >= 1
                         && min <= max
                         && min - 1 < MAX_COLS_XLSX
@@ -1869,10 +1879,12 @@ impl<'a> Parser<'a> {
                 self.cur_row = r;
                 self.next_row = r + 1;
                 self.skip_row = false;
+                self.row_style = 0;
                 self.view.row(r, ht.as_deref().filter(|_| custom_ht), fmt);
                 if custom && rstyle != 0 && self.row_styles.len() < MAX_ROWS_XLSX as usize {
                     let st = self.book.styles.map(rstyle);
                     if st != 0 {
+                        self.row_style = st;
                         self.row_styles.push((r as Row, st));
                     }
                 }
@@ -2154,7 +2166,10 @@ impl<'a> Parser<'a> {
         if self.pool_refused {
             return Err(Stop::Budget);
         }
-        let style = self.book.styles.map(self.c_style);
+        let mut style = self.book.styles.map(self.c_style);
+        if style == 0 && cell == Cell::Empty && !has_formula && self.line_is_styled(col) {
+            style = self.book.styles.own_default;
+        }
         if cell != Cell::Empty || style != 0 || has_formula {
             self.staged.push(Staged {
                 row,
@@ -2170,6 +2185,13 @@ impl<'a> Parser<'a> {
             return Err(Stop::Budget);
         }
         Ok(())
+    }
+
+    /// Whether the current row, or column `col`, has a format for its empty cells.
+    fn line_is_styled(&self, col: Col) -> bool {
+        // The runs of columns are in order.
+        let i = self.col_runs.partition_point(|r| r.1 < col);
+        self.row_style != 0 || self.col_runs.get(i).is_some_and(|r| r.0 <= col)
     }
 
     /// Reserves the unreserved part of the staged batch against the memory budget (one CAS).

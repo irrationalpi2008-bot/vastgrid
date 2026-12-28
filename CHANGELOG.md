@@ -217,6 +217,14 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- The theme and palette colours of an XLSX, which Excel uses for most colours, are shown, and are saved
+  as they were: such text, fills and borders lost their colour without a warning. So did rotated and
+  shrunk text, the alignments vastgrid has no button for, pattern and gradient fills, dash-dot and
+  diagonal borders, superscript, accounting underlines and the protection of cells, which are now kept.
+- Column widths of files that do not mark them as set by hand (LibreOffice's) are used. An empty cell
+  without a format in a formatted row or column of an XLSX no longer takes the format of that.
+- Line breaks of an XLSX part written on Windows no longer end in a carriage return, which was saved as
+  `_x000D_`, in formulas too.
 - Closing an XLSX with many texts while they are still being read stops the reading at once. It went
   on to the end of the file, using a processor core and memory and keeping the file open.
 - The cells of a Ctrl+Shift+Enter array could be changed one by one while the file (or a file just

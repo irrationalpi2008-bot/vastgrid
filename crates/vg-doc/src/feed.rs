@@ -486,13 +486,14 @@ impl SaveFeed<'_> {
         r: Row,
         cells: &[Raw<'_>],
         defaults: Option<&SrcDefaults>,
-        infer: Option<&dyn Fn(Col) -> StyleId>,
+        infer: &dyn Fn(Col) -> StyleId,
         f: &mut dyn FnMut(Row, &[OutCell<'_>]),
     ) {
         let mut row: Vec<OutCell<'_>> = Vec::with_capacity(cells.len());
         let mut owned: Vec<(usize, Value, String)> = Vec::new();
         let mut rewritten: Vec<(usize, String)> = Vec::new();
         let src_rows = self.data.src_rows();
+        let past_data = r >= self.data.rows();
         for (k, raw) in cells.iter().enumerate() {
             let c = k as Col;
             let own = self.data.style_with(src_rows, r, c, defaults);
@@ -501,10 +502,14 @@ impl SaveFeed<'_> {
                 _ => own,
             };
             // Past the data an empty cell with the format a reader infers for it (its row's
-            // `s`, else its column's) is not written.
-            if let Some(infer) = infer {
-                if matches!(raw, Raw::Empty) && infer(c) == style {
+            // `s`, else its column's) is not written; one without a format where a reader infers
+            // one always is.
+            if matches!(raw, Raw::Empty) && (past_data || style == 0) {
+                let inferred = infer(c);
+                if inferred == style {
                     style = 0;
+                } else if style == 0 {
+                    style = vg_core::OWN_DEFAULT;
                 }
             }
             let at = CellRef { row: r, col: c };
@@ -848,6 +853,20 @@ impl SheetFeed for SaveFeed<'_> {
         let cols = 0..self.cols();
         let defaults = SrcDefaults::new(&*self.data.src);
         let defaults = (!defaults.is_empty()).then_some(defaults);
+        // What a reader gives an empty cell that is not written.
+        let col_s: rustc_hash::FxHashMap<Col, StyleId> = self
+            .col_styles()
+            .into_iter()
+            .flat_map(|(a, b, s)| (a..=b).map(move |c| (c, s)))
+            .collect();
+        let row_s: rustc_hash::FxHashMap<Row, StyleId> = self.row_styles().into_iter().collect();
+        let infer = |r: Row, c: Col| {
+            row_s
+                .get(&r)
+                .or_else(|| col_s.get(&c))
+                .copied()
+                .unwrap_or(0)
+        };
         let mut i = 0u64;
         while i < n {
             if cancel.is_cancelled() {
@@ -868,7 +887,15 @@ impl SheetFeed for SaveFeed<'_> {
                     start..start + len,
                     cols.clone(),
                     &mut |r, cells| {
-                        self.emit_row(base_out + (r - start), r, cells, defaults.as_ref(), None, f);
+                        let infer = |c| infer(r, c);
+                        self.emit_row(
+                            base_out + (r - start),
+                            r,
+                            cells,
+                            defaults.as_ref(),
+                            &infer,
+                            f,
+                        );
                     },
                 )?;
                 k += len;
@@ -879,25 +906,11 @@ impl SheetFeed for SaveFeed<'_> {
         let data_rows = self.data.rows();
         if matches!(self.order, Order::All) && n > data_rows {
             let empty = vec![Raw::Empty; self.cols() as usize];
-            let col_s: std::collections::BTreeMap<Col, StyleId> = self
-                .col_styles()
-                .into_iter()
-                .flat_map(|(a, b, s)| (a..=b).map(move |c| (c, s)))
-                .collect();
-            let row_s: std::collections::BTreeMap<Row, StyleId> =
-                self.row_styles().into_iter().collect();
             for r in data_rows..n {
                 if r % 4096 == 0 && cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                let infer = |c: Col| {
-                    row_s
-                        .get(&r)
-                        .or_else(|| col_s.get(&c))
-                        .copied()
-                        .unwrap_or(0)
-                };
-                self.emit_row(r, r, &empty, defaults.as_ref(), Some(&infer), f);
+                self.emit_row(r, r, &empty, defaults.as_ref(), &|c| infer(r, c), f);
             }
         }
         Ok(())

@@ -148,8 +148,10 @@ What works today on `main`:
   up to it. Merged cells
   are not shown while a sort or filter is active. Limits: the bundled font has no bold face, so
   bold is drawn by overstriking; font names other than monospace families draw in the app font;
-  row heights cannot be set by hand, and those of a file are kept but not shown; merged cells are not copied by paste; theme and indexed
-  colours of files you open are not mapped and diagonal borders are dropped.
+  row heights cannot be set by hand, and those of a file are kept but not shown; merged cells are not copied by paste. Theme
+  and palette colours of files you open are shown and stay theme colours when saved. What the grid
+  does not draw is kept: rotated and shrunk text, patterns and gradients (drawn as one colour),
+  diagonal borders, superscript, cell protection. Named cell styles are not kept, their looks are.
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
 

@@ -2,6 +2,10 @@ use std::sync::Arc;
 
 pub type StyleId = u32;
 
+/// In a cell for a writer: the default format, although the row or column of the (empty) cell has
+/// another one. 0 leaves an empty cell out, which gives it the format of its row or column.
+pub const OWN_DEFAULT: StyleId = StyleId::MAX;
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HAlign {
     #[default]
@@ -98,9 +102,81 @@ pub struct CellXf {
     pub valign: VAlign,
     /// Indent level (XLSX `alignment/@indent`), 0 = none.
     pub indent: u8,
+    /// What the format has in its XLSX file that the fields above cannot say.
+    pub kept: Option<Arc<KeptXf>>,
+}
+
+/// The parts of an XLSX cell format that [`CellXf`] shows only roughly, or not at all. They are
+/// written back as they were read. A part that stands for a field of `CellXf` holds the value
+/// that field was given, and counts only while the field still has it: a colour the user changes
+/// replaces the theme colour of the file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeptXf {
+    /// The attributes of the font's `<color>` (a theme or palette colour, a tint).
+    pub font_color: Option<(Option<[u8; 3]>, Arc<str>)>,
+    /// Superscript or subscript, outline, shadow, and the underline of accounting formats.
+    pub font_effects: FontEffects,
+    /// The `<fill>` element (theme colours, patterns, gradients).
+    pub fill: Option<(Option<[u8; 3]>, Arc<str>)>,
+    /// The left, right, top and bottom edge.
+    pub edges: [Option<KeptEdge>; 4],
+    pub diagonal: Option<KeptDiagonal>,
+    /// `alignment/@horizontal` where [`HAlign`] has no such value.
+    pub halign: Option<(HAlign, &'static str)>,
+    /// `alignment/@vertical` where [`VAlign`] has no such value.
+    pub valign: Option<(VAlign, &'static str)>,
+    /// `alignment/@textRotation`, 0 = none.
+    pub rotation: u8,
+    pub shrink: bool,
+    pub justify_last_line: bool,
+    /// `alignment/@readingOrder`, 0 = by context.
+    pub reading_order: u8,
+    /// The cell can be edited on a protected sheet (`protection/@locked` is 0).
+    pub unlocked: bool,
+    /// The formula is hidden on a protected sheet.
+    pub formula_hidden: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FontEffects {
+    /// `vertAlign/@val`: `superscript` or `subscript`.
+    pub vert_align: Option<&'static str>,
+    pub outline: bool,
+    pub shadow: bool,
+    /// The underline spans the cell, not only the text.
+    pub accounting_underline: bool,
+}
+
+/// An edge whose line style or colour [`Border`] cannot say.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KeptEdge {
+    pub read_as: Border,
+    /// The name of the line style.
+    pub style: &'static str,
+    /// The attributes of its `<color>`, when they are not those of `read_as.color`.
+    pub color: Option<Arc<str>>,
+}
+
+/// The diagonal lines of a cell.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KeptDiagonal {
+    pub up: bool,
+    pub down: bool,
+    pub style: &'static str,
+    /// The attributes of its `<color>`.
+    pub color: Option<Arc<str>>,
 }
 
 impl CellXf {
+    /// Changes `kept` (nothing when there is none), and drops it when nothing is left.
+    pub fn edit_kept(&mut self, f: impl FnOnce(&mut KeptXf)) {
+        if let Some(k) = &self.kept {
+            let mut k = KeptXf::clone(k);
+            f(&mut k);
+            self.kept = (k != KeptXf::default()).then(|| Arc::new(k));
+        }
+    }
+
     /// Font size in points (the default when unset).
     pub fn size_pt(&self) -> f32 {
         let h = if self.font_size == 0 {
@@ -123,6 +199,10 @@ pub struct StyleSheet {
     /// Formats the document adds while a save is writing (whole-column and whole-row formats
     /// are resolved lazily): ids past `xfs` are looked up here. `None` for a plain sheet.
     pub live: Option<Arc<dyn StyleLookup>>,
+    /// The theme part of the XLSX file, which the colours in [`CellXf::kept`] refer to.
+    pub theme: Option<Arc<[u8]>>,
+    /// Its `<colors>` element: a palette of its own, and the recently used colours.
+    pub colors: Option<Arc<[u8]>>,
 }
 
 /// Where a writer finds formats that were created after its copy of the style sheet.
