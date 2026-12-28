@@ -487,13 +487,13 @@ impl SaveFeed<'_> {
         cells: &[Raw<'_>],
         defaults: Option<&SrcDefaults>,
         infer: &dyn Fn(Col) -> StyleId,
-        past_data: bool,
         f: &mut dyn FnMut(Row, &[OutCell<'_>]),
     ) {
         let mut row: Vec<OutCell<'_>> = Vec::with_capacity(cells.len());
         let mut owned: Vec<(usize, Value, String)> = Vec::new();
         let mut rewritten: Vec<(usize, String)> = Vec::new();
         let src_rows = self.data.src_rows();
+        let past_data = r >= self.data.rows();
         for (k, raw) in cells.iter().enumerate() {
             let c = k as Col;
             let own = self.data.style_with(src_rows, r, c, defaults);
@@ -894,7 +894,6 @@ impl SheetFeed for SaveFeed<'_> {
                             cells,
                             defaults.as_ref(),
                             &infer,
-                            false,
                             f,
                         );
                     },
@@ -911,7 +910,7 @@ impl SheetFeed for SaveFeed<'_> {
                 if r % 4096 == 0 && cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                self.emit_row(r, r, &empty, defaults.as_ref(), &|c| infer(r, c), true, f);
+                self.emit_row(r, r, &empty, defaults.as_ref(), &|c| infer(r, c), f);
             }
         }
         Ok(())
