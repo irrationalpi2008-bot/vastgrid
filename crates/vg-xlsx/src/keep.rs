@@ -559,14 +559,17 @@ impl KeptParts {
         crate::anchored::count_elements(cf, b"cfRule") + own
     }
 
-    /// A copy with nothing carried over for the sheets for which `drop(index)` is true: no
+    /// A copy with only the layout carried over for the sheets for which `drop(index)` is true: no
     /// comments, conditional formats, validations or hyperlinks (a sheet saved in several
     /// worksheets, whose cell addresses no longer match the file's).
     pub fn without_sheets(&self, drop: impl Fn(usize) -> bool) -> KeptParts {
         let mut k = self.clone();
         for (i, s) in k.sheets.iter_mut().enumerate() {
             if drop(i) {
-                *s = KeptSheet::default();
+                *s = KeptSheet {
+                    layout: std::mem::take(&mut s.layout),
+                    ..KeptSheet::default()
+                };
             }
         }
         k

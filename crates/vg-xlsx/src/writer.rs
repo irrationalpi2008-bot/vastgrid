@@ -854,10 +854,7 @@ impl Writer<'_> {
         b.extend_from_slice(
             format!("<worksheet xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_R}\">").as_bytes(),
         );
-        let layout = self
-            .kept_for_part()
-            .map(|k| k.layout.clone())
-            .unwrap_or_default();
+        let layout = self.layout_for_part();
         layout.write_properties(&mut b);
         b.extend_from_slice(b"<dimension ref=\"A1");
         if rows_here > 0 && self.feed_cols > 0 && (rows_here > 1 || self.feed_cols > 1) {
@@ -1130,6 +1127,22 @@ impl Writer<'_> {
         self.keep?.sheets.get(self.feed_idx)
     }
 
+    /// How the sheet part being written looks and prints.
+    fn layout_for_part(&self) -> crate::KeptLayout {
+        if self.header.is_some() {
+            return Default::default();
+        }
+        let layout = self
+            .keep
+            .and_then(|k| k.sheets.get(self.feed_idx))
+            .map(|k| k.layout.clone())
+            .unwrap_or_default();
+        match self.part_no {
+            1 => layout,
+            _ => layout.continued(),
+        }
+    }
+
     fn end_part(&mut self) -> Result<()> {
         let kept = self.kept_for_part().cloned();
         self.emit_formatted_rows(self.part_lo() + self.cap())?;
@@ -1159,9 +1172,7 @@ impl Writer<'_> {
             self.write_validations(&k.validations);
             self.write_hyperlinks(&k.hyperlinks, &mut next_rid);
         }
-        kept.as_ref()
-            .map_or(&Default::default(), |k| &k.layout)
-            .write_page(&mut self.buf);
+        self.layout_for_part().write_page(&mut self.buf);
         // Charts: the drawing is built now, so a sheet only points at one that will exist.
         // Written for the first part of a sheet, header row or not: the caller placed them.
         let charts = match (self.part_no, self.keep) {

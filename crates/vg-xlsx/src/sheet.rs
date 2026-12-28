@@ -1214,7 +1214,9 @@ impl<'a> Parser<'a> {
                     b"rPh" => self.rph = self.rph.saturating_sub(1),
                     name if matches!(self.cap, Cap::Header(_)) => {
                         if let Cap::Header(i) = std::mem::replace(&mut self.cap, Cap::None) {
-                            self.view.header(i, &self.header);
+                            if !self.view.header(i, &self.header) {
+                                self.feature("a page header or footer (longer than Excel allows)");
+                            }
                         }
                         self.view.end(name);
                     }

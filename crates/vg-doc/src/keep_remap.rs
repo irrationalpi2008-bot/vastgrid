@@ -251,6 +251,9 @@ impl BookRemap {
             if view {
                 let links = kept.sheets[i].hyperlinks.len();
                 lost(links, 0, "hyperlinks", "", why);
+                let rows = kept.sheets[i].layout.has_row_settings();
+                let what = "row heights and page breaks between rows";
+                lost(usize::from(rows), 0, what, "", why);
             }
         }
         v

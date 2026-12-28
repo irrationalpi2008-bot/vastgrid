@@ -25,8 +25,10 @@ enum Kind {
     Num(f64, f64),
     One(&'static [&'static str]),
     Argb,
+    /// A length with its unit, like `100mm`.
+    Length,
 }
-use Kind::{Argb, Bool, Int, Num, One};
+use Kind::{Argb, Bool, Int, Length, Num, One};
 
 type Spec = &'static [(&'static str, Kind)];
 
@@ -92,6 +94,8 @@ const MARGINS: Spec = &[
 ];
 const PAGE_SETUP: Spec = &[
     ("paperSize", Int(0, 65535)),
+    ("paperHeight", Length),
+    ("paperWidth", Length),
     ("scale", Int(10, 400)),
     ("firstPageNumber", ANY),
     ("fitToWidth", Int(0, 32767)),
@@ -143,6 +147,13 @@ impl Kind {
             One(names) => names.contains(&v).then(|| v.to_string()),
             Argb => (v.len() == 8 && v.bytes().all(|b| b.is_ascii_hexdigit()))
                 .then(|| v.to_ascii_uppercase()),
+            Length => {
+                let unit = ["mm", "cm", "in", "pt", "pc", "pi"]
+                    .into_iter()
+                    .find(|u| v.ends_with(u))?;
+                let n = number(v.strip_suffix(unit)?, 0.0, 1e6)?;
+                Some(format!("{n}{unit}"))
+            }
         }
     }
 }
@@ -305,15 +316,17 @@ impl LayoutReader {
         }
     }
 
-    /// The text (escaped) of the header or footer `i`.
-    pub fn header(&mut self, i: usize, text: &[u8]) {
+    /// The text (escaped) of the header or footer `i`; whether it could be kept.
+    pub fn header(&mut self, i: usize, text: &[u8]) -> bool {
         let text = String::from_utf8_lossy(text);
         let Ok(text) = quick_xml::escape::unescape(&text) else {
-            return;
+            return false;
         };
         // `&G` is a picture, which is not carried over (`&&G` is an ampersand and a G).
         let mut out = String::new();
-        let mut it = text.chars().filter(|c| !c.is_control() || *c == '\n');
+        let mut it = text
+            .chars()
+            .filter(|c| (!c.is_control() || *c == '\n') && !matches!(c, '\u{FFFE}' | '\u{FFFF}'));
         while let Some(c) = it.next() {
             if c != '&' {
                 out.push(c);
@@ -327,9 +340,11 @@ impl LayoutReader {
                 }
             }
         }
-        if out.encode_utf16().count() <= MAX_HEADER_CHARS && !out.is_empty() {
+        let fits = out.encode_utf16().count() <= MAX_HEADER_CHARS;
+        if fits && !out.is_empty() {
             self.out.headers[i] = Some(out);
         }
+        fits
     }
 
     /// Row `row` has a height the user gave it.
@@ -414,6 +429,22 @@ impl KeptLayout {
 
     pub(crate) fn drop_heights(&mut self) {
         self.heights = Arc::default();
+    }
+
+    /// Whether single rows have settings: a height, or a page break before them.
+    pub fn has_row_settings(&self) -> bool {
+        !self.heights.is_empty() || !self.row_breaks.is_empty()
+    }
+
+    /// For a further worksheet of a sheet that does not fit in one: its rows are others, so what
+    /// is about rows goes.
+    pub(crate) fn continued(mut self) -> KeptLayout {
+        self.reorder_rows();
+        if let Some(f) = &mut self.frozen {
+            (f.row, f.rows) = (0, 0);
+        }
+        self.frozen = self.frozen.filter(|f| f.cols > 0);
+        self
     }
 
     /// The rows are written in the order of a view: what is about single rows goes.

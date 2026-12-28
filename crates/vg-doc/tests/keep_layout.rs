@@ -219,6 +219,12 @@ fn an_exported_view_keeps_what_is_not_about_single_rows() {
     };
     let id = doc.sort(S0, vec![key]);
     wait_job(&mut doc, id);
+    let lost = doc.dropped_on_save_as(SaveScope::CurrentView);
+    assert!(
+        lost.iter()
+            .any(|l| l.starts_with("row heights and page breaks between rows on A")),
+        "{lost:?}"
+    );
     let b = dir.path().join("b.xlsx");
     save(&mut doc, &b, SaveScope::CurrentView);
     let x = sheet(&b, 1);
@@ -227,6 +233,33 @@ fn an_exported_view_keeps_what_is_not_about_single_rows() {
     assert_eq!(breaks(&x, "colBreaks"), [2]);
     assert!(x.contains(SHEET_PR) && x.contains(r#"xSplit="1" ySplit="2""#));
     assert!(x.contains(r#"orientation="landscape""#));
+}
+
+/// A sheet that does not fit in one worksheet any more: what is about its first rows stays with
+/// them, the rest is on all of its worksheets.
+#[test]
+fn a_split_sheet_looks_alike_on_every_worksheet() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.xlsx");
+    let rows = format!(r#"{ROWS}<row r="1048576"><c r="A1048576"><v>5</v></c></row>"#);
+    write_book(&a, &format!("{SHEET_PR}{VIEW}"), &rows, PAGE);
+    let mut doc = open(&a);
+    doc.insert_rows(S0, 2, 1).unwrap();
+    let b = dir.path().join("b.xlsx");
+    save(&mut doc, &b, SaveScope::WholeSheet);
+    let (one, two) = (sheet(&b, 1), sheet(&b, 2));
+    for x in [&one, &two] {
+        assert!(x.contains(SHEET_PR), "{x}");
+        assert!(x.contains(r#"showGridLines="0" zoomScale="85""#));
+        assert!(x.contains(r#"orientation="landscape""#) && x.contains("<oddHeader>"));
+        assert_eq!(breaks(x, "colBreaks"), [2]);
+    }
+    assert!(one.contains(r#"<pane xSplit="1" ySplit="2" topLeftCell="B3""#));
+    assert_eq!(heights(&one), "1:30 2:44.25 5:20.5 6:20.5 10:12");
+    assert_eq!(breaks(&one, "rowBreaks"), [4, 5]);
+    assert!(two.contains(r#"<pane xSplit="1" topLeftCell="B1" activePane="topRight""#));
+    assert_eq!(heights(&two), "");
+    assert_eq!(breaks(&two, "rowBreaks"), [0u32; 0]);
 }
 
 /// What Excel would call a damaged file is not written, whatever the file has.
@@ -239,12 +272,18 @@ fn only_valid_settings_are_kept() {
         r#"<sheetPr codeName="x"><tabColor rgb="red" theme="4" tint="9"/></sheetPr><sheetViews><sheetView zoomScale="9999" view="odd" showZeros="maybe" rightToLeft="true"><pane ySplit="-3" xSplit="99999" state="frozen"/></sheetView><sheetView showGridLines="0" workbookViewId="1"/></sheetViews><sheetFormatPr defaultRowHeight="NaN" zeroHeight="1"/>"#,
         r#"<row r="2" ht="-1" customHeight="1"/><row r="3" ht="inf" customHeight="1"/><row r="4" ht="7" customHeight="1"/><row r="4" ht="8" customHeight="1"/>"#,
         &format!(
-            r#"<customSheetViews><customSheetView guid="{{0}}"><pane ySplit="5" state="frozen"/><pageMargins left="9" right="9" top="9" bottom="9" header="9" footer="9"/><headerFooter><oddHeader>custom</oddHeader></headerFooter></customSheetView></customSheetViews><pageMargins left="1"/><pageSetup scale="5" orientation="up" copies="2" r:id="rId9"/><headerFooter><oddHeader>&amp;L&amp;G&amp;&amp;G</oddHeader><evenHeader>{}</evenHeader><oddFooter/></headerFooter><rowBreaks><brk id="0" man="1"/><brk id="4"/><brk id="9" min="7" max="5" man="1"/></rowBreaks>"#,
+            r#"<customSheetViews><customSheetView guid="{{0}}"><pane ySplit="5" state="frozen"/><pageMargins left="9" right="9" top="9" bottom="9" header="9" footer="9"/><headerFooter><oddHeader>custom</oddHeader></headerFooter></customSheetView></customSheetViews><pageMargins left="1"/><pageSetup scale="5" orientation="up" copies="2" paperWidth="100mm" paperHeight="-5mm" r:id="rId9"/><headerFooter><oddHeader>&amp;L&amp;G&amp;&amp;G&#xFFFE;</oddHeader><evenHeader>{}</evenHeader><oddFooter/></headerFooter><rowBreaks><brk id="0" man="1"/><brk id="4"/><brk id="9" min="7" max="5" man="1"/></rowBreaks>"#,
             "x".repeat(300)
         ),
     );
     let mut doc = open(&a);
-    assert_eq!(doc.dropped_on_save(), ["hidden rows on A"]);
+    assert_eq!(
+        doc.dropped_on_save(),
+        [
+            "hidden rows on A",
+            "a page header or footer (longer than Excel allows) on A"
+        ]
+    );
     doc.set_cell(S0, 0, 0, "1").unwrap();
     let b = dir.path().join("b.xlsx");
     save(&mut doc, &b, SaveScope::WholeSheet);
@@ -252,7 +291,7 @@ fn only_valid_settings_are_kept() {
     for want in [
         r#"<sheetPr><tabColor theme="4"/></sheetPr>"#,
         r#"<sheetViews><sheetView tabSelected="1" rightToLeft="1" workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/>"#,
-        r#"<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/><pageSetup copies="2"/><headerFooter><oddHeader>&amp;L&amp;&amp;G</oddHeader></headerFooter><rowBreaks count="1" manualBreakCount="1"><brk id="9" min="5" max="5" man="1"/></rowBreaks></worksheet>"#,
+        r#"<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/><pageSetup paperWidth="100mm" copies="2"/><headerFooter><oddHeader>&amp;L&amp;&amp;G</oddHeader></headerFooter><rowBreaks count="1" manualBreakCount="1"><brk id="9" min="5" max="5" man="1"/></rowBreaks></worksheet>"#,
     ] {
         assert!(x.contains(want), "{want} in {x}");
     }
