@@ -168,7 +168,7 @@ impl FindReplace {
                         ))
                 };
                 lost_focus |= t.lost_focus();
-                let c = ui.button("✕").on_hover_text("Close (Esc)");
+                let c = ui.button("✖").on_hover_text("Close (Esc)");
                 close = c.clicked();
                 lost_focus |= c.lost_focus();
                 find_resp = Some(r);

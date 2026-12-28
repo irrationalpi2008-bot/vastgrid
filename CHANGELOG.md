@@ -7,16 +7,32 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
 
 ## [Unreleased]
 
-### Changed
-- `vg_core::CellProvider` has a provided method `sheets_between`, `vg_formula::RefEdit` has the
-  sheet edits, and `vg_xlsx::WriteOptions` has `active`, the sheet the file opens on.
-- Release workflow: optional Azure Trusted Signing for the Windows `.exe` and `.msi` (alongside the
-  existing `.pfx` method), a check that notarization finished `Accepted` and that the stapled `.dmg`
-  validates, Authenticode verification of the signed `.exe` and `.msi`, and release notes that mention
-  unsigned binaries only for platforms that were not signed. Signing steps never run for pull
-  requests and are skipped when their secrets are absent. New guide: `docs/signing.md`.
+## [0.1.0]
+
+First public release.
 
 ### Added
+- CSV/TSV engine (`vg-csv`): memory-mapped reader, delimiter and encoding sniffing, parallel
+  quote-correct progressive indexer with a sparse row index, CSV writer, and the `vg-bench`
+  data generator and benchmark runner.
+- XLSX engine (`vg-xlsx`): streaming columnar reader (shared strings, shared formulas, date
+  detection, 1900/1904 date systems) and a constant-memory, schema-ordered writer.
+- Excel dates and number formats (`vg-datetime`, `vg-numfmt`): date serials with the 1900 leap-year
+  quirk, ECMA-376 number formats, Excel data-entry parsing and coercion rules.
+- Formulas (`vg-formula`, `vg-fn`): parser, evaluator with Excel operator semantics and special
+  forms, dependency graph with incremental recalculation, about 160 worksheet functions and a
+  golden test corpus.
+- Query jobs and document layer (`vg-query`, `vg-doc`): external sort, roaring-bitmap filters,
+  parallel search, streaming column statistics; edit overlay, undo/redo, formula layer and
+  streamed atomic save to CSV/XLSX.
+- Desktop app (`vg-app`, binary `vastgrid`): virtualized grid for 100M+ rows with a viewport
+  thread, selection, editing, formula bar, find, go to, sort/filter, column statistics panel,
+  clipboard as TSV, themes, recent files and drag-and-drop open.
+- Release pipeline (`.github/workflows/release.yml`): tag `vX.Y.Z` builds and smoke-tests
+  Windows `.msi` + `.zip`, macOS universal `.dmg` + `.zip`, Linux `.AppImage` + `.deb` + `.tar.gz`
+  and publishes them with `SHA256SUMS.txt`; `workflow_dispatch` runs the same as a dry run.
+- Packaging files under `packaging/`, app icon, `LICENSE-MIT` and `LICENSE-APACHE`.
+- Public README, CONTRIBUTING, issue templates and a GitHub Pages site under `docs/`.
 - Sheets can be added, renamed, reordered, hidden, unhidden and deleted: from the sheet tabs (`+`,
   double-click to rename, drag to reorder, right-click for a menu), the Insert, Format and Edit
   menus, and the native macOS menu. Names follow Excel's rules (31 characters, none of `: \ / ? * [ ]`,
@@ -216,6 +232,15 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   Remove Unused button (not undoable). Links that a kept validation or conditional format, or a
   formula the engine cannot read, still names are never renumbered.
 
+### Changed
+- `vg_core::CellProvider` has a provided method `sheets_between`, `vg_formula::RefEdit` has the
+  sheet edits, and `vg_xlsx::WriteOptions` has `active`, the sheet the file opens on.
+- Release workflow: optional Azure Trusted Signing for the Windows `.exe` and `.msi` (alongside the
+  existing `.pfx` method), a check that notarization finished `Accepted` and that the stapled `.dmg`
+  validates, Authenticode verification of the signed `.exe` and `.msi`, and release notes that mention
+  unsigned binaries only for platforms that were not signed. Signing steps never run for pull
+  requests and are skipped when their secrets are absent. New guide: `docs/signing.md`.
+
 ### Fixed
 - The theme and palette colours of an XLSX, which Excel uses for most colours, are shown, and are saved
   as they were: such text, fills and borders lost their colour without a warning. So did rotated and
@@ -280,32 +305,5 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   `RANK.AVG` numbers, and a cell range as the k of `LARGE`/`SMALL`/`PERCENTILE`/`QUARTILE` in
   spilling formulas.
 
-## [0.1.0]
-
-First public version: all v1 engines integrated into the desktop app.
-
-### Added
-- CSV/TSV engine (`vg-csv`): memory-mapped reader, delimiter and encoding sniffing, parallel
-  quote-correct progressive indexer with a sparse row index, CSV writer, and the `vg-bench`
-  data generator and benchmark runner.
-- XLSX engine (`vg-xlsx`): streaming columnar reader (shared strings, shared formulas, date
-  detection, 1900/1904 date systems) and a constant-memory, schema-ordered writer.
-- Excel dates and number formats (`vg-datetime`, `vg-numfmt`): date serials with the 1900 leap-year
-  quirk, ECMA-376 number formats, Excel data-entry parsing and coercion rules.
-- Formulas (`vg-formula`, `vg-fn`): parser, evaluator with Excel operator semantics and special
-  forms, dependency graph with incremental recalculation, about 160 worksheet functions and a
-  golden test corpus.
-- Query jobs and document layer (`vg-query`, `vg-doc`): external sort, roaring-bitmap filters,
-  parallel search, streaming column statistics; edit overlay, undo/redo, formula layer and
-  streamed atomic save to CSV/XLSX.
-- Desktop app (`vg-app`, binary `vastgrid`): virtualized grid for 100M+ rows with a viewport
-  thread, selection, editing, formula bar, find, go to, sort/filter, column statistics panel,
-  clipboard as TSV, themes, recent files and drag-and-drop open.
-- Release pipeline (`.github/workflows/release.yml`): tag `vX.Y.Z` builds and smoke-tests
-  Windows `.msi` + `.zip`, macOS universal `.dmg` + `.zip`, Linux `.AppImage` + `.deb` + `.tar.gz`
-  and publishes them with `SHA256SUMS.txt`; `workflow_dispatch` runs the same as a dry run.
-- Packaging files under `packaging/`, app icon, `LICENSE-MIT` and `LICENSE-APACHE`.
-- Public README, CONTRIBUTING, issue templates and a GitHub Pages site under `docs/`.
-
-[Unreleased]: https://github.com/irrationalpi2008-bot/vastgrid/commits/main
-[0.1.0]: https://github.com/irrationalpi2008-bot/vastgrid/commits/main
+[Unreleased]: https://github.com/irrationalpi2008-bot/vastgrid/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/irrationalpi2008-bot/vastgrid/releases/tag/v0.1.0

@@ -1,7 +1,8 @@
 # Builds vastgrid installers for Windows, macOS and Linux.
 #
 # - Push a tag `vX.Y.Z` (must equal the workspace version in Cargo.toml): builds, smoke-tests and
-#   publishes everything to a GitHub Release together with SHA256SUMS.txt.
+#   uploads everything, with SHA256SUMS.txt, to the draft GitHub Release of that tag and publishes it.
+#   Create the draft first (docs/releasing.md).
 # - workflow_dispatch, or a pull request touching packaging: dry run. Same builds and smoke tests,
 #   artifacts are uploaded to the workflow run only; no tag, no release.
 #
@@ -262,14 +263,29 @@ jobs:
 
   checksums:
     needs: [meta, linux, macos, windows]
+    # GitHub gives up on the macOS job when it has no runner for it: the release goes out without
+    # those files, and re-running the job adds them (see the first step).
+    if: always() && needs.linux.result == 'success' && needs.windows.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
+      MACOS_BUILT: ${{ needs.macos.result == 'success' }}
       VERSION: ${{ needs.meta.outputs.version }}
       MACOS_NOTARIZED: ${{ needs.macos.outputs.notarized }}
       WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
     steps:
+      - name: Stop if the macOS build failed
+        if: needs.macos.result != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # `needs` does not tell a build that failed from one that never got a runner.
+          steps=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "macos") | .steps | length')
+          echo "macOS job: ${{ needs.macos.result }}, steps run: $steps"
+          [ "$steps" = 0 ]
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
@@ -298,18 +314,23 @@ jobs:
           Downloads: Windows `.msi` (installer) or `.zip` (portable); macOS `.dmg` or `.zip` (universal: Apple silicon and Intel);
           Linux `.AppImage`, `.deb` or `.tar.gz` (x86_64, glibc 2.35+). Verify with `sha256sum -c SHA256SUMS.txt`.
           EOF
+          if [ "$MACOS_BUILT" != true ]; then
+            echo "The macOS files are not ready yet and will be added to this release." >> notes.md
+          fi
           unsigned=""
-          [ "$MACOS_NOTARIZED" = true ] || unsigned="macOS"
+          [ "$MACOS_NOTARIZED" = true ] || [ "$MACOS_BUILT" != true ] || unsigned="macOS"
           [ "$WINDOWS_SIGNED" = true ] || unsigned="${unsigned:+$unsigned and }Windows"
           if [ -n "$unsigned" ]; then
             echo "The $unsigned binaries in this release are unsigned: see the README's install section for the one-time OS prompts." >> notes.md
           fi
           cat notes.md
-      - name: Publish GitHub Release
+      - name: Fill the draft release and publish it
         if: needs.meta.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          pre=""; case "$VERSION" in *-*) pre="--prerelease";; esac
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "vastgrid $VERSION" \
-            --notes-file notes.md $pre
+          # The draft was created by a maintainer (docs/releasing.md), who stays its author.
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          pre=false; case "$VERSION" in *-*) pre=true;; esac
+          gh release edit "$GITHUB_REF_NAME" --verify-tag --title "vastgrid $VERSION" \
+            --notes-file notes.md --prerelease=$pre --draft=false

@@ -2794,7 +2794,7 @@ impl VastgridApp {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                        if ui.small_button("✖").on_hover_text("Dismiss").clicked() {
                             dismiss = true;
                         }
                     });
@@ -3335,7 +3335,7 @@ impl VastgridApp {
                 ui.horizontal(|ui| {
                     ui.strong("Column statistics");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("✖").clicked() {
                             close = true;
                         }
                     });
@@ -3791,7 +3791,7 @@ impl VastgridApp {
                                 ui.colored_label(ui.visuals().error_fg_color, "⚠");
                             }
                             ui.label(&t.text);
-                            if ui.small_button("✕").clicked() {
+                            if ui.small_button("✖").clicked() {
                                 dismiss = Some(i);
                             }
                         });

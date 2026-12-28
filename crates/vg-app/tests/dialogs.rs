@@ -116,7 +116,7 @@ fn close_button_and_empty_query() {
     h.get_by_label("Replace all").click();
     h.run_steps(2);
     assert!(take(&mut h).is_empty());
-    h.get_by_label("✕").click();
+    h.get_by_label("✖").click();
     h.run_steps(2);
     assert_eq!(take(&mut h), vec![FindOutcome::Close]);
 }
