@@ -415,7 +415,7 @@ impl FormatUi {
                     ..StylePatch::default()
                 }));
             }
-            ui.menu_button("▾", |ui| {
+            ui.menu_button("⏷", |ui| {
                 ui.set_min_width(180.0);
                 if let Some(c) = palette(ui, "Automatic") {
                     if let Some(c) = c {
@@ -442,7 +442,7 @@ impl FormatUi {
                     ..StylePatch::default()
                 }));
             }
-            ui.menu_button("▾", |ui| {
+            ui.menu_button("⏷", |ui| {
                 ui.set_min_width(180.0);
                 if let Some(c) = palette(ui, "No fill") {
                     if let Some(c) = c {

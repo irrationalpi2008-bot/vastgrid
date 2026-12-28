@@ -15,7 +15,7 @@ from the scripts in [`packaging/`](https://github.com/irrationalpi2008-bot/vastg
 | `linux` | `ubuntu-22.04` (glibc 2.35 baseline) | `vastgrid-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz`, `vastgrid_X.Y.Z_amd64.deb`, `vastgrid-X.Y.Z-x86_64.AppImage` |
 | `macos` | `macos-latest` | `vastgrid-X.Y.Z-macos-universal.dmg`, `vastgrid-X.Y.Z-macos-universal.zip` (arm64 + x86_64 `lipo`, macOS 11+) |
 | `windows` | `windows-latest` | `vastgrid-X.Y.Z-x86_64.msi` (WiX 5), `vastgrid-X.Y.Z-x86_64-pc-windows-msvc.zip` |
-| `checksums` | `ubuntu-latest` | `SHA256SUMS.txt` over all of the above; publishes the GitHub Release on a tag |
+| `checksums` | `ubuntu-latest` | `SHA256SUMS.txt` over all of the above; fills and publishes the draft GitHub Release on a tag |
 
 Every platform job smoke-tests what it built before uploading: `--version` from each package
 (the tarball, the AppImage, the installed `.deb`; the `.zip` and the mounted `.dmg`, including the
@@ -47,9 +47,11 @@ The packages are attached to the workflow run as artifacts (`vastgrid-linux`, `v
 2. Move the `## [Unreleased]` entries in `CHANGELOG.md` under a new `## [X.Y.Z]` heading. That
    section becomes the GitHub release notes.
 3. Merge both through a normal pull request with green CI.
-4. Tag the merge commit and push the tag:
+4. Create the draft release the workflow fills and publishes, then tag the merge commit and push
+   the tag:
 
    ```sh
+   gh release create vX.Y.Z --draft --title "vastgrid X.Y.Z" --notes ""
    git tag -a vX.Y.Z -m "vastgrid X.Y.Z" && git push origin vX.Y.Z
    ```
 

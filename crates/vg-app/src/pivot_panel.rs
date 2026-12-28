@@ -488,7 +488,7 @@ impl PivotPanel {
                 if ui.add_enabled(i + 1 < n, egui::Button::new("↓")).clicked() {
                     swap = Some((i, i + 1));
                 }
-                if ui.button("✕").clicked() {
+                if ui.button("✖").clicked() {
                     remove = Some(i);
                 }
             });
