@@ -693,6 +693,11 @@ impl XlsxBook {
                 pivots: self.sheet_pivots(i),
                 ..KeptSheet::default()
             };
+            k.layout = info.layout;
+            if !cx.admit(k.layout.heights_size() as u64) {
+                k.layout.drop_heights();
+                extra_lost[i].push("row heights");
+            }
             if loaded && !info.cf_overflow {
                 if let Some(cf) = info.cond_formats.filter(|c| !c.is_empty()) {
                     if cx.admit(cf.len() as u64) {

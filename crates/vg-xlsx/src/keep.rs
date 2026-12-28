@@ -154,6 +154,8 @@ pub struct KeptSheet {
     /// their models say where they are now) and new ones. Kept by
     /// [`KeptParts::retain_sheets`] and not moved by [`KeptParts::remap_sheet`], like charts.
     pub pivots: Vec<crate::SheetPivot>,
+    /// How the sheet is shown and printed.
+    pub layout: crate::KeptLayout,
 }
 
 impl KeptSheet {
@@ -250,6 +252,7 @@ impl KeptSheet {
     /// many sheets.
     pub fn remap(&mut self, m: &dyn AxisRemap, rows: u32, cols: u32) {
         self.comments = self.comments.as_ref().and_then(|c| c.remap(m, rows, cols));
+        self.layout.remap(m, rows, cols);
         self.remap_rules(m, rows, cols);
         self.hyperlinks.retain_mut(|h| {
             let new = h.range.remap(m).and_then(|r| r.clamp(rows, cols));
@@ -264,13 +267,15 @@ impl KeptSheet {
         self.remap_validations(m, rows, cols);
     }
 
-    /// Leaves only the comments (and the charts and pivots, which the caller places) on the
-    /// sheet: its rows are written in another order, which ranges cannot follow.
+    /// Leaves only the comments (and the charts and pivots, which the caller places, and the
+    /// layout but for that of single rows) on the sheet: its rows are written in another order, which ranges cannot follow.
     pub fn keep_only_comments(&mut self) {
+        self.layout.reorder_rows();
         *self = KeptSheet {
             comments: self.comments.take(),
             charts: std::mem::take(&mut self.charts),
             pivots: std::mem::take(&mut self.pivots),
+            layout: std::mem::take(&mut self.layout),
             ..KeptSheet::default()
         };
     }
@@ -554,14 +559,17 @@ impl KeptParts {
         crate::anchored::count_elements(cf, b"cfRule") + own
     }
 
-    /// A copy with nothing carried over for the sheets for which `drop(index)` is true: no
+    /// A copy with only the layout carried over for the sheets for which `drop(index)` is true: no
     /// comments, conditional formats, validations or hyperlinks (a sheet saved in several
     /// worksheets, whose cell addresses no longer match the file's).
     pub fn without_sheets(&self, drop: impl Fn(usize) -> bool) -> KeptParts {
         let mut k = self.clone();
         for (i, s) in k.sheets.iter_mut().enumerate() {
             if drop(i) {
-                *s = KeptSheet::default();
+                *s = KeptSheet {
+                    layout: std::mem::take(&mut s.layout),
+                    ..KeptSheet::default()
+                };
             }
         }
         k
@@ -602,7 +610,7 @@ impl KeptParts {
     /// `keep(index)` is true and none of the others (use [`KeptParts::remap_sheet`] to move
     /// them instead). Validations and hyperlinks are kept for
     /// every sheet: they are structured, so [`KeptParts::remap_sheet`] can move them instead;
-    /// so are charts.
+    /// so are charts and the layout.
     pub fn retain_sheets(&self, keep: impl Fn(usize) -> bool) -> KeptParts {
         KeptParts {
             sheets: self
@@ -619,6 +627,7 @@ impl KeptParts {
                             hyperlinks: s.hyperlinks.clone(),
                             charts: s.charts.clone(),
                             pivots: s.pivots.clone(),
+                            layout: s.layout.clone(),
                             ..KeptSheet::default()
                         }
                     }
