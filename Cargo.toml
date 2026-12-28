@@ -71,7 +71,7 @@ egui = "0.31"
 # Both are already in the tree through egui.
 ab_glyph = "0.2"
 png = "0.18"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "async-std"] }
 directories = "6"
 # System clipboard with HTML flavour for vg-app (already in the tree via egui-winit).
 arboard = { version = "3", default-features = false }
