@@ -44,7 +44,7 @@ jobs:
         if: always()
         run: |
           [ -f "$RUNNER_TEMP/interop-report.md" ] && cat "$RUNNER_TEMP/interop-report.md" >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: interop-corpus

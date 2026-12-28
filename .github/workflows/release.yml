@@ -79,7 +79,7 @@ jobs:
           set -x
           ls -l dist
           bash packaging/smoke/linux.sh dist "$VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vastgrid-linux
           path: dist/*
@@ -150,7 +150,7 @@ jobs:
           echo "done=true" >> "$GITHUB_OUTPUT"
       - name: Smoke test
         run: bash packaging/smoke/macos.sh dist "$VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vastgrid-macos
           path: dist/*
@@ -250,7 +250,7 @@ jobs:
       - name: Smoke test
         shell: pwsh
         run: ./packaging/smoke/windows.ps1 -Dist dist -Version $env:VERSION
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vastgrid-windows
           path: dist/*
@@ -281,7 +281,7 @@ jobs:
           cd dist
           sha256sum -- * | tee SHA256SUMS.txt
           { echo '### Artifacts'; echo; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: SHA256SUMS
           path: dist/SHA256SUMS.txt
