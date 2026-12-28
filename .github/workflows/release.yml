@@ -271,7 +271,7 @@ jobs:
       WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: vastgrid-*
           path: dist
