@@ -86,19 +86,63 @@ fn a_failed_open_stops_the_parser() {
     wait_no_parser("a failed open");
 }
 
-#[test]
-fn dropping_the_book_stops_the_parser() {
+/// Opens a book of 1.5 million strings whose sheet is `rows`, drops it and checks that the parser
+/// ends long before it could have read them all. The caller's Cancel is never fired.
+fn dropped_book_stops_the_parser(rows: &str) {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let items = items(1_500_000);
     let refs: Vec<&str> = items.iter().map(String::as_str).collect();
-    let d = r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#;
-    let bytes = Book::new().sst(&refs).sheet("S", sheet_xml(d, "")).build();
-    // The caller's Cancel is never fired.
-    let book =
-        open_workbook_bytes(bytes, &opts(None), &Cancel::new(), Arc::new(NoopNotifier)).unwrap();
-    let _ = book.sheet_table(0);
+    let bytes = Book::new()
+        .sst(&refs)
+        .sheet("S", sheet_xml(rows, ""))
+        .build();
+    let open = || {
+        open_workbook_bytes(
+            bytes.clone(),
+            &opts(None),
+            &Cancel::new(),
+            Arc::new(NoopNotifier),
+        )
+        .unwrap()
+    };
+    let t0 = Instant::now();
+    let book = open();
+    book.sheet_table(0).wait_loaded().unwrap();
+    drop(book);
+    wait_no_parser("a finished load");
+    let whole = t0.elapsed();
+
+    let t0 = Instant::now();
+    let book = open();
+    // The loader has read what it can by now and waits for the parser.
+    std::thread::sleep(whole / 10);
+    assert!(!book.sheet_table(0).is_loaded());
     drop(book);
     wait_no_parser("the dropped book");
+    let stopped = t0.elapsed();
+    assert!(
+        stopped < whole / 2,
+        "the parser read on after the drop: {stopped:?} of {whole:?}"
+    );
+}
+
+#[test]
+fn dropping_the_book_stops_the_parser() {
+    // The sheet is read at once; its loader waits for the end of the strings.
+    dropped_book_stops_the_parser(r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>"#);
+}
+
+#[test]
+fn dropping_the_book_while_a_loader_needs_a_string_stops_the_parser() {
+    // The first rows use string 0; the loader blocks on the last row's string.
+    let mut d = String::new();
+    for r in 1..=1000u32 {
+        d.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+        ));
+    }
+    d.push_str(r#"<row r="1001"><c r="A1001" t="s"><v>1499999</v></c></row>"#);
+    dropped_book_stops_the_parser(&d);
 }
 
 #[test]

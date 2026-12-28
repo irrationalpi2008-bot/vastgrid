@@ -163,11 +163,13 @@ impl SstTable {
         matches!(&self.inner.lock().status, Status::Done(s) if s.budget_stopped)
     }
 
-    /// Blocks until the parser has ended (or `cancel` fires).
-    pub fn wait_finished(&self, cancel: &Cancel) {
+    /// Blocks until the parser has ended or `stop` says to give up. A loader's `stop` must also
+    /// see that nobody can read its sheet any more: the loader holds the book, so waiting on
+    /// would keep the parser running for no one.
+    pub fn wait_finished(&self, stop: impl Fn() -> bool) {
         let mut g = self.inner.lock();
         while matches!(g.status, Status::Running) {
-            if self.stopped(cancel) {
+            if stop() || self.abort.is_cancelled() {
                 return;
             }
             self.cv.wait_for(&mut g, WAIT_SLICE);
@@ -176,8 +178,8 @@ impl SstTable {
 
     /// Pool id of sst string `i`. `cache` is the caller's private copy of the published blocks
     /// (keep one per loader): a hit costs no lock. A miss waits until the parser has published
-    /// the block, ended, or `cancel` fires.
-    pub fn get(&self, i: usize, cache: &mut Vec<Arc<[u32]>>, cancel: &Cancel) -> Lookup {
+    /// the block, ended, or `stop` says to give up (see [`SstTable::wait_finished`]).
+    pub fn get(&self, i: usize, cache: &mut Vec<Arc<[u32]>>, stop: impl Fn() -> bool) -> Lookup {
         let b = i >> BLOCK_SHIFT;
         loop {
             if let Some(blk) = cache.get(b) {
@@ -196,7 +198,7 @@ impl SstTable {
                     Status::Done(_) => return Lookup::Missing,
                     Status::Failed(e) => return Lookup::Failed(e.clone()),
                     Status::Running => {
-                        if self.stopped(cancel) {
+                        if stop() || self.abort.is_cancelled() {
                             return Lookup::Failed(LoadErr::Cancelled);
                         }
                         self.cv.wait_for(&mut g, WAIT_SLICE);
@@ -411,9 +413,9 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let mut cache = Vec::new();
             // Block 0 is there; block 1 is not published yet.
-            let a = t2.get(5, &mut cache, &c2);
+            let a = t2.get(5, &mut cache, || c2.is_cancelled());
             tx.send(()).unwrap();
-            let b = t2.get(SST_BLOCK + 7, &mut cache, &c2);
+            let b = t2.get(SST_BLOCK + 7, &mut cache, || c2.is_cancelled());
             (a, b)
         });
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -433,19 +435,28 @@ mod tests {
         t.publish(block(0, 3));
         t.finish(Ok(SstSummary::default()));
         let mut cache = Vec::new();
-        assert!(matches!(t.get(2, &mut cache, &cancel), Lookup::Id(2)));
-        assert!(matches!(t.get(3, &mut cache, &cancel), Lookup::Missing));
         assert!(matches!(
-            t.get(SST_BLOCK * 3, &mut Vec::new(), &cancel),
+            t.get(2, &mut cache, || cancel.is_cancelled()),
+            Lookup::Id(2)
+        ));
+        assert!(matches!(
+            t.get(3, &mut cache, || cancel.is_cancelled()),
+            Lookup::Missing
+        ));
+        assert!(matches!(
+            t.get(SST_BLOCK * 3, &mut Vec::new(), || cancel.is_cancelled()),
             Lookup::Missing
         ));
         let t = SstTable::new();
         t.publish(block(0, SST_BLOCK));
         t.finish(Err(LoadErr::Parse("boom".into())));
         let mut cache = Vec::new();
-        assert!(matches!(t.get(1, &mut cache, &cancel), Lookup::Id(1)));
         assert!(matches!(
-            t.get(SST_BLOCK, &mut cache, &cancel),
+            t.get(1, &mut cache, || cancel.is_cancelled()),
+            Lookup::Id(1)
+        ));
+        assert!(matches!(
+            t.get(SST_BLOCK, &mut cache, || cancel.is_cancelled()),
             Lookup::Failed(LoadErr::Parse(_))
         ));
     }
@@ -455,7 +466,7 @@ mod tests {
         let t = Arc::new(SstTable::new());
         let cancel = Cancel::new();
         let (t2, c2) = (t.clone(), cancel.clone());
-        let h = std::thread::spawn(move || t2.get(0, &mut Vec::new(), &c2));
+        let h = std::thread::spawn(move || t2.get(0, &mut Vec::new(), || c2.is_cancelled()));
         std::thread::sleep(Duration::from_millis(50));
         cancel.cancel();
         assert!(matches!(
@@ -469,7 +480,7 @@ mod tests {
         let t = Arc::new(SstTable::new());
         drop(FinishGuard(t.clone()));
         assert!(matches!(
-            t.get(0, &mut Vec::new(), &Cancel::new()),
+            t.get(0, &mut Vec::new(), || false),
             Lookup::Failed(LoadErr::Parse(_))
         ));
     }

@@ -924,10 +924,12 @@ mod tests {
         sink.finish().unwrap();
         let mut cache = Vec::new();
         let ids: Vec<u32> = (0..5)
-            .map(|i| match table.get(i, &mut cache, &cancel) {
-                Lookup::Id(id) => id,
-                _ => panic!("missing {i}"),
-            })
+            .map(
+                |i| match table.get(i, &mut cache, || cancel.is_cancelled()) {
+                    Lookup::Id(id) => id,
+                    _ => panic!("missing {i}"),
+                },
+            )
             .collect();
         let pool = pool.read();
         let got: Vec<&str> = ids.iter().map(|&i| pool.get(i)).collect();

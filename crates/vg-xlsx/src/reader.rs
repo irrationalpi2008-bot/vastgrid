@@ -737,7 +737,9 @@ impl XlsxBook {
                 t.wait_loaded().is_ok() && t.truncated().is_none()
             })
             .collect();
-        self.shared.sst.wait_finished(&self.shared.cancel);
+        self.shared
+            .sst
+            .wait_finished(|| self.shared.cancel.is_cancelled());
         for (i, e) in self.entries.iter().enumerate() {
             let t = self.sheet_table(i);
             let loaded = loaded[i];
@@ -953,7 +955,9 @@ impl XlsxBook {
             self.sheet_table(i).wait_loaded()?;
         }
         // A sheet that uses no shared strings can finish before the strings parser does.
-        self.shared.sst.wait_finished(&self.shared.cancel);
+        self.shared
+            .sst
+            .wait_finished(|| self.shared.cancel.is_cancelled());
         Ok(())
     }
 
@@ -978,7 +982,9 @@ impl XlsxBook {
         // nothing more), so this wait is short: it makes the budget warning appear together
         // with the sheet stops it explains.
         if self.shared.budget.is_exhausted() {
-            self.shared.sst.wait_finished(&self.shared.cancel);
+            self.shared
+                .sst
+                .wait_finished(|| self.shared.cancel.is_cancelled());
         }
         let mut w = self.shared.sst_warnings();
         w.extend(self.shared.warnings.lock().iter().cloned());

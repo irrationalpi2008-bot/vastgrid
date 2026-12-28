@@ -650,6 +650,12 @@ impl TableSource for XlsxSheet {
 // Loader
 // ---------------------------------------------------------------------------------------------
 
+/// True when a loader should stop: the load was cancelled, or its own handle of the sheet is the
+/// last one, so nobody can read the sheet any more.
+fn given_up(sheet: &Arc<XlsxSheet>) -> bool {
+    sheet.book.cancel.is_cancelled() || Arc::strong_count(sheet) == 1
+}
+
 /// Starts the background load of `part` into `sheet`.
 pub(crate) fn spawn_load(sheet: Arc<XlsxSheet>, part: String) {
     let s2 = sheet.clone();
@@ -659,7 +665,7 @@ pub(crate) fn spawn_load(sheet: Arc<XlsxSheet>, part: String) {
             // A sheet is complete only once the shared strings are fully read too (a consumer
             // that sees every sheet complete may then ask `dropped_on_save` without blocking).
             Ok(None) => {
-                s2.book.sst.wait_finished(&s2.book.cancel);
+                s2.book.sst.wait_finished(|| given_up(&s2));
                 match s2.book.sst.failure() {
                     Some(e) => s2.finish(Err(e.to_core())),
                     // Cancelled while the strings were still being read.
@@ -785,7 +791,6 @@ struct Parser<'a> {
     /// The loader's own handle; when it is the last one, nobody can read the sheet any more.
     sheet: &'a Arc<XlsxSheet>,
     book: Arc<BookShared>,
-    cancel: Cancel,
     // current row / cell
     next_row: u32,
     cur_row: u32,
@@ -972,7 +977,6 @@ impl<'a> Parser<'a> {
         Parser {
             sheet,
             book: sheet.book.clone(),
-            cancel: sheet.book.cancel.clone(),
             next_row: 0,
             cur_row: 0,
             next_col: 0,
@@ -2029,7 +2033,7 @@ impl<'a> Parser<'a> {
                 let hit = idx.map(|i| {
                     self.book
                         .sst
-                        .get(i as usize, &mut self.sst_cache, &self.cancel)
+                        .get(i as usize, &mut self.sst_cache, || given_up(self.sheet))
                 });
                 match hit {
                     Some(Lookup::Id(id)) => {
@@ -2212,7 +2216,7 @@ impl<'a> Parser<'a> {
 
     fn commit(&mut self) -> PResult {
         // Cancelled, or the book and every handle to this sheet were dropped.
-        if self.cancel.is_cancelled() || Arc::strong_count(self.sheet) == 1 {
+        if given_up(self.sheet) {
             return Err(CoreError::Cancelled.into());
         }
         let n = self.staged.len() as u64;

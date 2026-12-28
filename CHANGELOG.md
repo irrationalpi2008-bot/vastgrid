@@ -217,6 +217,8 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- Closing an XLSX with many texts while they are still being read stops the reading at once. It went
+  on to the end of the file, using a processor core and memory and keeping the file open.
 - The cells of a Ctrl+Shift+Enter array could be changed one by one while the file (or a file just
   saved) was still being read, and cutting or copying the array then pasted it as a dynamic array.
 - Save As XLSX of a CSV writes its numbers as numbers. They were written as text, so in Excel `SUM`
