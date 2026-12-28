@@ -780,7 +780,7 @@ impl Document {
         };
         let c_lo = keys.iter().map(|k| k.0 .1).min().unwrap_or(at.col);
         let c_hi = keys.iter().map(|k| k.0 .1).max().unwrap_or(at.col);
-        crate::arrays::guard(&data, self.array_scan(), &rows, c_lo..=c_hi)?;
+        crate::arrays::guard(&data, &rows, c_lo..=c_hi)?;
         let mut appended = data.overlay.appended;
         if let Some(&last) = rows.last() {
             if keys.iter().any(|(_, v)| *v != Value::Empty) {
