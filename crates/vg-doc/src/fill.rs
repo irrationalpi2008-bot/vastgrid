@@ -312,7 +312,7 @@ impl Document {
             )
         };
         // Excel: "You can't change part of an array."
-        crate::arrays::guard(&data, self.array_scan(), &wrows, written.c0..=written.c1)?;
+        crate::arrays::guard(&data, &wrows, written.c0..=written.c1)?;
         let styles = self.shared.style_sheet();
         let sys = self.shared.date_system();
         let mut kinds = FxHashMap::default();

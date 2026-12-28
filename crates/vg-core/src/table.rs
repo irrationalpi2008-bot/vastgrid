@@ -130,6 +130,11 @@ pub trait TableSource: Send + Sync {
     fn array_formula(&self, _row: Row, _col: Col) -> Option<ArrayFormula> {
         None
     }
+    /// Every array formula of the source, in no particular order. While the source is still
+    /// loading, those of the cells it already shows. Cheap: called for every edit. XLSX only.
+    fn array_formulas(&self) -> Vec<ArrayFormula> {
+        Vec::new()
+    }
     /// Visits every cell that stores a formula (row-major), with its formula text without
     /// the leading '='. Sources that cannot enumerate cheaply return `None` (callers then fall
     /// back to probing `formula`). Cancellable; returns `Some(Err(Cancelled))` when cancelled.
@@ -717,6 +722,7 @@ mod tests {
     fn defaults_report_no_arrays_and_no_formula_enumeration() {
         let t = MemTable::from_rows(None, vec![vec![crate::Value::Empty]]);
         assert_eq!(t.array_formula(0, 0), None);
+        assert!(t.array_formulas().is_empty());
         let mut called = false;
         let r = t.for_each_formula(&Cancel::new(), &mut |_, _, _| called = true);
         assert!(r.is_none());

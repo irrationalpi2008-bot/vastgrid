@@ -217,6 +217,8 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   formula the engine cannot read, still names are never renumbered.
 
 ### Fixed
+- The cells of a Ctrl+Shift+Enter array could be changed one by one while the file (or a file just
+  saved) was still being read, and cutting or copying the array then pasted it as a dynamic array.
 - Save As XLSX of a CSV writes its numbers as numbers. They were written as text, so in Excel `SUM`
   over them was 0, and charts of the reopened document dropped to zero. Every cell the grid reads as a
   number is now a numeric cell with a number format that shows it as the CSV wrote it (thousands
