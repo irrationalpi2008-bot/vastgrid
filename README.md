@@ -161,8 +161,9 @@ external-workbook references (`[1]Sheet1!A1`) calculate from the values cached i
 refreshed only on request (Data > Edit Links); `GETPIVOTDATA`, `WEBSERVICE`,
 `IMAGE` and the `CUBE*` functions are not supported. Saving an opened XLSX as XLSX carries over
 how sheets look and print (frozen panes, zoom, gridlines, tab colour, row heights, page setup,
-margins, headers and footers without their pictures, manual page breaks; the app itself does not show
-them), cell comments (legacy notes with their VML drawing, and threaded comments with their persons
+margins, headers and footers without their pictures, manual page breaks), hidden and grouped rows and
+columns and a sheet's AutoFilter (the app itself does not apply any of these: it shows hidden rows and
+columns), cell comments (legacy notes with their VML drawing, and threaded comments with their persons
 part), conditional formatting (with the `dxf` styles it uses), data validation, hyperlinks, defined
 names and Excel tables. On a sheet where rows or columns were inserted or deleted, comments (and
 the threads and their fallback notes) move with their cells, the areas of conditional formats and

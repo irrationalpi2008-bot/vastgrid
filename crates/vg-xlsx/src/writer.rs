@@ -4,6 +4,7 @@
 //! strings go to a temp file (deduplicated by exact text up to a fixed memory budget) and are copied into `xl/sharedStrings.xml` at the end. Element order follows
 //! the ECMA-376 schema so Excel opens the file without a repair prompt.
 use crate::keep::{KeptParts, KeptSheet};
+use crate::lines::{self, LineFormat, Lines};
 use crate::opc::zip_err;
 use crate::shift::{restore_xlfn, strip_xlfn};
 use crate::util::{
@@ -748,11 +749,8 @@ struct Writer<'a> {
     row_styles: Vec<(Row, u32)>,
     /// Next entry of `row_styles` not written yet.
     rs_pos: usize,
-    /// Runs of rows (first, last) with a height of their own, the run and the row up to which
-    /// they are written.
-    heights: Arc<[(u32, u32, f32)]>,
-    ht_pos: usize,
-    ht_row: u32,
+    /// The rows of the part that have a height, are hidden or are grouped.
+    lines: Lines,
     done_rows: u64,
     total_rows: u64,
     /// Some cell carries `cm="1"`: `xl/metadata.xml` must be written.
@@ -885,11 +883,9 @@ impl Writer<'_> {
         b.extend_from_slice(
             format!("</sheetViews><sheetFormatPr{}/>", layout.format_attrs()).as_bytes(),
         );
-        self.heights = layout.heights().clone();
-        self.ht_pos = 0;
-        self.ht_row = 0;
+        self.lines = Lines::new(layout.rows().clone());
         // cols: per-column widths and whole-column styles. A width gets its own element (as
-        // before); columns with only a style are grouped into runs of equal style.
+        // before); columns with only a style (or hidden or grouped) go into runs of equal ones.
         let widths: Vec<Option<f32>> = self
             .widths
             .iter()
@@ -899,11 +895,21 @@ impl Writer<'_> {
             })
             .collect();
         let styled_end = self.col_styles.last().map_or(0, |r| r.1 as usize + 1);
-        let ncols = widths.len().max(styled_end).min(MAX_COLS_XLSX as usize);
-        let mut col_style = vec![0u32; ncols];
+        let lines_end = layout.cols().last().map_or(0, |r| r.hi as usize + 1);
+        let ncols = widths
+            .len()
+            .max(styled_end)
+            .max(lines_end)
+            .min(MAX_COLS_XLSX as usize);
+        let mut col_style = vec![(0u32, LineFormat::default()); ncols];
+        for r in layout.cols() {
+            for c in r.lo..=r.hi.min(MAX_COLS_XLSX - 1) {
+                col_style[c as usize].1 = r.fmt;
+            }
+        }
         for &(a, z, st) in &self.col_styles {
             for c in a..=z.min(MAX_COLS_XLSX - 1) {
-                col_style[c as usize] = st;
+                col_style[c as usize].0 = st;
             }
         }
         let width_of = |c: usize| widths.get(c).copied().flatten();
@@ -911,7 +917,7 @@ impl Writer<'_> {
         let mut c = 0usize;
         while c < ncols {
             let (w, st) = (width_of(c), col_style[c]);
-            if w.is_none() && st == 0 {
+            if w.is_none() && st == (0, LineFormat::default()) {
                 c += 1;
                 continue;
             }
@@ -932,9 +938,10 @@ impl Writer<'_> {
                 None => cols_xml.extend_from_slice(b"9.140625"),
             }
             cols_xml.push(b'"');
-            if st != 0 {
-                cols_xml.extend_from_slice(format!(" style=\"{st}\"").as_bytes());
+            if st.0 != 0 {
+                cols_xml.extend_from_slice(format!(" style=\"{}\"", st.0).as_bytes());
             }
+            lines::push_attrs(&mut cols_xml, &st.1);
             if w.is_some() {
                 cols_xml.extend_from_slice(b" customWidth=\"1\"");
             }
@@ -962,56 +969,46 @@ impl Writer<'_> {
         (self.part_no as u64 - 1) * self.cap()
     }
 
-    /// The next row with a height of its own (first part only: see [`Self::kept_for_part`]).
-    fn next_height(&self) -> Option<(u64, f32)> {
-        let &(lo, _, ht) = self.heights.get(self.ht_pos)?;
-        Some((u64::from(lo.max(self.ht_row)), ht))
-    }
-
-    /// The style and height of feed row `r`, given that of all rows before it was taken.
-    fn take_row_format(&mut self, r: u64) -> (u32, Option<f32>) {
+    /// The style and the rest of the format of feed row `r`, given that of all rows before it was
+    /// taken.
+    fn take_row_format(&mut self, r: u64) -> (u32, LineFormat) {
         let mut style = 0;
         if let Some(&(_, st)) = self.row_styles.get(self.rs_pos).filter(|s| s.0 == r) {
             self.rs_pos += 1;
             style = st;
         }
-        let ht = self.next_height().filter(|h| h.0 == r).map(|h| h.1);
-        if ht.is_some() {
-            self.ht_row = r as u32 + 1;
-            if self.heights[self.ht_pos].1 < self.ht_row {
-                self.ht_pos += 1;
-            }
-        }
-        (style, ht)
+        (style, self.lines.take(r))
     }
 
-    /// Writes the attributes for what [`Self::take_row_format`] says; whether there are any.
-    fn push_row_format(&mut self, (style, ht): (u32, Option<f32>)) -> bool {
+    /// Writes the attributes for what [`Self::take_row_format`] says; whether the row must be
+    /// written for it.
+    fn push_row_format(&mut self, (style, line): (u32, LineFormat)) -> bool {
         if style != 0 {
             self.buf.extend_from_slice(b" s=\"");
             self.buf
                 .extend_from_slice(itoa::Buffer::new().format(style).as_bytes());
             self.buf.extend_from_slice(b"\" customFormat=\"1\"");
         }
-        if let Some(ht) = ht {
-            self.buf
-                .extend_from_slice(format!(" ht=\"{ht}\" customHeight=\"1\"").as_bytes());
-        }
-        style != 0 || ht.is_some()
+        lines::push_attrs(&mut self.buf, &line);
+        style != 0 || !line.is_default()
     }
 
     /// Writes empty `<row/>` elements for the rows of this part before feed row `upto` with a
-    /// style or a height that no cell row has covered.
+    /// format that no cell row has covered.
     fn emit_formatted_rows(&mut self, upto: u64) -> Result<()> {
         let lo = self.part_lo();
         loop {
             let styled = self.row_styles.get(self.rs_pos).map(|s| s.0);
-            let high = self.next_height().map(|h| h.0);
-            let Some(r) = styled.into_iter().chain(high).min().filter(|r| *r < upto) else {
+            let Some(r) = styled
+                .into_iter()
+                .chain(self.lines.next())
+                .min()
+                .filter(|r| *r < upto)
+            else {
                 return Ok(());
             };
             let format = self.take_row_format(r);
-            if r < lo || format == (0, None) {
+            if r < lo || format == (0, LineFormat::default()) {
                 continue;
             }
             let row1 = r - lo + 1 + self.header_rows();
@@ -1147,8 +1144,12 @@ impl Writer<'_> {
         let kept = self.kept_for_part().cloned();
         self.emit_formatted_rows(self.part_lo() + self.cap())?;
         self.buf.extend_from_slice(b"</sheetData>");
+        let layout = self.layout_for_part();
+        if let Some(f) = layout.filter() {
+            f.write(&mut self.buf);
+        }
         self.write_merges();
-        // CT_Worksheet order: sheetData, ..., mergeCells, phoneticPr, conditionalFormatting,
+        // CT_Worksheet order: sheetData, ..., autoFilter, ..., mergeCells, phoneticPr, conditionalFormatting,
         // dataValidations, hyperlinks, printOptions, pageMargins, pageSetup, headerFooter, ...,
         // drawing, legacyDrawing, ..., tableParts, extLst.
         if let Some(cf) = kept.as_ref().and_then(|k| k.cond_formats.as_ref()) {
@@ -1172,7 +1173,7 @@ impl Writer<'_> {
             self.write_validations(&k.validations);
             self.write_hyperlinks(&k.hyperlinks, &mut next_rid);
         }
-        self.layout_for_part().write_page(&mut self.buf);
+        layout.write_page(&mut self.buf);
         // Charts: the drawing is built now, so a sheet only points at one that will exist.
         // Written for the first part of a sheet, header row or not: the caller placed them.
         let charts = match (self.part_no, self.keep) {
@@ -1829,9 +1830,7 @@ fn write_inner(
         col_styles: Vec::new(),
         row_styles: Vec::new(),
         rs_pos: 0,
-        heights: Arc::default(),
-        ht_pos: 0,
-        ht_row: 0,
+        lines: Lines::default(),
         done_rows: 0,
         total_rows,
         uses_dynamic: false,

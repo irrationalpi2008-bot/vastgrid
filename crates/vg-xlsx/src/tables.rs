@@ -17,8 +17,8 @@ use crate::util::{decode_text, decode_x_escapes, push_ooxml_text, push_xml_attr}
 use quick_xml::events::{BytesStart, Event};
 use std::io::Read;
 use vg_core::{
-    CellRange, FilterColumn, ListColumn, ListDxfs, ListObject, ListStyle, Result, SheetId,
-    SortCondition, SortState,
+    CellRange, FilterColumn, ListColumn, ListDxfs, ListFilter, ListObject, ListStyle, Result,
+    SheetId, SortCondition, SortState,
 };
 
 /// The attributes of `e` except `skip`, unescaped, in file order. Namespace declarations and
@@ -399,6 +399,233 @@ fn push_formula(out: &mut Vec<u8>, f: &str, table: &str) {
     push_ooxml_text(out, &file_structured(&f, Some(table)));
 }
 
+/// `<autoFilter>` over `f`, of which a sort sorts the rows `sorted`.
+fn push_auto_filter(b: &mut Vec<u8>, f: CellRange, sorted: (u64, u64), settings: &ListFilter) {
+    b.extend_from_slice(b"<autoFilter ref=\"");
+    push_range(b, f);
+    b.push(b'"');
+    let n = f.cols();
+    let cols: Vec<&FilterColumn> = settings.columns.iter().filter(|c| c.col < n).collect();
+    let sort = settings
+        .sort
+        .as_ref()
+        .filter(|s| !s.conditions.is_empty() && s.conditions.iter().all(|c| c.col < n));
+    if cols.is_empty() && sort.is_none() {
+        b.extend_from_slice(b"/>");
+        return;
+    }
+    b.push(b'>');
+    for c in cols {
+        b.extend_from_slice(b"<filterColumn colId=\"");
+        b.extend_from_slice(itoa::Buffer::new().format(c.col).as_bytes());
+        b.push(b'"');
+        push_attrs(b, &c.attrs);
+        if c.xml.is_empty() {
+            b.extend_from_slice(b"/>");
+        } else {
+            b.push(b'>');
+            b.extend_from_slice(c.xml.as_bytes());
+            b.extend_from_slice(b"</filterColumn>");
+        }
+    }
+    if let Some(s) = sort {
+        let area = CellRange {
+            r0: sorted.0,
+            r1: sorted.1,
+            ..f
+        };
+        b.extend_from_slice(b"<sortState");
+        push_attrs(b, &s.attrs);
+        b.extend_from_slice(b" ref=\"");
+        push_range(b, area);
+        b.extend_from_slice(b"\">");
+        for c in &s.conditions {
+            let col = CellRange {
+                c0: f.c0 + c.col,
+                c1: f.c0 + c.col,
+                ..area
+            };
+            b.extend_from_slice(b"<sortCondition");
+            push_attrs(b, &c.attrs);
+            b.extend_from_slice(b" ref=\"");
+            push_range(b, col);
+            b.extend_from_slice(b"\"/>");
+        }
+        b.extend_from_slice(b"</sortState>");
+    }
+    b.extend_from_slice(b"</autoFilter>");
+}
+
+/// Whether all elements of a captured `<autoFilter>` are the schema's: the capture took the
+/// prefix off those of other namespaces too.
+fn only_filter_elements(raw: &[u8]) -> bool {
+    const KNOWN: [&[u8]; 13] = [
+        b"autoFilter",
+        b"filterColumn",
+        b"filters",
+        b"filter",
+        b"dateGroupItem",
+        b"top10",
+        b"customFilters",
+        b"customFilter",
+        b"dynamicFilter",
+        b"colorFilter",
+        b"iconFilter",
+        b"sortState",
+        b"sortCondition",
+    ];
+    let mut x = xml_reader(raw);
+    let mut buf = Vec::new();
+    loop {
+        match x.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) if !KNOWN.contains(&e.local_name().as_ref()) => {
+                return false
+            }
+            Ok(Event::Eof) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        buf.clear();
+    }
+}
+
+/// The AutoFilter of a sheet itself (that of a table belongs to the table).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SheetFilter {
+    /// The row of the filter buttons and those below it that are filtered.
+    pub range: CellRange,
+    pub settings: ListFilter,
+}
+
+/// Where lines are now, as [`crate::AxisRemap::rows`] says.
+type Span<'a> = &'a dyn Fn(u32, u32) -> Option<(u32, u32)>;
+
+impl SheetFilter {
+    /// The place an element `<autoFilter>` is at.
+    pub fn place(e: &BytesStart) -> Option<CellRange> {
+        attr(e, b"ref").as_deref().and_then(parse_range)
+    }
+
+    /// How many columns it filters by (the settings of others only hide their buttons).
+    pub fn criteria(&self) -> usize {
+        let columns = &self.settings.columns;
+        columns.iter().filter(|c| !c.xml.is_empty()).count()
+    }
+
+    /// Reads the element `<autoFilter>` that a [`crate::keep::RawCapture`] took. `Err`: it cannot
+    /// be kept, with the place it is at if that can be read.
+    pub fn read(raw: &[u8]) -> std::result::Result<SheetFilter, Option<CellRange>> {
+        let mut x = xml_reader(raw);
+        let mut buf = Vec::new();
+        let mut range = None;
+        let mut settings = ListFilter::default();
+        loop {
+            let ev = x.read_event_into(&mut buf).map_err(|_| range)?;
+            let start = matches!(ev, Event::Start(_));
+            match ev {
+                Event::Start(ref e) | Event::Empty(ref e) => match e.local_name().as_ref() {
+                    b"autoFilter" => {
+                        range = SheetFilter::place(e);
+                        if range.is_none() {
+                            return Err(None);
+                        }
+                    }
+                    b"filterColumn" => {
+                        let col = attr(e, b"colId").and_then(|v| v.trim().parse::<u32>().ok());
+                        let xml = if start {
+                            capture_children(&mut x, None).map_err(|_| range)?
+                        } else {
+                            Some(String::new())
+                        };
+                        let (Some(col), Some(xml), Some(r)) = (col, xml, range) else {
+                            return Err(range);
+                        };
+                        let attrs = attrs_except(e, &["colId"]);
+                        // One that says nothing had what it says in an extension.
+                        if col >= r.cols() || (xml.trim().is_empty() && attrs.is_empty()) {
+                            return Err(range);
+                        }
+                        settings.columns.push(FilterColumn { col, attrs, xml });
+                    }
+                    b"sortState" => {
+                        settings.sort = Some(SortState {
+                            attrs: attrs_except(e, &["ref"]),
+                            conditions: Vec::new(),
+                        })
+                    }
+                    b"sortCondition" => {
+                        let r = attr(e, b"ref").as_deref().and_then(parse_range);
+                        if let (Some(s), Some(r), Some(all)) = (&mut settings.sort, r, range) {
+                            s.conditions.push(SortCondition {
+                                // (Past the last column when it is before the first.)
+                                col: r.c0.checked_sub(all.c0).unwrap_or(u32::MAX),
+                                attrs: attrs_except(e, &["ref"]),
+                            });
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        let range = range.ok_or(None)?;
+        if !only_filter_elements(raw) {
+            return Err(Some(range));
+        }
+        // How the rows were sorted once changes nothing that is seen: no reason to give up.
+        settings.sort = settings.sort.filter(|s| {
+            !s.conditions.is_empty() && s.conditions.iter().all(|c| c.col < range.cols())
+        });
+        Ok(SheetFilter { range, settings })
+    }
+
+    /// The filter after rows and columns moved. `None`: the row of its buttons or all of its
+    /// columns are gone. Settings of a deleted column go with it.
+    pub fn remap(self, row: Span<'_>, col: Span<'_>) -> Option<SheetFilter> {
+        let r = self.range;
+        let (r0, _) = row(r.r0 as u32, r.r0 as u32)?;
+        let (_, r1) = row(r.r0 as u32, r.r1 as u32)?;
+        let (c0, c1) = col(r.c0, r.c1)?;
+        let c1 = c1.min(vg_core::MAX_COLS_XLSX - 1);
+        let r1 = r1.min(vg_core::MAX_ROWS_XLSX as u32 - 1);
+        let place = |i: u32| col(r.c0 + i, r.c0 + i).map(|s| s.0 - c0);
+        let mut settings = self.settings;
+        settings.columns.retain_mut(|f| match place(f.col) {
+            Some(i) => {
+                f.col = i;
+                true
+            }
+            None => false,
+        });
+        settings.sort = settings.sort.and_then(|mut s| {
+            for c in &mut s.conditions {
+                c.col = place(c.col)?;
+            }
+            Some(s)
+        });
+        Some(SheetFilter {
+            range: CellRange {
+                r0: u64::from(r0),
+                c0,
+                r1: u64::from(r1),
+                c1,
+            },
+            settings,
+        })
+    }
+
+    pub fn write(&self, b: &mut Vec<u8>) {
+        let r = self.range;
+        push_auto_filter(b, r, ((r.r0 + 1).min(r.r1), r.r1), &self.settings);
+    }
+
+    pub fn size(&self) -> usize {
+        self.settings.columns.iter().map(|c| c.xml.len() + 64).sum()
+    }
+}
+
 /// The XML of table part number `id` for `t` (whose column names are final).
 ///
 /// `dxf_count` is how many `<dxf>` formats the output's styles part has: the table's `dxfId`
@@ -440,62 +667,9 @@ pub(crate) fn table_xml(t: &ListObject, id: usize, dxf_count: usize) -> Vec<u8> 
     if t.auto_filter && t.header_rows > 0 {
         let mut f = t.range;
         f.r1 -= t.totals_rows as u64;
-        b.extend_from_slice(b"<autoFilter ref=\"");
-        push_range(&mut b, f);
-        b.push(b'"');
-        let n = t.columns.len() as u32;
-        let cols: Vec<&FilterColumn> = t.filter.columns.iter().filter(|c| c.col < n).collect();
-        let sort = t
-            .filter
-            .sort
-            .as_ref()
-            .filter(|s| !s.conditions.is_empty() && s.conditions.iter().all(|c| c.col < n));
-        if cols.is_empty() && sort.is_none() {
-            b.extend_from_slice(b"/>");
-        } else {
-            b.push(b'>');
-            for c in cols {
-                b.extend_from_slice(b"<filterColumn colId=\"");
-                b.extend_from_slice(itoa::Buffer::new().format(c.col).as_bytes());
-                b.push(b'"');
-                push_attrs(&mut b, &c.attrs);
-                if c.xml.is_empty() {
-                    b.extend_from_slice(b"/>");
-                } else {
-                    b.push(b'>');
-                    b.extend_from_slice(c.xml.as_bytes());
-                    b.extend_from_slice(b"</filterColumn>");
-                }
-            }
-            if let Some(s) = sort {
-                // The sorted area: the data rows (the header and totals row stay out).
-                let (first, last) = t.data_rows().unwrap_or((f.r0, f.r1));
-                let area = CellRange {
-                    r0: first,
-                    r1: last,
-                    ..f
-                };
-                b.extend_from_slice(b"<sortState");
-                push_attrs(&mut b, &s.attrs);
-                b.extend_from_slice(b" ref=\"");
-                push_range(&mut b, area);
-                b.extend_from_slice(b"\">");
-                for c in &s.conditions {
-                    let col = CellRange {
-                        c0: f.c0 + c.col,
-                        c1: f.c0 + c.col,
-                        ..area
-                    };
-                    b.extend_from_slice(b"<sortCondition");
-                    push_attrs(&mut b, &c.attrs);
-                    b.extend_from_slice(b" ref=\"");
-                    push_range(&mut b, col);
-                    b.extend_from_slice(b"\"/>");
-                }
-                b.extend_from_slice(b"</sortState>");
-            }
-            b.extend_from_slice(b"</autoFilter>");
-        }
+        // The sorted area: the data rows (the header and totals row stay out).
+        let sorted = t.data_rows().unwrap_or((f.r0, f.r1));
+        push_auto_filter(&mut b, f, sorted, &t.filter);
     }
     b.extend_from_slice(b"<tableColumns count=\"");
     b.extend_from_slice(itoa::Buffer::new().format(t.columns.len()).as_bytes());

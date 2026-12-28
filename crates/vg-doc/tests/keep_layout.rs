@@ -221,8 +221,8 @@ fn an_exported_view_keeps_what_is_not_about_single_rows() {
     wait_job(&mut doc, id);
     let lost = doc.dropped_on_save_as(SaveScope::CurrentView);
     assert!(
-        lost.iter()
-            .any(|l| l.starts_with("row heights and page breaks between rows on A")),
+        lost.iter().any(|l| l
+            .starts_with("row heights, hidden and grouped rows and page breaks between rows on A")),
         "{lost:?}"
     );
     let b = dir.path().join("b.xlsx");
@@ -279,10 +279,7 @@ fn only_valid_settings_are_kept() {
     let mut doc = open(&a);
     assert_eq!(
         doc.dropped_on_save(),
-        [
-            "hidden rows on A",
-            "a page header or footer (longer than Excel allows) on A"
-        ]
+        ["a page header or footer (longer than Excel allows) on A"]
     );
     doc.set_cell(S0, 0, 0, "1").unwrap();
     let b = dir.path().join("b.xlsx");
@@ -290,10 +287,221 @@ fn only_valid_settings_are_kept() {
     let x = sheet(&b, 1);
     for want in [
         r#"<sheetPr><tabColor theme="4"/></sheetPr>"#,
-        r#"<sheetViews><sheetView tabSelected="1" rightToLeft="1" workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/>"#,
+        r#"<sheetViews><sheetView tabSelected="1" rightToLeft="1" workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15" zeroHeight="1"/>"#,
         r#"<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/><pageSetup paperWidth="100mm" copies="2"/><headerFooter><oddHeader>&amp;L&amp;&amp;G</oddHeader></headerFooter><rowBreaks count="1" manualBreakCount="1"><brk id="9" min="5" max="5" man="1"/></rowBreaks></worksheet>"#,
     ] {
         assert!(x.contains(want), "{want} in {x}");
     }
     assert_eq!(heights(&x), "4:7");
+}
+
+const GROUPS: &str = r#"<sheetPr filterMode="1"><outlinePr summaryBelow="0"/></sheetPr><sheetFormatPr defaultRowHeight="15" outlineLevelRow="2" outlineLevelCol="1"/><cols><col min="2" max="2" width="20" hidden="1" outlineLevel="1" customWidth="1"/><col min="3" max="3" width="9.140625" collapsed="1"/><col min="6" max="16384" width="9.140625" hidden="1"/></cols>"#;
+const FILTERED: &str = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row><row r="2" hidden="1"><c r="A2"><v>2</v></c></row><row r="3" hidden="1"><c r="A3"><v>3</v></c></row><row r="4"><c r="A4"><v>4</v></c></row><row r="7" hidden="1" outlineLevel="2"/><row r="8" ht="30" customHeight="1" hidden="1" outlineLevel="2"/><row r="9" outlineLevel="1" collapsed="1"/>"#;
+const FILTER: &str = r#"<autoFilter ref="A1:B4"><filterColumn colId="0"><filters><filter val="4"/></filters></filterColumn><sortState ref="A2:B4"><sortCondition descending="1" ref="B2:B4"/></sortState></autoFilter>"#;
+
+/// Every row and column with `attr`, as `2 3`; a run of columns as `6-16384`.
+fn with_attr(xml: &str, tag: &str, attr: &str) -> String {
+    let get = |t: &str, a: &str| {
+        let i = t.find(&format!(" {a}=\""))? + a.len() + 3;
+        t[i..].split('"').next().map(str::to_string)
+    };
+    xml.split(&format!("<{tag} "))
+        .skip(1)
+        .map(|t| format!(" {}", t.split('>').next().unwrap()))
+        .filter(|t| get(t, attr).is_some())
+        .filter_map(|t| match get(&t, "r") {
+            Some(r) => Some(r),
+            None => {
+                let (a, b) = (get(&t, "min")?, get(&t, "max")?);
+                Some(if a == b { a } else { format!("{a}-{b}") })
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn filtered(dir: &Path) -> Document {
+    let a = dir.join("a.xlsx");
+    write_book(&a, GROUPS, FILTERED, FILTER);
+    open(&a)
+}
+
+#[test]
+fn a_save_keeps_hidden_and_grouped_lines_and_the_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = filtered(dir.path());
+    assert!(
+        doc.dropped_on_save().is_empty(),
+        "{:?}",
+        doc.dropped_on_save()
+    );
+    doc.set_cell(S0, 0, 0, "7").unwrap();
+    let b = dir.path().join("b.xlsx");
+    save(&mut doc, &b, SaveScope::WholeSheet);
+    let x = sheet(&b, 1);
+    let rows = FILTERED.replacen("<v>1</v>", "<v>7</v>", 1);
+    assert!(x.contains(&rows), "{x}");
+    assert!(
+        x.contains(&format!("</sheetData>{FILTER}<pageMargins")),
+        "{x}"
+    );
+    for part in [
+        r#"<sheetPr filterMode="1"><outlinePr summaryBelow="0"/></sheetPr>"#,
+        r#"<sheetFormatPr defaultRowHeight="15" outlineLevelRow="2" outlineLevelCol="1"/>"#,
+        r#"<col min="2" max="2" width="20" hidden="1" outlineLevel="1" customWidth="1"/>"#,
+        r#"<col min="3" max="3" width="9.140625" collapsed="1"/>"#,
+        r#"<col min="6" max="16384" width="9.140625" hidden="1"/></cols>"#,
+    ] {
+        assert!(x.contains(part), "{part} in {x}");
+    }
+}
+
+#[test]
+fn hidden_lines_and_the_filter_follow_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = dir.path().join("b.xlsx");
+    let check = |edit: fn(&mut Document), rows: &str, cols: &str, filter: &str, lost: &[&str]| {
+        let mut doc = filtered(dir.path());
+        edit(&mut doc);
+        assert_eq!(doc.dropped_on_save(), lost);
+        save(&mut doc, &b, SaveScope::WholeSheet);
+        let x = sheet(&b, 1);
+        assert_eq!(with_attr(&x, "row", "hidden"), rows, "{x}");
+        assert_eq!(with_attr(&x, "col", "hidden"), cols, "{x}");
+        let got = x
+            .split_once("<autoFilter")
+            .map_or("", |f| f.1.split("</autoFilter>").next().unwrap());
+        assert_eq!(got.split("<pageMargins").next().unwrap(), filter, "{x}");
+        assert_eq!(x.contains("filterMode"), filter.contains("filterColumn"));
+        // What was written is read the same.
+        assert!(open(&b).dropped_on_save().is_empty());
+    };
+    let set = r#"><filterColumn colId="0"><filters><filter val="4"/></filters></filterColumn>"#;
+    // Rows inserted among hidden ones can be seen: they are for something to be typed in.
+    check(
+        |d| {
+            d.insert_rows(S0, 2, 1).unwrap();
+            d.insert_rows(S0, 8, 1).unwrap();
+            d.insert_cols(S0, 6, 1).unwrap();
+        },
+        "2 4 8 10",
+        "2 6 8-16384",
+        &format!(
+            r#" ref="A1:B5"{set}<sortState ref="A2:B5"><sortCondition descending="1" ref="B2:B5"/></sortState>"#
+        ),
+        &[],
+    );
+    // Before the filter; the column it sorted by.
+    check(
+        |d| {
+            d.insert_rows(S0, 0, 2).unwrap();
+            d.delete_cols(S0, 1, 1).unwrap();
+            d.insert_cols(S0, 0, 1).unwrap();
+        },
+        "4 5 9 10",
+        "6-16384",
+        &format!(r#" ref="B3:B6"{set}"#),
+        &["the sort settings of the autofilter on A (a column it was sorted by was deleted)"],
+    );
+    // The column it filters by: nothing would say why its rows are hidden.
+    check(
+        |d| d.delete_cols(S0, 0, 1).unwrap(),
+        "7 8",
+        "1 5-16383",
+        r#" ref="A1:A4"><sortState ref="A2:A4"><sortCondition descending="1" ref="A2:A4"/></sortState>"#,
+        &["what the autofilter is set to on A (a column it filters by was deleted; all of its rows are shown)"],
+    );
+    // The row of its buttons.
+    check(
+        |d| d.delete_rows(S0, 0, 1).unwrap(),
+        "6 7",
+        "2 6-16384",
+        "",
+        &["the autofilter on A (the row of its buttons or its columns were deleted)"],
+    );
+}
+
+/// A sheet that hides the rows its file does not have: those it has stay in sight.
+#[test]
+fn a_sheet_that_hides_unused_rows_shows_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.xlsx");
+    write_book(
+        &a,
+        r#"<sheetFormatPr defaultRowHeight="15" zeroHeight="1"/>"#,
+        r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="2"/><row r="3" hidden="1"/><row r="4"/>"#,
+        "",
+    );
+    let mut doc = open(&a);
+    assert!(doc.dropped_on_save().is_empty());
+    doc.insert_rows(S0, 1, 1).unwrap();
+    doc.set_cell(S0, 9, 0, "5").unwrap();
+    let b = dir.path().join("b.xlsx");
+    save(&mut doc, &b, SaveScope::WholeSheet);
+    let x = sheet(&b, 1);
+    assert!(x.contains(r#"<sheetFormatPr defaultRowHeight="15" zeroHeight="1"/>"#));
+    assert_eq!(with_attr(&x, "row", "r"), "1 2 3 4 5 10", "{x}");
+    assert_eq!(with_attr(&x, "row", "hidden"), "4");
+}
+
+/// Settings that only hide a button hide no rows: a deleted one is no reason to show them.
+#[test]
+fn a_filter_outlives_columns_it_does_not_filter_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.xlsx");
+    let set = r#"<filterColumn colId="0"><filters><filter val="4"/></filters></filterColumn>"#;
+    let button = r#"<filterColumn colId="2" hiddenButton="1"/>"#;
+    let sort = r#"<sortState ref="A2:C4"><sortCondition ref="B2:B4"/></sortState>"#;
+    let filter = format!(r#"<autoFilter ref="A1:C4">{set}{button}{sort}</autoFilter>"#);
+    write_book(&a, GROUPS, FILTERED, &filter);
+    let b = dir.path().join("b.xlsx");
+    let mut doc = open(&a);
+    doc.delete_cols(S0, 1, 2).unwrap();
+    assert_eq!(
+        doc.dropped_on_save(),
+        ["the sort settings of the autofilter on A (a column it was sorted by was deleted)"]
+    );
+    save(&mut doc, &b, SaveScope::WholeSheet);
+    let x = sheet(&b, 1);
+    assert!(x.contains(&format!(r#"<autoFilter ref="A1:A4">{set}</autoFilter>"#)));
+    assert_eq!(with_attr(&x, "row", "hidden"), "2 3 7 8");
+    // The other way round: the button stays hidden, the rows do not.
+    let mut doc = open(&a);
+    doc.delete_cols(S0, 0, 1).unwrap();
+    save(&mut doc, &b, SaveScope::WholeSheet);
+    let x = sheet(&b, 1);
+    assert!(x.contains(r#"<autoFilter ref="A1:B4"><filterColumn colId="1" hiddenButton="1"/>"#));
+    assert_eq!(with_attr(&x, "row", "hidden"), "7 8");
+    assert!(!x.contains("filterMode"));
+}
+
+/// A filter that cannot be written back does not leave its rows hidden.
+#[test]
+fn rows_of_a_filter_that_is_lost_are_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.xlsx");
+    let b = dir.path().join("b.xlsx");
+    let too_long = format!(
+        r#"<filterColumn colId="0"><filters>{}</filters></filterColumn>"#,
+        r#"<filter val="one of very many values"/>"#.repeat(120_000)
+    );
+    for column in [
+        // What it filters by is in an extension, or in another namespace.
+        r#"<filterColumn colId="0"><extLst><ext uri="{x}"/></extLst></filterColumn>"#,
+        r#"<filterColumn colId="0"><mc:AlternateContent xmlns:mc="u:mc"><mc:Choice Requires="x14"/></mc:AlternateContent></filterColumn>"#,
+        r#"<filterColumn colId="7"><filters><filter val="4"/></filters></filterColumn>"#,
+        r#"<filterColumn colId="0"><filters><filter val="4"/></filters>"#,
+        &too_long,
+    ] {
+        let filter = format!(r#"<autoFilter ref="A1:B4">{column}</autoFilter>"#);
+        write_book(&a, GROUPS, FILTERED, &filter);
+        let mut doc = open(&a);
+        let column = &column[..column.len().min(200)];
+        assert_eq!(doc.dropped_on_save(), ["autofilter on A"], "{column}");
+        doc.set_cell(S0, 0, 0, "7").unwrap();
+        save(&mut doc, &b, SaveScope::WholeSheet);
+        let x = sheet(&b, 1);
+        assert_eq!(with_attr(&x, "row", "hidden"), "7 8", "{column}");
+        assert!(!x.contains("autoFilter") && !x.contains("filterMode"));
+    }
 }

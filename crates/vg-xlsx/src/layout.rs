@@ -1,15 +1,17 @@
 //! How a sheet is shown and printed: frozen panes, zoom and the other view settings, tab colour,
-//! row heights, page setup, margins, headers and footers and page breaks. vg-doc does not use
-//! any of it; it is carried from the opened file to the saved one (see [`crate::KeptSheet`]) and
+//! row heights, hidden and grouped rows and columns, the sheet's own AutoFilter, page setup,
+//! margins, headers and footers and page breaks. vg-doc does not use any of it; it is carried from the opened file to the saved one (see [`crate::KeptSheet`]) and
 //! follows inserted and deleted rows and columns.
 //!
 //! Only the attributes listed here are kept, and only with values the schema allows: Excel
 //! refuses ("repairs") a file with others, so what is written does not depend on the file
 //! having been a valid one.
 use crate::keep::AxisRemap;
+use crate::lines::{self, LineFormat, Run};
+use crate::tables::SheetFilter;
 use quick_xml::events::BytesStart;
 use std::sync::Arc;
-use vg_core::{MAX_COLS_XLSX, MAX_ROWS_XLSX};
+use vg_core::{CellRange, MAX_COLS_XLSX, MAX_ROWS_XLSX};
 
 /// The tallest row, in points.
 const MAX_ROW_HEIGHT: f64 = 409.5;
@@ -40,6 +42,12 @@ const TAB_COLOR: Spec = &[
     ("rgb", Argb),
     ("theme", ANY),
     ("tint", Num(-1.0, 1.0)),
+];
+const OUTLINE_PR: Spec = &[
+    ("applyStyles", Bool),
+    ("summaryBelow", Bool),
+    ("summaryRight", Bool),
+    ("showOutlineSymbols", Bool),
 ];
 const PAGE_PR: Spec = &[("autoPageBreaks", Bool), ("fitToPage", Bool)];
 const VIEW: Spec = &[
@@ -174,6 +182,11 @@ fn value(e: &BytesStart<'_>, name: &str) -> Option<String> {
         .map(|v| v.into_owned())
 }
 
+/// Whether an attribute is there and true.
+fn flag(v: Option<String>) -> bool {
+    v.is_some_and(|v| matches!(v.trim(), "1" | "true"))
+}
+
 /// The attributes `spec` of `e` as they are written: ` name="value"` each.
 fn attrs(e: &BytesStart<'_>, spec: Spec) -> String {
     let mut out = String::new();
@@ -199,13 +212,18 @@ struct Frozen {
 #[derive(Clone, Debug, Default)]
 pub struct KeptLayout {
     tab_color: String,
+    outline_pr: String,
     page_pr: String,
     view: String,
     frozen: Option<Frozen>,
     split: String,
     format: String,
-    /// Runs of rows (first, last) of a height of their own, in points, in order.
-    heights: Arc<[(u32, u32, f32)]>,
+    /// The rows the file does not have are hidden (`zeroHeight`).
+    zero_height: bool,
+    /// The rows and the columns with a format of their own, in order.
+    rows: Arc<[Run]>,
+    cols: Arc<[Run]>,
+    filter: Option<SheetFilter>,
     print_options: String,
     margins: String,
     page_setup: String,
@@ -222,7 +240,8 @@ pub struct KeptLayout {
 #[derive(Default)]
 pub(crate) struct LayoutReader {
     out: KeptLayout,
-    heights: Vec<(u32, u32, f32)>,
+    row_runs: Vec<Run>,
+    col_runs: Vec<Run>,
     /// Inside `<customSheetViews>`, whose settings have the same names, or `<rowBreaks>`
     /// (`<colBreaks>`: false).
     custom: bool,
@@ -231,6 +250,24 @@ pub(crate) struct LayoutReader {
 }
 
 impl LayoutReader {
+    /// Whether an element met now is the sheet's own, not one of a saved view of it.
+    pub fn is_own(&self) -> bool {
+        !self.custom
+    }
+
+    /// The sheet's AutoFilter; `Err`: one that cannot be kept, with the place it is at. The rows
+    /// it hides are shown then: there would be no filter to show them with.
+    pub fn filter(&mut self, f: Result<SheetFilter, Option<CellRange>>) {
+        match f {
+            Ok(f) => self.out.filter = Some(f),
+            Err(Some(r)) => {
+                let (lo, hi) = (r.r0 as u32, r.r1 as u32);
+                self.row_runs = lines::show(&self.row_runs, lo, hi, self.out.zero_height);
+            }
+            Err(None) => {}
+        }
+    }
+
     /// An element of the worksheet outside its extensions. The index of the header or footer
     /// when it is one: its text is for [`Self::header`].
     pub fn start(&mut self, e: &BytesStart<'_>, empty: bool) -> Option<usize> {
@@ -245,6 +282,7 @@ impl LayoutReader {
         let o = &mut self.out;
         match name {
             b"tabColor" => o.tab_color = attrs(e, TAB_COLOR),
+            b"outlinePr" => o.outline_pr = attrs(e, OUTLINE_PR),
             b"pageSetUpPr" => o.page_pr = attrs(e, PAGE_PR),
             b"sheetView" => {
                 self.views += 1;
@@ -276,7 +314,10 @@ impl LayoutReader {
                     f.cols = n("xSplit", MAX_COLS_XLSX);
                 }
             }
-            b"sheetFormatPr" => o.format = attrs(e, FORMAT),
+            b"sheetFormatPr" => {
+                o.format = attrs(e, FORMAT);
+                o.zero_height = flag(value(e, "zeroHeight"));
+            }
             b"printOptions" => o.print_options = attrs(e, PRINT_OPTIONS),
             b"pageMargins" => {
                 o.margins = attrs(e, MARGINS);
@@ -291,7 +332,7 @@ impl LayoutReader {
             b"colBreaks" => self.rows = false,
             b"brk" => {
                 let n = |name| value(e, name).and_then(|v| v.trim().parse::<u32>().ok());
-                let manual = value(e, "man").is_some_and(|v| Bool.read(&v) == Some("1".into()));
+                let manual = flag(value(e, "man"));
                 let (list, max, over) = if self.rows {
                     (&mut o.row_breaks, MAX_ROWS_XLSX as u32, MAX_COLS_XLSX)
                 } else {
@@ -347,25 +388,45 @@ impl LayoutReader {
         fits
     }
 
-    /// Row `row` has a height the user gave it.
-    pub fn height(&mut self, row: u32, ht: &[u8]) {
-        let Some(ht) = std::str::from_utf8(ht)
-            .ok()
-            .and_then(|v| number(v, 0.0, MAX_ROW_HEIGHT))
-        else {
+    /// What the attributes of the element of a row say. `ht`: the height the user gave it.
+    pub fn row(&mut self, row: u32, ht: Option<&[u8]>, fmt: LineFormat) {
+        if self.row_runs.last().is_some_and(|l| row <= l.hi) {
             return;
+        }
+        let ht = ht
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| number(v, 0.0, MAX_ROW_HEIGHT));
+        // No height at all is another way to hide a row.
+        let hidden = fmt.hidden || ht == Some(0.0);
+        let fmt = LineFormat {
+            ht: ht.map(|h| h as f32).filter(|h| *h > 0.0),
+            hidden,
+            listed: self.out.zero_height && !hidden,
+            ..fmt
         };
-        let ht = ht as f32;
-        match self.heights.last_mut() {
-            Some(l) if row <= l.1 => {}
-            Some(l) if row == l.1 + 1 && ht == l.2 => l.1 = row,
-            _ => self.heights.push((row, row, ht)),
+        lines::push(&mut self.row_runs, row, row, fmt);
+    }
+
+    /// The same for the columns `lo..=hi`.
+    pub fn cols(&mut self, lo: u32, hi: u32, fmt: LineFormat) {
+        if !fmt.is_default() && self.col_runs.len() < MAX_COLS_XLSX as usize {
+            self.col_runs.push(Run { lo, hi, fmt });
         }
     }
 
     pub fn finish(self) -> KeptLayout {
         let mut out = self.out;
-        out.heights = Arc::from(self.heights);
+        out.rows = Arc::from(self.row_runs);
+        let mut cols = self.col_runs;
+        cols.sort_by_key(|r| r.lo);
+        let mut own: Vec<Run> = Vec::new();
+        let mut from = 0;
+        for c in cols {
+            // Those that overlap are not valid: the first counts.
+            lines::push(&mut own, c.lo.max(from), c.hi, c.fmt);
+            from = from.max(c.hi + 1);
+        }
+        out.cols = Arc::from(own);
         out.frozen = out.frozen.filter(|f| {
             f.rows + f.cols > 0
                 && f.row + f.rows < MAX_ROWS_XLSX as u32
@@ -419,21 +480,46 @@ fn move_breaks(
 }
 
 impl KeptLayout {
-    pub(crate) fn heights(&self) -> &Arc<[(u32, u32, f32)]> {
-        &self.heights
+    pub(crate) fn rows(&self) -> &Arc<[Run]> {
+        &self.rows
     }
 
-    pub(crate) fn heights_size(&self) -> usize {
-        std::mem::size_of_val(&*self.heights)
+    pub(crate) fn cols(&self) -> &[Run] {
+        &self.cols
     }
 
-    pub(crate) fn drop_heights(&mut self) {
-        self.heights = Arc::default();
+    pub(crate) fn filter(&self) -> Option<&SheetFilter> {
+        self.filter.as_ref()
     }
 
-    /// Whether single rows have settings: a height, or a page break before them.
+    /// How many columns the sheet's own AutoFilter filters by; `None`: it has no filter.
+    pub fn filtered_columns(&self) -> Option<usize> {
+        self.filter.as_ref().map(SheetFilter::criteria)
+    }
+
+    /// Whether the sheet's own AutoFilter says how its rows were sorted.
+    pub fn filter_sorts(&self) -> bool {
+        self.filter
+            .as_ref()
+            .is_some_and(|f| f.settings.sort.is_some())
+    }
+
+    /// The memory taken by what grows with the sheet.
+    pub(crate) fn size(&self) -> usize {
+        std::mem::size_of_val(&*self.rows) + self.filter.as_ref().map_or(0, SheetFilter::size)
+    }
+
+    /// Leaves out what is about single rows, and the filter that hides some.
+    pub(crate) fn drop_rows(&mut self) {
+        self.rows = Arc::default();
+        self.zero_height = false;
+        self.filter = None;
+    }
+
+    /// Whether single rows have settings (a height, a page break before them, hidden, in a
+    /// group), or the sheet hides those it does not have.
     pub fn has_row_settings(&self) -> bool {
-        !self.heights.is_empty() || !self.row_breaks.is_empty()
+        self.zero_height || !self.rows.is_empty() || !self.row_breaks.is_empty()
     }
 
     /// For a further worksheet of a sheet that does not fit in one: its rows are others, so what
@@ -449,13 +535,13 @@ impl KeptLayout {
 
     /// The rows are written in the order of a view: what is about single rows goes.
     pub(crate) fn reorder_rows(&mut self) {
-        self.drop_heights();
+        self.drop_rows();
         self.row_breaks.clear();
         self.reordered = true;
     }
 
-    /// Moves what is about rows and columns. Rows inserted among rows of one height get it, and
-    /// those inserted above or among the frozen rows are frozen too.
+    /// Moves what is about rows and columns. Those inserted among rows of one height or in a group
+    /// are like them, but never hidden; those above or among the frozen rows are frozen too.
     pub(crate) fn remap(&mut self, m: &dyn AxisRemap, rows: u32, cols: u32) {
         let row = |lo, hi| m.rows(lo, hi).filter(|s| s.0 < rows);
         let col = |lo, hi| m.cols(lo, hi).filter(|s| s.0 < cols);
@@ -466,12 +552,28 @@ impl KeptLayout {
             (f.col, f.cols) = moved_frozen(f.col, f.cols, cols, &col);
         }
         self.frozen = self.frozen.filter(|f| f.rows + f.cols > 0);
-        if !self.heights.is_empty() {
-            self.heights = self
-                .heights
-                .iter()
-                .filter_map(|&(lo, hi, ht)| row(lo, hi).map(|s| (s.0, s.1.min(rows - 1), ht)))
-                .collect();
+        let zero = self.zero_height;
+        if !self.rows.is_empty() {
+            let now = |lo, hi, f: &mut dyn FnMut(u32, u32)| m.row_pieces(lo, hi, f);
+            self.rows = lines::remap(&self.rows, rows, zero, &now).into();
+        }
+        if !self.cols.is_empty() {
+            let now = |lo, hi, f: &mut dyn FnMut(u32, u32)| m.col_pieces(lo, hi, f);
+            self.cols = lines::remap(&self.cols, cols, false, &now).into();
+        }
+        if let Some(f) = self.filter.take() {
+            let area = f.range;
+            let n = f.criteria();
+            self.filter = f.remap(&row, &col);
+            // Without all of what hid them, rows would stay hidden for no reason to be seen.
+            if self.filtered_columns().unwrap_or(0) < n {
+                if let Some(f) = &mut self.filter {
+                    f.settings.columns.retain(|c| c.xml.is_empty());
+                }
+                if let Some((lo, hi)) = row(area.r0 as u32, area.r1 as u32) {
+                    self.rows = lines::show(&self.rows, lo, hi, zero).into();
+                }
+            }
         }
         if !self.reordered {
             move_breaks(&mut self.row_breaks, rows, &row);
@@ -488,9 +590,17 @@ impl KeptLayout {
                 format!("<{name}{attrs}/>")
             }
         };
-        let s = tag("tabColor", &self.tab_color) + &tag("pageSetUpPr", &self.page_pr);
+        let s = tag("tabColor", &self.tab_color)
+            + &tag("outlinePr", &self.outline_pr)
+            + &tag("pageSetUpPr", &self.page_pr);
+        let filtered = match self.filtered_columns() {
+            Some(1..) => " filterMode=\"1\"",
+            _ => "",
+        };
         if !s.is_empty() {
-            b.extend_from_slice(format!("<sheetPr>{s}</sheetPr>").as_bytes());
+            b.extend_from_slice(format!("<sheetPr{filtered}>{s}</sheetPr>").as_bytes());
+        } else if !filtered.is_empty() {
+            b.extend_from_slice(format!("<sheetPr{filtered}/>").as_bytes());
         }
     }
 
@@ -536,11 +646,20 @@ impl KeptLayout {
 
     /// The attributes of `<sheetFormatPr>`.
     pub(crate) fn format_attrs(&self) -> String {
-        if self.format.contains(" defaultRowHeight=") {
-            self.format.clone()
-        } else {
-            format!("{} defaultRowHeight=\"15\"", self.format)
+        let mut s = self.format.clone();
+        if !s.contains(" defaultRowHeight=") {
+            s.push_str(" defaultRowHeight=\"15\"");
         }
+        if self.zero_height {
+            s.push_str(" zeroHeight=\"1\"");
+        }
+        for (name, runs) in [("Row", &self.rows), ("Col", &self.cols)] {
+            match lines::max_level(runs) {
+                0 => {}
+                n => s.push_str(&format!(" outlineLevel{name}=\"{n}\"")),
+            }
+        }
+        s
     }
 
     /// From `<printOptions>` to `<colBreaks>`: what follows the hyperlinks.

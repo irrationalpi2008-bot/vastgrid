@@ -136,13 +136,14 @@ fn dropped_fixture() {
         "1 chart",
         "1 pivot table",
         "comments on Report",
-        "autofilter on Report",
         "sheet protection on Report",
-        "hidden columns on Report",
     ] {
         assert!(d.iter().any(|f| f == want), "missing {want:?} in {d:?}");
     }
-    // Merged cells and conditional formatting are carried over by the writer.
+    // Merged cells, hidden columns and the filter are carried over by the writer.
+    assert!(!d
+        .iter()
+        .any(|f| f.starts_with("hidden") || f.starts_with("autofilter")));
     assert!(!d.iter().any(|f| f.starts_with("merged cells")), "{d:?}");
     // Conditional formatting is carried over by the writer, so it is not reported as lost.
     assert!(!d.iter().any(|f| f.starts_with("conditional formatting")));

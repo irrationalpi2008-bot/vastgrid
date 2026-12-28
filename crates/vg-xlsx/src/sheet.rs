@@ -7,12 +7,14 @@ use crate::keep::{
     parse_validation, Capture, KeptHyperlink, KeptValidation, RawCapture, CF_STOP, DV_STOP,
     MAX_CF_BYTES, MAX_DV_BYTES, MAX_LINK_BYTES,
 };
+use crate::lines::{LineFormat, MAX_LEVEL};
 use crate::opc::{xml_err, Package};
 use crate::reader::BookShared;
 use crate::scan::{Kind, Pipe, ScanError, Scanner};
 use crate::shift::{shared_formula_shift, strip_xlfn};
 use crate::sst::Lookup;
 use crate::store::{unkey, Cell, FormulaRef, SheetData, StringPool, CHUNK, EMPTY};
+use crate::tables::SheetFilter;
 use crate::util::{decode_text, parse_cell_ref, utf16_len};
 use parking_lot::{Condvar, Mutex, RwLock};
 use quick_xml::events::{BytesCData, BytesStart, BytesText, Event};
@@ -734,6 +736,22 @@ enum Cap {
     Header(usize),
 }
 
+/// Most bytes of the settings of a sheet's AutoFilter that are kept.
+const MAX_FILTER_BYTES: usize = 4 << 20;
+
+/// Reads an attribute of a `<row>` or `<col>` that hides or groups it.
+fn line_attr(f: &mut LineFormat, key: &[u8], value: &[u8]) {
+    let on = matches!(value, b"1" | b"true");
+    match key {
+        b"hidden" => f.hidden = on,
+        b"collapsed" => f.collapsed = on,
+        b"outlineLevel" => {
+            f.level = attr_u32(value).map_or(0, |l| l.min(u32::from(MAX_LEVEL)) as u8)
+        }
+        _ => {}
+    }
+}
+
 enum FStage {
     Own(Box<str>),
     Master(u32, Box<str>),
@@ -816,6 +834,10 @@ struct Parser<'a> {
     cf_cap: Option<RawCapture>,
     /// Capture of the `<dataValidation>` element being read.
     dv_cap: Option<RawCapture>,
+    /// The `<autoFilter>` being captured.
+    filter_cap: Option<RawCapture>,
+    /// The place that is at.
+    filter_at: Option<CellRange>,
     /// Capture of the extended (x14) conditional formats or validations being read.
     ext_cap: Option<crate::x14::ExtCapture>,
     /// Namespaces in scope in the worksheet, its extension list and the extension being read.
@@ -983,6 +1005,8 @@ impl<'a> Parser<'a> {
             ext_depth: 0,
             cf_cap: None,
             dv_cap: None,
+            filter_cap: None,
+            filter_at: None,
             ext_cap: None,
             root_ns: Vec::new(),
             ext_list_ns: Vec::new(),
@@ -1172,6 +1196,9 @@ impl<'a> Parser<'a> {
         if self.dv_cap.is_some() && self.dv_event(&ev) != Capture::Abort {
             return Ok(());
         }
+        if self.filter_cap.is_some() && self.filter_event(&ev) != Capture::Abort {
+            return Ok(());
+        }
         if self.ext_cap.is_some() && self.ext_event(&ev) != Capture::Abort {
             return Ok(());
         }
@@ -1179,6 +1206,13 @@ impl<'a> Parser<'a> {
             if self.ext_start(e) {
                 self.ext_cap = Some(crate::x14::ExtCapture::new(&self.ext_ns));
                 self.ext_event(&ev);
+                return Ok(());
+            }
+            if self.ext_depth == 0 && e.local_name().as_ref() == b"autoFilter" && self.view.is_own()
+            {
+                self.filter_cap = Some(RawCapture::new(MAX_FILTER_BYTES, DV_STOP));
+                self.filter_at = SheetFilter::place(e);
+                self.filter_event(&ev);
                 return Ok(());
             }
             if self.ext_depth == 0 && e.local_name().as_ref() == b"dataValidation" {
@@ -1458,6 +1492,7 @@ impl<'a> Parser<'a> {
             b"col" => {
                 let (mut min, mut max, mut style) = (None, None, 0);
                 let (mut width, mut custom) = (None::<f32>, false);
+                let mut fmt = LineFormat::default();
                 for a in e.attributes().with_checks(false).flatten() {
                     match a.key.local_name().as_ref() {
                         b"min" => min = attr_u32(&a.value),
@@ -1470,13 +1505,12 @@ impl<'a> Parser<'a> {
                         }
                         b"customWidth" => custom = matches!(a.value.as_ref(), b"1" | b"true"),
                         b"style" => style = attr_u32(&a.value).unwrap_or(0),
-                        b"hidden" if matches!(a.value.as_ref(), b"1" | b"true") => {
-                            self.feature("hidden columns")
-                        }
-                        b"outlineLevel" if a.value.as_ref() != b"0" => {
-                            self.feature("row/column grouping")
-                        }
-                        _ => {}
+                        k => line_attr(&mut fmt, k, &a.value),
+                    }
+                }
+                if let (Some(min @ 1..=MAX_COLS_XLSX), Some(max)) = (min, max) {
+                    if min <= max {
+                        self.view.cols(min - 1, max.min(MAX_COLS_XLSX) - 1, fmt);
                     }
                 }
                 if let (Some(min), Some(max), Some(w), true) = (min, max, width, custom) {
@@ -1559,19 +1593,10 @@ impl<'a> Parser<'a> {
                 self.feature("data validation (extended rules)")
             }
             b"hyperlink" if self.ext_depth == 0 => self.read_hyperlink(e),
-            b"autoFilter" => self.feature("autofilter"),
             b"sheetProtection" | b"protectedRanges" => self.feature("sheet protection"),
             b"sparklineGroups" => self.feature("sparklines"),
             // Excel tables are read from their parts and written back (`crate::tables`).
-            name if self.ext_depth == 0 && !self.in_cell => {
-                if name == b"sheetFormatPr"
-                    && e.attributes().with_checks(false).flatten().any(|a| {
-                        a.key.as_ref() == b"zeroHeight"
-                            && matches!(a.value.as_ref(), b"1" | b"true")
-                    })
-                {
-                    self.feature("hidden rows");
-                }
+            _ if self.ext_depth == 0 && !self.in_cell => {
                 if let Some(i) = self.view.start(e, empty) {
                     self.header.clear();
                     self.cap = Cap::Header(i);
@@ -1662,6 +1687,28 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => self.feature(self.ext_kind),
+        }
+        res
+    }
+
+    /// Feeds one event to the running `<autoFilter>` capture; stores it when done.
+    fn filter_event(&mut self, ev: &Event<'_>) -> Capture {
+        let Some(cap) = self.filter_cap.as_mut() else {
+            return Capture::Abort;
+        };
+        let res = cap.feed(ev);
+        if res != Capture::More {
+            let raw = self.filter_cap.take().map(|c| c.out).unwrap_or_default();
+            let f = SheetFilter::read(&raw);
+            // Nothing is left of one that is too long, and one cut short may lack a setting.
+            let f = f
+                .ok()
+                .filter(|_| res == Capture::Done)
+                .ok_or(self.filter_at);
+            if f.is_err() {
+                self.feature("autofilter");
+            }
+            self.view.filter(f);
         }
         res
     }
@@ -1779,6 +1826,7 @@ impl<'a> Parser<'a> {
         let mut row = None;
         let (mut rstyle, mut custom) = (0, false);
         let (mut ht, mut custom_ht) = (None, false);
+        let mut fmt = LineFormat::default();
         for a in e.attributes().with_checks(false).flatten() {
             match a.key.local_name().as_ref() {
                 b"r" => row = attr_u32(&a.value),
@@ -1786,11 +1834,7 @@ impl<'a> Parser<'a> {
                 b"customFormat" => custom = matches!(a.value.as_ref(), b"1" | b"true"),
                 b"ht" => ht = Some(a.value),
                 b"customHeight" => custom_ht = matches!(a.value.as_ref(), b"1" | b"true"),
-                b"hidden" if matches!(a.value.as_ref(), b"1" | b"true") => {
-                    self.feature("hidden rows")
-                }
-                b"outlineLevel" if a.value.as_ref() != b"0" => self.feature("row/column grouping"),
-                _ => {}
+                k => line_attr(&mut fmt, k, &a.value),
             }
         }
         // A malformed `r` (row 0, garbage) or a row past the grid skips the row's unreferenced
@@ -1805,9 +1849,7 @@ impl<'a> Parser<'a> {
                 self.cur_row = r;
                 self.next_row = r + 1;
                 self.skip_row = false;
-                if let Some(ht) = ht.filter(|_| custom_ht) {
-                    self.view.height(r, &ht);
-                }
+                self.view.row(r, ht.as_deref().filter(|_| custom_ht), fmt);
                 if custom && rstyle != 0 && self.row_styles.len() < MAX_ROWS_XLSX as usize {
                     let st = self.book.styles.map(rstyle);
                     if st != 0 {

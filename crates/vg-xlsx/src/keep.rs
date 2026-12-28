@@ -159,6 +159,14 @@ pub struct KeptSheet {
 }
 
 impl KeptSheet {
+    /// Whether something on the sheet names one of the workbook's differential formats.
+    pub(crate) fn uses_dxfs(&self) -> bool {
+        let filter = self.layout.filter();
+        self.cond_formats.is_some()
+            || self.pivots.iter().any(|p| p.uses_dxfs())
+            || filter.is_some_and(|f| f.settings.uses_dxfs())
+    }
+
     /// Makes the two halves of extended data bars agree: an extended rule that only completes a
     /// plain one goes when no plain rule names it (true is returned then), and a plain rule that
     /// names a missing one becomes an ordinary data bar.
@@ -331,6 +339,19 @@ pub trait AxisRemap {
     fn rows(&self, lo: u32, hi: u32) -> Option<(u32, u32)>;
     /// The same for columns.
     fn cols(&self, lo: u32, hi: u32) -> Option<(u32, u32)>;
+    /// Calls `f` with where the rows of `lo..=hi` that are left are now, in order: once or more
+    /// for each stretch that stayed together, without the rows inserted between them.
+    fn row_pieces(&self, lo: u32, hi: u32, f: &mut dyn FnMut(u32, u32)) {
+        for (a, b) in (lo..=hi).filter_map(|i| self.rows(i, i)) {
+            f(a, b);
+        }
+    }
+    /// The same for columns.
+    fn col_pieces(&self, lo: u32, hi: u32, f: &mut dyn FnMut(u32, u32)) {
+        for (a, b) in (lo..=hi).filter_map(|i| self.cols(i, i)) {
+            f(a, b);
+        }
+    }
     /// A formula of the sheet (file dialect, no leading `=`) with its references moved the same
     /// way. The formula is written for a cell `(d_row, d_col)` away from the one it was
     /// anchored at (its relative references shift by that first, then follow the edit); this is
@@ -698,9 +719,7 @@ impl KeptParts {
 
     /// Whether a sheet has conditional formats or a pivot table that use [`Self::dxfs`].
     pub(crate) fn uses_dxfs(&self) -> bool {
-        self.sheets
-            .iter()
-            .any(|s| s.cond_formats.is_some() || s.pivots.iter().any(|p| p.uses_dxfs()))
+        self.sheets.iter().any(KeptSheet::uses_dxfs)
     }
 }
 

@@ -67,6 +67,7 @@ mod datefmt;
 mod external;
 mod keep;
 mod layout;
+mod lines;
 mod opc;
 mod pivot;
 mod pivot_carry;
