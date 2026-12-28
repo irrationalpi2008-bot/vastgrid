@@ -148,7 +148,7 @@ What works today on `main`:
   up to it. Merged cells
   are not shown while a sort or filter is active. Limits: the bundled font has no bold face, so
   bold is drawn by overstriking; font names other than monospace families draw in the app font;
-  row heights are not saved to files; merged cells are not copied by paste; theme and indexed
+  row heights cannot be set by hand, and those of a file are kept but not shown; merged cells are not copied by paste; theme and indexed
   colours of files you open are not mapped and diagonal borders are dropped.
 - Excel number formats (sections, conditions, colours, dates and times, fractions, scientific,
   elapsed time) and Excel's 1900 date system including its leap-year quirk.
@@ -160,7 +160,9 @@ unchanged);
 external-workbook references (`[1]Sheet1!A1`) calculate from the values cached in the file and are
 refreshed only on request (Data > Edit Links); `GETPIVOTDATA`, `WEBSERVICE`,
 `IMAGE` and the `CUBE*` functions are not supported. Saving an opened XLSX as XLSX carries over
-cell comments (legacy notes with their VML drawing, and threaded comments with their persons
+how sheets look and print (frozen panes, zoom, gridlines, tab colour, row heights, page setup,
+margins, headers and footers without their pictures, manual page breaks; the app itself does not show
+them), cell comments (legacy notes with their VML drawing, and threaded comments with their persons
 part), conditional formatting (with the `dxf` styles it uses), data validation, hyperlinks, defined
 names and Excel tables. On a sheet where rows or columns were inserted or deleted, comments (and
 the threads and their fallback notes) move with their cells, the areas of conditional formats and

@@ -322,6 +322,7 @@ impl XlsxSheet {
             links: std::mem::take(&mut k.links),
             link_rids: std::mem::take(&mut k.link_rids),
             link_lost: k.link_lost,
+            layout: k.layout.clone(),
         }
     }
 
@@ -729,6 +730,8 @@ enum Cap {
     V,
     F,
     IsT,
+    /// A page header or footer (which one).
+    Header(usize),
 }
 
 enum FStage {
@@ -828,6 +831,9 @@ struct Parser<'a> {
     dv_bytes: usize,
     link_bytes: usize,
     keep: SheetKeep,
+    view: crate::layout::LayoutReader,
+    /// Text of the page header or footer being read.
+    header: Vec<u8>,
     /// Conditional formats captured so far (becomes `keep.cond_formats` when the sheet ends).
     cf_bytes: Vec<u8>,
     /// Last row (1-based) of the `<dimension>` element, for the budget-stop estimate.
@@ -866,6 +872,8 @@ pub(crate) struct SheetKeep {
     pub link_rids: Vec<Option<String>>,
     /// Some hyperlinks were too large to keep or could not be read.
     pub link_lost: bool,
+    /// How the sheet is shown and printed.
+    pub layout: crate::KeptLayout,
 }
 
 /// `A1:B3` or `A1` -> (first row, first col, last row, last col), 0-based.
@@ -985,6 +993,8 @@ impl<'a> Parser<'a> {
             dv_bytes: 0,
             link_bytes: 0,
             keep: SheetKeep::default(),
+            view: Default::default(),
+            header: Vec::new(),
             cf_bytes: Vec::new(),
             dim_rows: None,
             batch_bytes: 0,
@@ -1202,6 +1212,13 @@ impl<'a> Parser<'a> {
                         }
                     }
                     b"rPh" => self.rph = self.rph.saturating_sub(1),
+                    name if matches!(self.cap, Cap::Header(_)) => {
+                        if let Cap::Header(i) = std::mem::replace(&mut self.cap, Cap::None) {
+                            self.view.header(i, &self.header);
+                        }
+                        self.view.end(name);
+                    }
+                    b"customSheetViews" => self.view.end(ln.as_ref()),
                     b"extLst" => self.ext_depth = self.ext_depth.saturating_sub(1),
                     b"c" => self.end_cell()?,
                     b"row" => self.end_row()?,
@@ -1373,6 +1390,7 @@ impl<'a> Parser<'a> {
         *self.sheet.features.lock() = std::mem::take(&mut self.features);
         let cf = std::mem::take(&mut self.cf_bytes);
         let mut keep = std::mem::take(&mut self.keep);
+        keep.layout = std::mem::take(&mut self.view).finish();
         if !cf.is_empty() && !keep.cf_overflow {
             keep.cond_formats = Some(Arc::from(cf));
         }
@@ -1389,6 +1407,7 @@ impl<'a> Parser<'a> {
                 }
                 &mut self.is
             }
+            Cap::Header(_) => &mut self.header,
             Cap::None => return,
         };
         if dst.len() + t.len() > MAX_TEXT_BYTES {
@@ -1542,6 +1561,20 @@ impl<'a> Parser<'a> {
             b"sheetProtection" | b"protectedRanges" => self.feature("sheet protection"),
             b"sparklineGroups" => self.feature("sparklines"),
             // Excel tables are read from their parts and written back (`crate::tables`).
+            name if self.ext_depth == 0 && !self.in_cell => {
+                if name == b"sheetFormatPr"
+                    && e.attributes().with_checks(false).flatten().any(|a| {
+                        a.key.as_ref() == b"zeroHeight"
+                            && matches!(a.value.as_ref(), b"1" | b"true")
+                    })
+                {
+                    self.feature("hidden rows");
+                }
+                if let Some(i) = self.view.start(e, empty) {
+                    self.header.clear();
+                    self.cap = Cap::Header(i);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1743,11 +1776,14 @@ impl<'a> Parser<'a> {
     fn begin_row(&mut self, e: &BytesStart<'_>) -> PResult {
         let mut row = None;
         let (mut rstyle, mut custom) = (0, false);
+        let (mut ht, mut custom_ht) = (None, false);
         for a in e.attributes().with_checks(false).flatten() {
             match a.key.local_name().as_ref() {
                 b"r" => row = attr_u32(&a.value),
                 b"s" => rstyle = attr_u32(&a.value).unwrap_or(0),
                 b"customFormat" => custom = matches!(a.value.as_ref(), b"1" | b"true"),
+                b"ht" => ht = Some(a.value),
+                b"customHeight" => custom_ht = matches!(a.value.as_ref(), b"1" | b"true"),
                 b"hidden" if matches!(a.value.as_ref(), b"1" | b"true") => {
                     self.feature("hidden rows")
                 }
@@ -1767,6 +1803,9 @@ impl<'a> Parser<'a> {
                 self.cur_row = r;
                 self.next_row = r + 1;
                 self.skip_row = false;
+                if let Some(ht) = ht.filter(|_| custom_ht) {
+                    self.view.height(r, &ht);
+                }
                 if custom && rstyle != 0 && self.row_styles.len() < MAX_ROWS_XLSX as usize {
                     let st = self.book.styles.map(rstyle);
                     if st != 0 {
