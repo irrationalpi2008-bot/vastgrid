@@ -34,7 +34,12 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   panes, zoom, gridlines and the other view settings, tab colours, row heights set by hand, the default
   row height and column width, page setup, margins, print options, headers and footers (without their
   pictures) and manual page breaks. They follow inserted and deleted rows and columns and duplicated
-  sheets. The app does not show them yet. Rows a file hides by default are listed before saving.
+  sheets. The app does not show them yet.
+- Hidden rows and columns, groups of rows and columns and a sheet's own AutoFilter (its criteria and
+  sort settings too) are kept when an opened XLSX is saved; they were dropped, with a warning. The app
+  still shows the hidden rows and columns. Rows and columns inserted among hidden ones are not hidden.
+  When a column the filter uses is deleted, or a filter cannot be kept, its rows are shown and the save
+  warning says so. A table filter by colour no longer loses the colours it refers to.
 - Duplicate Sheet, in the sheet tabs' and the Format menu: a copy named `Name (2)` next to the sheet,
   with its cells, formats, sort and filter, tables, charts, pivots, comments, conditional formats,
   validations and hyperlinks, as one undo step. The cells are shared until either sheet is edited, so

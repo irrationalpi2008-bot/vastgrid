@@ -96,7 +96,7 @@ arrays and `LET`/`LAMBDA`, formula pivots with `GROUPBY` and `PIVOTBY` (totals, 
 filtering, `PERCENTOF`), defined names, Excel tables and structured references, a warning before
 an XLSX save drops unsupported content (comments, threaded comments, conditional formatting,
 data validation and hyperlinks are kept and follow inserted or deleted rows and columns; so are frozen
-panes, zoom, tab colours, row heights, page setup, headers and footers and page breaks, and the
+panes, zoom, tab colours, row heights, hidden and grouped rows and columns, a sheet's AutoFilter, page setup, headers and footers and page breaks, and the
 extended rules of newer Excel versions (data bars with borders and axes, custom icon sets, rules and
 lists that read another sheet), and formulas of formats and validations follow edits on every sheet
 they name; a rule whose cells are deleted is removed and counted in the save warning; exporting a

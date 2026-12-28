@@ -694,9 +694,9 @@ impl XlsxBook {
                 ..KeptSheet::default()
             };
             k.layout = info.layout;
-            if !cx.admit(k.layout.heights_size() as u64) {
-                k.layout.drop_heights();
-                extra_lost[i].push("row heights");
+            if !cx.admit(k.layout.size() as u64) {
+                k.layout.drop_rows();
+                extra_lost[i].push("row heights, hidden rows, row groups and the autofilter");
             }
             if loaded && !info.cf_overflow {
                 if let Some(cf) = info.cond_formats.filter(|c| !c.is_empty()) {
@@ -788,9 +788,7 @@ impl XlsxBook {
             .fetch_add(cx.charged, std::sync::atomic::Ordering::AcqRel);
         // The `<dxf>` styles are kept for the conditional formats, tables and pivot tables that
         // use them.
-        let uses_dxfs = sheets
-            .iter()
-            .any(|s| s.cond_formats.is_some() || s.pivots.iter().any(|p| p.uses_dxfs()))
+        let uses_dxfs = sheets.iter().any(KeptSheet::uses_dxfs)
             || self.list_objects.iter().any(ListObject::uses_dxfs);
         let dxfs = if uses_dxfs {
             Arc::new(self.shared.styles.dxfs.clone())

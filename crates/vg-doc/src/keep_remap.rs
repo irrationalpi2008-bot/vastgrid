@@ -248,11 +248,30 @@ impl BookRemap {
                 "conditional formatting rules",
                 why,
             );
+            let of = |k: &KeptParts| k.sheets[i].layout.filtered_columns();
+            match (of(kept), of(left)) {
+                (Some(_), None) if view => lost(1, 0, "the autofilter", "", why),
+                (Some(_), None) => {
+                    let why = "the row of its buttons or its columns were deleted";
+                    lost(1, 0, "the autofilter", "", why)
+                }
+                (Some(a), Some(b)) if b < a => {
+                    let why = "a column it filters by was deleted; all of its rows are shown";
+                    lost(1, 0, "what the autofilter is set to", "", why)
+                }
+                (Some(_), Some(_)) => {
+                    let sorts = |k: &KeptParts| k.sheets[i].layout.filter_sorts();
+                    let gone = usize::from(sorts(kept) && !sorts(left));
+                    let why = "a column it was sorted by was deleted";
+                    lost(gone, 0, "the sort settings of the autofilter", "", why)
+                }
+                _ => {}
+            }
             if view {
                 let links = kept.sheets[i].hyperlinks.len();
                 lost(links, 0, "hyperlinks", "", why);
                 let rows = kept.sheets[i].layout.has_row_settings();
-                let what = "row heights and page breaks between rows";
+                let what = "row heights, hidden and grouped rows and page breaks between rows";
                 lost(usize::from(rows), 0, what, "", why);
             }
         }

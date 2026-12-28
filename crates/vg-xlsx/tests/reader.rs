@@ -302,7 +302,7 @@ fn iso_dates_in_1904_workbook() {
 
 #[test]
 fn dropped_features_are_reported() {
-    let after = r#"<mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells><conditionalFormatting sqref="A1"><cfRule type="cellIs" priority="1" operator="greaterThan"><formula>1</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" sqref="A2"><formula1>"a,b"</formula1></dataValidation></dataValidations><drawing r:id="rId1"/>"#;
+    let after = r#"<sheetProtection sheet="1"/><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells><conditionalFormatting sqref="A1"><cfRule type="cellIs" priority="1" operator="greaterThan"><formula>1</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" sqref="A2"><formula1>"a,b"</formula1></dataValidation></dataValidations><drawing r:id="rId1"/>"#;
     let mut book = Book::new()
         .sheet(
             "Data",
@@ -381,11 +381,13 @@ fn dropped_features_are_reported() {
         "1 external link",
         "query table 'Q' on Data",
         "comments on Data",
-        "hidden rows on Data",
+        "sheet protection on Data",
     ] {
         assert!(d.iter().any(|f| f == want), "missing {want:?} in {d:?}");
     }
     assert!(!d.iter().any(|f| f.ends_with("on Clean")), "{d:?}");
+    // Hidden rows are carried over by the writer.
+    assert!(!d.iter().any(|f| f.starts_with("hidden")), "{d:?}");
     // Merged cells and conditional formatting are carried over by the writer.
     assert!(!d.iter().any(|f| f.starts_with("merged cells")), "{d:?}");
     // Conditional formatting is carried over by the writer, so it is not reported as lost.
@@ -676,9 +678,12 @@ fn rows_xml(from: u32, to: u32) -> String {
 
 #[test]
 fn failed_load_is_incomplete_and_keeps_parsed_rows() {
-    // Rows 1..=3000 parse (row 2 is hidden); then the XML breaks (unterminated comment).
-    let data = rows_xml(1, 3000).replacen(r#"<row r="2">"#, r#"<row r="2" hidden="1">"#, 1)
-        + "<!-- unterminated";
+    // Rows 1..=3000 parse (row 2 has a data table); then the XML breaks (unterminated comment).
+    let data = rows_xml(1, 3000).replacen(
+        r#"<row r="2">"#,
+        r#"<row r="2"><c r="B2"><f t="dataTable" ref="B2:B3" r1="A1"/><v>1</v></c>"#,
+        1,
+    ) + "<!-- unterminated";
     let b = open(Book::new().sheet("S", sheet_xml(&data, "")).build()).unwrap();
     let t = b.sheet_table(0);
     let r = t.wait_loaded();
@@ -701,7 +706,7 @@ fn failed_load_is_incomplete_and_keeps_parsed_rows() {
     );
     // Features seen before the failure are still reported.
     assert!(
-        dropped.contains(&"hidden rows on S".to_string()),
+        dropped.contains(&"data tables (what-if analysis) on S".to_string()),
         "{dropped:?}"
     );
 }

@@ -408,6 +408,14 @@ impl ListFilter {
         self.columns.is_empty() && self.sort.is_none()
     }
 
+    /// Whether a setting names one of the workbook's differential formats (a filter or sort by
+    /// colour).
+    pub fn uses_dxfs(&self) -> bool {
+        let sorts = self.sort.iter().flat_map(|s| &s.conditions);
+        self.columns.iter().any(|c| c.xml.contains("dxfId="))
+            || sorts.flat_map(|c| &c.attrs).any(|(k, _)| k == "dxfId")
+    }
+
     /// Follows the deletion of the table columns `first..=last` (`names` are their names,
     /// for the report): settings of those columns are dropped, later columns shift left.
     pub fn delete_columns(&mut self, first: u32, last: u32, names: &[String]) {
@@ -502,6 +510,7 @@ impl ListObject {
     /// Whether the table or one of its columns refers to a `<dxf>` format.
     pub fn uses_dxfs(&self) -> bool {
         !self.dxfs.is_empty()
+            || self.filter.uses_dxfs()
             || self
                 .columns
                 .iter()
@@ -683,6 +692,26 @@ pub trait SheetFeed: Send + Sync {
 mod tests {
     use super::*;
     use crate::memtable::MemTable;
+
+    #[test]
+    fn a_filter_or_sort_by_colour_uses_dxfs() {
+        let mut f = ListFilter::default();
+        assert!(!f.uses_dxfs());
+        f.sort = Some(SortState {
+            attrs: vec![],
+            conditions: vec![SortCondition {
+                col: 0,
+                attrs: vec![("dxfId".into(), "0".into())],
+            }],
+        });
+        assert!(f.uses_dxfs());
+        f.sort = None;
+        f.columns.push(FilterColumn {
+            xml: "<colorFilter dxfId=\"0\"/>".into(),
+            ..FilterColumn::default()
+        });
+        assert!(f.uses_dxfs());
+    }
 
     #[test]
     fn defaults_report_no_arrays_and_no_formula_enumeration() {
