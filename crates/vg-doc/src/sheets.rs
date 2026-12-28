@@ -319,8 +319,8 @@ impl Document {
             || self.tables.iter().any(|t| t.sheet == sheet)
             || self.xlsx.as_ref().is_some_and(|b| {
                 let origin = sh.state.read().ok().and_then(|st| st.origin);
-                b.kept_parts()
-                    .has_comments(origin.unwrap_or(sheet).0 as usize)
+                let (kept, i) = (b.kept_parts(), origin.unwrap_or(sheet).0 as usize);
+                kept.has_comments(i) || kept.object_count(i) > 0
             })
     }
 

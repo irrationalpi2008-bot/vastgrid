@@ -175,8 +175,9 @@ the same way; other worksheet extensions (sparklines, for example) and notes tha
 are not. A table keeps its
 name, range, columns, formulas, totals row, filter buttons, filter and sort state, style and column
 formatting (filter settings of a deleted column are dropped, and the save warning says so). Charts
-and pivot tables are kept and follow inserted or deleted rows and columns. Other
-drawings, images, macros, embedded objects, slicers and the like are dropped, and a
+and pivot tables are kept and follow inserted or deleted rows and columns; so are pictures and
+shapes, which the app does not show yet. Shapes whose text is linked to a cell, pictures that link
+to a place in the workbook, SmartArt, controls, macros, embedded objects, slicers and the like are dropped, and a
 warning lists each of them (per sheet where it applies) in the save confirmation before the file
 is written. Files written by vastgrid have not yet been opened in a real Excel. A sheet with more
 than 1,048,576 rows is saved as XLSX in several worksheets (`Name`, `Name (2)`, ... within Excel's
@@ -184,7 +185,7 @@ than 1,048,576 rows is saved as XLSX in several worksheets (`Name`, `Name (2)`, 
 on top when the CSV was opened with a header row); the save dialog names the split first, formulas
 on such a sheet are reported because their references cannot stay right across worksheets (so are
 formulas of other sheets that refer into it; its comments, conditional formats, validations,
-hyperlinks, tables that do not fit the first worksheet and defined names that reach past it are not
+hyperlinks, pictures, shapes, tables that do not fit the first worksheet and defined names that reach past it are not
 saved, and the dialog lists them), and a reopened file shows the parts as separate sheets (they are not rejoined); no native macOS menu bar; screen readers announce the active cell but not whole selected ranges; CJK and emoji text is drawn with fonts found on the system (colour emoji only where a colour-bitmap emoji font is installed, i.e. Linux and macOS; weak
 shaping of complex scripts).
 

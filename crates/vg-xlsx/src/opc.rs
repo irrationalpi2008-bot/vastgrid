@@ -252,6 +252,15 @@ impl Package {
         percent_decode(&k).and_then(|d| self.names.get(&d).copied())
     }
 
+    /// The name [`Self::part_names`] lists `part` under.
+    pub fn listed_name(&self, part: &str) -> Option<String> {
+        let k = norm_key(part);
+        if self.names.contains_key(&k) {
+            return Some(k);
+        }
+        percent_decode(&k).filter(|d| self.names.contains_key(d))
+    }
+
     pub fn has(&self, part: &str) -> bool {
         self.index_of(part).is_some()
     }

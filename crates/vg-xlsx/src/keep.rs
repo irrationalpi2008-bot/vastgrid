@@ -154,6 +154,9 @@ pub struct KeptSheet {
     /// their models say where they are now) and new ones. Kept by
     /// [`KeptParts::retain_sheets`] and not moved by [`KeptParts::remap_sheet`], like charts.
     pub pivots: Vec<crate::SheetPivot>,
+    /// The pictures and shapes of the sheet, at their places in the file until
+    /// [`KeptParts::remap_sheet`] moves them.
+    pub drawing: Option<crate::KeptDrawing>,
     /// How the sheet is shown and printed.
     pub layout: crate::KeptLayout,
 }
@@ -261,6 +264,7 @@ impl KeptSheet {
     pub fn remap(&mut self, m: &dyn AxisRemap, rows: u32, cols: u32) {
         self.comments = self.comments.as_ref().and_then(|c| c.remap(m, rows, cols));
         self.layout.remap(m, rows, cols);
+        self.drawing = self.drawing.take().and_then(|d| d.remap(m, rows, cols));
         self.remap_rules(m, rows, cols);
         self.hyperlinks.retain_mut(|h| {
             let new = h.range.remap(m).and_then(|r| r.clamp(rows, cols));
@@ -555,6 +559,14 @@ impl KeptParts {
             .map_or(0, |s| s.validations.len() + s.ext_validations.len())
     }
 
+    /// Number of pictures and shapes on sheet `i`.
+    pub fn object_count(&self, i: usize) -> usize {
+        self.sheets
+            .get(i)
+            .and_then(|s| s.drawing.as_ref())
+            .map_or(0, crate::KeptDrawing::count)
+    }
+
     /// Number of comments on sheet `i`.
     pub fn comment_count(&self, i: usize) -> usize {
         self.sheets
@@ -631,7 +643,7 @@ impl KeptParts {
     /// `keep(index)` is true and none of the others (use [`KeptParts::remap_sheet`] to move
     /// them instead). Validations and hyperlinks are kept for
     /// every sheet: they are structured, so [`KeptParts::remap_sheet`] can move them instead;
-    /// so are charts and the layout.
+    /// so are charts, pictures, shapes and the layout.
     pub fn retain_sheets(&self, keep: impl Fn(usize) -> bool) -> KeptParts {
         KeptParts {
             sheets: self
@@ -648,6 +660,7 @@ impl KeptParts {
                             hyperlinks: s.hyperlinks.clone(),
                             charts: s.charts.clone(),
                             pivots: s.pivots.clone(),
+                            drawing: s.drawing.clone(),
                             layout: s.layout.clone(),
                             ..KeptSheet::default()
                         }
@@ -729,6 +742,10 @@ pub(crate) const MAX_CF_BYTES: usize = 8 << 20;
 /// Most bytes of comments / VML parts kept across the whole workbook; more is dropped (and
 /// reported).
 pub(crate) const MAX_KEPT_TOTAL: u64 = 64 << 20;
+
+/// Largest image carried over, and all images (with the shapes) of a workbook together.
+pub(crate) const MAX_IMAGE: u64 = 64 << 20;
+pub(crate) const MAX_IMAGES_TOTAL: u64 = 256 << 20;
 
 /// Deepest element nesting a capture follows before it gives up.
 const MAX_CAPTURE_DEPTH: usize = 64;
