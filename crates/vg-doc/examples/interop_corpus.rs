@@ -1908,9 +1908,12 @@ fn sheets_edited(dir: &Path) -> Case {
     doc.move_sheet(SheetId(3), 1).expect("move");
     let new = doc.add_sheet(Some(SheetId(0))).expect("add");
     set(&mut doc, new.0, "A1", "='It''s new'!B2");
+    let copy = doc.duplicate_sheet(SheetId(2)).expect("duplicate");
+    set(&mut doc, copy.0, "B3", "40");
+    set(&mut doc, copy.0, "D1", "=SUM(Sales_2[Qty])+Rate");
     let mut c = case(
         "sheets_edited.xlsx",
-        &["Main", "Sheet4", "Tail", "It's new"],
+        &["Main", "Sheet4", "Tail", "It's new", "It's new (2)"],
     );
     save_doc(&mut doc, &dir.join(&c.file));
     c.cells
@@ -1931,6 +1934,22 @@ fn sheets_edited(dir: &Path) -> Case {
         .push(n("Sheet4", "A1", 3.0).formula("'It''s new'!B2"));
     c.cells.push(n("Tail", "D1", 10.0).formula("Local*2"));
     c.cells.push(n("It's new", "B3", 4.0));
+    let copy = "It's new (2)";
+    c.cells.push(n(copy, "B3", 40.0));
+    c.cells
+        .push(n(copy, "D1", 46.0).formula("SUM(Sales_2[Qty])+Rate"));
+    c.tables
+        .push(("Sales_2".into(), copy.into(), "A1:B3".into()));
+    c.names.push((
+        "Rate".into(),
+        Some(copy.into()),
+        "'It''s new (2)'!$B$2".into(),
+    ));
+    c.charts.push((
+        copy.into(),
+        "barChart".into(),
+        vec!["'It''s new (2)'!$B$2:$B$3".into()],
+    ));
     c.tables
         .push(("Sales".into(), "It's new".into(), "A1:B3".into()));
     c.names

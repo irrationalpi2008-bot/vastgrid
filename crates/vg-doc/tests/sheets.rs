@@ -1,4 +1,4 @@
-//! Adding, renaming, moving, hiding and deleting sheets: what refers to them follows, every
+//! Adding, duplicating, renaming, moving, hiding and deleting sheets: what refers to them follows, every
 //! step is undone and redone exactly, and XLSX saves hold the sheets that are left, in order.
 use std::io::{Read, Write};
 use std::path::Path;
@@ -856,4 +856,602 @@ fn a_big_sheet_costs_nothing() {
     doc.undo();
     assert!(text(&doc, S0, last, 3).contains("big!B"));
     assert_eq!(at(&mut doc), before);
+}
+
+fn sort_down(doc: &mut Document, s: SheetId) {
+    let id = doc.sort(
+        s,
+        vec![vg_core::SortKey {
+            col: 0,
+            descending: true,
+            kind: vg_core::SortKind::Auto,
+        }],
+    );
+    wait_job(doc, id);
+}
+
+#[test]
+fn a_duplicate_is_a_sheet_of_its_own() {
+    let mut doc = four();
+    doc.set_cell(S1, 1, 0, "=A1*10").unwrap();
+    doc.set_cell(S1, 2, 0, "=Sheet2!A1+Sheet1!A1").unwrap();
+    doc.set_cell(S1, 3, 0, "=SUM(Sheet1:Sheet3!A1)").unwrap();
+    doc.set_cell(S1, 4, 0, "=SHEET()").unwrap();
+    doc.set_cell(S1, 0, 2, "=A1+Sheet2!A1").unwrap();
+    let r = CellRange {
+        r0: 0,
+        c0: 2,
+        r1: 4,
+        c1: 2,
+    };
+    doc.fill_down(S1, r).unwrap();
+    doc.set_cell(S3, 1, 0, "=SUM(Sheet1:Sheet4!A1)").unwrap();
+    assert_eq!(shown(&mut doc, S3, 1, 0), "10");
+    let c = doc.duplicate_sheet(S1).unwrap();
+    assert_eq!(
+        tabs(&doc),
+        ["Sheet1", "Sheet2", "Sheet2 (2)", "Sheet3", "Sheet4"]
+    );
+    assert_eq!(doc.active_sheet(), c);
+    assert_eq!(text(&doc, c, 1, 0), "=A1*10");
+    assert_eq!(text(&doc, c, 2, 0), "='Sheet2 (2)'!A1+Sheet1!A1");
+    assert_eq!(text(&doc, c, 3, 0), "=SUM(Sheet1:Sheet3!A1)");
+    assert_eq!(text(&doc, c, 3, 2), "=A4+'Sheet2 (2)'!A4");
+    assert_eq!(text(&doc, S1, 2, 0), "=Sheet2!A1+Sheet1!A1");
+    assert_eq!(shown(&mut doc, S3, 1, 0), "12", "the span has one more");
+    assert_eq!(shown(&mut doc, S1, 4, 0), "2");
+    assert_ne!(shown(&mut doc, c, 4, 0), "2");
+
+    // Edits of one are not seen on the other.
+    doc.set_cell(c, 0, 0, "7").unwrap();
+    assert_eq!(shown(&mut doc, c, 1, 0), "70");
+    assert_eq!(shown(&mut doc, c, 2, 0), "8");
+    assert_eq!(shown(&mut doc, c, 0, 2), "14");
+    assert_eq!(shown(&mut doc, S1, 1, 0), "20");
+    assert_eq!(shown(&mut doc, S1, 0, 2), "4");
+    doc.set_cell(S1, 0, 0, "5").unwrap();
+    assert_eq!(shown(&mut doc, S1, 1, 0), "50");
+    assert_eq!(shown(&mut doc, c, 1, 0), "70");
+    doc.undo();
+    doc.undo();
+    // One step, there and back.
+    assert!(doc.undo());
+    assert_eq!(tabs(&doc), ["Sheet1", "Sheet2", "Sheet3", "Sheet4"]);
+    assert_eq!(doc.active_sheet(), S1);
+    assert_eq!(shown(&mut doc, S3, 1, 0), "10");
+    assert!(doc.redo());
+    assert_eq!(doc.active_sheet(), c);
+    assert_eq!(shown(&mut doc, c, 1, 0), "20");
+    assert_eq!(shown(&mut doc, S3, 1, 0), "12");
+    assert!(doc.redo());
+    assert_eq!(shown(&mut doc, c, 1, 0), "70");
+}
+
+#[test]
+fn names_of_duplicates() {
+    let mut doc = four();
+    let a = doc.duplicate_sheet(S0).unwrap();
+    let b = doc.duplicate_sheet(a).unwrap();
+    let c = doc.duplicate_sheet(S0).unwrap();
+    let name = |doc: &Document, s: SheetId| doc.sheets()[s.0 as usize].name.clone();
+    assert_eq!(name(&doc, a), "Sheet1 (2)");
+    assert_eq!(name(&doc, b), "Sheet1 (3)");
+    assert_eq!(name(&doc, c), "Sheet1 (4)");
+    let long = "\u{1F600}".repeat(15) + "x";
+    doc.rename_sheet(S1, &long).unwrap();
+    let d = doc.duplicate_sheet(S1).unwrap();
+    assert_eq!(name(&doc, d), "\u{1F600}".repeat(13) + " (2)");
+    for (from, to) in [
+        ("(1)", "(1) (2)"),
+        ("a (b)", "a (b) (2)"),
+        ("Q (9)", "Q (2)"),
+    ] {
+        doc.rename_sheet(S2, from).unwrap();
+        let d = doc.duplicate_sheet(S2).unwrap();
+        assert_eq!(name(&doc, d), to);
+    }
+    doc.delete_sheet(S3).unwrap();
+    assert!(doc.duplicate_sheet(S3).is_err());
+}
+
+#[test]
+fn a_duplicate_is_sorted_like_its_sheet() {
+    let mut doc = four();
+    for r in 0..5u64 {
+        doc.set_cell(S1, r, 0, &r.to_string()).unwrap();
+    }
+    sort_down(&mut doc, S1);
+    let c = doc.duplicate_sheet(S1).unwrap();
+    assert_eq!(shown(&mut doc, c, 0, 0), "4");
+    doc.clear_view(c);
+    assert_eq!(shown(&mut doc, c, 0, 0), "0");
+    assert_eq!(shown(&mut doc, S1, 0, 0), "4");
+    doc.undo();
+    doc.redo();
+    assert_eq!(shown(&mut doc, c, 0, 0), "4");
+}
+
+#[test]
+fn charts_and_pivots_are_duplicated() {
+    let mut doc = four();
+    for (r, row) in [["k", "v"], ["a", "1"], ["b", "2"]].iter().enumerate() {
+        for (c, x) in row.iter().enumerate() {
+            doc.set_cell(S1, r as u64, c as u32, x).unwrap();
+        }
+    }
+    let r = CellRange {
+        r0: 0,
+        c0: 0,
+        r1: 2,
+        c1: 1,
+    };
+    doc.insert_chart(S1, ChartKind::Column, r).unwrap();
+    let id = doc.charts()[0].id;
+    let c = doc.duplicate_sheet(S1).unwrap();
+    assert_eq!(doc.charts().len(), 2);
+    let copy = &doc.charts()[1];
+    assert_eq!((doc.charts()[0].id, doc.charts()[0].sheet), (id, S1));
+    assert_eq!(copy.sheet, c);
+    assert_ne!(copy.id, id);
+    let of = |i: usize| {
+        let mut ch = doc.charts()[i].chart.clone();
+        let mut v = Vec::new();
+        for s in ch.sources_mut() {
+            v.extend(s.range.as_ref().map(|r| r.sheet.clone()));
+        }
+        v
+    };
+    assert!(!of(1).is_empty());
+    assert!(of(0).iter().all(|s| s == "Sheet2"), "{:?}", of(0));
+    assert!(of(1).iter().all(|s| s == "Sheet2 (2)"), "{:?}", of(1));
+    doc.undo();
+    assert_eq!(doc.charts().len(), 1);
+    doc.redo();
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.xlsx");
+    save(&mut doc, &p);
+    assert_no_dangling(&p);
+    // Now of the file, both.
+    settle(&mut doc);
+    let (a, b) = (doc.charts()[0].sheet, doc.charts()[1].sheet);
+    assert_eq!((a, b), (S1, S2));
+    let d = doc.duplicate_sheet(S1).unwrap();
+    assert_eq!(doc.charts().len(), 3);
+    let q = dir.path().join("b.xlsx");
+    save(&mut doc, &q);
+    assert_no_dangling(&q);
+    let _ = d;
+    let back = open(&q);
+    assert_eq!(tabs(&back)[1..4], ["Sheet2", "Sheet2 (3)", "Sheet2 (2)"]);
+    let on: Vec<u32> = back.charts().iter().map(|c| c.sheet.0).collect();
+    assert_eq!(on, [1, 2, 3]);
+}
+
+/// Everything on a sheet of a file is on its duplicate, and is the duplicate's own.
+#[test]
+fn a_sheet_of_a_file_is_duplicated_with_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.xlsx"), dir.path().join("b.xlsx"));
+    write_book(&a);
+    let mut doc = open(&a);
+    // Cannot be read, which would block the row edits below.
+    doc.set_cell(S0, 1, 1, "").unwrap();
+    // The table, the comment, the names.
+    let d = doc.duplicate_sheet(S1).unwrap();
+    doc.set_cell(d, 5, 0, "=SUM(Sales_2[Qty])+Rate+Own")
+        .unwrap();
+    assert_eq!(shown(&mut doc, d, 5, 0), "50");
+    doc.set_cell(d, 1, 1, "100").unwrap();
+    assert_eq!(shown(&mut doc, d, 5, 0), "320", "its own names and table");
+    assert_eq!(shown(&mut doc, S0, 0, 2), "11", "the workbook's name");
+    assert_eq!(shown(&mut doc, S0, 1, 0), "30");
+    assert!(doc.sheet_has_data(d));
+    assert_eq!(doc.tables().len(), 2);
+    // Formulas, rules and links; the results come along without being computed.
+    let f = doc.duplicate_sheet(S0).unwrap();
+    assert_eq!(text(&doc, f, 0, 0), "=Data!B2*2");
+    assert_eq!(shown(&mut doc, f, 0, 0), "20");
+    doc.set_cell(S1, 1, 1, "11").unwrap();
+    assert_eq!(shown(&mut doc, f, 0, 0), "22", "follows its inputs");
+    assert_eq!(shown(&mut doc, f, 1, 0), "31");
+    // Results the file does not have come along as well.
+    let g = doc.duplicate_sheet(S0).unwrap();
+    assert_eq!(shown(&mut doc, g, 0, 0), "22");
+    assert_eq!(shown(&mut doc, g, 1, 0), "31");
+    doc.undo();
+    // Made from the copy, after its rows moved.
+    doc.insert_rows(d, 0, 1).unwrap();
+    let e = doc.duplicate_sheet(d).unwrap();
+    assert_eq!(text(&doc, e, 6, 0), "=SUM(Sales_3[Qty])+Rate+Own");
+    assert!(
+        doc.dropped_on_save().is_empty(),
+        "{:?}",
+        doc.dropped_on_save()
+    );
+    save(&mut doc, &b);
+    assert_no_dangling(&b);
+    let mut back = open(&b);
+    assert_eq!(
+        tabs(&back),
+        [
+            "First",
+            "First (2)",
+            "Data",
+            "Data (2)",
+            "Data (3)",
+            "Mid",
+            "Last"
+        ]
+    );
+    let on: Vec<_> = back
+        .tables()
+        .iter()
+        .map(|t| (t.name.as_str(), t.sheet.0, t.range.r0))
+        .collect();
+    assert_eq!(on, [("Sales", 2, 0), ("Sales_2", 3, 1), ("Sales_3", 4, 1)]);
+    for (i, at) in [(3, "A2"), (4, "A3"), (5, "A3")] {
+        let rels = part(&b, &format!("xl/worksheets/_rels/sheet{i}.xml.rels"));
+        let n = rels
+            .split("comments/")
+            .nth(1)
+            .or(rels.split("../comments").nth(1));
+        let n = n.unwrap().split(".xml").next().unwrap().to_string();
+        let c = part(&b, &format!("xl/comments{n}.xml"));
+        assert!(c.contains(&format!("ref=\"{at}\"")), "{i}: {c}");
+    }
+    let two = part(&b, "xl/worksheets/sheet2.xml");
+    for want in ["Data!$B$2&gt;1", "Data!$A$2:$A$3", r#"location="Data!A1""#] {
+        assert!(two.contains(want), "{want} in {two}");
+    }
+    let wb = part(&b, "xl/workbook.xml").replace("&apos;", "'");
+    for want in [
+        r#"name="_xlnm.Print_Area" localSheetId="1">'First (2)'!$A$1:$B$2,'First (2)'!$D$1<"#,
+        r#"name="Own" localSheetId="3">'Data (2)'!$B$3<"#,
+        r#"name="Rate" localSheetId="4">'Data (3)'!$B$3<"#,
+        r#"name="Areas" localSheetId="3">"#,
+        r#"name="Rate">Data!$B$2<"#,
+    ] {
+        assert!(wb.contains(want), "{want} in {wb}");
+    }
+    assert_eq!(shown(&mut back, SheetId(3), 6, 0), "320");
+    assert_eq!(shown(&mut back, SheetId(4), 6, 0), "320");
+}
+
+/// The references of rules and links to their own sheet mean the duplicate.
+#[test]
+fn rules_of_a_duplicate_read_the_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.xlsx"), dir.path().join("b.xlsx"));
+    write_book(&a);
+    // `First` now reads itself.
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&a).unwrap()).unwrap();
+    let c = dir.path().join("c.xlsx");
+    let mut w = zip::ZipWriter::new(std::fs::File::create(&c).unwrap());
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        if f.name() == "xl/worksheets/sheet1.xml" {
+            s = s
+                .replace("Data!$B$2", "First!$B$2")
+                .replace("Data!$A$2", "First!$A$2")
+                .replace("location=\"Data!A1", "location=\"First!A1")
+                .replace("Data!B2*2", "First!A2*2");
+        }
+        w.start_file(f.name(), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(s.as_bytes()).unwrap();
+    }
+    w.finish().unwrap();
+    let mut doc = open(&c);
+    doc.set_cell(S0, 1, 1, "").unwrap();
+    let d = doc.duplicate_sheet(S0).unwrap();
+    assert_eq!(text(&doc, d, 0, 0), "='First (2)'!A2*2");
+    assert_eq!(shown(&mut doc, d, 0, 0), "60");
+    doc.insert_rows(d, 0, 1).unwrap();
+    // The first sheet goes: its duplicate does not need it.
+    doc.delete_sheet(S0).unwrap();
+    save(&mut doc, &b);
+    let one = part(&b, "xl/worksheets/sheet1.xml").replace("&apos;", "'");
+    for want in [
+        "'First (2)'!$B$3&gt;1",
+        "Mid!$B$2&gt;1",
+        "'First (2)'!$A$3:$A$4",
+        r#"location="'First (2)'!A1""#,
+        r#"location="'Mid'!B2""#,
+    ] {
+        assert!(one.contains(want), "{want} in {one}");
+    }
+}
+
+/// The document re-opens on the file it was: a duplicate keeps its cells.
+#[test]
+fn a_duplicate_is_saved_over_the_open_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.xlsx");
+    write_book(&a);
+    let mut doc = open(&a);
+    let d = doc.duplicate_sheet(S1).unwrap();
+    doc.set_cell(d, 1, 1, "12").unwrap();
+    save(&mut doc, &a);
+    assert_eq!(doc.take_sheet_map(), Some(vec![S0, S1, d, S2, S3]));
+    assert_eq!(shown(&mut doc, S2, 1, 1), "12");
+    assert_eq!(shown(&mut doc, S1, 1, 1), "10");
+    // The comment is the file's there now, once.
+    save(&mut doc, &a);
+    assert_no_dangling(&a);
+    assert_eq!(
+        parts(&a).iter().filter(|p| p.contains("comments")).count(),
+        2
+    );
+}
+
+#[test]
+fn a_csv_sheet_is_duplicated() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("in.csv");
+    std::fs::write(&p, "a,b\n1,2\n3,4\n").unwrap();
+    let mut doc = open(&p);
+    // The first row is a header.
+    doc.set_cell(S0, 0, 2, "=A1+in!B1").unwrap();
+    let c = doc.duplicate_sheet(S0).unwrap();
+    assert_eq!(text(&doc, c, 0, 0), "1");
+    // A CSV of the copy, as it is sorted.
+    sort_down(&mut doc, c);
+    let y = dir.path().join("copy.csv");
+    let csv = SaveFormat::Csv {
+        delimiter: b',',
+        bom: false,
+    };
+    let id = doc.save(&y, csv, SaveScope::CurrentView);
+    let r = wait_job(&mut doc, id);
+    assert!(matches!(r, JobResult::Saved(_)), "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(&y).unwrap().replace('\r', ""),
+        "a,b,C\n3,4,\n1,2,3\n"
+    );
+    doc.clear_view(c);
+    doc.set_cell(c, 0, 0, "9").unwrap();
+    assert_eq!(text(&doc, S0, 0, 0), "1");
+    let x = dir.path().join("out.xlsx");
+    save(&mut doc, &x);
+    let mut back = open(&x);
+    assert_eq!(tabs(&back), ["in", "in (2)"]);
+    assert_eq!(shown(&mut back, S1, 1, 0), "9");
+    assert_eq!(shown(&mut back, S1, 1, 2), "11");
+    assert_eq!(shown(&mut back, S0, 1, 2), "3");
+}
+
+/// The sheet of a CSV is called what its file is, which need not be a valid sheet name.
+#[test]
+fn a_sheet_with_an_invalid_name_is_duplicated() {
+    let dir = tempfile::tempdir().unwrap();
+    // (`:` is no file name on Windows.)
+    for (stem, copy) in [
+        ("data[1]", "data_1_ (2)"),
+        ("'24 sales", "24 sales (2)"),
+        ("''", "Sheet (2)"),
+        ("History", "History_ (2)"),
+    ] {
+        let p = dir.path().join(format!("{stem}.csv"));
+        std::fs::write(&p, "a,b\n1,2\n").unwrap();
+        let mut doc = open(&p);
+        let c = doc.duplicate_sheet(S0).unwrap();
+        assert_eq!(tabs(&doc), [stem, copy]);
+        assert!(doc.check_sheet_name(Some(c), copy).is_ok());
+    }
+}
+
+/// A sort, filter or replace still running on a duplicate ends with it: the sheet added next
+/// has the same id.
+#[test]
+fn jobs_of_an_undone_duplicate_end_with_it() {
+    use vg_doc::{FindQuery, FindScope};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("in.csv");
+    let rows: String = (0..2000).map(|r| format!("{r},x\n")).collect();
+    std::fs::write(&p, format!("n,t\n{rows}")).unwrap();
+    type Start = fn(&mut Document, SheetId) -> JobId;
+    let jobs: [Start; 3] = [
+        |doc, s| {
+            let key = vg_core::SortKey {
+                col: 0,
+                descending: true,
+                kind: vg_core::SortKind::Auto,
+            };
+            doc.sort(s, vec![key])
+        },
+        |doc, s| {
+            let five = vg_core::Value::Number(5.0);
+            doc.filter(s, vg_core::Pred::Cmp(0, vg_core::CmpOp::Gt, five))
+        },
+        |doc, s| doc.replace_all(FindQuery::new("x", FindScope::Sheet(s)), "y"),
+    ];
+    for start in jobs {
+        let mut doc = open(&p);
+        let c = doc.duplicate_sheet(S0).unwrap();
+        let job = start(&mut doc, c);
+        // Finished, but not taken yet.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(doc.undo());
+        let n = doc.add_sheet(Some(S0)).unwrap();
+        assert_eq!(n, c);
+        doc.set_cell(n, 0, 0, "mine").unwrap();
+        doc.set_cell(n, 1, 0, "second").unwrap();
+        assert!(matches!(wait_job(&mut doc, job), JobResult::Cancelled));
+        assert_eq!(shown(&mut doc, n, 0, 0), "mine");
+        assert_eq!(shown(&mut doc, n, 1, 0), "second");
+        assert_eq!(text(&doc, n, 0, 1), "");
+        assert_eq!(text(&doc, S0, 0, 1), "x");
+    }
+}
+
+/// What reads a cell that says which sheet it is on follows it.
+#[test]
+fn readers_of_sheet_are_calculated_on_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.xlsx");
+    let mut doc = new();
+    doc.set_cell(S0, 0, 0, "=SHEET()").unwrap();
+    doc.set_cell(S0, 0, 1, "=A1*10").unwrap();
+    doc.set_cell(S0, 0, 2, "=B1+1").unwrap();
+    assert_eq!(shown(&mut doc, S0, 0, 2), "11");
+    save(&mut doc, &p);
+    let mut doc = open(&p);
+    let c = doc.duplicate_sheet(S0).unwrap();
+    assert_eq!(shown(&mut doc, c, 0, 0), "2");
+    assert_eq!(shown(&mut doc, c, 0, 1), "20");
+    assert_eq!(shown(&mut doc, c, 0, 2), "21");
+    assert_eq!(shown(&mut doc, S0, 0, 2), "11");
+}
+
+/// The cells of a big sheet are shared, not copied.
+#[test]
+fn duplicating_a_big_sheet_costs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("big.csv");
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&p).unwrap());
+    for i in 0..600_000u32 {
+        writeln!(w, "{i},{},text {i}", i % 7).unwrap();
+    }
+    w.flush().unwrap();
+    drop(w);
+    let mut doc = open(&p);
+    let rows = doc.grid(S0).shape().rows;
+    let start = Instant::now();
+    let c = doc.duplicate_sheet(S0).unwrap();
+    doc.undo();
+    doc.redo();
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    assert_eq!(doc.grid(c).shape().rows, rows);
+    assert_eq!(text(&doc, c, rows - 1, 0), "599999");
+}
+
+/// Spilled results, typed and of a file, are the duplicate's own.
+#[test]
+fn arrays_spill_on_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.xlsx");
+    let mut doc = four();
+    doc.set_cell(S1, 0, 0, "3").unwrap();
+    doc.set_cell(S1, 0, 1, "=SEQUENCE(Sheet2!A1)*A1").unwrap();
+    doc.set_cell(S1, 0, 3, "=SUM(B1#)").unwrap();
+    doc.set_cell(S0, 0, 1, "=SEQUENCE(Sheet2!A1)").unwrap();
+    assert_eq!(shown(&mut doc, S1, 2, 1), "9");
+    let check = |doc: &mut Document, from: SheetId, other: SheetId| {
+        let c = doc.duplicate_sheet(from).unwrap();
+        assert_eq!(shown(doc, c, 2, 1), "9");
+        assert_eq!(shown(doc, c, 0, 3), "18");
+        doc.set_cell(c, 0, 0, "2").unwrap();
+        assert_eq!(shown(doc, c, 1, 1), "4");
+        assert_eq!(shown(doc, c, 2, 1), "", "shorter");
+        assert_eq!(shown(doc, c, 0, 3), "6");
+        assert_eq!(shown(doc, from, 2, 1), "9");
+        // Blocks the spill there only.
+        doc.set_cell(c, 1, 1, "x").unwrap();
+        assert_eq!(shown(doc, c, 0, 1), "#SPILL!");
+        assert_eq!(shown(doc, from, 1, 1), "6");
+        // One of the workbook's other formulas, whose text stays as it is.
+        let o = doc.duplicate_sheet(other).unwrap();
+        assert_eq!(shown(doc, o, 2, 1), "3");
+        doc.set_cell(from, 0, 0, "4").unwrap();
+        assert_eq!(shown(doc, o, 3, 1), "4");
+        for _ in 0..5 {
+            assert!(doc.undo());
+        }
+        assert_eq!(shown(doc, from, 2, 1), "9");
+        for _ in 0..5 {
+            assert!(doc.redo());
+        }
+        assert_eq!(shown(doc, o, 3, 1), "4");
+        assert_eq!(shown(doc, c, 0, 1), "#SPILL!");
+        for _ in 0..5 {
+            assert!(doc.undo());
+        }
+    };
+    check(&mut doc, S1, S0);
+    save(&mut doc, &p);
+    // Now the formulas are the file's.
+    let mut doc = open(&p);
+    check(&mut doc, S1, S0);
+    let c = doc.duplicate_sheet(S1).unwrap();
+    save(&mut doc, &p);
+    let mut back = open(&p);
+    assert_eq!(c, SheetId(4));
+    assert_eq!(shown(&mut back, S2, 2, 1), "9");
+    assert_eq!(text(&back, S2, 0, 1), "=SEQUENCE('Sheet2 (2)'!A1)*A1");
+}
+
+/// A duplicated pivot reads the same cells and is refreshed on its own.
+#[test]
+fn a_pivot_is_duplicated() {
+    let mut doc = four();
+    for (r, row) in [["k", "v"], ["a", "1"], ["b", "2"]].iter().enumerate() {
+        for (c, x) in row.iter().enumerate() {
+            doc.set_cell(S1, r as u64, c as u32, x).unwrap();
+        }
+    }
+    let r = CellRange {
+        r0: 0,
+        c0: 0,
+        r1: 2,
+        c1: 1,
+    };
+    doc.insert_chart(S1, ChartKind::Column, r).unwrap();
+    let mut from = doc.charts()[0].chart.series[0].val.clone().unwrap().range;
+    from.as_mut().unwrap().range = r;
+    let src = PivotSource::Range(from.unwrap());
+    let spec = vg_core::PivotSpec {
+        rows: vec![0],
+        values: vec![vg_core::PivotValue::new(1, vg_core::PivotAgg::Sum)],
+        ..Default::default()
+    };
+    let calc = |doc: &Document| {
+        let job = doc.start_pivot(&src, &spec).unwrap();
+        loop {
+            if let Some(r) = job.try_take() {
+                break r.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let out = calc(&doc);
+    doc.insert_pivot(
+        src.clone(),
+        spec.clone(),
+        &out,
+        vg_doc::PivotTarget::NewSheet,
+    )
+    .unwrap();
+    let of = doc.pivots()[0].sheet;
+    let c = doc.duplicate_sheet(of).unwrap();
+    assert_eq!(doc.pivots().len(), 2);
+    assert_eq!(doc.pivots()[1].sheet, c);
+    assert_eq!(doc.pivots()[1].pivot, doc.pivots()[0].pivot);
+    let total = doc.pivots()[0].pivot.location;
+    let (row, col) = (total.r1, total.c1);
+    assert_eq!(shown(&mut doc, c, row, col), "3");
+    doc.set_cell(S1, 1, 1, "10").unwrap();
+    let out = calc(&doc);
+    doc.update_pivot(1, spec.clone(), &out).unwrap();
+    assert_eq!(shown(&mut doc, c, row, col), "12");
+    assert_eq!(shown(&mut doc, of, row, col), "3");
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("p.xlsx");
+    save(&mut doc, &p);
+    assert_no_dangling(&p);
+    // Of the file now: two sheets share its cache.
+    let mut doc = open(&p);
+    let of = doc.pivots()[1].sheet;
+    doc.duplicate_sheet(of).unwrap();
+    save(&mut doc, &p);
+    assert_no_dangling(&p);
+    let back = open(&p);
+    assert_eq!(back.pivots().len(), 3);
+    let caches = parts(&p)
+        .iter()
+        .filter(|n| n.contains("pivotCacheDefinition") && !n.contains("_rels"))
+        .count();
+    assert_eq!(caches, 2);
 }

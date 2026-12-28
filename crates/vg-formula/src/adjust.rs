@@ -33,6 +33,13 @@ pub enum RefEdit {
         before: Vec<SheetId>,
         after: Vec<SheetId>,
     },
+    /// What the target sheet has is copied to a new sheet called `to`: a reference to the target
+    /// alone means the copy there, one to a span of sheets stays. `tables`: what the copies of
+    /// the sheet's Excel tables are called (name, name of the copy).
+    CopySheet {
+        to: String,
+        tables: Vec<(String, String)>,
+    },
 }
 
 /// Rewrites `src` (formula text WITHOUT the leading '=') for `edit`, a structural change on the
@@ -74,10 +81,13 @@ fn adjust(
     let mut changed = false;
     let of_sheets = matches!(
         edit,
-        RefEdit::RenameSheet { .. } | RefEdit::DeleteSheet { .. } | RefEdit::MoveSheet { .. }
+        RefEdit::RenameSheet { .. }
+            | RefEdit::DeleteSheet { .. }
+            | RefEdit::MoveSheet { .. }
+            | RefEdit::CopySheet { .. }
     );
     let bound = match edit {
-        RefEdit::DeleteSheet { .. } => bound_names(&e),
+        RefEdit::DeleteSheet { .. } | RefEdit::CopySheet { .. } => bound_names(&e),
         _ => Vec::new(),
     };
     let mut f = |e: &Expr| match e {
@@ -245,6 +255,10 @@ fn adjust_sheets(r: &RefExpr, ctx: &ParseCtx, target: SheetId, edit: &RefEdit) -
     };
     match edit {
         RefEdit::RenameSheet { to } => Some(replaced(to)),
+        RefEdit::CopySheet { to, .. } => {
+            let alone = is_own(first) && r.sheet_end.as_ref().is_none_or(is_own);
+            alone.then(|| replaced(to))
+        }
         RefEdit::DeleteSheet { order, .. } => Some(match inward(order).and_then(name_of) {
             Some(n) => replaced(n),
             None => Expr::Err(ErrorKind::Ref),
@@ -297,7 +311,8 @@ fn bound_names(e: &Expr) -> Vec<&str> {
     out
 }
 
-/// What a deleted sheet does to a table or a name: the tables that were on it are gone too.
+/// What a deleted or copied sheet does to a table or a name: the tables that were on it are gone
+/// too, or have copies with names of their own.
 fn adjust_tables(e: &Expr, edit: &RefEdit) -> Adjusted {
     let table = match e {
         Expr::Table(t) => t.table.as_deref(),
@@ -309,6 +324,20 @@ fn adjust_tables(e: &Expr, edit: &RefEdit) -> Adjusted {
             if tables.iter().any(|t| t.eq_ignore_ascii_case(n)) =>
         {
             Adjusted::Invalid
+        }
+        (RefEdit::CopySheet { tables, .. }, Some(n)) => {
+            let Some((_, to)) = tables.iter().find(|(t, _)| t.eq_ignore_ascii_case(n)) else {
+                return Adjusted::Same;
+            };
+            Adjusted::To(match e {
+                Expr::Table(t) => {
+                    let mut t = t.clone();
+                    t.table = Some(to.clone());
+                    t.text = t.render();
+                    Expr::Table(t)
+                }
+                _ => Expr::Name(to.as_str().into()),
+            })
         }
         _ => Adjusted::Same,
     }
@@ -466,9 +495,10 @@ fn adjust_kind(r: &RefExpr, edit: &RefEdit, abs_only: bool) -> Adjusted {
         RefEdit::DeleteCols { at, n } => (false, AxisEdit::Delete(at as u64, n as u64)),
         RefEdit::Move { from, to } => return adjust_move(r, from, to),
         // These change which sheet a reference names, not its cells (see `adjust_sheets`).
-        RefEdit::RenameSheet { .. } | RefEdit::DeleteSheet { .. } | RefEdit::MoveSheet { .. } => {
-            return Adjusted::Same
-        }
+        RefEdit::RenameSheet { .. }
+        | RefEdit::DeleteSheet { .. }
+        | RefEdit::MoveSheet { .. }
+        | RefEdit::CopySheet { .. } => return Adjusted::Same,
     };
     if matches!(ax, AxisEdit::Insert(_, 0) | AxisEdit::Delete(_, 0)) {
         return Adjusted::Same;
@@ -949,6 +979,35 @@ mod tests {
             sheets("SUM(Two:Four!A1)", 1, &del(&[1, 0, 2, 3, 4])),
             "SUM(One:Four!A1)"
         );
+    }
+
+    #[test]
+    fn a_copied_sheet_refers_to_itself() {
+        let e = RefEdit::CopySheet {
+            to: "Data (2)".into(),
+            tables: vec![("Sales".into(), "Sales2".into())],
+        };
+        for (f, want) in [
+            ("Data!A1+A1+Other!A1", "'Data (2)'!A1+A1+Other!A1"),
+            ("SUM(data!A:A)", "SUM('Data (2)'!A:A)"),
+            ("SUM(Data:Other!A1)", "="),
+            ("SUM(sales[Amount])", "SUM(Sales2[Amount])"),
+            (
+                "SUM(Sales[[#Totals],[a b]:[c]])",
+                "SUM(Sales2[[#Totals],[a b]:[c]])",
+            ),
+            ("[@Amount]*2", "="),
+            ("ROWS(Sales)", "ROWS(Sales2)"),
+            ("LET(sales,1,sales+1)", "="),
+            ("\"Data!A1\"&Rate", "="),
+        ] {
+            let ctx = ParseCtx {
+                sheet: SheetId(0),
+                sheet_names: vec!["Data".into(), "Other".into()],
+            };
+            let got = adjust_refs(f, &ctx, SheetId(0), &e).unwrap();
+            assert_eq!(got.as_deref().unwrap_or("="), want, "{f}");
+        }
     }
 
     #[test]

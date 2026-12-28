@@ -29,7 +29,13 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   active tab too. Saving a workbook with several sheets as CSV first names the sheets that are
   left out; saving over the open CSV while the workbook has other sheets is refused, as they would
   be lost. A formula over several sheets of which one is a CSV's with a header row is saved in an XLSX
-  as its value, which the save reports. Duplicating a sheet is not possible yet.
+  as its value, which the save reports.
+- Duplicate Sheet, in the sheet tabs' and the Format menu: a copy named `Name (2)` next to the sheet,
+  with its cells, formats, sort and filter, tables, charts, pivots, comments, conditional formats,
+  validations and hyperlinks, as one undo step. The cells are shared until either sheet is edited, so
+  a sheet of millions of rows is duplicated at once. References of the sheet to itself mean the copy;
+  its tables get names of their own (`Sales_2`), and defined names that refer to the sheet get a copy
+  that belongs to the new one, as in Excel.
 - Chart editing. Drag a chart to move it, or a handle of the selected one to resize it (Esc
   cancels); double-click it, or use Insert > Edit Chart… or its context menu, to change its type and
   stacking, title, axis titles, legend, and the names, categories and values of its series, or to add

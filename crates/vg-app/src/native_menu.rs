@@ -509,6 +509,7 @@ pub fn menus() -> Vec<Menu> {
                 fmt("fmt.time", "Time", FormatCmd::Time, None),
                 Entry::Separator,
                 sheet("fmt.sheet_rename", SheetCmd::Rename),
+                sheet("fmt.sheet_duplicate", SheetCmd::Duplicate),
                 sheet("fmt.sheet_left", SheetCmd::MoveLeft),
                 sheet("fmt.sheet_right", SheetCmd::MoveRight),
                 sheet("fmt.sheet_hide", SheetCmd::Hide),

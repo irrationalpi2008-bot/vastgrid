@@ -58,10 +58,72 @@ impl KeptComments {
         })
     }
 
+    /// The ids of the threaded comments, without braces.
+    fn thread_ids(&self) -> Vec<String> {
+        let threaded = self.threaded.as_deref().unwrap_or_default();
+        String::from_utf8_lossy(threaded)
+            .split(" id=\"{")
+            .skip(1)
+            .filter_map(|s| s.split_once("}\"").map(|x| x.0.to_string()))
+            .collect()
+    }
+
+    /// The comments for a copy of their sheet: threaded comments have ids that are unique in
+    /// the workbook (the fallback notes name them), so the copy's get new ones, not in `used`
+    /// (upper case), which are added to it.
+    fn for_copy(&self, used: &mut FxHashSet<String>) -> KeptComments {
+        let mut out = self.clone();
+        let Some(threaded) = &self.threaded else {
+            return out;
+        };
+        let (Ok(mut t), Ok(mut c)) = (
+            std::str::from_utf8(threaded).map(String::from),
+            std::str::from_utf8(&self.comments).map(String::from),
+        ) else {
+            // Not UTF-8: the notes stay, without their threads.
+            out.threaded = None;
+            return out;
+        };
+        for id in self.thread_ids() {
+            let mut n = 0;
+            let new = loop {
+                let new = copied_guid(&id, n);
+                if used.insert(new.clone()) {
+                    break new;
+                }
+                n += 1;
+            };
+            t = t.replace(&id, &new);
+            c = c.replace(&id, &new);
+        }
+        out.threaded = Some(Arc::from(t.into_bytes()));
+        out.comments = Arc::from(c.into_bytes());
+        out
+    }
+
     /// Number of comments (notes, threaded ones included through their fallback note).
     pub fn count(&self) -> usize {
         crate::anchored::count_elements(&self.comments, b"comment")
     }
+}
+
+/// The `n`-th other GUID (without braces, upper case) made from `id`.
+fn copied_guid(id: &str, n: usize) -> String {
+    use std::hash::{Hash, Hasher};
+    let half = |salt: u8| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (salt, n, id.to_ascii_uppercase()).hash(&mut h);
+        h.finish()
+    };
+    let (a, b) = (half(0), half(1));
+    format!(
+        "{:08X}-{:04X}-4{:03X}-{:04X}-{:012X}",
+        a >> 32,
+        (a >> 16) & 0xFFFF,
+        a & 0xFFF,
+        0x8000 | ((b >> 48) & 0x3FFF),
+        b & 0xFFFF_FFFF_FFFF
+    )
 }
 
 /// What of one sheet is carried over.
@@ -501,6 +563,32 @@ impl KeptParts {
             if drop(i) {
                 *s = KeptSheet::default();
             }
+        }
+        k
+    }
+
+    /// A copy in which sheet `to` has what sheet `from` has, for every `(from, to)`: sheets
+    /// added to the workbook as copies of its sheets.
+    pub fn with_copies(&self, copies: impl IntoIterator<Item = (usize, usize)>) -> KeptParts {
+        let mut k = self.clone();
+        let mut used: FxHashSet<String> = self
+            .sheets
+            .iter()
+            .filter_map(|s| s.comments.as_ref())
+            .flat_map(KeptComments::thread_ids)
+            .map(|id| id.to_ascii_uppercase())
+            .collect();
+        for (from, to) in copies {
+            let Some(s) = self.sheets.get(from) else {
+                continue;
+            };
+            if k.sheets.len() <= to {
+                k.sheets.resize(to + 1, KeptSheet::default());
+            }
+            k.sheets[to] = KeptSheet {
+                comments: s.comments.as_ref().map(|c| c.for_copy(&mut used)),
+                ..s.clone()
+            };
         }
         k
     }
@@ -1043,6 +1131,68 @@ mod tests {
             }
         };
         (String::from_utf8(c.out).expect("utf8"), res, c.overflow)
+    }
+
+    #[test]
+    fn threads_of_a_copied_sheet_have_ids_of_their_own() {
+        let (a, b) = (
+            "11111111-2222-4333-8444-555555555555",
+            "AAAAAAAA-2222-4333-8444-555555555555",
+        );
+        let person = "99999999-2222-4333-8444-555555555555";
+        let part = |s: String| Arc::from(s.into_bytes());
+        let kept = KeptParts {
+            sheets: vec![
+                KeptSheet::default(),
+                KeptSheet {
+                    comments: Some(KeptComments {
+                        comments: part(format!("<author>tc={{{a}}}</author>")),
+                        vml: part("<xml/>".into()),
+                        threaded: Some(part(format!(
+                            "<threadedComment ref=\"A1\" personId=\"{{{person}}}\" id=\"{{{a}}}\"/>\
+                             <threadedComment ref=\"A1\" personId=\"{{{person}}}\" id=\"{{{b}}}\" \
+                             parentId=\"{{{a}}}\"/>"
+                        ))),
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let k = kept.with_copies([(1, 3), (1, 4), (9, 5)]);
+        assert_eq!(k.sheets.len(), 5);
+        let texts = |i: usize| {
+            let c = k.sheets[i].comments.clone().unwrap();
+            let s = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+            (s(&c.comments), s(&c.threaded.unwrap()))
+        };
+        let id = |notes: &str| notes[12..48].to_string();
+        assert_eq!(id(&texts(1).0), a);
+        let mut ids = vec![a.to_string()];
+        for i in [3, 4] {
+            let (notes, threads) = texts(i);
+            let new = id(&notes);
+            assert!(!ids.contains(&new), "{new}");
+            assert_eq!(threads.matches(&new).count(), 2, "itself and its reply");
+            assert_eq!(threads.matches(person).count(), 2);
+            assert!(!threads.contains(a) && !threads.contains(b), "{threads}");
+            ids.push(new);
+        }
+        // Saved without some sheet and opened again, the copy's slot is free for another one.
+        let saved = KeptParts {
+            sheets: vec![k.sheets[1].clone(), k.sheets[3].clone()],
+            ..Default::default()
+        };
+        let again = saved.with_copies([(0, 2), (1, 3)]);
+        let mut all: Vec<String> = again
+            .sheets
+            .iter()
+            .flat_map(|s| s.comments.as_ref().unwrap().thread_ids())
+            .collect();
+        assert_eq!(all.len(), 8);
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 8, "{all:?}");
     }
 
     #[test]
