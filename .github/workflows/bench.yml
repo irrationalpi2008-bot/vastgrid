@@ -30,7 +30,7 @@ jobs:
       # of less than 10% per night. They are measured again here, next to the new build: hosted
       # runners differ by up to 2x from one night to the next, so numbers stored from another
       # machine cannot carry a 10% threshold.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v6
         if: ${{ !inputs.accept_baseline }}
         with:
           path: bench-baseline
@@ -70,7 +70,7 @@ jobs:
         run: |
           mv bench-baseline/new bench-baseline/last
           [ -x bench-baseline/fixed ] || cp bench-baseline/last bench-baseline/fixed
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v6
         if: github.ref == 'refs/heads/main'
         with:
           path: bench-baseline
