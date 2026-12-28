@@ -63,6 +63,7 @@ mod budget;
 mod chart;
 mod chart_model;
 mod chart_patch;
+mod color;
 mod datefmt;
 mod external;
 mod keep;

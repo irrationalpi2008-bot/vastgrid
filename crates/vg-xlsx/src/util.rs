@@ -135,6 +135,12 @@ pub(crate) fn ooxml_escape(s: &str) -> Cow<'_, str> {
 /// unknown entities are kept verbatim (never an error: user data must load).
 pub(crate) fn decode_text(raw: &[u8]) -> String {
     let s = String::from_utf8_lossy(raw);
+    // An XML reader sees every line break as `\n`; a carriage return proper is written `&#13;`.
+    let s: Cow<'_, str> = if s.contains('\r') {
+        Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        s
+    };
     let s: Cow<'_, str> = if s.contains('&') {
         Cow::Owned(unescape_entities(&s))
     } else {
@@ -311,6 +317,12 @@ pub(crate) fn truncate_utf16(s: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_breaks_of_the_xml_are_line_feeds() {
+        assert_eq!(decode_text(b"a\r\nb\rc\nd"), "a\nb\nc\nd");
+        assert_eq!(decode_text(b"a&#13;&#10;b_x000d_c"), "a\r\nb\rc");
+    }
 
     #[test]
     fn x_escapes_roundtrip() {

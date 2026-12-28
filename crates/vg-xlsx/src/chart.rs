@@ -1066,7 +1066,9 @@ pub(crate) fn read_theme(
     let read = part.and_then(|p| {
         let xml = read_part(pkg, p, cap)?;
         let theme = Theme::parse(&xml)?;
-        let alone = pkg.rels(p).is_ok_and(|r| r.is_empty());
+        // Saved files are transitional: a part of a strict one does not belong in them.
+        let strict = xml.windows(13).any(|w| w == b"purl.oclc.org");
+        let alone = !strict && pkg.rels(p).is_ok_and(|r| r.is_empty());
         Some((Arc::new(theme), alone.then_some(xml)))
     });
     read.unwrap_or_default()

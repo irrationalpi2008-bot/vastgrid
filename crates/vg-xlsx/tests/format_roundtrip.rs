@@ -121,7 +121,7 @@ fn sheet_of(xfs: &[CellXf]) -> StyleSheet {
         custom_numfmts: Vec::new(),
         xfs: v,
         default_font: None,
-        live: None,
+        ..Default::default()
     }
 }
 
@@ -300,6 +300,7 @@ fn combined_attributes_roundtrip() {
         },
         valign: VAlign::Center,
         indent: 2,
+        kept: None,
     };
     let other = CellXf {
         bold: true,
@@ -332,7 +333,7 @@ fn custom_number_formats_survive_with_other_attributes() {
             },
         ],
         default_font: None,
-        live: None,
+        ..Default::default()
     };
     let mut f = FmtFeed::new("S", 2, 1);
     f.styles = vec![(0, 0, 1), (1, 0, 2)];
@@ -698,7 +699,7 @@ fn styles_xml_maps_fonts_borders_and_alignment() {
             left: edge(BorderStyle::Dashed, rgb([0x11, 0x22, 0x33])),
             right: edge(BorderStyle::Dashed, None),
             top: edge(BorderStyle::Dashed, None),
-            bottom: edge(BorderStyle::Dotted, None),
+            bottom: edge(BorderStyle::Dotted, rgb([255, 0, 0])),
         }
     );
     let x2 = xf_at(&b, 0, 0, 1);
@@ -714,10 +715,14 @@ fn styles_xml_maps_fonts_borders_and_alignment() {
     // Same name in another case is a different name; same size as the default is 0.
     assert_eq!(x3.font_name.as_deref(), Some("verdana"));
     assert_eq!(x3.font_size, 0);
-    // What is still lost is reported: diagonal borders and superscript.
+    // What they are not shown as goes with them.
+    let k = x3.kept.clone().unwrap();
+    assert_eq!(k.font_effects.vert_align, Some("superscript"));
+    assert_eq!(k.diagonal.as_ref().unwrap().style, "thin");
+    let styles = x1.kept.unwrap().edges.clone().map(|e| e.map(|e| e.style));
+    let named = [Some("mediumDashed"), Some("slantDashDot"), Some("dashDot")];
+    assert_eq!(styles[..3], named);
     let d = b.dropped_on_save();
-    assert!(d.iter().any(|f| f.contains("diagonal")), "{d:?}");
-    assert!(d.iter().any(|f| f.contains("superscript")), "{d:?}");
     assert!(!d
         .iter()
         .any(|f| f.contains("merged") || f.contains("cell borders")));
@@ -857,7 +862,7 @@ fn default_font_is_kept_and_long_names_are_clamped() {
             },
         ],
         default_font: Some(("Arial".into(), 20)),
-        live: None,
+        ..Default::default()
     };
     let mut f = FmtFeed::new("S", 1, 1);
     f.styles = vec![(0, 0, 1)];

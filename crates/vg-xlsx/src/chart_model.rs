@@ -64,6 +64,12 @@ impl Theme {
         Some(out)
     }
 
+    /// The colour cell formats number `i`: the light and dark ones come in the other order.
+    pub fn cell_color(&self, i: usize) -> Option<[u8; 3]> {
+        let i = if i < 4 { i ^ 1 } else { i };
+        self.colors.get(i).copied()
+    }
+
     fn named(&self, name: &str) -> Option<[u8; 3]> {
         let slot = match name {
             "tx1" => "dk1",
@@ -164,6 +170,20 @@ fn modify(c: [u8; 3], mods: &[(&str, f64)]) -> [u8; 3] {
         }
     }
     rgb.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// Applies the `tint` of a cell colour: towards black below 0, towards white above.
+pub(crate) fn tinted(c: [u8; 3], tint: f64) -> [u8; 3] {
+    if tint == 0.0 {
+        return c;
+    }
+    let (h, s, l) = to_hsl(c.map(|x| f64::from(x) / 255.0));
+    let l = if tint < 0.0 {
+        l * (1.0 + tint)
+    } else {
+        l + (1.0 - l) * tint
+    };
+    from_hsl(h, s, l.clamp(0.0, 1.0)).map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 fn to_hsl([r, g, b]: [f64; 3]) -> (f64, f64, f64) {

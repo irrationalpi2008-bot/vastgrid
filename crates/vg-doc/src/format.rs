@@ -57,6 +57,7 @@ impl StylePatch {
         }
         if let Some(v) = self.underline {
             o.underline = v;
+            o.edit_kept(|k| k.font_effects.accounting_underline = false);
         }
         if let Some(v) = self.strike {
             o.strike = v;
@@ -69,15 +70,19 @@ impl StylePatch {
         }
         if let Some(v) = self.font_color {
             o.font_color = v;
+            o.edit_kept(|k| k.font_color = None);
         }
         if let Some(v) = self.fill {
             o.fill = v;
+            o.edit_kept(|k| k.fill = None);
         }
         if let Some(v) = self.halign {
             o.halign = v;
+            o.edit_kept(|k| k.halign = None);
         }
         if let Some(v) = self.valign {
             o.valign = v;
+            o.edit_kept(|k| k.valign = None);
         }
         if let Some(v) = self.wrap {
             o.wrap = v;
@@ -96,6 +101,13 @@ impl StylePatch {
         }
         if let Some(v) = self.bottom {
             o.borders.bottom = v;
+        }
+        let none = |b: &Option<Border>| b.is_some_and(|b| b.is_none());
+        if [&self.left, &self.right, &self.top, &self.bottom]
+            .into_iter()
+            .all(none)
+        {
+            o.edit_kept(|k| k.diagonal = None);
         }
         o
     }

@@ -247,9 +247,15 @@ pub(crate) struct LayoutReader {
     custom: bool,
     rows: bool,
     views: usize,
+    default_width: Option<f32>,
 }
 
 impl LayoutReader {
+    /// The width of columns the file gives none, in characters (Excel's when it does not say).
+    pub fn default_width(&self) -> f32 {
+        self.default_width.unwrap_or(9.140625)
+    }
+
     /// Whether an element met now is the sheet's own, not one of a saved view of it.
     pub fn is_own(&self) -> bool {
         !self.custom
@@ -316,6 +322,8 @@ impl LayoutReader {
             }
             b"sheetFormatPr" => {
                 o.format = attrs(e, FORMAT);
+                self.default_width =
+                    value(e, "defaultColWidth").and_then(|v| v.trim().parse().ok());
                 o.zero_height = flag(value(e, "zeroHeight"));
             }
             b"printOptions" => o.print_options = attrs(e, PRINT_OPTIONS),

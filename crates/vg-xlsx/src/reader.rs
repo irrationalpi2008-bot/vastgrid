@@ -443,9 +443,13 @@ impl XlsxBook {
         }
         let mut pkg = Package::open(&src)?;
         let st = read_structure(&mut pkg)?;
+        let mut cap = crate::chart::ReadCap {
+            left: MAX_KEPT_TOTAL,
+        };
+        let theme = crate::chart::read_theme(&mut pkg, st.theme_part.as_deref(), &mut cap);
         let styles = match &st.styles_part {
             Some(p) => match pkg.open_part(p, None)? {
-                Some((r, _)) => read_styles(r)?,
+                Some((r, _)) => read_styles(r, &theme.0, theme.1.as_ref())?,
                 None => Styles::empty(),
             },
             None => Styles::empty(),
@@ -461,11 +465,7 @@ impl XlsxBook {
         let budget = Budget::new(opts.memory_budget);
         let links = read_links(&mut pkg, &st.external_parts);
         // Charts of the worksheets' drawings (small parts, read now so they show at once).
-        let mut cap = crate::chart::ReadCap {
-            left: MAX_KEPT_TOTAL,
-        };
         let mut charts = Vec::with_capacity(st.sheets.len());
-        let theme = crate::chart::read_theme(&mut pkg, st.theme_part.as_deref(), &mut cap);
         for e in &st.sheets {
             let mut sc = crate::chart::SheetCharts::default();
             if let (Some(p), SheetKind::Work) = (&e.part, e.kind) {
@@ -524,7 +524,6 @@ impl XlsxBook {
             lost_charts,
             (kept_pivots, kept_caches),
         );
-        pkg_features.extend(styles.features.iter().cloned());
         let shared = Arc::new(BookShared {
             src,
             pool: RwLock::new(StringPool::default()),

@@ -3,6 +3,8 @@
 //! Sheets are streamed from `SheetFeed::for_each_row` straight into deflated ZIP entries; shared
 //! strings go to a temp file (deduplicated by exact text up to a fixed memory budget) and are copied into `xl/sharedStrings.xml` at the end. Element order follows
 //! the ECMA-376 schema so Excel opens the file without a repair prompt.
+use crate::book::line_name;
+use crate::color::rgb_attrs;
 use crate::keep::{KeptParts, KeptSheet};
 use crate::lines::{self, LineFormat, Lines};
 use crate::opc::zip_err;
@@ -19,7 +21,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vg_core::{
-    BorderStyle, Borders, Cancel, CellRange, CellXf, Col, CoreError, DateSystem, ErrorKind, HAlign,
+    Cancel, CellRange, CellXf, Col, CoreError, DateSystem, ErrorKind, FontEffects, HAlign, KeptXf,
     ListObject, OutCell, Raw, Result, Row, SheetFeed, SheetState, StyleId, StyleSheet, TableSource,
     Underline, VAlign, DEFAULT_FONT_HALF_PTS, MAX_CELL_CHARS, MAX_COLS_XLSX, MAX_ROWS_XLSX,
 };
@@ -242,10 +244,20 @@ impl SheetFeed for TableFeed<'_> {
 // ---------------------------------------------------------------------------------------------
 
 /// Font identity: bold, italic, underline, strike, size (half-points), colour, name.
-type FontKey = (bool, bool, Underline, bool, u16, Option<[u8; 3]>, Arc<str>);
-/// Cell format identity: numFmt, font, fill, border, halign, valign, wrap, indent (indices into
-/// the output tables).
-type XfKey = (u32, u32, u32, u32, HAlign, VAlign, bool, u8);
+/// Bold, italic, underline, strike, size, the attributes of the colour, name, effects.
+type FontKey = (
+    bool,
+    bool,
+    Underline,
+    bool,
+    u16,
+    Option<Arc<str>>,
+    Arc<str>,
+    FontEffects,
+);
+/// Cell format identity: numFmt, font, fill, border (indices into the output tables) and the
+/// attributes and content of the `<xf>` element for its alignment and protection.
+type XfKey = (u32, u32, u32, u32, Arc<str>);
 
 /// The font every workbook starts with (font 0): what `CellXf`'s default size and name mean.
 const DEFAULT_FONT_NAME: &str = "Calibri";
@@ -261,8 +273,9 @@ struct StyleOut {
     /// All custom number formats of the document by their id there.
     codes: FxHashMap<u32, Arc<str>>,
     fonts: Vec<FontKey>,
-    fills: Vec<[u8; 3]>,
-    borders: Vec<Borders>,
+    /// `<fill>` elements, after the first two, and `<border>` elements.
+    fills: Vec<Arc<str>>,
+    borders: Vec<Arc<str>>,
     xfs: Vec<XfKey>,
     /// Output format of each style id, filled on first use: only the formats the sheets
     /// refer to are written (a document may hold thousands it never shows).
@@ -280,8 +293,128 @@ struct StyleOut {
     default_half: u16,
     xf_index: FxHashMap<XfKey, u32>,
     font_index: FxHashMap<FontKey, u32>,
-    fill_index: FxHashMap<[u8; 3], u32>,
-    border_index: FxHashMap<Borders, u32>,
+    fill_index: FxHashMap<Arc<str>, u32>,
+    border_index: FxHashMap<Arc<str>, u32>,
+    /// The `<colors>` element of the opened file.
+    colors: Option<Arc<[u8]>>,
+}
+
+/// The index of `key` in `list`, added when new.
+fn index_of<K: Clone + Eq + std::hash::Hash>(
+    list: &mut Vec<K>,
+    index: &mut FxHashMap<K, u32>,
+    key: K,
+) -> u32 {
+    if let Some(&i) = index.get(&key) {
+        return i;
+    }
+    let i = list.len() as u32;
+    list.push(key.clone());
+    index.insert(key, i);
+    i
+}
+
+/// The `<border>` element of a format.
+fn border_xml(xf: &CellXf, kept: &KeptXf) -> Arc<str> {
+    let mut o = String::from("<border");
+    if let Some(d) = &kept.diagonal {
+        for (on, name) in [(d.up, "diagonalUp"), (d.down, "diagonalDown")] {
+            if on {
+                o.push_str(&format!(" {name}=\"1\""));
+            }
+        }
+    }
+    o.push('>');
+    let b = &xf.borders;
+    let edges = [
+        ("left", &b.left),
+        ("right", &b.right),
+        ("top", &b.top),
+        ("bottom", &b.bottom),
+    ];
+    for ((tag, e), kept) in edges.into_iter().zip(&kept.edges) {
+        if e.is_none() {
+            o.push_str(&format!("<{tag}/>"));
+            continue;
+        }
+        let kept = kept.as_ref().filter(|k| k.read_as == *e);
+        let style = kept.map_or_else(|| line_name(e.style), |k| k.style);
+        let color = match (kept.and_then(|k| k.color.as_deref()), e.color) {
+            (Some(c), _) => c.to_string(),
+            (None, Some(c)) => rgb_attrs(c),
+            (None, None) => "auto=\"1\"".to_string(),
+        };
+        o.push_str(&format!(
+            "<{tag} style=\"{style}\"><color {color}/></{tag}>"
+        ));
+    }
+    match &kept.diagonal {
+        Some(d) => {
+            let color = d.color.as_deref().unwrap_or("auto=\"1\"");
+            let style = d.style;
+            o.push_str(&format!(
+                "<diagonal style=\"{style}\"><color {color}/></diagonal>"
+            ));
+        }
+        None => o.push_str("<diagonal/>"),
+    }
+    o.push_str("</border>");
+    o.into()
+}
+
+/// The rest of the `<xf>` element of a format after its indices: alignment and protection.
+fn xf_tail(xf: &CellXf, kept: &KeptXf) -> Arc<str> {
+    let h = match (kept.halign, xf.halign) {
+        (Some((read_as, h)), now) if read_as == now => Some(h),
+        (_, HAlign::General) => None,
+        (_, HAlign::Left) => Some("left"),
+        (_, HAlign::Center) => Some("center"),
+        (_, HAlign::Right) => Some("right"),
+    };
+    let v = match (kept.valign, xf.valign) {
+        (Some((read_as, v)), now) if read_as == now => Some(v),
+        (_, VAlign::Bottom) => None,
+        (_, VAlign::Top) => Some("top"),
+        (_, VAlign::Center) => Some("center"),
+    };
+    let number = |n: u8| (n != 0).then(|| n.to_string());
+    let flag = |f: bool| f.then(|| "1".to_string());
+    let mut align = String::new();
+    for (name, value) in [
+        ("horizontal", h.map(str::to_string)),
+        ("vertical", v.map(str::to_string)),
+        ("textRotation", number(kept.rotation)),
+        ("wrapText", flag(xf.wrap)),
+        ("indent", number(xf.indent)),
+        ("justifyLastLine", flag(kept.justify_last_line)),
+        ("shrinkToFit", flag(kept.shrink)),
+        ("readingOrder", number(kept.reading_order)),
+    ] {
+        if let Some(v) = value {
+            align.push_str(&format!(" {name}=\"{v}\""));
+        }
+    }
+    let mut protect = String::new();
+    if kept.unlocked {
+        protect.push_str(" locked=\"0\"");
+    }
+    if kept.formula_hidden {
+        protect.push_str(" hidden=\"1\"");
+    }
+    let (mut attrs, mut children) = (String::new(), String::new());
+    if !align.is_empty() {
+        attrs.push_str(" applyAlignment=\"1\"");
+        children.push_str(&format!("<alignment{align}/>"));
+    }
+    if !protect.is_empty() {
+        attrs.push_str(" applyProtection=\"1\"");
+        children.push_str(&format!("<protection{protect}/>"));
+    }
+    if children.is_empty() {
+        "/>".into()
+    } else {
+        format!("{attrs}>{children}</xf>").into()
+    }
 }
 
 /// Most cell formats Excel opens without repairing the file.
@@ -303,15 +436,18 @@ impl StyleOut {
             default_half,
             None,
             default_name.clone(),
+            FontEffects::default(),
         );
-        let xf0: XfKey = (0, 0, 0, 0, HAlign::General, VAlign::Bottom, false, 0);
+        let plain = (CellXf::default(), KeptXf::default());
+        let border0 = border_xml(&plain.0, &plain.1);
+        let xf0: XfKey = (0, 0, 0, 0, xf_tail(&plain.0, &plain.1));
         let mut s = StyleOut {
             numfmts: Vec::new(),
             codes,
             fonts: vec![font0.clone()],
             fills: Vec::new(),
-            borders: vec![Borders::default()],
-            xfs: vec![xf0],
+            borders: vec![border0.clone()],
+            xfs: vec![xf0.clone()],
             map: vec![None; st.xfs.len()],
             far: FxHashMap::default(),
             src: st.xfs.clone(),
@@ -325,10 +461,11 @@ impl StyleOut {
             font_index: FxHashMap::default(),
             fill_index: FxHashMap::default(),
             border_index: FxHashMap::default(),
+            colors: st.colors.clone(),
         };
         s.xf_index.insert(xf0, 0);
         s.font_index.insert(font0, 0);
-        s.border_index.insert(Borders::default(), 0);
+        s.border_index.insert(border0, 0);
         let mut header = st.xfs.first().cloned().unwrap_or_default();
         header.bold = true;
         s.header_xf = s.intern(&header);
@@ -372,6 +509,12 @@ impl StyleOut {
     /// The output format for `xf`, added to the tables when new.
     fn intern(&mut self, xf: &CellXf) -> u32 {
         let numfmt = self.numfmt(xf.numfmt_id);
+        let plain = KeptXf::default();
+        let kept = xf.kept.as_deref().unwrap_or(&plain);
+        let kept_color = kept
+            .font_color
+            .as_ref()
+            .filter(|(c, _)| *c == xf.font_color);
         let fk: FontKey = (
             xf.bold,
             xf.italic,
@@ -382,61 +525,34 @@ impl StyleOut {
             } else {
                 xf.font_size
             },
-            xf.font_color,
+            match kept_color {
+                Some((_, attrs)) => Some(attrs.clone()),
+                None => xf.font_color.map(|c| rgb_attrs(c).into()),
+            },
             xf.font_name
                 .as_deref()
                 .map(clamp_font_name)
                 .unwrap_or_else(|| self.default_name.clone()),
+            kept.font_effects,
         );
-        let font = match self.font_index.get(&fk) {
-            Some(&i) => i,
-            None => {
-                self.fonts.push(fk.clone());
-                let i = (self.fonts.len() - 1) as u32;
-                self.font_index.insert(fk, i);
-                i
-            }
+        let font = index_of(&mut self.fonts, &mut self.font_index, fk);
+        let kept_fill = kept.fill.as_ref().filter(|(c, _)| *c == xf.fill);
+        let fill = match (kept_fill, xf.fill) {
+            (Some((_, x)), _) => Some(x.clone()),
+            (None, Some(c)) => Some(Arc::from(format!(
+                "<fill><patternFill patternType=\"solid\"><fgColor {}/><bgColor indexed=\"64\"/></patternFill></fill>",
+                rgb_attrs(c)
+            ))),
+            (None, None) => None,
         };
-        let fill = match xf.fill {
-            None => 0,
-            Some(c) => match self.fill_index.get(&c) {
-                Some(&i) => i,
-                None => {
-                    self.fills.push(c);
-                    let i = (self.fills.len() + 1) as u32;
-                    self.fill_index.insert(c, i);
-                    i
-                }
-            },
-        };
-        // Colours of absent edges carry no meaning: normalise so equal borders share an entry.
-        let mut bk = xf.borders;
-        for e in [&mut bk.left, &mut bk.right, &mut bk.top, &mut bk.bottom] {
-            if e.is_none() {
-                e.color = None;
-            }
-        }
-        let border = match self.border_index.get(&bk) {
-            Some(&i) => i,
-            None => {
-                self.borders.push(bk);
-                let i = (self.borders.len() - 1) as u32;
-                self.border_index.insert(bk, i);
-                i
-            }
-        };
-        let key = (
-            numfmt, font, fill, border, xf.halign, xf.valign, xf.wrap, xf.indent,
-        );
-        match self.xf_index.get(&key) {
-            Some(&i) => i,
-            None => {
-                self.xfs.push(key);
-                let i = (self.xfs.len() - 1) as u32;
-                self.xf_index.insert(key, i);
-                i
-            }
-        }
+        // After the two fills every workbook starts with.
+        let fill = fill.map_or(0, |x| {
+            2 + index_of(&mut self.fills, &mut self.fill_index, x)
+        });
+        let border = border_xml(xf, kept);
+        let border = index_of(&mut self.borders, &mut self.border_index, border);
+        let key = (numfmt, font, fill, border, xf_tail(xf, kept));
+        index_of(&mut self.xfs, &mut self.xf_index, key)
     }
 
     /// The output format of style `id` (added on first use).
@@ -485,8 +601,8 @@ impl StyleOut {
             o.extend_from_slice(b"</numFmts>");
         }
         o.extend_from_slice(format!("<fonts count=\"{}\">", self.fonts.len()).as_bytes());
-        for (b, i, u, strike, half, color, name) in &self.fonts {
-            // CT_Font order: b, i, strike, u, sz, color, name, family.
+        for (b, i, u, strike, half, color, name, effects) in &self.fonts {
+            // CT_Font order: b, i, strike, outline, shadow, u, vertAlign, sz, color, name, family.
             o.extend_from_slice(b"<font>");
             if *b {
                 o.extend_from_slice(b"<b/>");
@@ -497,20 +613,33 @@ impl StyleOut {
             if *strike {
                 o.extend_from_slice(b"<strike/>");
             }
+            if effects.outline {
+                o.extend_from_slice(b"<outline/>");
+            }
+            if effects.shadow {
+                o.extend_from_slice(b"<shadow/>");
+            }
             match u {
                 Underline::None => {}
+                Underline::Single if effects.accounting_underline => {
+                    o.extend_from_slice(b"<u val=\"singleAccounting\"/>")
+                }
+                Underline::Double if effects.accounting_underline => {
+                    o.extend_from_slice(b"<u val=\"doubleAccounting\"/>")
+                }
                 Underline::Single => o.extend_from_slice(b"<u/>"),
                 Underline::Double => o.extend_from_slice(b"<u val=\"double\"/>"),
+            }
+            if let Some(v) = effects.vert_align {
+                o.extend_from_slice(format!("<vertAlign val=\"{v}\"/>").as_bytes());
             }
             o.extend_from_slice(format!("<sz val=\"{}", half / 2).as_bytes());
             if half % 2 == 1 {
                 o.extend_from_slice(b".5");
             }
             o.extend_from_slice(b"\"/>");
-            if let Some([r, g, bl]) = color {
-                o.extend_from_slice(
-                    format!("<color rgb=\"FF{r:02X}{g:02X}{bl:02X}\"/>").as_bytes(),
-                );
+            if let Some(c) = color {
+                o.extend_from_slice(format!("<color {c}/>").as_bytes());
             }
             o.extend_from_slice(b"<name val=\"");
             push_xml_attr(&mut o, name);
@@ -521,94 +650,35 @@ impl StyleOut {
         o.extend_from_slice(
             b"<fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>",
         );
-        for [r, g, b] in &self.fills {
-            o.extend_from_slice(
-                format!("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{r:02X}{g:02X}{b:02X}\"/><bgColor indexed=\"64\"/></patternFill></fill>").as_bytes(),
-            );
+        for f in &self.fills {
+            o.extend_from_slice(f.as_bytes());
         }
         o.extend_from_slice(b"</fills>");
         o.extend_from_slice(format!("<borders count=\"{}\">", self.borders.len()).as_bytes());
-        for bd in &self.borders {
-            o.extend_from_slice(b"<border>");
-            for (tag, e) in [
-                ("left", &bd.left),
-                ("right", &bd.right),
-                ("top", &bd.top),
-                ("bottom", &bd.bottom),
-            ] {
-                let style = match e.style {
-                    BorderStyle::None => {
-                        o.extend_from_slice(format!("<{tag}/>").as_bytes());
-                        continue;
-                    }
-                    BorderStyle::Thin => "thin",
-                    BorderStyle::Medium => "medium",
-                    BorderStyle::Thick => "thick",
-                    BorderStyle::Dashed => "dashed",
-                    BorderStyle::Dotted => "dotted",
-                    BorderStyle::Double => "double",
-                    BorderStyle::Hair => "hair",
-                };
-                o.extend_from_slice(format!("<{tag} style=\"{style}\">").as_bytes());
-                match e.color {
-                    Some([r, g, b]) => o.extend_from_slice(
-                        format!("<color rgb=\"FF{r:02X}{g:02X}{b:02X}\"/>").as_bytes(),
-                    ),
-                    None => o.extend_from_slice(b"<color auto=\"1\"/>"),
-                }
-                o.extend_from_slice(format!("</{tag}>").as_bytes());
-            }
-            o.extend_from_slice(b"<diagonal/></border>");
+        for b in &self.borders {
+            o.extend_from_slice(b.as_bytes());
         }
         o.extend_from_slice(b"</borders>");
         o.extend_from_slice(b"<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
         o.extend_from_slice(format!("<cellXfs count=\"{}\">", self.xfs.len()).as_bytes());
-        for &(numfmt, font, fill, border, halign, valign, wrap, indent) in &self.xfs {
+        for (numfmt, font, fill, border, tail) in &self.xfs {
             o.extend_from_slice(
                 format!("<xf numFmtId=\"{numfmt}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\"")
                     .as_bytes(),
             );
-            if numfmt != 0 {
+            if *numfmt != 0 {
                 o.extend_from_slice(b" applyNumberFormat=\"1\"");
             }
-            if font != 0 {
+            if *font != 0 {
                 o.extend_from_slice(b" applyFont=\"1\"");
             }
-            if fill != 0 {
+            if *fill != 0 {
                 o.extend_from_slice(b" applyFill=\"1\"");
             }
-            if border != 0 {
+            if *border != 0 {
                 o.extend_from_slice(b" applyBorder=\"1\"");
             }
-            let h = match halign {
-                HAlign::General => None,
-                HAlign::Left => Some("left"),
-                HAlign::Center => Some("center"),
-                HAlign::Right => Some("right"),
-            };
-            let v = match valign {
-                VAlign::Bottom => None,
-                VAlign::Top => Some("top"),
-                VAlign::Center => Some("center"),
-            };
-            if h.is_some() || v.is_some() || wrap || indent != 0 {
-                o.extend_from_slice(b" applyAlignment=\"1\"><alignment");
-                if let Some(h) = h {
-                    o.extend_from_slice(format!(" horizontal=\"{h}\"").as_bytes());
-                }
-                if let Some(v) = v {
-                    o.extend_from_slice(format!(" vertical=\"{v}\"").as_bytes());
-                }
-                if wrap {
-                    o.extend_from_slice(b" wrapText=\"1\"");
-                }
-                if indent != 0 {
-                    o.extend_from_slice(format!(" indent=\"{indent}\"").as_bytes());
-                }
-                o.extend_from_slice(b"/></xf>");
-            } else {
-                o.extend_from_slice(b"/>");
-            }
+            o.extend_from_slice(tail.as_bytes());
         }
         o.extend_from_slice(b"</cellXfs>");
         o.extend_from_slice(b"<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
@@ -621,7 +691,9 @@ impl StyleOut {
             }
             o.extend_from_slice(b"</dxfs>");
         }
-        o.extend_from_slice(b"<tableStyles count=\"0\"/></styleSheet>");
+        o.extend_from_slice(b"<tableStyles count=\"0\"/>");
+        o.extend_from_slice(self.colors.as_deref().unwrap_or_default());
+        o.extend_from_slice(b"</styleSheet>");
         o
     }
 }
@@ -1653,7 +1725,9 @@ impl Writer<'_> {
         }
         match &value {
             Raw::Empty => {
-                if style != 0 {
+                // A format of its own is written even when it is format 0: without the cell a
+                // reader takes that of the row or column.
+                if style != 0 || cell.style != 0 {
                     self.cell_open(row1, c, style, None);
                     self.buf.truncate(self.buf.len() - 1);
                     self.buf.extend_from_slice(b"/>");
@@ -2336,8 +2410,9 @@ fn write_inner(
             link_base + links.len()
         ));
     }
-    // The theme the kept charts' colours name.
-    let theme = drawings.iter().find_map(|(_, _, out)| out.theme.clone());
+    // The theme the colours of formats and of kept charts name.
+    let of_drawings = || drawings.iter().find_map(|(_, _, out)| out.theme.clone());
+    let theme = book.styles.theme.clone().or_else(of_drawings);
     if let Some(t) = &theme {
         w.small("xl/theme/theme1.xml", t)?;
         rels.push_str(&format!(
@@ -2558,7 +2633,7 @@ mod tests {
                 },
             ],
             default_font: None,
-            live: None,
+            ..Default::default()
         };
         let mut s = StyleOut::build(&st);
         assert!(
@@ -2570,10 +2645,7 @@ mod tests {
         assert_eq!(s.get(0), 0);
         assert_eq!(s.get(5), 0, "unknown custom id falls back to General");
         let (g3, g4) = (s.get(3), s.get(4));
-        assert_eq!(
-            s.xfs[g3 as usize],
-            (14, 1, 0, 0, HAlign::General, VAlign::Bottom, false, 0)
-        );
+        assert_eq!(s.xfs[g3 as usize], (14, 1, 0, 0, Arc::from("/>")));
         assert_eq!(s.xfs[g4 as usize].2, 2);
         assert_eq!(s.numfmts, vec![(164, "0.000".into())]);
         let xml = String::from_utf8(s.xml()).unwrap();
