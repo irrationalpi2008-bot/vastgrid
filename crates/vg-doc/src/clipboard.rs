@@ -559,7 +559,7 @@ impl Document {
         };
         if cut {
             // Excel: "You can't change part of an array."
-            crate::arrays::guard(&data, self.array_scan(), &logical, range.c0..=range.c1)?;
+            crate::arrays::guard(&data, &logical, range.c0..=range.c1)?;
             if has_view {
                 return Err(DocError::Unsupported(
                     "cut is not available while the sheet is sorted or filtered (copy instead, \
@@ -587,9 +587,7 @@ impl Document {
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
             let p = self.shared.provider();
             let arrays: FxHashMap<Key, Key> =
-                crate::arrays::legacy_arrays(&data, self.array_scan())
-                    .into_iter()
-                    .collect();
+                crate::arrays::legacy_arrays(&data).into_iter().collect();
             let in_rows: Option<rustc_hash::FxHashSet<Row>> =
                 (!data.overlay.spill.map.is_empty()).then(|| logical.iter().copied().collect());
             for &r in &logical {
@@ -800,7 +798,7 @@ impl Document {
             refuse_partial_merge(&data, dest)?;
         }
         if mode != PasteMode::Formats {
-            crate::arrays::guard(&data, self.array_scan(), &rows, dest.c0..=dest.c1)?;
+            crate::arrays::guard(&data, &rows, dest.c0..=dest.c1)?;
         }
         let mut appended = data.overlay.appended;
         for &r in &rows {
@@ -985,13 +983,7 @@ impl Document {
         }
         refuse_partial_merge(&data, dest)?;
         let dest_rows: Vec<Row> = (dest.r0..=dest.r1).collect();
-        crate::arrays::guard_except(
-            &data,
-            self.array_scan(),
-            &dest_rows,
-            dest.c0..=dest.c1,
-            Some(from),
-        )?;
+        crate::arrays::guard_except(&data, &dest_rows, dest.c0..=dest.c1, Some(from))?;
         let appended = self.appended_for(&data, dest.r1)?;
         let names: Vec<String> = self
             .shared

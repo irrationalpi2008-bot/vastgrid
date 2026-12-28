@@ -1447,8 +1447,7 @@ impl Document {
         };
         crate::check_cell_text(&new_text)?;
         // Excel: "You can't change part of an array."
-        let scan = self.array_scan();
-        crate::arrays::guard(&data, scan, &[r], col..=col)?;
+        crate::arrays::guard(&data, &[r], col..=col)?;
         if virt {
             return Err(DocError::Unsupported(
                 "cells of a filled formula column cannot be replaced one by one (undo the fill \
@@ -1462,7 +1461,7 @@ impl Document {
         let (mut new, new_fmt) = self.make_edit(&data, (r, col), &new_text, in_block);
         if let Some(e) = new.as_mut().filter(|e| e.formula) {
             // A single-cell legacy array stays one (not a dynamic array) when its text changes.
-            e.array = crate::arrays::array_at(&data, scan, (r, col));
+            e.array = crate::arrays::array_at(&data, (r, col));
             let at = CellRef { row: r, col };
             let mut calc = self.shared.calc.lock().map_err(|_| poisoned())?;
             match e.array {
@@ -1632,8 +1631,7 @@ impl Document {
             };
             // Pass 1 (no lock): O(1) re-validation and overlay lookups per cell. Cells in
             // part of a multi-cell legacy array are skipped (Excel refuses to change them).
-            let scan = self.array_scan();
-            let arrays = crate::arrays::arrays_of(&data, scan, true);
+            let arrays = crate::arrays::arrays_of(&data, true);
             let mut changes: Vec<Change> = Vec::with_capacity(list.len());
             for c in list {
                 let in_array = arrays.iter().any(|((r0, c0), (r1, c1))| {
