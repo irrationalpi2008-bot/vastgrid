@@ -359,6 +359,56 @@ fn captured(cap: &mut Option<RawCapture>, ev: &Event<'_>) -> Option<Vec<u8>> {
     }
 }
 
+/// Whether a captured element can be written into a style sheet again: it holds only elements of
+/// `names`. A capture has no prefixes, so what a newer format adds would be taken for the schema's.
+fn holds_only(xml: &str, names: &[&str]) -> bool {
+    xml.split('<').skip(1).all(|t| {
+        let t = t.strip_prefix('/').unwrap_or(t);
+        let end = t.find([' ', '/', '>']).unwrap_or(t.len());
+        names.contains(&&t[..end])
+    })
+}
+
+/// Whether the `patternType` of a captured fill, if it has one, is one of the schema's.
+fn known_pattern(xml: &str) -> bool {
+    let Some((_, v)) = xml.split_once(" patternType=\"") else {
+        return true;
+    };
+    PATTERNS.contains(&v.split('"').next().unwrap_or(v))
+}
+
+const PATTERNS: &[&str] = &[
+    "none",
+    "solid",
+    "mediumGray",
+    "darkGray",
+    "lightGray",
+    "darkHorizontal",
+    "darkVertical",
+    "darkDown",
+    "darkUp",
+    "darkGrid",
+    "darkTrellis",
+    "lightHorizontal",
+    "lightVertical",
+    "lightDown",
+    "lightUp",
+    "lightGrid",
+    "lightTrellis",
+    "gray125",
+    "gray0625",
+];
+const FILL_PARTS: &[&str] = &[
+    "fill",
+    "patternFill",
+    "fgColor",
+    "bgColor",
+    "gradientFill",
+    "stop",
+    "color",
+];
+const COLORS_PARTS: &[&str] = &["colors", "indexedColors", "rgbColor", "mruColors", "color"];
+
 impl Fill {
     /// The colour the fill is shown as, and its element when a save has to write that.
     fn shown(&self, p: &Palette) -> (Option<[u8; 3]>, Option<Arc<str>>) {
@@ -740,11 +790,17 @@ pub(crate) fn read_styles<R: Read>(
         if let Some(out) = captured(&mut fill_cap, &ev) {
             fill_bytes += out.len();
             if let (true, Some(f)) = (fill_bytes <= MAX_CF_BYTES, fills.last_mut()) {
-                f.xml = String::from_utf8(out).ok().map(Arc::from);
+                f.xml = String::from_utf8(out)
+                    .ok()
+                    .filter(|x| holds_only(x, FILL_PARTS) && known_pattern(x))
+                    .map(Arc::from);
             }
         }
         if let Some(out) = captured(&mut colors_cap, &ev) {
-            colors = Some(out.into());
+            colors = String::from_utf8(out)
+                .ok()
+                .filter(|x| holds_only(x, COLORS_PARTS))
+                .map(|x| x.into_bytes().into());
         }
         buf.clear();
     }
@@ -829,8 +885,12 @@ fn build_styles(
         };
         xf_map.push(id);
     }
-    let own_default = xfs.len() as StyleId;
-    xfs.push(xfs[0].clone());
+    // Without other formats no row or column has one.
+    let mut own_default = 0;
+    if xfs.len() > 1 {
+        own_default = xfs.len() as StyleId;
+        xfs.push(xfs[0].clone());
+    }
     let default_font = default_font.name.as_deref().map(|n| {
         (
             Arc::<str>::from(n),
@@ -1084,6 +1144,29 @@ mod tests {
             st.sheet.custom_code(200).is_none(),
             "dxf numFmts are not cell formats"
         );
+    }
+
+    #[test]
+    fn only_what_the_schema_knows_is_kept_of_fills_and_colours() {
+        let kept = |fill: &str| {
+            let xml = format!(
+                r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><fills count="1">{fill}</fills><cellXfs count="1"><xf fillId="0"/></cellXfs><colors><new/></colors></styleSheet>"#
+            );
+            let st = read_styles(xml.as_bytes(), &Theme::default(), None).unwrap();
+            assert!(st.sheet.colors.is_none());
+            assert_eq!(st.sheet.xfs.len(), 1, "one format: not a formatted book");
+            st.sheet.xf(0).kept.is_some_and(|k| k.fill.is_some())
+        };
+        let pattern =
+            r#"<patternFill patternType="darkDown"><fgColor rgb="FF010203"/></patternFill>"#;
+        assert!(kept(&format!("<fill>{pattern}</fill>")));
+        assert!(!kept(&format!(
+            "<fill><mc:AlternateContent><mc:Fallback>{pattern}</mc:Fallback></mc:AlternateContent></fill>"
+        )));
+        assert!(!kept(&format!(
+            "<fill>{}</fill>",
+            pattern.replace("darkDown", "wavy")
+        )));
     }
 
     #[test]

@@ -289,3 +289,60 @@ fn plain_cells_in_formatted_rows_and_columns_stay_plain() {
     }
     assert!(!xml.contains(r#"width="11""#), "{xml}");
 }
+
+#[test]
+fn a_cell_made_plain_in_a_formatted_column_stays_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.xlsx"), dir.path().join("b.xlsx"));
+    let sheet = r#"<cols><col min="2" max="2" width="10" style="7"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"/></row><row r="2"><c r="A2"><v>1</v></c></row><row r="3"><c r="A3"><v>1</v></c></row></sheetData>"#;
+    write_book(&a, sheet, "", None);
+    let mut doc = open(&a);
+    let cell = |r| CellRange {
+        r0: r,
+        c0: 1,
+        r1: r,
+        c1: 1,
+    };
+    for bold in [true, false] {
+        let patch = StylePatch {
+            bold: Some(bold),
+            ..Default::default()
+        };
+        doc.set_style(S0, cell(0), &patch).unwrap();
+    }
+    // One among the data, one below it.
+    doc.set_xf(S0, cell(1), &CellXf::default()).unwrap();
+    doc.set_xf(S0, cell(20), &CellXf::default()).unwrap();
+    let check = |doc: &Document| {
+        let fill = |r| doc.cell_xf(S0, r, 1).fill;
+        assert_eq!((fill(0), fill(1), fill(20)), (None, None, None));
+        assert_eq!((fill(2), fill(19)), (Some([1, 2, 3]), Some([1, 2, 3])));
+    };
+    check(&doc);
+    save(&mut doc, &b);
+    check(&open(&b));
+}
+
+#[test]
+fn a_chosen_border_replaces_a_similar_one_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.xlsx"), dir.path().join("b.xlsx"));
+    write_book(&a, &all_formats(), "", Some(NS_A));
+    let mut doc = open(&a);
+    let left = doc.cell_xf(S0, 0, 1).borders.left;
+    let at = CellRange {
+        r0: 0,
+        c0: 1,
+        r1: 0,
+        c1: 1,
+    };
+    let patch = StylePatch {
+        left: Some(left),
+        ..Default::default()
+    };
+    doc.set_style(S0, at, &patch).unwrap();
+    save(&mut doc, &b);
+    let st = part(&b, "xl/styles.xml").unwrap();
+    assert!(st.contains(r#"<left style="dashed">"#), "{st}");
+    assert!(!st.contains("dashDot"), "{st}");
+}

@@ -2,6 +2,10 @@ use std::sync::Arc;
 
 pub type StyleId = u32;
 
+/// In a cell for a writer: the default format, although the row or column of the (empty) cell has
+/// another one. 0 leaves an empty cell out, which gives it the format of its row or column.
+pub const OWN_DEFAULT: StyleId = StyleId::MAX;
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HAlign {
     #[default]

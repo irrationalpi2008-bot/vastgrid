@@ -92,15 +92,19 @@ impl StylePatch {
         }
         if let Some(v) = self.left {
             o.borders.left = v;
+            o.edit_kept(|k| k.edges[0] = None);
         }
         if let Some(v) = self.right {
             o.borders.right = v;
+            o.edit_kept(|k| k.edges[1] = None);
         }
         if let Some(v) = self.top {
             o.borders.top = v;
+            o.edit_kept(|k| k.edges[2] = None);
         }
         if let Some(v) = self.bottom {
             o.borders.bottom = v;
+            o.edit_kept(|k| k.edges[3] = None);
         }
         let none = |b: &Option<Border>| b.is_some_and(|b| b.is_none());
         if [&self.left, &self.right, &self.top, &self.bottom]
