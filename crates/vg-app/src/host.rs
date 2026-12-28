@@ -150,6 +150,8 @@ pub enum SheetOp {
     /// An empty sheet after this one; it becomes the active one.
     AddAfter(u32),
     Rename(u32, String),
+    /// A copy after it; it becomes the active one.
+    Duplicate(u32),
     /// To this position among the visible tabs.
     Move(u32, usize),
     Hide(u32),
@@ -2189,6 +2191,7 @@ pub mod doc {
             self.changing_sheets(|d| match op {
                 SheetOp::AddAfter(id) => d.add_sheet(Some(SheetId(id))).map(|_| ()),
                 SheetOp::Rename(id, name) => d.rename_sheet(SheetId(id), &name),
+                SheetOp::Duplicate(id) => d.duplicate_sheet(SheetId(id)).map(|_| ()),
                 SheetOp::Move(id, _) => d.move_sheet(SheetId(id), place),
                 SheetOp::Hide(id) => d.set_sheet_hidden(SheetId(id), true),
                 SheetOp::Unhide(id) => d.set_sheet_hidden(SheetId(id), false),

@@ -1035,6 +1035,37 @@ fn failed_replace_keeps_added_and_deleted_sheets() {
     assert_eq!(doc.take_sheet_map(), Some(vec![S0, b]));
 }
 
+/// The document goes back to the file it was opened from, which has no sheet for a duplicate.
+#[test]
+fn failed_replace_keeps_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("data.csv");
+    std::fs::write(&csv, "h\n1\n2\n").unwrap();
+    let backend = Arc::new(crate::testkit::MockBackend::default());
+    let set =
+        |b: &std::sync::atomic::AtomicBool, v| b.store(v, std::sync::atomic::Ordering::Relaxed);
+    let mut doc = crate::testkit::mock_open_with(backend.clone(), &csv, noop()).unwrap();
+    let src = dir.path().join("data.xlsx");
+    let id = doc.save(&src, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Saved(_)));
+    set(&backend.release_first, true);
+    set(&backend.replace_fails, true);
+    let blank = doc.add_sheet(None).unwrap();
+    let a = doc.duplicate_sheet(S0).unwrap();
+    doc.set_cell(a, 0, 0, "7").unwrap();
+    let b = doc.duplicate_sheet(a).unwrap();
+    let (was, copy) = (column(&doc, 0), doc.grid(b).edit_text(1, 0));
+    assert!(!copy.is_empty());
+    let id = doc.save(&src, SaveFormat::Xlsx, SaveScope::WholeSheet);
+    assert!(matches!(wait_job(&mut doc, id), JobResult::Failed(_)));
+    assert_eq!(doc.tab_order(), [S0, a, b, blank]);
+    assert_eq!(column(&doc, 0), was);
+    for s in [a, b] {
+        assert_eq!(doc.grid(s).edit_text(0, 0), "7");
+        assert_eq!(doc.grid(s).edit_text(1, 0), copy);
+    }
+}
+
 #[test]
 fn failed_replace_keeps_the_document() {
     let dir = tempfile::tempdir().unwrap();

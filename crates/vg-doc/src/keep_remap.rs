@@ -14,8 +14,10 @@
 //! workbook ([`BookRemap`]): each reference moves with the sheet it points at, and is printed with
 //! the name that sheet has in the saved file.
 use crate::overlay::Inverse;
+use crate::shared::Sheet;
 use crate::SaveScope;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 use vg_core::{RowMap, SheetId, MAX_COLS_XLSX, MAX_ROWS_XLSX};
 use vg_formula::{Axis, Expr, ParseCtx, RefExpr, RefKind};
 use vg_xlsx::{AxisRemap, FormulaEdit, KeptParts};
@@ -28,6 +30,25 @@ pub(crate) struct SheetMoves {
     cols: Option<Inverse>,
     /// The sheet is written in the order of this view, taken over that many rows.
     view: Option<(RowMap, u64)>,
+    /// The sheet of the file it was duplicated from.
+    origin: Option<usize>,
+}
+
+/// What the opened file `book` has besides cells, by `SheetId`: sheets duplicated since have a
+/// copy of what the file has on the sheet they were made from.
+pub(crate) fn kept_of(book: &vg_xlsx::XlsxBook, sheets: &[Arc<Sheet>]) -> Arc<KeptParts> {
+    let kept = book.kept_parts();
+    let copies: Vec<(usize, usize)> = sheets
+        .iter()
+        .filter_map(|s| {
+            let from = s.state.read().ok()?.origin?;
+            Some((from.0 as usize, s.id.0 as usize))
+        })
+        .collect();
+    if copies.is_empty() {
+        return kept;
+    }
+    Arc::new(kept.with_copies(copies))
 }
 
 impl SheetMoves {
@@ -42,6 +63,7 @@ impl SheetMoves {
                 (SaveScope::CurrentView, Some(v)) => Some((v.clone(), st.data.rows())),
                 _ => None,
             },
+            origin: st.origin.map(|s| s.0 as usize),
         }
     }
 
@@ -98,6 +120,13 @@ impl BookRemap {
         self.index.get(&name.to_lowercase()).copied()
     }
 
+    /// [`Self::find`] for what is on sheet `on`: the sheet a copy was made from means the copy.
+    fn find_from(&self, on: usize, name: &str) -> Option<usize> {
+        let i = self.find(name)?;
+        let copied = self.sheets.get(on).is_some_and(|s| s.origin == Some(i));
+        Some(if copied { on } else { i })
+    }
+
     /// `kept` with everything where the saved file has it. What cannot follow is left out:
     /// [`BookRemap::losses`] lists it.
     pub(crate) fn adjust(&self, kept: &KeptParts) -> KeptParts {
@@ -106,7 +135,8 @@ impl BookRemap {
             .names
             .iter()
             .zip(&self.written)
-            .any(|(n, w)| w.as_ref() != Some(n));
+            .any(|(n, w)| w.as_ref() != Some(n))
+            || self.sheets.iter().any(|s| s.origin.is_some());
         // Nothing moved: what the file has is right as it is, also what is not understood.
         if !renamed && !self.sheets.iter().any(SheetMoves::moved) {
             return k;
@@ -118,7 +148,7 @@ impl BookRemap {
                 k.keep_only_comments();
             }
             if renamed {
-                self.follow_links(k);
+                self.follow_links(i, k);
             }
             if s.moved() {
                 k.remap(&self.sheet(i), rows, cols);
@@ -130,8 +160,8 @@ impl BookRemap {
     }
 
     /// Points the hyperlinks of a sheet at the sheets renamed since (`Sheet2!A1`), and those at
-    /// deleted ones at `#REF!`. The cells they name stay, as in Excel.
-    fn follow_links(&self, k: &mut vg_xlsx::KeptSheet) {
+    /// deleted ones at `#REF!`. The cells they name stay, as in Excel. `on`: the sheet.
+    fn follow_links(&self, on: usize, k: &mut vg_xlsx::KeptSheet) {
         for h in k.hyperlinks.iter_mut().filter(|h| h.target.is_none()) {
             let Some(loc) = &h.location else { continue };
             let Some((sheet, cells)) = loc.rsplit_once('!') else {
@@ -141,7 +171,9 @@ impl BookRemap {
                 Some(q) => q.replace("''", "'"),
                 None => sheet.to_string(),
             };
-            let Some(i) = self.find(&name) else { continue };
+            let Some(i) = self.find_from(on, &name) else {
+                continue;
+            };
             match self.written.get(i) {
                 Some(Some(w)) if *w == name => {}
                 Some(Some(w)) => {
@@ -240,8 +272,17 @@ impl SheetRemap<'_> {
     /// be followed.
     fn reference(&self, r: &RefExpr) -> Option<RefExpr> {
         let b = self.book;
+        // A span of sheets stays on a copy of one of them.
+        let alone = r
+            .sheet_end
+            .as_ref()
+            .is_none_or(|e| r.sheet.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(e)));
         let named = |n: &String| {
-            let i = b.find(n)?;
+            let i = if alone {
+                b.find_from(self.i, n)?
+            } else {
+                b.find(n)?
+            };
             Some((i, b.written.get(i)?.clone()?))
         };
         let first = r.sheet.as_ref().map(named);
@@ -447,6 +488,7 @@ mod tests {
             rows: rows.map(AxisMap::inverse),
             cols: cols.map(AxisMap::inverse),
             view: None,
+            origin: None,
         }
     }
 

@@ -11,6 +11,8 @@ pub enum SheetCmd {
     Insert,
     /// Opens the name in the tab for editing.
     Rename,
+    /// A copy next to it.
+    Duplicate,
     MoveLeft,
     MoveRight,
     Hide,
@@ -22,9 +24,10 @@ pub enum SheetCmd {
 
 impl SheetCmd {
     /// Every command, in menu order.
-    pub const ALL: [SheetCmd; 7] = [
+    pub const ALL: [SheetCmd; 8] = [
         SheetCmd::Insert,
         SheetCmd::Rename,
+        SheetCmd::Duplicate,
         SheetCmd::MoveLeft,
         SheetCmd::MoveRight,
         SheetCmd::Hide,
@@ -37,6 +40,7 @@ impl SheetCmd {
         match self {
             SheetCmd::Insert => "Insert Sheet",
             SheetCmd::Rename => "Rename Sheet",
+            SheetCmd::Duplicate => "Duplicate Sheet",
             SheetCmd::MoveLeft => "Move Sheet Left",
             SheetCmd::MoveRight => "Move Sheet Right",
             SheetCmd::Hide => "Hide Sheet",
@@ -49,7 +53,7 @@ impl SheetCmd {
     pub fn enabled(self, s: &SheetsState) -> bool {
         s.editable
             && match self {
-                SheetCmd::Insert | SheetCmd::Rename => true,
+                SheetCmd::Insert | SheetCmd::Rename | SheetCmd::Duplicate => true,
                 SheetCmd::MoveLeft => s.at > 0,
                 SheetCmd::MoveRight => s.at + 1 < s.visible,
                 SheetCmd::Hide | SheetCmd::Delete => s.visible > 1,
@@ -387,7 +391,10 @@ mod tests {
         let on = |s: &SheetsState| -> Vec<SheetCmd> {
             SheetCmd::ALL.into_iter().filter(|c| c.enabled(s)).collect()
         };
-        assert_eq!(on(&one), [SheetCmd::Insert, SheetCmd::Rename]);
+        assert_eq!(
+            on(&one),
+            [SheetCmd::Insert, SheetCmd::Rename, SheetCmd::Duplicate]
+        );
         assert!(on(&SheetsState::default()).is_empty());
         let mid = SheetsState {
             visible: 3,

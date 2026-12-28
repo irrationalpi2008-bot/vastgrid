@@ -89,7 +89,20 @@ pub fn resync(
     blocks: &[Block],
     src_cells: Option<&[(Row, Col)]>,
 ) {
-    let prior: Vec<_> = match (src_cells, calc.f.tracks_source()) {
+    let prior = source_results(calc, sheet, old, src_cells);
+    calc.f.clear(sheet, WHOLE_SHEET);
+    register_all(calc, doc, sheet, data, blocks, &prior);
+}
+
+/// The source formulas `src_cells` of `sheet` (in the state `old`) with the results the engine
+/// has for them.
+pub fn source_results(
+    calc: &Calc,
+    sheet: SheetId,
+    old: Option<&LogicalTable>,
+    src_cells: Option<&[(Row, Col)]>,
+) -> Vec<crate::source::Prior> {
+    match (src_cells, calc.f.tracks_source()) {
         (Some(cells), true) => {
             let inv = old.map(|o| o.overlay.src_inverse());
             cells
@@ -113,11 +126,21 @@ pub fn resync(
                 .collect()
         }
         _ => Vec::new(),
-    };
-    calc.f.clear(sheet, WHOLE_SHEET);
+    }
+}
+
+/// Registers every formula of a sheet the engine holds none of (see [`resync`]).
+pub fn register_all(
+    calc: &mut Calc,
+    doc: &DocShared,
+    sheet: SheetId,
+    data: &LogicalTable,
+    blocks: &[Block],
+    prior: &[crate::source::Prior],
+) {
     if !prior.is_empty() {
         let p = doc.provider();
-        crate::source::reregister(calc, &p, sheet, data, blocks, &prior);
+        crate::source::reregister(calc, &p, sheet, data, blocks, prior);
     }
     for b in blocks {
         if calc.f.set_block(sheet, b.range, &b.anchor).is_ok() {

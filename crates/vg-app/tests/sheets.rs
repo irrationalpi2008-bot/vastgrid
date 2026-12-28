@@ -290,6 +290,24 @@ fn saving_after_moves_and_deletes_keeps_the_sheet_shown() {
     assert_eq!(svc.edit_text(0, 0), "again");
 }
 
+#[test]
+fn duplicating_shows_the_copy() {
+    let mut ui = three();
+    ui.put("one");
+    ui.menu("Format", "Duplicate Sheet");
+    common::wait::settle(&mut ui.h);
+    assert_eq!(ui.tabs(), ["data", "Sheet2", "Sheet3", "Sheet3 (2)"]);
+    assert_eq!(ui.active(), "Sheet3 (2)");
+    let cell = |ui: &Ui| ui.h.state().service().unwrap().model().edit_text(0, 0);
+    assert_eq!(cell(&ui), "one");
+    ui.put("two");
+    assert_eq!(cell(&ui), "two");
+    let p = ui.tab("Sheet3");
+    ui.click(p, PointerButton::Primary);
+    assert_eq!(ui.active(), "Sheet3");
+    assert_eq!(cell(&ui), "one");
+}
+
 /// The question names a sheet by the id it had before the save.
 #[test]
 fn a_save_that_renumbers_the_sheets_closes_the_question() {

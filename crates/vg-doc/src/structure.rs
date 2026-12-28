@@ -310,6 +310,49 @@ impl Document {
         Ok(deltas)
     }
 
+    /// The cells and formula blocks for a copy of sheet `sheet`, its formulas rewritten for
+    /// `edit` (a `RefEdit::CopySheet`). It shares the source, and the edits too unless some
+    /// formula had to be rewritten.
+    pub(crate) fn copied_cells(
+        &self,
+        sheet: &Arc<Sheet>,
+        names: &[String],
+        edit: &RefEdit,
+    ) -> Result<(Arc<LogicalTable>, Vec<Block>), DocError> {
+        let (data, blocks) = {
+            let st = sheet.state.read().map_err(|_| poisoned())?;
+            (st.data.clone(), st.blocks.clone())
+        };
+        let snap = [(data, blocks)];
+        let srcf = self.source_formulas(std::slice::from_ref(sheet), &snap, true)?;
+        let [(data, blocks)] = snap;
+        let delta = SheetJob {
+            id: sheet.id,
+            target: sheet.id,
+            data: &data,
+            blocks: &blocks,
+            src_formulas: srcf.first().map_or(&[], |c| c.as_slice()),
+            edit,
+            ax: AxisEdit {
+                rows: true,
+                insert: true,
+                at: 0,
+                n: 0,
+            },
+            sheet_op: true,
+            names,
+            range_names: &self.shared.range_names(),
+        }
+        .run(&mut MAX_CELL_OP.clone())?;
+        let Some(d) = delta else {
+            return Ok((data, blocks));
+        };
+        let mut o = (*data.overlay).clone();
+        apply_delta(&mut o, &d, true);
+        let data = LogicalTable::new(data.src.clone(), Arc::new(o), data.append_base);
+        Ok((Arc::new(data), d.blocks.1))
+    }
+
     /// Follows an edit of table header cells (`cmd`, just applied): when the header row of a
     /// table now names its columns differently (see `vg_core::ListObject::header_names`),
     /// the columns are renamed, as Excel does. A typed name another column has gets a number
@@ -675,7 +718,7 @@ impl Document {
         sheet_op: bool,
     ) -> Result<Vec<SourceCells>, DocError> {
         let what = if sheet_op {
-            "sheets can be renamed, moved or deleted"
+            "sheets can be renamed, moved, duplicated or deleted"
         } else {
             "rows and columns can be inserted or deleted"
         };
@@ -733,6 +776,7 @@ pub type SourceCells = Arc<Vec<(Row, Col)>>;
 /// State of the background scan of one sheet's source for stored formulas. Every state names
 /// the source it is about by a weak pointer, so it never keeps a released (unmapped) file
 /// alive and a replaced source is scanned again.
+#[derive(Clone)]
 pub enum FormulaScan {
     Running {
         src: Weak<dyn TableSource>,
@@ -1429,6 +1473,11 @@ impl SheetJob<'_> {
                 if !tables.is_empty() && {
                     let t = text.to_lowercase();
                     tables.iter().any(|n| t.contains(&n.to_lowercase()))
+                })
+                || matches!(self.edit, RefEdit::CopySheet { tables, .. }
+                if !tables.is_empty() && {
+                    let t = text.to_lowercase();
+                    tables.iter().any(|(n, _)| t.contains(&n.to_lowercase()))
                 });
         }
         self.edited()
@@ -1464,8 +1513,15 @@ impl SheetJob<'_> {
         adjust_formula(text, &self.ctx(), self.edit).or_else(|e| {
             match rename_in_text(text, self.names, self.target, self.edit) {
                 Some(t) => Ok(Some(t)),
-                // Only the ends of spans of sheets depend on the order.
-                None if matches!(self.edit, RefEdit::MoveSheet { .. }) => Ok(None),
+                // Only the ends of spans of sheets depend on the order; the copy of a formula
+                // nobody can read reads the same.
+                None if matches!(
+                    self.edit,
+                    RefEdit::MoveSheet { .. } | RefEdit::CopySheet { .. }
+                ) =>
+                {
+                    Ok(None)
+                }
                 // On a deleted sheet (no other name has a `*`): nobody could fix it.
                 None if own.is_some_and(|n| n.starts_with('*')) => Ok(None),
                 None => Err(self.unreadable(&a1(at), &e)),
@@ -1872,17 +1928,26 @@ pub(crate) fn collect_refs<'e>(e: &'e Expr, out: &mut Vec<&'e vg_formula::RefExp
     }
 }
 
-/// A formula that cannot be parsed, after the rename `edit` of sheet `target`.
+/// A formula that cannot be parsed, after the rename (or copy) `edit` of sheet `target`.
 fn rename_in_text(
     text: &str,
     sheet_names: &[String],
     target: SheetId,
     edit: &RefEdit,
 ) -> Option<String> {
-    let RefEdit::RenameSheet { to } = edit else {
-        return None;
-    };
-    vg_formula::rename_sheet_text(text, sheet_names.get(target.0 as usize)?, to)
+    let own = sheet_names.get(target.0 as usize)?;
+    match edit {
+        RefEdit::RenameSheet { to } => vg_formula::rename_sheet_text(text, own, to),
+        // Not when it may be the end of a span of sheets, which stays.
+        RefEdit::CopySheet { to, .. }
+            if !text
+                .to_lowercase()
+                .contains(&format!(":{}!", own.to_lowercase())) =>
+        {
+            vg_formula::rename_sheet_text(text, own, to)
+        }
+        _ => None,
+    }
 }
 
 /// A definition that cannot be parsed, after the deletion `edit` of sheet `target` if it names

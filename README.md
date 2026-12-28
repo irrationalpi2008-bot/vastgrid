@@ -104,9 +104,9 @@ What works today on `main`:
   column's data (left column first, then right), searched off the UI thread.
 - Insert and delete rows and columns anywhere in a sheet (`Ctrl+Shift+=` / `Ctrl+-`), with
   Excel's formula reference updates (`#REF!` for deleted references) and undo.
-- Add, rename, reorder, hide, unhide and delete sheets: the sheet tabs (`+`, double-click to rename,
-  drag to reorder, right-click for a menu) or the Insert, Format and Edit menus. Excel's rules for
-  names apply. Formulas, defined names, tables, charts, pivot sources, conditional formats,
+- Add, duplicate, rename, reorder, hide, unhide and delete sheets: the sheet tabs (`+`, double-click
+  to rename, drag to reorder, right-click for a menu) or the Insert, Format and Edit menus. Excel's
+  rules for names apply. Formulas, defined names, tables, charts, pivot sources, conditional formats,
   validations and hyperlinks follow a renamed sheet; references to a deleted one become `#REF!`, and
   3D references shrink to the sheets left. Each is one undo step, deleting a sheet with everything
   on it included (no cells are copied for that, however big it is).
@@ -196,7 +196,9 @@ shaping of complex scripts).
 - Sheets hidden or "very hidden" in an opened XLSX keep that state on save. Format > Unhide Sheet
   lists the hidden ones, not the very hidden ones, as in Excel. The app opens on the sheet the file
   was saved on.
-- Sheets cannot be duplicated yet. A conditional format or validation that reads a deleted sheet is
+- A duplicated sheet's pivots read what the sheet's own read, also when that is on the sheet itself
+  (as in Excel, where they share a cache).
+  A conditional format or validation that reads a deleted sheet is
   removed (and listed before saving) rather than written with `#REF!`. A sheet cannot be deleted
   while a formula names it in a way vastgrid cannot read (`Sheet1!Name`): the message says which
   cell. A CSV file holds one sheet, so saving a workbook as CSV first says which sheets are left out.
