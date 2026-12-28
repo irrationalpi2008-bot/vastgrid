@@ -66,6 +66,7 @@ mod chart_patch;
 mod datefmt;
 mod external;
 mod keep;
+mod layout;
 mod opc;
 mod pivot;
 mod pivot_carry;
@@ -92,6 +93,7 @@ pub use external::{write_link, KeptExternalLink};
 pub use keep::{
     AxisRemap, FormulaEdit, KeptComments, KeptHyperlink, KeptParts, KeptSheet, KeptValidation, Rect,
 };
+pub use layout::KeptLayout;
 pub use pivot::{FilePivot, FilePivotCache, SheetPivot};
 pub use pivot_carry::PivotCarry;
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};

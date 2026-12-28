@@ -748,6 +748,11 @@ struct Writer<'a> {
     row_styles: Vec<(Row, u32)>,
     /// Next entry of `row_styles` not written yet.
     rs_pos: usize,
+    /// Runs of rows (first, last) with a height of their own, the run and the row up to which
+    /// they are written.
+    heights: Arc<[(u32, u32, f32)]>,
+    ht_pos: usize,
+    ht_row: u32,
     done_rows: u64,
     total_rows: u64,
     /// Some cell carries `cm="1"`: `xl/metadata.xml` must be written.
@@ -849,7 +854,8 @@ impl Writer<'_> {
         b.extend_from_slice(
             format!("<worksheet xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_R}\">").as_bytes(),
         );
-        // sheetPr (none), dimension
+        let layout = self.layout_for_part();
+        layout.write_properties(&mut b);
         b.extend_from_slice(b"<dimension ref=\"A1");
         if rows_here > 0 && self.feed_cols > 0 && (rows_here > 1 || self.feed_cols > 1) {
             b.push(b':');
@@ -863,15 +869,25 @@ impl Writer<'_> {
         if self.part_no == 1 && self.feed_idx == self.active_feed {
             b.extend_from_slice(b" tabSelected=\"1\"");
         }
+        b.extend_from_slice(layout.view_attrs().as_bytes());
+        let (at, pane) = layout.pane();
+        b.extend_from_slice(at.as_bytes());
         b.extend_from_slice(b" workbookViewId=\"0\"");
         if self.header.is_some() {
             b.extend_from_slice(
                 b"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\" activeCell=\"A2\" sqref=\"A2\"/></sheetView>",
             );
-        } else {
+        } else if pane.is_empty() {
             b.extend_from_slice(b"/>");
+        } else {
+            b.extend_from_slice(format!(">{pane}</sheetView>").as_bytes());
         }
-        b.extend_from_slice(b"</sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
+        b.extend_from_slice(
+            format!("</sheetViews><sheetFormatPr{}/>", layout.format_attrs()).as_bytes(),
+        );
+        self.heights = layout.heights().clone();
+        self.ht_pos = 0;
+        self.ht_row = 0;
         // cols: per-column widths and whole-column styles. A width gets its own element (as
         // before); columns with only a style are grouped into runs of equal style.
         let widths: Vec<Option<f32>> = self
@@ -946,22 +962,66 @@ impl Writer<'_> {
         (self.part_no as u64 - 1) * self.cap()
     }
 
-    /// Writes empty `<row s= customFormat=1/>` elements for the styled rows of this part before
-    /// feed row `upto` that no cell row has covered.
-    fn emit_styled_rows(&mut self, upto: u64) {
-        let lo = self.part_lo();
-        while let Some(&(r, st)) = self.row_styles.get(self.rs_pos) {
-            if r >= upto {
-                break;
-            }
+    /// The next row with a height of its own (first part only: see [`Self::kept_for_part`]).
+    fn next_height(&self) -> Option<(u64, f32)> {
+        let &(lo, _, ht) = self.heights.get(self.ht_pos)?;
+        Some((u64::from(lo.max(self.ht_row)), ht))
+    }
+
+    /// The style and height of feed row `r`, given that of all rows before it was taken.
+    fn take_row_format(&mut self, r: u64) -> (u32, Option<f32>) {
+        let mut style = 0;
+        if let Some(&(_, st)) = self.row_styles.get(self.rs_pos).filter(|s| s.0 == r) {
             self.rs_pos += 1;
-            if r < lo || st == 0 {
+            style = st;
+        }
+        let ht = self.next_height().filter(|h| h.0 == r).map(|h| h.1);
+        if ht.is_some() {
+            self.ht_row = r as u32 + 1;
+            if self.heights[self.ht_pos].1 < self.ht_row {
+                self.ht_pos += 1;
+            }
+        }
+        (style, ht)
+    }
+
+    /// Writes the attributes for what [`Self::take_row_format`] says; whether there are any.
+    fn push_row_format(&mut self, (style, ht): (u32, Option<f32>)) -> bool {
+        if style != 0 {
+            self.buf.extend_from_slice(b" s=\"");
+            self.buf
+                .extend_from_slice(itoa::Buffer::new().format(style).as_bytes());
+            self.buf.extend_from_slice(b"\" customFormat=\"1\"");
+        }
+        if let Some(ht) = ht {
+            self.buf
+                .extend_from_slice(format!(" ht=\"{ht}\" customHeight=\"1\"").as_bytes());
+        }
+        style != 0 || ht.is_some()
+    }
+
+    /// Writes empty `<row/>` elements for the rows of this part before feed row `upto` with a
+    /// style or a height that no cell row has covered.
+    fn emit_formatted_rows(&mut self, upto: u64) -> Result<()> {
+        let lo = self.part_lo();
+        loop {
+            let styled = self.row_styles.get(self.rs_pos).map(|s| s.0);
+            let high = self.next_height().map(|h| h.0);
+            let Some(r) = styled.into_iter().chain(high).min().filter(|r| *r < upto) else {
+                return Ok(());
+            };
+            let format = self.take_row_format(r);
+            if r < lo || format == (0, None) {
                 continue;
             }
             let row1 = r - lo + 1 + self.header_rows();
-            self.buf.extend_from_slice(
-                format!("<row r=\"{row1}\" s=\"{st}\" customFormat=\"1\"/>").as_bytes(),
-            );
+            self.buf
+                .extend_from_slice(format!("<row r=\"{row1}\"").as_bytes());
+            self.push_row_format(format);
+            self.buf.extend_from_slice(b"/>");
+            if self.buf.len() >= FLUSH_AT {
+                self.flush()?;
+            }
         }
     }
 
@@ -1067,9 +1127,25 @@ impl Writer<'_> {
         self.keep?.sheets.get(self.feed_idx)
     }
 
+    /// How the sheet part being written looks and prints.
+    fn layout_for_part(&self) -> crate::KeptLayout {
+        if self.header.is_some() {
+            return Default::default();
+        }
+        let layout = self
+            .keep
+            .and_then(|k| k.sheets.get(self.feed_idx))
+            .map(|k| k.layout.clone())
+            .unwrap_or_default();
+        match self.part_no {
+            1 => layout,
+            _ => layout.continued(),
+        }
+    }
+
     fn end_part(&mut self) -> Result<()> {
         let kept = self.kept_for_part().cloned();
-        self.emit_styled_rows(self.part_lo() + self.cap());
+        self.emit_formatted_rows(self.part_lo() + self.cap())?;
         self.buf.extend_from_slice(b"</sheetData>");
         self.write_merges();
         // CT_Worksheet order: sheetData, ..., mergeCells, phoneticPr, conditionalFormatting,
@@ -1096,9 +1172,7 @@ impl Writer<'_> {
             self.write_validations(&k.validations);
             self.write_hyperlinks(&k.hyperlinks, &mut next_rid);
         }
-        self.buf.extend_from_slice(
-            b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>",
-        );
+        self.layout_for_part().write_page(&mut self.buf);
         // Charts: the drawing is built now, so a sheet only points at one that will exist.
         // Written for the first part of a sheet, header row or not: the caller placed them.
         let charts = match (self.part_no, self.keep) {
@@ -1431,14 +1505,8 @@ impl Writer<'_> {
         self.part_rows += 1;
         let row1 = self.part_rows + self.header_rows();
         let feed_row = self.part_lo() + self.part_rows - 1;
-        self.emit_styled_rows(feed_row);
-        let row_style = match self.row_styles.get(self.rs_pos) {
-            Some(&(r, st)) if r == feed_row => {
-                self.rs_pos += 1;
-                st
-            }
-            _ => 0,
-        };
+        self.emit_formatted_rows(feed_row)?;
+        let row_format = self.take_row_format(feed_row);
         let fixed;
         let cells = if self.part_no == 1
             && self
@@ -1458,12 +1526,7 @@ impl Writer<'_> {
         self.buf
             .extend_from_slice(itoa::Buffer::new().format(row1).as_bytes());
         self.buf.push(b'"');
-        if row_style != 0 {
-            self.buf.extend_from_slice(b" s=\"");
-            self.buf
-                .extend_from_slice(itoa::Buffer::new().format(row_style).as_bytes());
-            self.buf.extend_from_slice(b"\" customFormat=\"1\"");
-        }
+        let formatted = self.push_row_format(row_format);
         self.buf.push(b'>');
         let open_len = self.buf.len();
         if cells.len() > MAX_COLS_XLSX as usize {
@@ -1481,8 +1544,8 @@ impl Writer<'_> {
             self.cell(row1, c as Col, cell)?;
         }
         if self.buf.len() == open_len {
-            if row_style != 0 {
-                // A styled row without cells: `<row .../>`.
+            if formatted {
+                // A formatted row without cells: `<row .../>`.
                 self.buf.truncate(open_len - 1);
                 self.buf.extend_from_slice(b"/>");
             } else {
@@ -1766,6 +1829,9 @@ fn write_inner(
         col_styles: Vec::new(),
         row_styles: Vec::new(),
         rs_pos: 0,
+        heights: Arc::default(),
+        ht_pos: 0,
+        ht_row: 0,
         done_rows: 0,
         total_rows,
         uses_dynamic: false,
