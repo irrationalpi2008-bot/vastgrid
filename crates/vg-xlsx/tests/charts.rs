@@ -291,8 +291,12 @@ fn what_cannot_be_kept_is_dropped_and_reported() {
     ));
     let wsdr = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#;
     let drawing = format!(
-        "{wsdr}{}{SHAPE}{}{}</xdr:wsDr>",
+        "{wsdr}{}{SHAPE}{}{}{}</xdr:wsDr>",
         chart_anchor("rId1", 2),
+        // Text that is a cell's is not kept.
+        SHAPE
+            .replace("textlink=\"\"", "textlink=\"S!$A$1\"")
+            .replace("Box", "Linked"),
         chart_anchor("rId2", 20),
         chart_anchor("rId3", 40)
     );
@@ -336,13 +340,13 @@ fn what_cannot_be_kept_is_dropped_and_reported() {
     assert!(d.iter().any(|f| f == "2 charts"), "{d:?}");
     assert!(d.iter().any(|f| f == "1 drawing shape on S"), "{d:?}");
     assert!(!d.iter().any(|f| f.contains("drawings (shapes)")), "{d:?}");
-    // The kept chart is written; the others are not.
+    // The kept chart and the shape on top of it are written; the others are not.
     let out = rewrite(&b, &b.kept_parts());
     assert!(has_part(&out, "xl/charts/chart1.xml"));
     assert!(!has_part(&out, "xl/charts/chart2.xml"));
     let dr = part(&out, "xl/drawings/drawing1.xml");
-    assert_eq!(dr.matches("</xdr:twoCellAnchor>").count(), 1, "{dr}");
-    assert!(!dr.contains("Box"));
+    assert_eq!(dr.matches("</xdr:twoCellAnchor>").count(), 2, "{dr}");
+    assert!(dr.contains(&format!("</xdr:twoCellAnchor>{SHAPE}</xdr:wsDr>")));
 }
 
 /// A chart whose anchor names impossible cells is dropped and reported; the drawing's other

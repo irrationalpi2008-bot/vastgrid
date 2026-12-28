@@ -796,6 +796,9 @@ impl Document {
                 if kept.has_hyperlinks(i) {
                     lost.push("hyperlinks");
                 }
+                if kept.object_count(i) > 0 {
+                    lost.push("pictures and shapes");
+                }
                 if !lost.is_empty() {
                     out.push(format!(
                         "{}: {} are not saved (their cells move to other worksheets)",

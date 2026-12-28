@@ -2,8 +2,11 @@
 use crate::book::{read_dynamic_cm, read_structure, read_styles, SheetEntry, SheetKind, Styles};
 use crate::budget::{Budget, BudgetStop};
 use crate::external::read_links;
-use crate::keep::{KeptComments, KeptParts, KeptSheet, MAX_KEPT_TOTAL};
+use crate::keep::{
+    KeptComments, KeptParts, KeptSheet, MAX_IMAGE, MAX_IMAGES_TOTAL, MAX_KEPT_TOTAL,
+};
 use crate::opc::{Package, Source};
+use crate::shapes::KeptMedia;
 use crate::sheet::{spawn_load, LoadErr, XlsxSheet};
 use crate::sst::{parse_into, spawn_parse, SstSummary, SstTable};
 use crate::store::StringPool;
@@ -106,8 +109,13 @@ pub struct XlsxBook {
     rel_features: Vec<Vec<&'static str>>,
     /// Per sheet: the charts of its drawing that the writer carries over.
     charts: Vec<Vec<Arc<crate::FileChart>>>,
-    /// Per sheet: what of its drawing is not carried over (shapes), as `dropped_on_save` words.
-    drawing_lost: Vec<Option<String>>,
+    /// The file's theme part, when it can be carried over.
+    theme: Option<Arc<[u8]>>,
+    /// The image and drawing parts of the package; those that are not a worksheet's are lost.
+    images: Vec<String>,
+    drawings: Vec<String>,
+    /// Charts of the package that are not carried over.
+    lost_charts: usize,
     /// Per sheet: the pivot tables the writer carries over.
     pivots: Vec<Vec<Arc<crate::FilePivot>>>,
     /// Workbooks the formulas link to (`xl/externalLinks`), in file order.
@@ -127,6 +135,11 @@ struct KeptState {
     /// Per sheet: validations / hyperlinks that were dropped (too large, unreadable, a link to
     /// a relationship that does not exist).
     extra_lost: Vec<Vec<&'static str>>,
+    /// Per sheet: the pictures and shapes that are not kept, as `dropped_on_save` words.
+    objects_lost: Vec<Vec<String>>,
+    /// The drawings that were read, and the images in them: what of them is lost is in
+    /// `objects_lost`.
+    drawn: rustc_hash::FxHashSet<String>,
     /// Kept conditional formats refer to `<dxf>` styles that could not be read in full.
     dxf_lossy: bool,
 }
@@ -140,14 +153,12 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// `linked`: external-link parts the workbook lists (and the writer carries over): only the
-/// others count as lost. So do `charts` chart parts and `drawings` drawing parts (those that
-/// hold the charts carried over), and the pivot tables and pivot caches carried over
-/// (`pivots_kept`).
+/// others count as lost. So do the pivot tables and pivot caches carried over
+/// (`pivots_kept`). `charts` chart parts are lost. Images and drawings are not looked at here.
 fn package_features(
     pkg: &Package,
     linked: usize,
     charts: usize,
-    drawings: usize,
     pivots_kept: (usize, usize),
 ) -> Vec<String> {
     let count = |suffix: &str| {
@@ -159,20 +170,8 @@ fn package_features(
             .count()
     };
     let mut v = Vec::new();
-    let charts = count("drawingml.chart+xml").saturating_sub(charts);
-    let images = pkg
-        .part_names()
-        .filter(|n| n.starts_with("xl/media/"))
-        .count();
-    let drawings = count("drawing+xml").saturating_sub(drawings);
     if charts > 0 {
         v.push(plural(charts, "chart", "charts"));
-    }
-    if images > 0 {
-        v.push(plural(images, "image", "images"));
-    }
-    if drawings > 0 && charts == 0 && images == 0 {
-        v.push(plural(drawings, "drawing (shapes)", "drawings (shapes)"));
     }
     let embedded = pkg
         .part_names()
@@ -242,15 +241,31 @@ struct KeptCx<'a> {
     budget: &'a Budget,
     parts: HashMap<String, Option<Arc<[u8]>>>,
     total: u64,
+    /// Bytes of images and shapes, which have a limit of their own.
+    images_total: u64,
     charged: usize,
 }
 
 impl KeptCx<'_> {
     /// Room for `n` more bytes; charges them when granted.
     fn admit(&mut self, n: u64) -> bool {
-        if self.total.saturating_add(n) > MAX_KEPT_TOTAL {
+        if self.total.saturating_add(n) > MAX_KEPT_TOTAL || !self.charge(n) {
             return false;
         }
+        self.total += n;
+        true
+    }
+
+    /// Like [`Self::admit`], for an image or a shape.
+    fn admit_image(&mut self, n: u64) -> bool {
+        if self.images_total.saturating_add(n) > MAX_IMAGES_TOTAL || !self.charge(n) {
+            return false;
+        }
+        self.images_total += n;
+        true
+    }
+
+    fn charge(&mut self, n: u64) -> bool {
         let Ok(b) = usize::try_from(n) else {
             return false;
         };
@@ -258,7 +273,6 @@ impl KeptCx<'_> {
         if !self.budget.try_reserve_optional(b) {
             return false;
         }
-        self.total += n;
         self.charged += b;
         true
     }
@@ -280,6 +294,34 @@ impl KeptCx<'_> {
         self.parts.insert(part.to_string(), got.clone());
         got
     }
+}
+
+/// The image part `part`, when it is one and there is room for it.
+fn read_image(pkg: &mut Package, cx: &mut KeptCx<'_>, part: &str) -> Option<Arc<KeptMedia>> {
+    use std::io::Read as _;
+    let content_type = pkg.content_type(part)?.to_string();
+    if !content_type.to_ascii_lowercase().starts_with("image/") {
+        return None;
+    }
+    let ext = part.rsplit('/').next()?.rsplit_once('.')?.1;
+    let ext = ext.to_ascii_lowercase();
+    let taken = matches!(ext.as_str(), "xml" | "rels" | "vml");
+    if ext.is_empty() || taken || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let (r, size) = pkg.open_part(part, None).ok()??;
+    if size > MAX_IMAGE || !cx.admit_image(size) {
+        return None;
+    }
+    let mut v = Vec::with_capacity(size as usize);
+    r.take(size + 1).read_to_end(&mut v).ok()?;
+    (v.len() as u64 <= size).then(|| {
+        Arc::new(KeptMedia {
+            ext,
+            content_type,
+            bytes: Arc::from(v),
+        })
+    })
 }
 
 /// Whether the part's root element is in the transitional spreadsheetml namespace (Strict
@@ -424,7 +466,6 @@ impl XlsxBook {
         };
         let mut charts = Vec::with_capacity(st.sheets.len());
         let theme = crate::chart::read_theme(&mut pkg, st.theme_part.as_deref(), &mut cap);
-        let mut drawing_lost = Vec::with_capacity(st.sheets.len());
         for e in &st.sheets {
             let mut sc = crate::chart::SheetCharts::default();
             if let (Some(p), SheetKind::Work) = (&e.part, e.kind) {
@@ -433,17 +474,27 @@ impl XlsxBook {
                     sc = crate::chart::read_sheet_charts(&mut pkg, &d.target, &theme, &mut cap);
                 }
             }
-            drawing_lost.push((sc.lost_shapes > 0 && !sc.charts.is_empty()).then(|| {
-                format!(
-                    "{} on {}",
-                    plural(sc.lost_shapes, "drawing shape", "drawing shapes"),
-                    e.name
-                )
-            }));
             charts.push(sc.charts);
         }
-        let kept_charts = charts.iter().map(Vec::len).sum();
-        let kept_drawings = charts.iter().filter(|c| !c.is_empty()).count();
+        let kept_charts: usize = charts.iter().map(Vec::len).sum();
+        let of_type = |suffix: &str| -> Vec<String> {
+            pkg.part_names()
+                .filter(|n| {
+                    pkg.content_type(n)
+                        .is_some_and(|t| t.to_ascii_lowercase().ends_with(suffix))
+                })
+                .map(str::to_string)
+                .collect()
+        };
+        let lost_charts = of_type("drawingml.chart+xml")
+            .len()
+            .saturating_sub(kept_charts);
+        let drawings = of_type(".drawing+xml");
+        let images = pkg
+            .part_names()
+            .filter(|n| n.starts_with("xl/media/"))
+            .map(str::to_string)
+            .collect();
         // Pivot tables of the worksheets (with their caches; records within the same cap).
         let mut pivot_caches = Default::default();
         let mut pivots = Vec::with_capacity(st.sheets.len());
@@ -470,8 +521,7 @@ impl XlsxBook {
         let mut pkg_features = package_features(
             &pkg,
             links.kept.len(),
-            kept_charts,
-            kept_drawings,
+            lost_charts,
             (kept_pivots, kept_caches),
         );
         pkg_features.extend(styles.features.iter().cloned());
@@ -547,7 +597,10 @@ impl XlsxBook {
             pkg_features,
             rel_features,
             charts,
-            drawing_lost,
+            theme: theme.1,
+            images,
+            drawings,
+            lost_charts,
             pivots,
             external: links.books,
             external_kept: Arc::new(links.kept),
@@ -658,6 +711,7 @@ impl XlsxBook {
             budget: &self.shared.budget,
             parts: HashMap::new(),
             total: 0,
+            images_total: 0,
             charged: 0,
         };
         // The persons part (authors of threaded comments), found through the workbook's rels.
@@ -784,6 +838,39 @@ impl XlsxBook {
             }
             sheets.push(k);
         }
+        // Pictures and shapes last: they never take the room of the other parts.
+        let mut objects_lost = vec![Vec::new(); self.entries.len()];
+        let mut drawn = rustc_hash::FxHashSet::default();
+        if let Some(pkg) = pkg.as_mut() {
+            let mut images = HashMap::new();
+            for (i, e) in self.entries.iter().enumerate() {
+                let (Some(part), SheetKind::Work) = (&e.part, e.kind) else {
+                    continue;
+                };
+                (sheets[i].drawing, objects_lost[i]) = self
+                    .collect_objects(pkg, &mut cx, part, &e.name, &mut images, &mut drawn)
+                    .unwrap_or_default();
+            }
+            // Files store an image once: one that is also a header's, a background's or on a
+            // chart sheet is lost there.
+            for e in &self.entries {
+                let Some(part) = &e.part else { continue };
+                for r in pkg.rels(part).unwrap_or_default() {
+                    let holder =
+                        r.is("vmlDrawing") || (r.is("drawing") && e.kind != SheetKind::Work);
+                    let shown = match r.external {
+                        true => continue,
+                        false if holder => pkg.rels(&r.target).unwrap_or_default(),
+                        false => vec![r],
+                    };
+                    for i in shown.iter().filter(|i| i.is("image") && !i.external) {
+                        if let Some(n) = pkg.listed_name(&i.target) {
+                            drawn.remove(&n);
+                        }
+                    }
+                }
+            }
+        }
         self.kept_bytes
             .fetch_add(cx.charged, std::sync::atomic::Ordering::AcqRel);
         // The `<dxf>` styles are kept for the conditional formats, tables and pivot tables that
@@ -806,7 +893,57 @@ impl XlsxBook {
             dxf_lossy,
             cf_capped,
             extra_lost,
+            objects_lost,
+            drawn,
         }
+    }
+
+    /// The pictures and shapes of the worksheet `part` (named `name`), and what of them is not
+    /// kept. `None` without a readable drawing.
+    fn collect_objects(
+        &self,
+        pkg: &mut Package,
+        cx: &mut KeptCx<'_>,
+        part: &str,
+        name: &str,
+        images: &mut HashMap<String, Option<Arc<KeptMedia>>>,
+        drawn: &mut rustc_hash::FxHashSet<String>,
+    ) -> Option<(Option<crate::KeptDrawing>, Vec<String>)> {
+        let sheet_rels = pkg.rels(part).ok()?;
+        let d = sheet_rels.iter().find(|r| r.is("drawing") && !r.external)?;
+        let mut cap = crate::chart::ReadCap {
+            left: MAX_KEPT_TOTAL,
+        };
+        let xml = crate::chart::read_part(pkg, &d.target, &mut cap)?;
+        let rels = pkg.rels(&d.target).unwrap_or_default();
+        let cx = std::cell::RefCell::new(cx);
+        let found = crate::shapes::read_objects(
+            pkg,
+            &xml,
+            &rels,
+            self.theme.as_ref(),
+            &mut |pkg, p| {
+                images
+                    .entry(p.to_string())
+                    .or_insert_with(|| read_image(pkg, &mut cx.borrow_mut(), p))
+                    .clone()
+            },
+            &mut |n| cx.borrow_mut().admit_image(n as u64),
+        )?;
+        drawn.extend(pkg.listed_name(&d.target));
+        for r in rels.iter().filter(|r| !r.external) {
+            drawn.extend(pkg.listed_name(&r.target));
+        }
+        let lost = [
+            (found.lost_pictures, "picture", "pictures"),
+            (found.lost_shapes, "drawing shape", "drawing shapes"),
+        ];
+        let lost = lost
+            .iter()
+            .filter(|l| l.0 > 0)
+            .map(|&(n, one, many)| format!("{} on {name}", plural(n, one, many)))
+            .collect();
+        Some((found.kept, lost))
     }
 
     /// Loads every sheet (one at a time, so at most one extra loader thread runs) and waits for
@@ -986,6 +1123,17 @@ impl WorkbookSource for XlsxBook {
     /// this loads (and waits for) every sheet not loaded yet; saving reads all sheets anyway.
     fn dropped_on_save(&self) -> Vec<String> {
         let mut v = self.pkg_features.clone();
+        // Images and drawings of something other than a worksheet's drawing (a chart sheet, a
+        // header, a sheet's background).
+        let drawn = &self.kept_state().drawn;
+        let left = |parts: &[String]| parts.iter().filter(|p| !drawn.contains(*p)).count();
+        let (images, drawings) = (left(&self.images), left(&self.drawings));
+        if images > 0 {
+            v.push(plural(images, "image", "images"));
+        }
+        if drawings > 0 && self.lost_charts == 0 && images == 0 {
+            v.push(plural(drawings, "drawing (shapes)", "drawings (shapes)"));
+        }
         // Not waited for here: this runs on the UI thread once every sheet is loaded, and
         // every worksheet loader ends only after the strings parser did.
         // Formatted runs are written back for cells that were not edited; what is lost is what
@@ -1060,9 +1208,7 @@ impl WorkbookSource for XlsxBook {
             for f in feats {
                 v.push(format!("{f} on {}", e.name));
             }
-            if let Some(d) = &self.drawing_lost[i] {
-                v.push(d.clone());
-            }
+            v.extend(state.objects_lost[i].iter().cloned());
         }
         v
     }

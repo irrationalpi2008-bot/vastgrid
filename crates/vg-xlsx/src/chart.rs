@@ -9,12 +9,15 @@
 //!
 //! Only charts the model understands the placement of are kept: a two-cell or one-cell anchor
 //! holding a `graphicFrame` of a classic DrawingML chart whose part has no relationships other
-//! than its style and colours. Anything else in the drawing (pictures, shapes, absolute anchors,
-//! `chartex` charts, charts with embedded workbooks or user shapes) is dropped and reported.
+//! than its style and colours. Other charts (absolute anchors, `chartex` charts, charts with
+//! embedded workbooks or user shapes) are dropped and reported; for the pictures and shapes of
+//! the drawing see [`crate::shapes`].
 use crate::chart_model::{parse_chart, Theme};
 use crate::opc::Package;
+use crate::shapes::{KeptDrawing, ObjectRel};
 use quick_xml::events::{BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::name::ResolveResult;
+use quick_xml::{NsReader, Reader, Writer};
 use std::sync::Arc;
 use vg_core::{
     AnchorMode, AnchorPoint, Chart, ChartAnchor, ChartGrouping, ChartKind, ChartSeries,
@@ -59,6 +62,8 @@ pub struct FileChart {
     pub(crate) rid: String,
     /// `cNvPr id` of the frame (unique in a drawing).
     pub(crate) shape_id: u32,
+    /// Its place among the anchors of the drawing (what comes later is drawn on top).
+    pub(crate) order: usize,
     /// The chart part.
     pub(crate) xml: Arc<[u8]>,
     pub(crate) extras: Arc<[ChartExtra]>,
@@ -89,9 +94,6 @@ impl SheetChart {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SheetCharts {
     pub charts: Vec<Arc<FileChart>>,
-    /// Anchors of the drawing that are not kept and are neither charts nor pictures (shapes,
-    /// groups, connectors, extension content).
-    pub lost_shapes: usize,
     /// The drawing could not be read: nothing of it is kept.
     pub unreadable: bool,
 }
@@ -130,6 +132,31 @@ pub(crate) struct DrawingAnchor {
     pub anchor: Option<ChartAnchor>,
     pub shape_id: u32,
     pub picture: bool,
+    /// Placed on the sheet, not on cells (`absoluteAnchor`).
+    pub absolute: bool,
+    /// Highest `cNvPr id` in it.
+    pub max_id: u32,
+    /// Every relationship id in it, each once.
+    pub rids: Vec<String>,
+    /// Nothing in it, relationships aside, needs another part of the workbook.
+    pub plain: bool,
+}
+
+/// Whether element `e` of an anchor depends on other parts of the workbook in ways that are not
+/// carried over: a frame of something other than a picture, a control, or a reference to cells or
+/// to another workbook's macro.
+fn needs_more(name: &[u8], e: &BytesStart<'_>) -> bool {
+    if matches!(
+        name,
+        b"graphicFrame" | b"contentPart" | b"cameraTool" | b"compatExt"
+    ) {
+        return true;
+    }
+    if !matches!(name, b"sp" | b"pic" | b"cxnSp") {
+        return false;
+    }
+    local_attr(e, b"textlink").is_some_and(|t| !t.is_empty())
+        || local_attr(e, b"macro").is_some_and(|m| m.contains('[') && !m.starts_with("[0]!"))
 }
 
 /// A parsed drawing part: its root start tag and its top-level anchors.
@@ -145,12 +172,13 @@ fn parse_i64(s: &str) -> Option<i64> {
 
 /// Reads a drawing part. `None` when it is not well-formed.
 pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
-    let mut r = Reader::from_reader(xml);
+    let mut r = NsReader::from_reader(xml);
     let mut root: Option<Vec<u8>> = None;
     let mut anchors = Vec::new();
     let mut stack: Vec<Vec<u8>> = Vec::new();
     // State of the anchor being read.
     let mut cur: Option<DrawingAnchor> = None;
+    let mut seen: rustc_hash::FxHashSet<String> = Default::default();
     let mut from = AnchorPoint::default();
     let mut to = AnchorPoint::default();
     let (mut has_from, mut has_to) = (false, false);
@@ -186,8 +214,13 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
                             anchor: None,
                             shape_id: 0,
                             picture: false,
+                            absolute: ln == b"absoluteAnchor",
+                            max_id: 0,
+                            rids: Vec::new(),
+                            plain: true,
                         });
                         (has_from, has_to) = (false, false);
+                        seen.clear();
                         bad = false;
                         from = AnchorPoint::default();
                         to = AnchorPoint::default();
@@ -214,6 +247,23 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
                     _ => {
                         let parent = stack.last().map(Vec::as_slice).unwrap_or(b"");
                         if let Some(a) = cur.as_mut() {
+                            a.plain &= !needs_more(&ln, e);
+                            for at in e.attributes().with_checks(false).flatten() {
+                                let ns = r.resolve_attribute(at.key).0;
+                                if !matches!(ns, ResolveResult::Bound(n) if n.as_ref() == NS_R.as_bytes())
+                                {
+                                    continue;
+                                }
+                                let id = at.unescape_value().ok()?.into_owned();
+                                // An empty id is how files say "none".
+                                if !id.is_empty() && seen.insert(id.clone()) {
+                                    a.rids.push(id);
+                                }
+                            }
+                            if ln == b"cNvPr" {
+                                let id = local_attr(e, b"id").and_then(|v| v.trim().parse().ok());
+                                a.max_id = a.max_id.max(id.unwrap_or(0));
+                            }
                             match ln.as_slice() {
                                 b"from" if stack.len() == 2 => has_from = true,
                                 b"to" if stack.len() == 2 => has_to = true,
@@ -315,9 +365,9 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
     })
 }
 
-/// The anchor element `raw` with its cells set to `a` and its chart relationship to `rid`.
-/// Unchanged values keep their bytes.
-pub(crate) fn patch_anchor(raw: &[u8], a: &ChartAnchor, rid: &str) -> Option<Vec<u8>> {
+/// The anchor element `raw` with its cells set to `a` and, when given, its chart relationship to
+/// `rid`. Unchanged values keep their bytes.
+pub(crate) fn patch_anchor(raw: &[u8], a: &ChartAnchor, rid: Option<&str>) -> Option<Vec<u8>> {
     let mut r = Reader::from_reader(raw);
     let mut w = Writer::new(Vec::with_capacity(raw.len() + 32));
     let mut stack: Vec<Vec<u8>> = Vec::new();
@@ -327,7 +377,7 @@ pub(crate) fn patch_anchor(raw: &[u8], a: &ChartAnchor, rid: &str) -> Option<Vec
             Event::Eof => break,
             Event::Start(e) | Event::Empty(e) => {
                 let ln = e.local_name().as_ref().to_vec();
-                if ln == b"chart" && rel_id(e).is_some() {
+                if let (b"chart", Some(rid), true) = (ln.as_slice(), rid, rel_id(e).is_some()) {
                     let mut b =
                         BytesStart::new(String::from_utf8_lossy(e.name().as_ref()).into_owned());
                     for at in e.attributes().with_checks(false).flatten() {
@@ -458,11 +508,21 @@ fn new_anchor(a: &ChartAnchor, x: Option<&str>, id: u32, rid: &str) -> Vec<u8> {
 
 /// A drawing part holding `charts`, each framed by the relationship of the same index in
 /// `rids`. Charts of the opened file keep their anchor elements (moved where their model
-/// moved) under their drawing's root; new ones get generated anchors.
-pub(crate) fn drawing_xml(charts: &[SheetChart], rids: &[String]) -> Option<Vec<u8>> {
-    let root: Vec<u8> = charts
-        .iter()
-        .find_map(|c| c.file.as_ref().map(|f| f.root.to_vec()))
+/// moved) under their drawing's root; new ones get generated anchors. The pictures and shapes
+/// `kept` (of the same drawing) stay in front of and behind the charts they were.
+pub(crate) fn drawing_xml(
+    charts: &[SheetChart],
+    rids: &[String],
+    kept: Option<&KeptDrawing>,
+) -> Option<Vec<u8>> {
+    let first_root = kept.map(|k| k.root.clone()).or_else(|| {
+        charts
+            .iter()
+            .find_map(|c| c.file.as_ref().map(|f| f.root.clone()))
+    });
+    let root: Vec<u8> = first_root
+        .as_ref()
+        .map(|r| r.to_vec())
         .map(|mut r| {
             if r.ends_with(b"/>") {
                 r.truncate(r.len() - 2);
@@ -480,27 +540,34 @@ pub(crate) fn drawing_xml(charts: &[SheetChart], rids: &[String]) -> Option<Vec<
     let mut next_id = charts
         .iter()
         .filter_map(|c| c.file.as_ref().map(|f| f.shape_id))
+        .chain(kept.iter().flat_map(|k| &k.objects).map(|o| o.max_id))
         .max()
         .unwrap_or(1)
         .max(1);
-    let first_root = charts
-        .iter()
-        .find_map(|c| c.file.as_ref().map(|f| f.root.clone()));
+    let mut objects = kept.iter().flat_map(|k| &k.objects).peekable();
     for (c, rid) in charts.iter().zip(rids) {
+        // New charts go on top.
+        let order = c.file.as_ref().map(|f| f.order);
+        while let Some(o) = objects.next_if(|o| order.is_none_or(|c| o.order < c)) {
+            out.extend_from_slice(&o.xml()?);
+        }
         match &c.file {
             // Anchors of the same drawing only: their prefixes are the root's.
             Some(f) if first_root.as_deref() == Some(&*f.root) => {
                 if f.model.anchor == c.model.anchor && f.rid == *rid {
                     out.extend_from_slice(&f.anchor);
                 } else {
-                    out.extend_from_slice(&patch_anchor(&f.anchor, &c.model.anchor, rid)?);
+                    out.extend_from_slice(&patch_anchor(&f.anchor, &c.model.anchor, Some(rid))?);
                 }
             }
             _ => {
-                next_id += 1;
+                next_id = next_id.saturating_add(1);
                 out.extend_from_slice(&new_anchor(&c.model.anchor, x.as_deref(), next_id, rid));
             }
         }
+    }
+    for o in objects {
+        out.extend_from_slice(&o.xml()?);
     }
     out.extend_from_slice(format!("</{}>", root_name(&root)).as_bytes());
     Some(out)
@@ -878,15 +945,21 @@ pub(crate) struct DrawingOut {
     pub xml: Vec<u8>,
     pub rels: Vec<(String, usize)>,
     pub charts: Vec<ChartOut>,
-    /// The theme part of the file the charts came from.
+    /// The relationships of its pictures and shapes.
+    pub object_rels: Vec<ObjectRel>,
+    /// The theme part of the file the charts and shapes came from.
     pub theme: Option<Arc<[u8]>>,
     /// Charts that could not be written (their parts did not parse again).
     pub failed: usize,
 }
 
-/// Everything a sheet with `charts` writes, the charts numbered from `first_no`. `None` when
-/// no chart can be written.
-pub(crate) fn build_drawing(charts: &[SheetChart], first_no: usize) -> Option<DrawingOut> {
+/// Everything a sheet with `charts` and the pictures and shapes `kept` writes, the charts
+/// numbered from `first_no`. `None` when nothing can be written.
+pub(crate) fn build_drawing(
+    charts: &[SheetChart],
+    kept: Option<&KeptDrawing>,
+    first_no: usize,
+) -> Option<DrawingOut> {
     let mut ok = Vec::new();
     let mut parts = Vec::new();
     let mut failed = 0;
@@ -899,12 +972,14 @@ pub(crate) fn build_drawing(charts: &[SheetChart], first_no: usize) -> Option<Dr
             None => failed += 1,
         }
     }
-    if ok.is_empty() {
+    if ok.is_empty() && kept.is_none() {
         return None;
     }
     // Relationship ids: a file chart keeps its own (unless another chart took it), new charts
     // get the first free `rIdN`.
-    let mut used = rustc_hash::FxHashSet::default();
+    let object_rels = kept.map(|k| k.used_rels()).unwrap_or_default();
+    let mut used: rustc_hash::FxHashSet<String> =
+        object_rels.iter().map(|r| r.id.clone()).collect();
     let mut rids: Vec<Option<String>> = ok
         .iter()
         .map(|c| {
@@ -924,7 +999,7 @@ pub(crate) fn build_drawing(charts: &[SheetChart], first_no: usize) -> Option<Dr
         *r = Some(id);
     }
     let rids: Vec<String> = rids.into_iter().map(Option::unwrap_or_default).collect();
-    let xml = drawing_xml(&ok, &rids)?;
+    let xml = drawing_xml(&ok, &rids, kept)?;
     let charts: Vec<ChartOut> = ok
         .iter()
         .zip(parts)
@@ -942,7 +1017,9 @@ pub(crate) fn build_drawing(charts: &[SheetChart], first_no: usize) -> Option<Dr
         xml,
         theme: ok
             .iter()
-            .find_map(|c| c.file.as_ref().and_then(|f| f.theme_part.clone())),
+            .find_map(|c| c.file.as_ref().and_then(|f| f.theme_part.clone()))
+            .or_else(|| kept.and_then(|k| k.theme.clone())),
+        object_rels,
         rels: rids.into_iter().zip(charts.iter().map(|c| c.no)).collect(),
         charts,
         failed,
@@ -964,7 +1041,7 @@ pub(crate) struct ReadCap {
     pub left: u64,
 }
 
-fn read_part(pkg: &mut Package, part: &str, cap: &mut ReadCap) -> Option<Arc<[u8]>> {
+pub(crate) fn read_part(pkg: &mut Package, part: &str, cap: &mut ReadCap) -> Option<Arc<[u8]>> {
     use std::io::Read as _;
     let (r, size) = pkg.open_part(part, None).ok()??;
     if size > MAX_PART || size > cap.left {
@@ -1013,9 +1090,13 @@ pub(crate) fn read_sheet_charts(
     };
     let rels = pkg.rels(drawing).unwrap_or_default();
     let root: Arc<[u8]> = Arc::from(d.root);
-    for a in &d.anchors {
+    for (order, a) in d.anchors.iter().enumerate() {
         let chart = (|| {
             let rid = a.chart_rid.as_ref()?;
+            // Grouped with a picture, say, or with a link: its other parts would be missing.
+            if a.rids.iter().any(|r| r != rid) {
+                return None;
+            }
             let anchor = a.anchor?;
             let rel = rels
                 .iter()
@@ -1057,6 +1138,7 @@ pub(crate) fn read_sheet_charts(
                 anchor: Arc::from(xml.get(a.raw.clone())?),
                 rid: rid.clone(),
                 shape_id: a.shape_id,
+                order,
                 xml: cxml,
                 extras: Arc::from(extras),
                 theme: theme.0.clone(),
@@ -1064,11 +1146,7 @@ pub(crate) fn read_sheet_charts(
                 model,
             }))
         })();
-        match chart {
-            Some(c) => out.charts.push(c),
-            None if a.chart_rid.is_some() || a.picture => {}
-            None => out.lost_shapes += 1,
-        }
+        out.charts.extend(chart);
     }
     out
 }
@@ -1145,9 +1223,9 @@ mod tests {
         let d = parse_drawing(DRAWING.as_bytes()).unwrap();
         let raw = &DRAWING.as_bytes()[d.anchors[0].raw.clone()];
         let mut a = d.anchors[0].anchor.unwrap();
-        assert_eq!(patch_anchor(raw, &a, "rId1").unwrap(), raw);
+        assert_eq!(patch_anchor(raw, &a, Some("rId1")).unwrap(), raw);
         a.from.row = 7;
-        let p = String::from_utf8(patch_anchor(raw, &a, "rId9").unwrap()).unwrap();
+        let p = String::from_utf8(patch_anchor(raw, &a, Some("rId9")).unwrap()).unwrap();
         assert!(
             p.contains("<xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"),
             "{p}"
@@ -1213,7 +1291,7 @@ mod tests {
                 Value::Text(Arc::from("A & B"))
             );
             let sc = SheetChart::new(c.clone());
-            let d = drawing_xml(&[sc], &["rId1".to_string()]).unwrap();
+            let d = drawing_xml(&[sc], &["rId1".to_string()], None).unwrap();
             let pd = parse_drawing(&d).unwrap();
             assert_eq!(pd.anchors.len(), 1);
             assert_eq!(pd.anchors[0].anchor, Some(c.anchor));
@@ -1231,6 +1309,7 @@ mod tests {
             anchor: Arc::from(&DRAWING.as_bytes()[a.raw.clone()]),
             rid: "rId1".into(),
             shape_id: 2,
+            order: 0,
             xml: Arc::from(CHART.as_bytes()),
             extras: Arc::from(Vec::new()),
             theme: Arc::default(),
@@ -1254,7 +1333,7 @@ mod tests {
             false,
             ChartAnchor::cells(30, 0, 5, 5),
         ));
-        let out = drawing_xml(&[kept.clone(), new], &["rId1".into(), "rId2".into()]).unwrap();
+        let out = drawing_xml(&[kept.clone(), new], &["rId1".into(), "rId2".into()], None).unwrap();
         let p = parse_drawing(&out).unwrap();
         assert_eq!(p.anchors.len(), 2);
         assert_eq!(&out[p.anchors[0].raw.clone()], &*f.anchor);

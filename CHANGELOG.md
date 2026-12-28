@@ -40,6 +40,13 @@ from the section whose heading matches the tag (`## [X.Y.Z]` for tag `vX.Y.Z`).
   still shows the hidden rows and columns. Rows and columns inserted among hidden ones are not hidden.
   When a column the filter uses is deleted, or a filter cannot be kept, its rows are shown and the save
   warning says so. A table filter by colour no longer loses the colours it refers to.
+- Pictures and shapes (text boxes, connectors, groups) are kept when an opened XLSX is saved, with their
+  web links and their place in front of or behind the charts; they were dropped, with a warning. They
+  move and resize with their cells and go with a duplicated sheet. The app does not show them yet.
+  What needs other parts of the workbook (text linked to a cell, links to a place in the workbook,
+  SmartArt, controls), and images over 64 MB (256 MB together), are still dropped and reported. A chart
+  grouped with a picture, or with a link on it, is now reported as lost: it was written with a broken
+  reference.
 - Duplicate Sheet, in the sheet tabs' and the Format menu: a copy named `Name (2)` next to the sheet,
   with its cells, formats, sort and filter, tables, charts, pivots, comments, conditional formats,
   validations and hyperlinks, as one undo step. The cells are shared until either sheet is edited, so

@@ -204,6 +204,18 @@ impl BookRemap {
                 }
             };
             let view = s.view.is_some();
+            let why = if view {
+                "they are not part of a sorted or filtered view"
+            } else {
+                "the rows or columns they were on were deleted"
+            };
+            lost(
+                kept.object_count(i),
+                left.object_count(i),
+                "pictures and shapes",
+                "pictures and shapes",
+                why,
+            );
             let (all, now) = (kept.comment_count(i), left.comment_count(i));
             let why = if view {
                 "their rows are not in the exported view, or were deleted"

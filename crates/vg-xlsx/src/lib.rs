@@ -76,6 +76,7 @@ mod pivot_write;
 mod reader;
 mod rich;
 mod scan;
+mod shapes;
 mod sheet;
 mod shift;
 mod sst;
@@ -98,6 +99,7 @@ pub use layout::KeptLayout;
 pub use pivot::{FilePivot, FilePivotCache, SheetPivot};
 pub use pivot_carry::PivotCarry;
 pub use reader::{list_sheets, open_workbook, open_workbook_bytes, XlsxBook};
+pub use shapes::KeptDrawing;
 pub use sheet::XlsxSheet;
 pub use writer::{
     sanitize_sheet_name, write_workbook_report, written_sheet_names, TableFeed, WriteReport,

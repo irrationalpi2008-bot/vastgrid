@@ -1174,22 +1174,22 @@ impl Writer<'_> {
             self.write_hyperlinks(&k.hyperlinks, &mut next_rid);
         }
         layout.write_page(&mut self.buf);
-        // Charts: the drawing is built now, so a sheet only points at one that will exist.
-        // Written for the first part of a sheet, header row or not: the caller placed them.
-        let charts = match (self.part_no, self.keep) {
-            (1, Some(k)) => k
-                .sheets
-                .get(self.feed_idx)
-                .map_or(&[][..], |s| s.charts.as_slice()),
-            _ => &[],
+        // Charts, pictures and shapes: the drawing is built now, so a sheet only points at one
+        // that will exist. Written for the first part of a sheet, header row or not: the caller
+        // placed them.
+        let (charts, objects) = match (self.part_no, self.keep) {
+            (1, Some(k)) => k.sheets.get(self.feed_idx).map_or((&[][..], None), |s| {
+                (s.charts.as_slice(), s.drawing.as_ref())
+            }),
+            _ => (&[][..], None),
         };
-        if !charts.is_empty() {
+        if !charts.is_empty() || objects.is_some() {
             let name = self
                 .sheets
                 .last()
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
-            match crate::chart::build_drawing(charts, self.chart_count + 1) {
+            match crate::chart::build_drawing(charts, objects, self.chart_count + 1) {
                 Some(d) => {
                     if d.failed > 0 {
                         self.warn(format!(
@@ -1207,7 +1207,14 @@ impl Writer<'_> {
                     self.drawings.push((self.sheets.len(), next_rid, d));
                     next_rid += 1;
                 }
-                None => self.warn(format!("the charts on '{name}' could not be written")),
+                None => self.warn(format!(
+                    "the {} on '{name}' could not be written",
+                    if objects.is_some() {
+                        "charts, pictures and shapes"
+                    } else {
+                        "charts"
+                    }
+                )),
             }
         }
         if commented {
@@ -2007,6 +2014,10 @@ fn write_inner(
     // Drawings with their charts (and the charts' style and colour parts).
     let drawings = std::mem::take(&mut w.drawings);
     let mut chart_types: Vec<(String, String)> = Vec::new();
+    // Images, each written once: by its address, its number.
+    let mut images: rustc_hash::FxHashMap<*const u8, usize> = Default::default();
+    // Content types of the images by extension.
+    let mut image_types: std::collections::BTreeMap<String, String> = Default::default();
     for (d, (sheet, rid, out)) in drawings.iter().enumerate() {
         let d = d + 1;
         w.small(&format!("xl/drawings/drawing{d}.xml"), &out.xml)?;
@@ -2017,6 +2028,36 @@ fn write_inner(
             rels.push_str(&format!(
                 "<Relationship Id=\"{}\" Type=\"{NS_R}/chart\" Target=\"../charts/chart{no}.xml\"/>",
                 String::from_utf8_lossy(&a)
+            ));
+        }
+        for r in &out.object_rels {
+            let (target, mode) = match &r.target {
+                crate::shapes::RelTarget::External(t) => (t.clone(), " TargetMode=\"External\""),
+                crate::shapes::RelTarget::Media(m) => {
+                    let next = images.len() + 1;
+                    let no = *images.entry(m.bytes.as_ptr()).or_insert(next);
+                    let name = format!("image{no}.{}", m.ext);
+                    if no == next {
+                        w.small(&format!("xl/media/{name}"), &m.bytes)?;
+                        let typ = image_types
+                            .entry(m.ext.clone())
+                            .or_insert_with(|| m.content_type.clone());
+                        if *typ != m.content_type {
+                            chart_types.push((format!("/xl/media/{name}"), m.content_type.clone()));
+                        }
+                    }
+                    (format!("../media/{name}"), "")
+                }
+            };
+            let (mut id, mut typ, mut tgt) = (Vec::new(), Vec::new(), Vec::new());
+            push_xml_attr(&mut id, &r.id);
+            push_xml_attr(&mut typ, &r.typ);
+            push_xml_attr(&mut tgt, &target);
+            rels.push_str(&format!(
+                "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{mode}/>",
+                String::from_utf8_lossy(&id),
+                String::from_utf8_lossy(&typ),
+                String::from_utf8_lossy(&tgt)
             ));
         }
         w.small(
@@ -2319,6 +2360,14 @@ fn write_inner(
     ct.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
     if !w.commented.is_empty() {
         ct.push_str("<Default Extension=\"vml\" ContentType=\"application/vnd.openxmlformats-officedocument.vmlDrawing\"/>");
+    }
+    for (ext, typ) in &image_types {
+        let mut t = Vec::new();
+        push_xml_attr(&mut t, typ);
+        ct.push_str(&format!(
+            "<Default Extension=\"{ext}\" ContentType=\"{}\"/>",
+            String::from_utf8_lossy(&t)
+        ));
     }
     ct.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>");
     for i in 1..=n {

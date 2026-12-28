@@ -388,6 +388,12 @@ impl ChartAnchor {
         }
     }
 
+    /// The anchor after its sheet's rows and columns moved by `m`; `None` when all of its cells
+    /// were deleted.
+    pub fn moved(&self, m: &dyn SpanMap) -> Option<ChartAnchor> {
+        move_anchor(self, m)
+    }
+
     /// First and last row the anchor covers (a corner at offset 0 of a row does not cover it).
     pub fn row_span(&self) -> (u32, u32) {
         span(self.from.row, self.to.map(|t| (t.row, t.row_off)))
