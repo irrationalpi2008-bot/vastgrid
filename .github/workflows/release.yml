@@ -263,20 +263,29 @@ jobs:
 
   checksums:
     needs: [meta, linux, macos, windows]
-    # GitHub cancels the macOS job when it has no runner for it: the release goes out without those
-    # files, and re-running the job adds them. One that failed stops the release.
-    if: >-
-      always() && needs.linux.result == 'success' && needs.windows.result == 'success' &&
-      (needs.macos.result == 'success' || needs.macos.result == 'cancelled')
+    # GitHub gives up on the macOS job when it has no runner for it: the release goes out without
+    # those files, and re-running the job adds them (see the first step).
+    if: always() && needs.linux.result == 'success' && needs.windows.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       MACOS_BUILT: ${{ needs.macos.result == 'success' }}
       VERSION: ${{ needs.meta.outputs.version }}
       MACOS_NOTARIZED: ${{ needs.macos.outputs.notarized }}
       WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
     steps:
+      - name: Stop if the macOS build failed
+        if: needs.macos.result != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # `needs` does not tell a build that failed from one that never got a runner.
+          steps=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "macos") | .steps | length')
+          echo "macOS job: ${{ needs.macos.result }}, steps run: $steps"
+          [ "$steps" = 0 ]
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
