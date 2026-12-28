@@ -65,7 +65,7 @@ rustc-hash = "2"
 smallvec = "1"
 parking_lot = "0.12"
 hashbrown = "0.15"
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui = "0.31"
 # Colour emoji in vg-app: glyph bitmaps (CBDT/sbix) read from a system emoji font, and PNG decoding.
 # Both are already in the tree through egui.
