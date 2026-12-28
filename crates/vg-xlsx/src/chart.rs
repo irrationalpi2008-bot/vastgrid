@@ -178,6 +178,7 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
     let mut stack: Vec<Vec<u8>> = Vec::new();
     // State of the anchor being read.
     let mut cur: Option<DrawingAnchor> = None;
+    let mut seen: rustc_hash::FxHashSet<String> = Default::default();
     let mut from = AnchorPoint::default();
     let mut to = AnchorPoint::default();
     let (mut has_from, mut has_to) = (false, false);
@@ -219,6 +220,7 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
                             plain: true,
                         });
                         (has_from, has_to) = (false, false);
+                        seen.clear();
                         bad = false;
                         from = AnchorPoint::default();
                         to = AnchorPoint::default();
@@ -254,7 +256,7 @@ pub(crate) fn parse_drawing(xml: &[u8]) -> Option<Drawing> {
                                 }
                                 let id = at.unescape_value().ok()?.into_owned();
                                 // An empty id is how files say "none".
-                                if !id.is_empty() && !a.rids.contains(&id) {
+                                if !id.is_empty() && seen.insert(id.clone()) {
                                     a.rids.push(id);
                                 }
                             }

@@ -851,6 +851,25 @@ impl XlsxBook {
                     .collect_objects(pkg, &mut cx, part, &e.name, &mut images, &mut drawn)
                     .unwrap_or_default();
             }
+            // Files store an image once: one that is also a header's, a background's or on a
+            // chart sheet is lost there.
+            for e in &self.entries {
+                let Some(part) = &e.part else { continue };
+                for r in pkg.rels(part).unwrap_or_default() {
+                    let holder =
+                        r.is("vmlDrawing") || (r.is("drawing") && e.kind != SheetKind::Work);
+                    let shown = match r.external {
+                        true => continue,
+                        false if holder => pkg.rels(&r.target).unwrap_or_default(),
+                        false => vec![r],
+                    };
+                    for i in shown.iter().filter(|i| i.is("image") && !i.external) {
+                        if let Some(n) = pkg.listed_name(&i.target) {
+                            drawn.remove(&n);
+                        }
+                    }
+                }
+            }
         }
         self.kept_bytes
             .fetch_add(cx.charged, std::sync::atomic::Ordering::AcqRel);

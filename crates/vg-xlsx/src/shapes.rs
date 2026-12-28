@@ -9,6 +9,7 @@
 use crate::chart::{patch_anchor, prefix_for, DrawingAnchor, NS_XDR};
 use crate::keep::AxisRemap;
 use crate::opc::{Package, Rel};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use vg_core::{AnchorMode, ChartAnchor, Col, SpanMap};
 
@@ -125,9 +126,10 @@ impl KeptDrawing {
 
     /// The relationships the objects use.
     pub(crate) fn used_rels(&self) -> Vec<ObjectRel> {
+        let used: FxHashSet<&String> = self.objects.iter().flat_map(|o| &*o.rids).collect();
         self.rels
             .iter()
-            .filter(|r| self.objects.iter().any(|o| o.rids.contains(&r.id)))
+            .filter(|r| used.contains(&r.id))
             .cloned()
             .collect()
     }
@@ -156,9 +158,15 @@ pub(crate) fn read_objects(
     let mut out = Objects::default();
     let mut objects = Vec::new();
     let mut kept_rels: Vec<ObjectRel> = Vec::new();
+    let mut have: FxHashSet<String> = FxHashSet::default();
+    let by_id: FxHashMap<&str, &Rel> = rels.iter().rev().map(|r| (r.id.as_str(), r)).collect();
     for (order, a) in d.anchors.iter().enumerate() {
-        // Charts are read (and, when lost, reported) as such.
-        if a.chart_rid.is_some() {
+        // Charts are read (and, when lost, reported) as such. One grouped with a picture is not
+        // kept, and the picture goes with it.
+        if let Some(chart) = &a.chart_rid {
+            if a.picture && a.rids.iter().any(|r| r != chart) {
+                out.lost_pictures += 1;
+            }
             continue;
         }
         let object = (|| {
@@ -166,10 +174,11 @@ pub(crate) fn read_objects(
                 return None;
             }
             let raw = xml.get(a.raw.clone())?;
-            let new = object_rels(pkg, a, rels, &kept_rels, media)?;
+            let new = object_rels(pkg, a, &by_id, &have, media)?;
             if !room(raw.len()) {
                 return None;
             }
+            have.extend(new.iter().map(|r| r.id.clone()));
             kept_rels.extend(new);
             Some(KeptObject {
                 raw: Arc::from(raw),
@@ -201,16 +210,17 @@ pub(crate) fn read_objects(
 fn object_rels(
     pkg: &mut Package,
     a: &DrawingAnchor,
-    rels: &[Rel],
-    have: &[ObjectRel],
+    rels: &FxHashMap<&str, &Rel>,
+    have: &FxHashSet<String>,
     media: &mut dyn FnMut(&mut Package, &str) -> Option<Arc<KeptMedia>>,
 ) -> Option<Vec<ObjectRel>> {
     let mut new: Vec<ObjectRel> = Vec::new();
     for id in &a.rids {
-        if have.iter().chain(&new).any(|r| r.id == *id) {
+        // (An anchor lists each id once.)
+        if have.contains(id) {
             continue;
         }
-        let r = rels.iter().find(|r| r.id == *id)?;
+        let r = rels.get(id.as_str())?;
         let image = r.is("image") || r.is("hdphoto");
         let target = match r.external {
             true if image || r.is("hyperlink") => RelTarget::External(r.raw_target.clone()),

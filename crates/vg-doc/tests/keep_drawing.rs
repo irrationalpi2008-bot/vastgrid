@@ -33,6 +33,17 @@ const FIXED: &str = r#"<xdr:absoluteAnchor><xdr:pos x="5" y="6"/><xdr:ext cx="10
 /// Every sheet has rows 1 to 8 and the drawing of the same place in `drawings`; all share the
 /// relationships `rels`.
 fn write_book(path: &Path, drawings: &[String], rels: &str) {
+    write_book_with(path, drawings, rels, "", &[]);
+}
+
+/// `sheet_rels`: more relationships of every sheet; `more`: more parts.
+fn write_book_with(
+    path: &Path,
+    drawings: &[String],
+    rels: &str,
+    sheet_rels: &str,
+    more: &[(&str, String)],
+) {
     let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
     let (mut types, mut sheets, mut book_rels) = (String::new(), String::new(), String::new());
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
@@ -49,7 +60,7 @@ fn write_book(path: &Path, drawings: &[String], rels: &str) {
             .map(|r| format!(r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#))
             .collect();
         parts.push((format!("xl/worksheets/sheet{n}.xml"), format!(r#"<worksheet xmlns="{NS}" xmlns:r="{NS_R}"><sheetData>{rows}</sheetData><drawing r:id="rId1"/></worksheet>"#).into()));
-        parts.push((format!("xl/worksheets/_rels/sheet{n}.xml.rels"), format!(r#"<Relationships xmlns="{REL}"><Relationship Id="rId1" Type="{NS_R}/drawing" Target="../drawings/drawing{n}.xml"/></Relationships>"#).into()));
+        parts.push((format!("xl/worksheets/_rels/sheet{n}.xml.rels"), format!(r#"<Relationships xmlns="{REL}"><Relationship Id="rId1" Type="{NS_R}/drawing" Target="../drawings/drawing{n}.xml"/>{sheet_rels}</Relationships>"#).into()));
         parts.push((
             format!("xl/drawings/drawing{n}.xml"),
             format!("{ROOT}{d}</xdr:wsDr>").into(),
@@ -72,6 +83,7 @@ fn write_book(path: &Path, drawings: &[String], rels: &str) {
     ));
     parts.push(("xl/media/image1.png".into(), PNG.into()));
     parts.push(("xl/media/image2.jpeg".into(), JPG.into()));
+    parts.extend(more.iter().map(|(n, d)| (n.to_string(), d.clone().into())));
     for (n, d) in parts {
         z.start_file(n, zip::write::SimpleFileOptions::default())
             .unwrap();
@@ -321,4 +333,66 @@ fn a_view_and_a_split_leave_them_out_and_say_so() {
     );
     save(&mut doc, &b, SaveScope::WholeSheet);
     assert!(part(&b, "xl/drawings/drawing1.xml").is_none());
+}
+
+#[test]
+fn an_image_that_is_also_lost_elsewhere_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.xlsx");
+    let d = [pic(2, "rId1", 0, 1, "")];
+    let image =
+        format!(r#"<Relationship Id="rId8" Type="{NS_R}/image" Target="../media/image1.png"/>"#);
+    // A header's picture, then a sheet's background.
+    let vml = format!(
+        r#"<Relationship Id="rId8" Type="{NS_R}/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/>"#
+    );
+    let more = [
+        ("xl/drawings/vmlDrawing1.vml", "<xml/>".to_string()),
+        (
+            "xl/drawings/_rels/vmlDrawing1.vml.rels",
+            format!(r#"<Relationships xmlns="{REL}">{image}</Relationships>"#),
+        ),
+    ];
+    write_book_with(&a, &d, &rels(), &vml, &more);
+    assert_eq!(open(&a).dropped_on_save(), ["1 image"]);
+    write_book_with(&a, &d, &rels(), &image, &[]);
+    assert_eq!(open(&a).dropped_on_save(), ["1 image"]);
+}
+
+#[test]
+fn a_picture_grouped_with_a_chart_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.xlsx");
+    let chart = format!(
+        r#"<xdr:graphicFrame macro=""><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="{NS_R}" r:id="rId5"/></a:graphicData></a:graphic></xdr:graphicFrame>"#
+    );
+    let d = pic(2, "rId1", 0, 1, "")
+        .replace("<xdr:pic>", "<xdr:grpSp><xdr:pic>")
+        .replace("</xdr:pic>", &format!("</xdr:pic>{chart}</xdr:grpSp>"));
+    write_book(&a, &[d], &rels());
+    assert_eq!(open(&a).dropped_on_save(), ["1 picture on S1"]);
+}
+
+/// Time grows with the size of a drawing, not with its square.
+#[test]
+fn a_drawing_of_very_many_links_opens_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.xlsx"), dir.path().join("b.xlsx"));
+    let n = 60_000;
+    let blips: String = (0..n)
+        .map(|i| format!(r#"<a:blip xmlns:r="{NS_R}" r:embed="x{i}"/>"#))
+        .collect();
+    let many: String = (0..n)
+        .map(|i| {
+            format!(r#"<Relationship Id="x{i}" Type="{NS_R}/image" Target="../media/image1.png"/>"#)
+        })
+        .collect();
+    write_book(&a, &[pic(2, "x0", 0, 1, &blips)], &(rels() + &many));
+    let start = Instant::now();
+    let mut doc = open(&a);
+    assert_eq!(doc.dropped_on_save(), Vec::<String>::new());
+    doc.set_cell(S0, 0, 0, "7").unwrap();
+    save(&mut doc, &b, SaveScope::WholeSheet);
+    // The square of it took 15 s and more.
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
